@@ -146,3 +146,87 @@ fn ablate() {
         println!("ABLATE FILE {name:<12} {w}x{h} wall={t:.3}ms");
     }
 }
+
+/// C2 熵内消融（2026-11-26）：refill / AC / DC 逐点墙钟份额。与 `ablate` 同款「独立进程
+/// = 独立 env」姿势（Avoid OnceLock 缓存跨组合污染），但对**全部**语料文件逐个取中位
+/// （不设 3 代表上限——语料含多张 2048² 细纹理即熵符号率最高档，kimg 相对最差档）。env：
+/// - 基线：不设任何 `KIMG_JPEG_SKIP_*`（`KIMG_JPEG_STAGE_PROFILE=1` 必需）；
+/// - `KIMG_JPEG_SKIP_REFILL=1` / `KIMG_JPEG_SKIP_AC=1` / `KIMG_JPEG_SKIP_DC=1` 各一独立进程；
+/// - `KIMG_JPEG_POST_SUB=1` 附加在任一进程可使 STAGE-DECODE 尾带 `post=[up+color]` 细分（C6）。
+///
+/// 占比推导：refill ≈ base − skip_refill；ac ≈ base − skip_ac；dc ≈ base − skip_dc。
+/// 口径（K173 判别式，回实路径即红判定改否）：
+/// - refill 门用「最简零填充 refill」替代——窗口退化全零 → 块 EOB 早收 + IDCT 转 dc_only
+///   捷径，差值 = refill 成本**上界**（含耦合高估）；
+/// - ac 门返回 len=64 保持 IDCT 稀疏路径工作量族（避免 dc_only 捷径污染）；
+/// - dc 门只少 DC 段（含其 refill/查表/预测）。均为墙钟净差法近似（同文件头 C2 简介耦合口径）。
+#[test]
+#[ignore]
+fn ablate_entropy_inner() {
+    let skip_refill = std::env::var("KIMG_JPEG_SKIP_REFILL").as_deref() == Ok("1");
+    let skip_ac = std::env::var("KIMG_JPEG_SKIP_AC").as_deref() == Ok("1");
+    let skip_dc = std::env::var("KIMG_JPEG_SKIP_DC").as_deref() == Ok("1");
+    // 子集筛选：`KIMG_JPEG_STAGE_FILTER=<子串>`（空=全部文件），与 jpeg_bench STAGE 同款。
+    let filter = std::env::var("KIMG_JPEG_STAGE_FILTER").unwrap_or_default();
+    println!(
+        "ABLATE2 skip_refill={skip_refill} skip_ac={skip_ac} skip_dc={skip_dc} rounds={ROUNDS} (KIMG_JPEG_STAGE_PROFILE=1 必需)"
+    );
+    let dir = corpus_dir();
+    if !dir.is_dir() {
+        println!("SKIP: 语料目录不存在/不可读: {}", dir.display());
+        return;
+    }
+    let files = collect_jpegs(&dir);
+    if files.is_empty() {
+        println!("SKIP: 语料目录为空: {}", dir.display());
+        return;
+    }
+    let mut done = 0;
+    for p in files {
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !filter.is_empty() && !name.contains(&filter) {
+            continue;
+        }
+        let Ok(bytes) = std::fs::read(&p) else {
+            println!("ABLATE2 SKIP {name}: 读文件失败");
+            continue;
+        };
+        let Ok(dec) = NewJpeg::new(Cursor::new(bytes.as_slice())) else {
+            println!("ABLATE2 SKIP {name}: 解码头失败");
+            continue;
+        };
+        let (w, h) = dec.dimensions();
+        let n = dec.total_bytes() as usize;
+        // 真实解码一次求输出指纹（门全关时与 HEAD 引擎逐字节一致，K173 判别式）
+        let fnv = {
+            let dec = NewJpeg::new(Cursor::new(bytes.as_slice())).expect("解码头已过");
+            let mut buf = vec![0u8; n];
+            dec.read_image(&mut buf).expect("解码已过");
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in buf.iter() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+            h
+        };
+        let t = median_ms(
+            || {
+                let dec = NewJpeg::new(Cursor::new(bytes.as_slice())).expect("解码头已过");
+                let mut buf = vec![0u8; n];
+                dec.read_image(&mut buf).expect("解码已过");
+                let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+                for &b in buf.iter() {
+                    h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+                }
+                std::hint::black_box(h);
+            },
+            ROUNDS,
+        );
+        println!("ABLATE2 FILE {name:<30} {w}x{h} wall={t:.3}ms");
+        println!("ABLATE2 HASH {name} fnv64={fnv:016x}");
+        done += 1;
+    }
+    println!("ABLATE2 done files={done}");
+}

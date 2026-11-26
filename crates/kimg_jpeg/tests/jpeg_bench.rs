@@ -168,6 +168,10 @@ fn bench_main() {
                 (t1 - t0).as_secs_f64() * 1000.0,
                 (t2 - t1).as_secs_f64() * 1000.0
             );
+            let mut acc_new = 0.0f64;
+            let mut acc_read = 0.0f64;
+            let mut acc_from = 0.0f64;
+            let mut acc_from_read = 0.0f64;
             for _ in 0..3 {
                 let mut buf = vec![0u8; *n];
                 let t0 = Instant::now();
@@ -175,12 +179,40 @@ fn bench_main() {
                 let t1 = Instant::now();
                 let _ = dec.read_image(&mut buf).expect("冒烟已保证可解");
                 let t2 = Instant::now();
+                let new_ms = (t1 - t0).as_secs_f64() * 1000.0;
+                let read_ms = (t2 - t1).as_secs_f64() * 1000.0;
+                acc_new += new_ms;
+                acc_read += read_ms;
+                println!("STAGE ROUND wall new={:.3}ms read={:.3}ms", new_ms, read_ms);
+                // C3 对照：from_bytes（零拷贝，免 new 的 Cow::Owned 全量输入复制）——
+                // new - from ≈ 输入复制成本（探针记账伪影，非解码器本体）。
+                let mut buf = vec![0u8; *n];
+                let t0 = Instant::now();
+                let dec = NewJpeg::from_bytes(bytes).expect("冒烟已保证可解");
+                let t1 = Instant::now();
+                let _ = dec.read_image(&mut buf).expect("冒烟已保证可解");
+                let t2 = Instant::now();
+                let from_ms = (t1 - t0).as_secs_f64() * 1000.0;
+                let from_read_ms = (t2 - t1).as_secs_f64() * 1000.0;
+                acc_from += from_ms;
+                acc_from_read += from_read_ms;
                 println!(
-                    "STAGE ROUND wall new={:.3}ms read={:.3}ms",
-                    (t1 - t0).as_secs_f64() * 1000.0,
-                    (t2 - t1).as_secs_f64() * 1000.0
+                    "STAGE ROUND-FROM wall from={:.3}ms read={:.3}ms copy_implied={:.3}ms",
+                    from_ms,
+                    from_read_ms,
+                    (new_ms - from_ms).max(0.0)
                 );
             }
+            let m3 = |s: f64| s / 3.0;
+            println!(
+                "STAGE SUMMARY {name} avg new={:.3} read={:.3} from={:.3} from_read={:.3} | new_share={:.1}% read_share={:.1}%",
+                m3(acc_new),
+                m3(acc_read),
+                m3(acc_from),
+                m3(acc_from_read),
+                m3(acc_new) / (m3(acc_new) + m3(acc_read)).max(1e-9) * 100.0,
+                m3(acc_read) / (m3(acc_new) + m3(acc_read)).max(1e-9) * 100.0
+            );
         }
         println!("STAGE done.");
         return;

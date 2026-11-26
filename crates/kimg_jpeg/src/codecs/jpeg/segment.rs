@@ -147,6 +147,58 @@ impl StageProfile {
         })
     }
 
+    /// 熵内消融开关（C2，默认关，仅 profile 模式生效）：`KIMG_JPEG_SKIP_REFILL=1`
+    /// 用「最简零填充 refill」替代位流 refill（不触 reader/0xFF/marker 热路径），墙钟差值
+    /// 得 refill 位处理份额。注意：跳过 refill 后窗口退化为全零位、后续块由 EOB 提前收尾，
+    /// 差值含 IDCT 转 dc_only 捷径的耦合——作 refill 成本**上界**信号用（同 C2
+    /// skip_entropy 的「消融耦合高估」口径，K173 判别式：撤掉该门=回实路径）。
+    pub(crate) fn skip_refill() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            Self::enabled_by_env()
+                && std::env::var("KIMG_JPEG_SKIP_REFILL")
+                    .map(|v| v.trim() == "1")
+                    .unwrap_or(false)
+        })
+    }
+
+    /// 熵内消融开关（C2，默认关，仅 profile 模式生效）：`KIMG_JPEG_SKIP_AC=1` 跳过
+    /// AC 符号解码（只解 DC），墙钟值得 AC 段（含其 refill/查表/游程展开）份额。
+    pub(crate) fn skip_ac() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            Self::enabled_by_env()
+                && std::env::var("KIMG_JPEG_SKIP_AC")
+                    .map(|v| v.trim() == "1")
+                    .unwrap_or(false)
+        })
+    }
+
+    /// 熵内消融开关（C2，默认关，仅 profile 模式生效）：`KIMG_JPEG_SKIP_DC=1` 跳过
+    /// DC 符号解码（只解 AC），墙钟值得 DC 段（含其 refill/查表/预测更新）份额。
+    pub(crate) fn skip_dc() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            Self::enabled_by_env()
+                && std::env::var("KIMG_JPEG_SKIP_DC")
+                    .map(|v| v.trim() == "1")
+                    .unwrap_or(false)
+        })
+    }
+
+    /// post 内细分计时（C6，默认关，仅 profile 模式生效）：`KIMG_JPEG_POST_SUB=1` 时在
+    /// `post_process` 内单独累计上采样（row16/row8）与色彩换算（pack_output_row）墙钟，
+    /// 打印 `post={}[up={}+color={}]`（曾因 C# 语义换主停计，现按需恢复）。
+    pub(crate) fn post_sub() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            Self::enabled_by_env()
+                && std::env::var("KIMG_JPEG_POST_SUB")
+                    .map(|v| v.trim() == "1")
+                    .unwrap_or(false)
+        })
+    }
+
     /// 墙钟计时（粗粒度调用点）。
     #[inline]
     pub(crate) fn timer(&self) -> Option<Instant> {

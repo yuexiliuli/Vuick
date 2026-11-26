@@ -33,7 +33,7 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use super::bitstream::{BitStream, HotStream};
+use super::bitstream::{entropy_bmi2, BitStream, HotStream};
 use super::error::DecodeError;
 use super::huffman::HuffmanTable;
 use super::io::Marker;
@@ -176,6 +176,8 @@ fn prescan_walk<const DISCARD: bool>(dec: &mut Decoder<'_>) -> Result<(u64, f64)
     let z_order = dec.z_order; // 拷到局部，避免 &mut dec 调和借用（同 mcu.rs:423）
     let z_scans = &z_order[..usize::from(dec.num_scans)];
     let restart = dec.restart_interval != 0;
+    // 2026-11-26（候选#2）BMI2 分发上提适配：一次读入、逐块传参（同 mcu.rs 行首姿势）。
+    let use_bmi2 = entropy_bmi2();
 
     'outer: for _row in 0..mh {
         for _j in 0..mw {
@@ -190,7 +192,9 @@ fn prescan_walk<const DISCARD: bool>(dec: &mut Decoder<'_>) -> Result<(u64, f64)
                     for _h in 0..hs[k] {
                         blocks += 1;
                         let r = if DISCARD {
-                            match hot.discard_mcu_block(&mut dec.reader, dc, ac, ab, bl) {
+                            match hot.discard_mcu_block(
+                                &mut dec.reader, dc, ac, ab, bl, Default::default(), use_bmi2,
+                            ) {
                                 Ok((_, a, b)) => {
                                     ab = a;
                                     bl = b;
@@ -210,6 +214,8 @@ fn prescan_walk<const DISCARD: bool>(dec: &mut Decoder<'_>) -> Result<(u64, f64)
                                 &mut dc_pred_state[k],
                                 ab,
                                 bl,
+                                Default::default(),
+                                use_bmi2,
                             ) {
                                 Ok((len, a, b)) => {
                                     ab = a;

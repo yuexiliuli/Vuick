@@ -5,7 +5,9 @@
 
 use core::cmp::{max, min};
 
-use crate::codecs::jpeg::bitstream::{dual_sym_enabled, BitStream, HotStream};
+use crate::codecs::jpeg::bitstream::{
+    dual_sym_enabled, entropy_bmi2, BitStream, EntropyAblate, HotStream,
+};
 use crate::codecs::jpeg::cs;
 use crate::codecs::jpeg::cs::{CsInput, R_ONE_TO_ONE};
 use crate::codecs::jpeg::error::DecodeError;
@@ -460,6 +462,13 @@ impl<'a> Decoder<'a> {
         let skip_idct = StageProfile::skip_idct();
         // 骨架归因消融：跳过每块 `tmp.fill(0)`（结果错误仅测墙钟，字节恒等必须回实路径）。
         let skip_fill = StageProfile::skip_fill();
+        // C2 熵内消融快照（行首一次判定，块环内寄存器布尔；默认全关 = 零行为影响）：
+        // refill / AC / DC 各自墙钟份额（仅 profile 模式置对应 env 生效）。
+        let ablate = EntropyAblate {
+            skip_refill: StageProfile::skip_refill(),
+            skip_ac: StageProfile::skip_ac(),
+            skip_dc: StageProfile::skip_dc(),
+        };
 
         // 寄存器化位流局部状态：整行 MCU 逐块解码共用一份，免逐块经 `stream` 内存往返
         // （省每块 6 字段快照/回写 + 独立函数调用/寄存器盘存）。
@@ -527,6 +536,11 @@ impl<'a> Decoder<'a> {
         // 单符号路径逐字节一致）。两条路径各自独立函数，互不影响彼此的代码生成。
         let dual = dual_sym_enabled();
 
+        // 2026-11-26（候选#2）BMI2 熵分发上提：`entropy_bmi2()` 行首一次读入局部布尔
+        // （镜像 `dual`/`sparse` 姿势），块环内按寄存器 `test` 布尔分支——免每块
+        // OnceLock 读 + 假调用 hoist 障碍，回收 base 腿 ~0.5–1.5%（评审建议）。
+        let use_bmi2 = entropy_bmi2();
+
         // S1 稀疏 IDCT 开关——行首一次判定（OnceLock 进程内只读一次，K93 双路径）：
         // `KIMG_JPEG_SPARSE_IDCT=0|false|off` 关 → 回 HEAD 旧全量核（字节恒等）。
         let sparse = sparse_idct_enabled();
@@ -584,6 +598,8 @@ impl<'a> Decoder<'a> {
                                     &mut component.dc_pred,
                                     ab,
                                     bl,
+                                    ablate,
+                                    use_bmi2,
                                 )
                             } else {
                                 hot.decode_mcu_block(
@@ -596,6 +612,8 @@ impl<'a> Decoder<'a> {
                                     &mut component.dc_pred,
                                     ab,
                                     bl,
+                                    ablate,
+                                    use_bmi2,
                                 )
                             };
                             match r {
@@ -607,7 +625,9 @@ impl<'a> Decoder<'a> {
                                 Err(e) => Err(e),
                             }
                         } else if dual {
-                            match hot.discard_mcu_block_dual(&mut self.reader, dc_table, ac_table, ab, bl) {
+                            match hot.discard_mcu_block_dual(
+                                &mut self.reader, dc_table, ac_table, ab, bl, ablate, use_bmi2,
+                            ) {
                                 Ok((len, a, b)) => {
                                     ab = a;
                                     bl = b;
@@ -616,7 +636,9 @@ impl<'a> Decoder<'a> {
                                 Err(e) => Err(e),
                             }
                         } else {
-                            match hot.discard_mcu_block(&mut self.reader, dc_table, ac_table, ab, bl) {
+                            match hot.discard_mcu_block(
+                                &mut self.reader, dc_table, ac_table, ab, bl, ablate, use_bmi2,
+                            ) {
                                 Ok((len, a, b)) => {
                                     ab = a;
                                     bl = b;
@@ -1018,6 +1040,9 @@ impl<'a> Decoder<'a> {
             self.height
         };
         let out_bytes = out_x * out_bpp;
+        // C6 post 内细分：仅 `KIMG_JPEG_POST_SUB=1`（且 profile 模式）时单独累计
+        // 上采样（逐分量 row16/row8）与色彩换算（pack_output_row）墙钟，默认关零开销。
+        let sub = StageProfile::post_sub();
 
         while self.cs_out_row < height {
             // C# `EmitRows` 门：任一分量 Line1 未就绪 → 等下一 MCU 行
@@ -1026,6 +1051,7 @@ impl<'a> Decoder<'a> {
                 break;
             }
 
+            let t_up = if sub { self.stage.timer() } else { None };
             // 逐分量：选近/远源行 → 上采样（16× 或 8 位）→ AdvanceLine
             for k in 0..self.components.len() {
                 let comp = &mut self.components[k];
@@ -1069,6 +1095,7 @@ impl<'a> Decoder<'a> {
                 }
                 comp.cs_advance_line();
             }
+            self.stage.stop(Stage::Upsample, t_up);
 
             let j = self.cs_out_row;
             let row_out = match pixels.get_mut(j * out_bytes..j * out_bytes + out_bytes) {
@@ -1094,7 +1121,9 @@ impl<'a> Decoder<'a> {
                 }
             }
 
+            let t_col = if sub { self.stage.timer() } else { None };
             cs::pack_output_row(input_kind, out_bpp, chroma16, &rows, &rows16, row_out, out_x);
+            self.stage.stop(Stage::Color, t_col);
             self.cs_out_row += 1;
         }
 

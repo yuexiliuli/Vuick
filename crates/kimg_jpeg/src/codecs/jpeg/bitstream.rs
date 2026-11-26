@@ -1212,6 +1212,17 @@ pub(crate) struct HotStream {
 /// discard 路径专用零融合表占位（不落系数、不被读取，仅满足统一签名）。
 static ZQ_ZERO: [u32; ZIGZAG_QUANT_LEN] = [0; ZIGZAG_QUANT_LEN];
 
+/// 熵内消融开关快照（C2，2026-11-26）：`inner_decode_mcu_width` 行首一次判定（OnceLock
+/// 进程内只读一次），块环内按寄存器布尔分发。缺省全关 = 行为/字节完全不变；仅 profile
+/// 模式置对应 `KIMG_JPEG_SKIP_REFILL/AC/DC` env 时跳过子工作测墙钟差值（输出错误仅测
+/// 墙钟用，字节恒等必须回实路径，K173 判别式）。单符号与双符号两内核共用一份快照。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct EntropyAblate {
+    pub(crate) skip_refill: bool,
+    pub(crate) skip_ac: bool,
+    pub(crate) skip_dc: bool,
+}
+
 /// P-A2 双符号 AC 打包解码开关：**默认开**，`KIMG_JPEG_DUAL_SYM=0|false|off` 强制关
 /// （K93 双路径回退：env 置 0 即回 HEAD 默认关路径），`1|true|on` 显式强制开。
 /// 进程内一次读（OnceLock）；调用方（mcu.rs 每行）在块环外取一次为循环不变布尔，
@@ -1255,6 +1266,30 @@ pub(crate) fn refine_clut_enabled() -> bool {
             t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
         }
     })
+}
+
+/// BMI2 熵解码快道开关（K93 双路径，2026-11-26 候选#1）：**默认开**。
+/// `KIMG_JPEG_NO_BMI2=1|true|on` 强制回基础 `decode_block_inner` 路径（A/B 对照、灰度回退零代码）。
+/// 背景：x86_64-pc-windows-msvc 默认无 `bmi2` target-feature → AC 熵环每符号运行期
+/// `ab <<= n` 编为 `shlq %cl,%r11`（Haswell 3uop/3c）；BMI2 `shlx` 1uop/1c → 熵段 +8~13%、
+/// 整解码 +6~9%（skip_ac 消融亚证）。进程内一次读（OnceLock），热环开销可忽略。
+#[inline]
+pub(crate) fn entropy_bmi2() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::sync::OnceLock;
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let t = std::env::var("KIMG_JPEG_NO_BMI2").unwrap_or_default();
+            let t = t.trim();
+            let no_bmi2 = t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on");
+            !no_bmi2 && std::arch::is_x86_feature_detected!("bmi2")
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
 }
 
 /// 应用一个已解出的 AC 符号（run/size 展开 + 反量化落系数 + EOB/ZRL 处理）。
@@ -1649,7 +1684,32 @@ impl HotStream {
         dc_prediction: &mut i32,
         ab: u64,
         bl: u8,
+        ablate: EntropyAblate,
+        use_bmi2: bool,
     ) -> Result<(u16, u64, u8), DecodeError> {
+        // 2026-11-26（候选#2）BMI2 分发上提：`entropy_bmi2()` 改由调用方（mcu.rs 行首）
+        // 每行读一次入 `use_bmi2` 传入——块环内纯寄存器布尔分支（test 可预测），免每块
+        // OnceLock 读 + 假调用 hoist 障碍；true → `decode_block_inner_bmi2`（`shlx`
+        // 快道，K93）；否则回基础路径。
+        #[cfg(target_arch = "x86_64")]
+        if use_bmi2 {
+            // SAFETY: 调用方从 `entropy_bmi2()` 读入——已保证 CPU 支持 BMI2 且
+            // KIMG_JPEG_NO_BMI2 未关闭（非 x86_64 恒 false，本分支不编译）。
+            return unsafe {
+                self.decode_block_inner_bmi2(
+                    reader,
+                    dc_table,
+                    ac_table,
+                    qt_table,
+                    zq,
+                    Some(block),
+                    dc_prediction,
+                    ab,
+                    bl,
+                    ablate,
+                )
+            };
+        }
         self.decode_block_inner(
             reader,
             dc_table,
@@ -1660,6 +1720,7 @@ impl HotStream {
             dc_prediction,
             ab,
             bl,
+            ablate,
         )
     }
 
@@ -1674,8 +1735,30 @@ impl HotStream {
         ac_table: &HuffmanTable,
         ab: u64,
         bl: u8,
+        ablate: EntropyAblate,
+        use_bmi2: bool,
     ) -> Result<(u16, u64, u8), DecodeError> {
         let mut disc_pred = 0;
+        // 2026-11-26（候选#2）BMI2 分发上提，语义同 `decode_mcu_block`（`use_bmi2` 行首传入）。
+        #[cfg(target_arch = "x86_64")]
+        if use_bmi2 {
+            // SAFETY: 调用方从 `entropy_bmi2()` 读入——已保证 CPU 支持 BMI2 且
+            // KIMG_JPEG_NO_BMI2 未关闭（非 x86_64 恒 false，本分支不编译）。
+            return unsafe {
+                self.decode_block_inner_bmi2(
+                    reader,
+                    dc_table,
+                    ac_table,
+                    &[0; DCT_BLOCK],
+                    &ZQ_ZERO,
+                    None,
+                    &mut disc_pred,
+                    ab,
+                    bl,
+                    ablate,
+                )
+            };
+        }
         self.decode_block_inner(
             reader,
             dc_table,
@@ -1686,6 +1769,7 @@ impl HotStream {
             &mut disc_pred,
             ab,
             bl,
+            ablate,
         )
     }
 
@@ -1704,7 +1788,29 @@ impl HotStream {
         dc_prediction: &mut i32,
         ab: u64,
         bl: u8,
+        ablate: EntropyAblate,
+        use_bmi2: bool,
     ) -> Result<(u16, u64, u8), DecodeError> {
+        // 2026-11-26（候选#2）BMI2 分发上提，语义同 `decode_mcu_block`（双符号路径，`use_bmi2` 行首传入）。
+        #[cfg(target_arch = "x86_64")]
+        if use_bmi2 {
+            // SAFETY: 调用方从 `entropy_bmi2()` 读入——已保证 CPU 支持 BMI2 且
+            // KIMG_JPEG_NO_BMI2 未关闭（非 x86_64 恒 false，本分支不编译）。
+            return unsafe {
+                self.decode_block_inner_dual_bmi2(
+                    reader,
+                    dc_table,
+                    ac_table,
+                    qt_table,
+                    zq,
+                    Some(block),
+                    dc_prediction,
+                    ab,
+                    bl,
+                    ablate,
+                )
+            };
+        }
         self.decode_block_inner_dual(
             reader,
             dc_table,
@@ -1715,6 +1821,7 @@ impl HotStream {
             dc_prediction,
             ab,
             bl,
+            ablate,
         )
     }
 
@@ -1727,8 +1834,30 @@ impl HotStream {
         ac_table: &HuffmanTable,
         ab: u64,
         bl: u8,
+        ablate: EntropyAblate,
+        use_bmi2: bool,
     ) -> Result<(u16, u64, u8), DecodeError> {
         let mut disc_pred = 0;
+        // 2026-11-26（候选#2）BMI2 分发上提，语义同 `discard_mcu_block`（双符号路径，`use_bmi2` 行首传入）。
+        #[cfg(target_arch = "x86_64")]
+        if use_bmi2 {
+            // SAFETY: 调用方从 `entropy_bmi2()` 读入——已保证 CPU 支持 BMI2 且
+            // KIMG_JPEG_NO_BMI2 未关闭（非 x86_64 恒 false，本分支不编译）。
+            return unsafe {
+                self.decode_block_inner_dual_bmi2(
+                    reader,
+                    dc_table,
+                    ac_table,
+                    &[0; DCT_BLOCK],
+                    &ZQ_ZERO,
+                    None,
+                    &mut disc_pred,
+                    ab,
+                    bl,
+                    ablate,
+                )
+            };
+        }
         self.decode_block_inner_dual(
             reader,
             dc_table,
@@ -1739,6 +1868,7 @@ impl HotStream {
             &mut disc_pred,
             ab,
             bl,
+            ablate,
         )
     }
 
@@ -1762,7 +1892,10 @@ impl HotStream {
             // 完整条目（含 EOB/ZRL 单探测）：一次消费（码长+幅值）。
             let n = (e & 31) as u8;
             ab <<= n;
-            bl = bl.saturating_sub(n);
+            // bl≥n 恒成立（符号1 入口 bl≥32；符号2 FULL 由 bl≥16 门禁 + n≤11）→
+            // wrapping_sub 与 saturating_sub 同值，免 saturating 的 cmov+movzbl（字节恒等）。
+            debug_assert!(bl >= n);
+            bl = bl.wrapping_sub(n);
             Ok(((((e >> 11) & 255) as u8, e >> CS_VALUE_SHIFT), ab, bl))
         } else if e != 0 {
             // 码在窗内、幅值出窗。
@@ -1772,7 +1905,10 @@ impl HotStream {
             let t = rs & 15;
             let mag = (ab >> (64 - t)) as i32;
             ab <<= t;
-            bl = bl.saturating_sub(len + t);
+            // 同上：partial 符号1 入口 bl≥32 ≥ len+t（≤26）；符号2 由「逐步安全判据」
+            // `bl >= len + t` 显式保证才直解 → bl≥len+t 恒成立，wrapping_sub 字节恒等。
+            debug_assert!(bl >= len + t);
+            bl = bl.wrapping_sub(len + t);
             Ok(((rs, if t != 0 { huff_extend(mag, i32::from(t)) } else { 0 }), ab, bl))
         } else {
             // 码长 > 11：慢路径——先落盘局部态，走 &mut self 慢路径后回读。
@@ -1818,13 +1954,15 @@ impl HotStream {
     /// 慢路径 / 出错才写回 self。位消费顺序逐位不变（与 `decode_block_inner_dual` 无关，
     /// DUAL 路径保持原样）。
     ///
-    /// S3-A（2026-11-07）：ab/bl 再上提一级——由调用方（mcu.rs `inner_decode_mcu_width`
-    /// 行级局部）作为值参传入、随返回值带回，跨块寄存器驻留：删 entry 载与 EOB/块尾
-    /// 两处写回，整行 MCU 一块也经 self 往返（镜像 P1 `decode_prog_*_v` 姿势）。
-    /// refill 仍经 `refill_value`（self 仅维护 buffer/marker/overread_by/seen_eoi）。
-    /// 错误路径不写回 = 解码终结（沿 mcu.rs 传播无人再读热态）。
-    #[inline(never)]
-    fn decode_block_inner<'a>(
+    /// 2026-11-26（BMI2 拆层，候选#1）：本函数体为熵解码**共享内核体**（源
+    /// `decode_block_inner` 函数体原样），由基础包装 `decode_block_inner`（#[inline(never)]，
+    /// 保持 P-A1 独立函数态）与 BMI2 包装 `decode_block_inner_bmi2`
+    /// （`#[target_feature(enable="bmi2")]` + #[inline(never)]，K93 快道）各自内联一份。
+    /// 热 AC 熵环运行期 `ab <<= n`：BMI2 语境编为 `shlx` 1uop/1c，基础 `shlq %cl` 3uop/3c。
+    /// 字节恒等——`u64 << n`（n<64）wrapping 语义在 `shlx` 与 `shl` 完全一致（候选成立前提），
+    /// 位消费顺序/循环结构逐位不变，由 `ablate_entropy_inner` FNV 双路径 17/17 硬闸守护。
+    #[inline(always)]
+    fn decode_block_inner_body<'a>(
         &mut self,
         reader: &mut ByteReader<'a>,
         dc_table: &HuffmanTable,
@@ -1835,9 +1973,15 @@ impl HotStream {
         dc_prediction: &mut i32,
         mut ab: u64,
         mut bl: u8,
+        ablate: EntropyAblate,
     ) -> Result<(u16, u64, u8), DecodeError> {
         let dc_cs = &dc_table.cs_lut;
         let ac_cs = &ac_table.cs_lut;
+
+        // C2 熵内消融（默认全关 = 零行为影响；行首一次判定、块环内寄存器布尔）。
+        let skip_refill = ablate.skip_refill;
+        let skip_ac = ablate.skip_ac;
+        let skip_dc = ablate.skip_dc;
 
         // S3-A：ab/bl 由调用方（mcu.rs 行级局部）作为值参传入——跨块寄存器驻留，函数内
         // 不再从 self 载入/写回（删 A′ 的 entry 载与 EOB/块尾两处写回）。
@@ -1858,124 +2002,243 @@ impl HotStream {
         // 故 error 臂只上抛（删写回，NIT1）。
         macro_rules! refill_ab {
             () => {{
-                match self.refill_value(reader, ab, bl) {
-                    Ok((a, b)) => {
-                        ab = a;
-                        bl = b;
+                if skip_refill {
+                    // 最简 refill：零填充保持窗满（不触 reader/0xFF/marker 热路径），
+                    // 测 refill 位处理墙钟差（块内容随窗口耗尽退化，仅测墙钟用）。
+                    ab <<= 32;
+                    bl += 32;
+                } else {
+                    match self.refill_value(reader, ab, bl) {
+                        Ok((a, b)) => {
+                            ab = a;
+                            bl = b;
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
                 }
             }};
         }
 
         // --- DC ---
-        if bl < 32 {
-            refill_ab!();
-        }
-        let mut e = dc_cs[(ab >> (64 - CS_LUT_BITS)) as usize];
-        let diff = if (e & CS_LUT_FULL) != 0 {
-            // 值在窗口内：单次移位消费码长+幅值（DC 表符号恒 ≤15，建表已校验）。
-            let n = (e & 31) as u8;
-            ab <<= n;
-            bl = bl.saturating_sub(n);
-            e >> CS_VALUE_SHIFT
-        } else if e != 0 {
-            // 码在窗内但幅值出窗：先丢码长，再读 t 位幅值并按 JPEG EXTEND 扩展。
-            let len = ((e >> CS_CODELEN_SHIFT) & 15) as u8;
-            let t = ((e >> 11) & 15) as u8;
-            ab <<= len;
-            let mag = (ab >> (64 - t)) as i32;
-            ab <<= t;
-            bl = bl.saturating_sub(len + t);
-            huff_extend(mag, i32::from(t))
-        } else {
-            // 码长 > 11：慢路径（zune 风格）——先落盘局部态，走 &mut self 慢路径后回读。
-            self.aligned_buffer = ab;
-            self.bits_left = bl;
-            let mut symbol =
-                dc_table.lookup[(self.aligned_buffer >> (64 - CS_LUT_BITS)) as usize];
-            decode_huff!(self, symbol, dc_table);
-            let d = if symbol != 0 {
-                let r = self.get_bits(symbol as u8);
-                huff_extend(r, symbol)
-            } else {
-                0
-            };
-            ab = self.aligned_buffer;
-            bl = self.bits_left;
-            d
-        };
-        *dc_prediction = dc_prediction.wrapping_add(diff);
-        if let Some(block) = block.as_deref_mut() {
-            block[0] = (i64::from(*dc_prediction) * i64::from(qt_table[0])) as i16;
-        }
-
-        // --- AC ---
-        let mut pos: usize = 1;
-        loop {
+        if !skip_dc {
             if bl < 32 {
                 refill_ab!();
             }
-            e = ac_cs[(ab >> (64 - CS_LUT_BITS)) as usize];
-            let (rs, v) = if (e & CS_LUT_FULL) != 0 {
-                // 完整条目（含 EOB/ZRL 单探测）：一次消费（码长+幅值）。
+            let e = dc_cs[(ab >> (64 - CS_LUT_BITS)) as usize];
+            let diff = if (e & CS_LUT_FULL) != 0 {
+                // 值在窗口内：单次移位消费码长+幅值（DC 表符号恒 ≤15，建表已校验）。
                 let n = (e & 31) as u8;
                 ab <<= n;
-                bl = bl.saturating_sub(n);
-                (((e >> 11) & 255) as u8, e >> CS_VALUE_SHIFT)
+                // bl≥n 恒成立（DC 入口 bl≥32，DC FULL n≤11），wrapping_sub 字节恒等
+                debug_assert!(bl >= n);
+                bl = bl.wrapping_sub(n);
+                e >> CS_VALUE_SHIFT
             } else if e != 0 {
-                // 码在窗内、幅值出窗。
+                // 码在窗内但幅值出窗：先丢码长，再读 t 位幅值并按 JPEG EXTEND 扩展。
                 let len = ((e >> CS_CODELEN_SHIFT) & 15) as u8;
+                let t = ((e >> 11) & 15) as u8;
                 ab <<= len;
-                let rs = ((e >> 11) & 255) as u8;
-                let t = rs & 15;
                 let mag = (ab >> (64 - t)) as i32;
                 ab <<= t;
-                bl = bl.saturating_sub(len + t);
-                (rs, if t != 0 { huff_extend(mag, i32::from(t)) } else { 0 })
+                debug_assert!(bl >= len + t);
+                bl = bl.wrapping_sub(len + t);
+                huff_extend(mag, i32::from(t))
             } else {
-                // 码长 > 11：慢路径——先落盘局部态，走 &mut self 慢路径后回读。
+                // 码长 > 11：慢路径（zune 风格）——先落盘局部态，走 &mut self 慢路径后回读。
                 self.aligned_buffer = ab;
                 self.bits_left = bl;
                 let mut symbol =
-                    ac_table.lookup[(self.aligned_buffer >> (64 - CS_LUT_BITS)) as usize];
-                decode_huff!(self, symbol, ac_table);
-                let rs = symbol as u8;
-                let size = rs & 15;
-                let v = if size != 0 {
-                    let r = self.get_bits(size);
-                    huff_extend(r, i32::from(size))
+                    dc_table.lookup[(self.aligned_buffer >> (64 - CS_LUT_BITS)) as usize];
+                decode_huff!(self, symbol, dc_table);
+                let d = if symbol != 0 {
+                    let r = self.get_bits(symbol as u8);
+                    huff_extend(r, symbol)
                 } else {
                     0
                 };
                 ab = self.aligned_buffer;
                 bl = self.bits_left;
-                (rs, v)
+                d
             };
-
-            if (rs & 15) != 0 {
-                pos += ((rs >> 4) & 15) as usize;
-                if let Some(block) = block.as_deref_mut() {
-                    // C# `ZigQ` 单装载：高 16 位=natural-order 目标下标（含 pos≥64 哨兵=63），
-                    // 低 16 位=量化值；省一次 UN_ZIGZAG + 量化表装载，`min(pos,63)` 因哨兵常消。
-                    let z = zq[pos];
-                    block[(z >> 16) as usize] = (v * (z & 0xffff) as i32) as i16;
-                }
-                pos += 1;
-            } else if rs != 0xF0 {
-                // EOB：返回局部态（ab/bl 随返回值带回调用方跨块驻留）。
-                return Ok((pos as u16, ab, bl));
-            } else {
-                pos += 16; // ZRL
+            *dc_prediction = dc_prediction.wrapping_add(diff);
+            if let Some(block) = block.as_deref_mut() {
+                block[0] = (i64::from(*dc_prediction) * i64::from(qt_table[0])) as i16;
             }
-
-            if pos >= 64 {
-                break;
+        } else {
+            // skip_dc：跳过 DC 解码工作（查表/预测/写块[0]），但**仍消费 DC 位**保持流同步，
+            // 使 AC 从正确位序解码不退化——墙钟差值得 DC 段净成本。输出错误仅测墙钟用。
+            if bl < 32 {
+                refill_ab!();
+            }
+            let e = dc_cs[(ab >> (64 - CS_LUT_BITS)) as usize];
+            if (e & CS_LUT_FULL) != 0 {
+                let n = (e & 31) as u8;
+                ab <<= n;
+                debug_assert!(bl >= n);
+                bl = bl.wrapping_sub(n);
+            } else if e != 0 {
+                let len = ((e >> CS_CODELEN_SHIFT) & 15) as u8;
+                let t = ((e >> 11) & 15) as u8;
+                ab <<= len;
+                if t != 0 {
+                    ab <<= t;
+                }
+                debug_assert!(bl >= len + t);
+                bl = bl.wrapping_sub(len + t);
+            } else {
+                // 码长 > 11 慢路径：照常消费（罕见，对份额影响可忽略）。
+                self.aligned_buffer = ab;
+                self.bits_left = bl;
+                let mut symbol =
+                    dc_table.lookup[(self.aligned_buffer >> (64 - CS_LUT_BITS)) as usize];
+                decode_huff!(self, symbol, dc_table);
+                if symbol != 0 {
+                    let r = self.get_bits(symbol as u8);
+                    let _ = huff_extend(r, symbol);
+                }
+                ab = self.aligned_buffer;
+                bl = self.bits_left;
             }
         }
 
-        // 环结束：返回局部态（非 EOB 满块）。
+        // --- AC ---
+        let mut pos: usize = 1;
+        if !skip_ac {
+            loop {
+                if bl < 32 {
+                    refill_ab!();
+                }
+                let e = ac_cs[(ab >> (64 - CS_LUT_BITS)) as usize];
+                let (rs, v) = if (e & CS_LUT_FULL) != 0 {
+                    // 完整条目（含 EOB/ZRL 单探测）：一次消费（码长+幅值）。
+                    let n = (e & 31) as u8;
+                    ab <<= n;
+                    // bl≥n 恒成立（符号1 入口 bl≥32，n≤11），wrapping_sub 字节恒等
+                    debug_assert!(bl >= n);
+                    bl = bl.wrapping_sub(n);
+                    (((e >> 11) & 255) as u8, e >> CS_VALUE_SHIFT)
+                } else if e != 0 {
+                    // 码在窗内、幅值出窗。
+                    let len = ((e >> CS_CODELEN_SHIFT) & 15) as u8;
+                    ab <<= len;
+                    let rs = ((e >> 11) & 255) as u8;
+                    let t = rs & 15;
+                    let mag = (ab >> (64 - t)) as i32;
+                    ab <<= t;
+                    debug_assert!(bl >= len + t);
+                    bl = bl.wrapping_sub(len + t);
+                    (rs, if t != 0 { huff_extend(mag, i32::from(t)) } else { 0 })
+                } else {
+                    // 码长 > 11：慢路径——先落盘局部态，走 &mut self 慢路径后回读。
+                    self.aligned_buffer = ab;
+                    self.bits_left = bl;
+                    let mut symbol =
+                        ac_table.lookup[(self.aligned_buffer >> (64 - CS_LUT_BITS)) as usize];
+                    decode_huff!(self, symbol, ac_table);
+                    let rs = symbol as u8;
+                    let size = rs & 15;
+                    let v = if size != 0 {
+                        let r = self.get_bits(size);
+                        huff_extend(r, i32::from(size))
+                    } else {
+                        0
+                    };
+                    ab = self.aligned_buffer;
+                    bl = self.bits_left;
+                    (rs, v)
+                };
+
+                if (rs & 15) != 0 {
+                    pos += ((rs >> 4) & 15) as usize;
+                    if let Some(block) = block.as_deref_mut() {
+                        // C# `ZigQ` 单装载：高 16 位=natural-order 目标下标（含 pos≥64 哨兵=63），
+                        // 低 16 位=量化值；省一次 UN_ZIGZAG + 量化表装载，`min(pos,63)` 因哨兵常消。
+                        let z = zq[pos];
+                        block[(z >> 16) as usize] = (v * (z & 0xffff) as i32) as i16;
+                    }
+                    pos += 1;
+                } else if rs != 0xF0 {
+                    // EOB：返回局部态（ab/bl 随返回值带回调用方跨块驻留）。
+                    return Ok((pos as u16, ab, bl));
+                } else {
+                    pos += 16; // ZRL
+                }
+
+                if pos >= 64 {
+                    break;
+                }
+            }
+        }
+        // 环结束：返回局部态（非 EOB 满块）。skip_ac 未跑 AC 仍返回 64——保持 IDCT 走
+        // 稀疏路径（工作量族与实路径接近），避免退化到 dc_only 捷径污染 AC 份额测量。
         Ok((64, ab, bl))
+    }
+
+    /// 基础（非 BMI2）熵解码内核包装：保持 `#[inline(never)]` 独立函数态（P-A1 选型，
+    /// 独立寄存器帧、免巨型 const-generic 内联），`entropy_bmi2()` 关闭 / 无 BMI2 时由
+    /// `decode_mcu_block*` 路由至此；逐位语义同 `decode_block_inner_body`。
+    #[inline(never)]
+    fn decode_block_inner<'a>(
+        &mut self,
+        reader: &mut ByteReader<'a>,
+        dc_table: &HuffmanTable,
+        ac_table: &HuffmanTable,
+        qt_table: &[i32; DCT_BLOCK],
+        zq: &[u32; ZIGZAG_QUANT_LEN],
+        block: Option<&mut [i16; 64]>,
+        dc_prediction: &mut i32,
+        ab: u64,
+        bl: u8,
+        ablate: EntropyAblate,
+    ) -> Result<(u16, u64, u8), DecodeError> {
+        self.decode_block_inner_body(
+            reader,
+            dc_table,
+            ac_table,
+            qt_table,
+            zq,
+            block,
+            dc_prediction,
+            ab,
+            bl,
+            ablate,
+        )
+    }
+
+    /// BMI2 熵解码内核（K93 快道）：`#[target_feature(enable="bmi2")]` 把 `decode_block_inner_body`
+    /// 内联后，热 AC 熵环运行期 `ab <<= n` 编为 `shlx`（1uop/1c；基础 `shlq %cl` 3uop/3c），
+    /// 预期熵段 +8~13%、整解码 +6~9%；字节恒等（`u64 << n` wrapping 语义与基础路径一致）。
+    ///
+    /// SAFETY: 仅当 `entropy_bmi2()` 通过（CPU 支持 BMI2 且 `KIMG_JPEG_NO_BMI2` 未置 1）时
+    /// 才可调用；否则在无 BMI2 的 CPU 上解出 `shlx` 即触发非法指令（#UD）。
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    #[target_feature(enable = "bmi2")]
+    unsafe fn decode_block_inner_bmi2<'a>(
+        &mut self,
+        reader: &mut ByteReader<'a>,
+        dc_table: &HuffmanTable,
+        ac_table: &HuffmanTable,
+        qt_table: &[i32; DCT_BLOCK],
+        zq: &[u32; ZIGZAG_QUANT_LEN],
+        block: Option<&mut [i16; 64]>,
+        dc_prediction: &mut i32,
+        ab: u64,
+        bl: u8,
+        ablate: EntropyAblate,
+    ) -> Result<(u16, u64, u8), DecodeError> {
+        self.decode_block_inner_body(
+            reader,
+            dc_table,
+            ac_table,
+            qt_table,
+            zq,
+            block,
+            dc_prediction,
+            ab,
+            bl,
+            ablate,
+        )
     }
 
     /// P-A2 双符号 AC 打包解码内核（`KIMG_JPEG_DUAL_SYM=1|true|on` 时由
@@ -1999,8 +2262,13 @@ impl HotStream {
     /// S3-A（2026-11-07）：ab/bl 再上提一级——由调用方（mcu.rs 行级局部）值参传入、随
     /// 返回值带回，跨块寄存器驻留；删 entry 载与 EOB/loop-end 写回（EOB 经 `apply_ac!`
     /// 返回局部态）。位序/断点时机与 A′ 逐块等价不变。
-    #[inline(never)]
-    fn decode_block_inner_dual<'a>(
+    /// 2026-11-26（BMI2 拆层，候选#1）：双符号熵解码**共享内核体**（源
+    /// `decode_block_inner_dual` 函数体原样），由基础包装 `decode_block_inner_dual`
+    /// （#[inline(never)]）与 BMI2 包装 `decode_block_inner_dual_bmi2`
+    /// （`#[target_feature(enable="bmi2")]` + #[inline(never)]，K93 快道）各自内联一份；
+    /// 字节恒等/位消费逐位不变，`ablate_entropy_inner` FNV 双路径 17/17 硬闸守护。
+    #[inline(always)]
+    fn decode_block_inner_dual_body<'a>(
         &mut self,
         reader: &mut ByteReader<'a>,
         dc_table: &HuffmanTable,
@@ -2011,9 +2279,15 @@ impl HotStream {
         dc_prediction: &mut i32,
         mut ab: u64,
         mut bl: u8,
+        ablate: EntropyAblate,
     ) -> Result<(u16, u64, u8), DecodeError> {
         let dc_cs = &dc_table.cs_lut;
         let ac_cs = &ac_table.cs_lut;
+
+        // C2 熵内消融（默认全关 = 零行为影响；行首一次判定、块环内寄存器布尔）。
+        let skip_refill = ablate.skip_refill;
+        let skip_ac = ablate.skip_ac;
+        let skip_dc = ablate.skip_dc;
 
         // S3-A：ab/bl 由调用方（mcu.rs 行级局部）作为值参传入——跨块寄存器驻留，函数内
         // 不再从 self 载入/写回（删 A′ 的 entry 载与 loop-end 写回；EOB 经 apply_ac! 返回）。
@@ -2031,99 +2305,215 @@ impl HotStream {
         // resync），error 臂只上抛（删写回，同单符号 A′ 姿势）。
         macro_rules! refill_ab {
             () => {{
-                match self.refill_value(reader, ab, bl) {
-                    Ok((a, b)) => {
-                        ab = a;
-                        bl = b;
+                if skip_refill {
+                    // 最简 refill：零填充保持窗满（不触 reader/0xFF/marker 热路径），
+                    // 测 refill 位处理墙钟差（块内容随窗口耗尽退化，仅测墙钟用）。
+                    ab <<= 32;
+                    bl += 32;
+                } else {
+                    match self.refill_value(reader, ab, bl) {
+                        Ok((a, b)) => {
+                            ab = a;
+                            bl = b;
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) => return Err(e),
                 }
             }};
         }
 
         // --- DC（与单符号路径逐位一致）---
-        if bl < 32 {
-            refill_ab!();
-        }
-        let e = dc_cs[(ab >> (64 - CS_LUT_BITS)) as usize];
-        let diff = if (e & CS_LUT_FULL) != 0 {
-            // 值在窗口内：单次移位消费码长+幅值（DC 表符号恒 ≤15，建表已校验）。
-            let n = (e & 31) as u8;
-            ab <<= n;
-            bl = bl.saturating_sub(n);
-            e >> CS_VALUE_SHIFT
-        } else if e != 0 {
-            // 码在窗内但幅值出窗：先丢码长，再读 t 位幅值并按 JPEG EXTEND 扩展。
-            let len = ((e >> CS_CODELEN_SHIFT) & 15) as u8;
-            let t = ((e >> 11) & 15) as u8;
-            ab <<= len;
-            let mag = (ab >> (64 - t)) as i32;
-            ab <<= t;
-            bl = bl.saturating_sub(len + t);
-            huff_extend(mag, i32::from(t))
-        } else {
-            // 码长 > 11：慢路径（zune 风格）——先落盘局部态，走 &mut self 慢路径后回读。
-            self.aligned_buffer = ab;
-            self.bits_left = bl;
-            let mut symbol =
-                dc_table.lookup[(self.aligned_buffer >> (64 - CS_LUT_BITS)) as usize];
-            decode_huff!(self, symbol, dc_table);
-            let d = if symbol != 0 {
-                let r = self.get_bits(symbol as u8);
-                huff_extend(r, symbol)
+        if !skip_dc {
+            if bl < 32 {
+                refill_ab!();
+            }
+            let e = dc_cs[(ab >> (64 - CS_LUT_BITS)) as usize];
+            let diff = if (e & CS_LUT_FULL) != 0 {
+                // 值在窗口内：单次移位消费码长+幅值（DC 表符号恒 ≤15，建表已校验）。
+                let n = (e & 31) as u8;
+                ab <<= n;
+                // bl≥n 恒成立（DC 入口 bl≥32，DC FULL n≤11），wrapping_sub 字节恒等
+                debug_assert!(bl >= n);
+                bl = bl.wrapping_sub(n);
+                e >> CS_VALUE_SHIFT
+            } else if e != 0 {
+                // 码在窗内但幅值出窗：先丢码长，再读 t 位幅值并按 JPEG EXTEND 扩展。
+                let len = ((e >> CS_CODELEN_SHIFT) & 15) as u8;
+                let t = ((e >> 11) & 15) as u8;
+                ab <<= len;
+                let mag = (ab >> (64 - t)) as i32;
+                ab <<= t;
+                debug_assert!(bl >= len + t);
+                bl = bl.wrapping_sub(len + t);
+                huff_extend(mag, i32::from(t))
             } else {
-                0
+                // 码长 > 11：慢路径（zune 风格）——先落盘局部态，走 &mut self 慢路径后回读。
+                self.aligned_buffer = ab;
+                self.bits_left = bl;
+                let mut symbol =
+                    dc_table.lookup[(self.aligned_buffer >> (64 - CS_LUT_BITS)) as usize];
+                decode_huff!(self, symbol, dc_table);
+                let d = if symbol != 0 {
+                    let r = self.get_bits(symbol as u8);
+                    huff_extend(r, symbol)
+                } else {
+                    0
+                };
+                ab = self.aligned_buffer;
+                bl = self.bits_left;
+                d
             };
-            ab = self.aligned_buffer;
-            bl = self.bits_left;
-            d
-        };
-        *dc_prediction = dc_prediction.wrapping_add(diff);
-        if let Some(block) = block.as_deref_mut() {
-            block[0] = (i64::from(*dc_prediction) * i64::from(qt_table[0])) as i16;
+            *dc_prediction = dc_prediction.wrapping_add(diff);
+            if let Some(block) = block.as_deref_mut() {
+                block[0] = (i64::from(*dc_prediction) * i64::from(qt_table[0])) as i16;
+            }
+        } else {
+            // skip_dc：跳过 DC 解码工作（查表/预测/写块[0]），但**仍消费 DC 位**保持流同步，
+            // 使 AC 从正确位序解码不退化——墙钟差值得 DC 段净成本。输出错误仅测墙钟用。
+            if bl < 32 {
+                refill_ab!();
+            }
+            let e = dc_cs[(ab >> (64 - CS_LUT_BITS)) as usize];
+            if (e & CS_LUT_FULL) != 0 {
+                let n = (e & 31) as u8;
+                ab <<= n;
+                debug_assert!(bl >= n);
+                bl = bl.wrapping_sub(n);
+            } else if e != 0 {
+                let len = ((e >> CS_CODELEN_SHIFT) & 15) as u8;
+                let t = ((e >> 11) & 15) as u8;
+                ab <<= len;
+                if t != 0 {
+                    ab <<= t;
+                }
+                debug_assert!(bl >= len + t);
+                bl = bl.wrapping_sub(len + t);
+            } else {
+                // 码长 > 11 慢路径：照常消费（罕见，对份额影响可忽略）。
+                self.aligned_buffer = ab;
+                self.bits_left = bl;
+                let mut symbol =
+                    dc_table.lookup[(self.aligned_buffer >> (64 - CS_LUT_BITS)) as usize];
+                decode_huff!(self, symbol, dc_table);
+                if symbol != 0 {
+                    let r = self.get_bits(symbol as u8);
+                    let _ = huff_extend(r, symbol);
+                }
+                ab = self.aligned_buffer;
+                bl = self.bits_left;
+            }
         }
 
         // --- AC（双符号打包）---
         let mut pos: usize = 1;
-        loop {
-            if bl < 32 {
-                refill_ab!();
-            }
-            // --- 符号 1（与单符号路径逐位一致）---
-            let e = ac_cs[(ab >> (64 - CS_LUT_BITS)) as usize];
-            let ((rs, v), na, nb) = self.ac_symbol_from_ab(ac_table, e, ab, bl)?;
-            ab = na;
-            bl = nb;
-            apply_ac!(rs, v, pos, block, zq, self, ab, bl);
-            if pos >= 64 {
-                break;
-            }
-            // --- 符号 2（免 refill 检查；逐步安全判据）---
-            if bl >= 16 {
-                let e2 = ac_cs[(ab >> (64 - CS_LUT_BITS)) as usize];
-                let safe = if (e2 & CS_LUT_FULL) != 0 {
-                    true
-                } else if e2 != 0 {
-                    let len = ((e2 >> CS_CODELEN_SHIFT) & 15) as u8;
-                    let t = ((e2 >> 11) & 15) as u8;
-                    bl >= len + t
-                } else {
-                    bl >= 31
-                };
-                if safe {
-                    let ((rs, v), na, nb) = self.ac_symbol_from_ab(ac_table, e2, ab, bl)?;
-                    ab = na;
-                    bl = nb;
-                    apply_ac!(rs, v, pos, block, zq, self, ab, bl);
-                    if pos >= 64 {
-                        break;
+        if !skip_ac {
+            loop {
+                if bl < 32 {
+                    refill_ab!();
+                }
+                // --- 符号 1（与单符号路径逐位一致）---
+                let e = ac_cs[(ab >> (64 - CS_LUT_BITS)) as usize];
+                let ((rs, v), na, nb) = self.ac_symbol_from_ab(ac_table, e, ab, bl)?;
+                ab = na;
+                bl = nb;
+                apply_ac!(rs, v, pos, block, zq, self, ab, bl);
+                if pos >= 64 {
+                    break;
+                }
+                // --- 符号 2（免 refill 检查；逐步安全判据）---
+                if bl >= 16 {
+                    let e2 = ac_cs[(ab >> (64 - CS_LUT_BITS)) as usize];
+                    let safe = if (e2 & CS_LUT_FULL) != 0 {
+                        true
+                    } else if e2 != 0 {
+                        let len = ((e2 >> CS_CODELEN_SHIFT) & 15) as u8;
+                        let t = ((e2 >> 11) & 15) as u8;
+                        bl >= len + t
+                    } else {
+                        bl >= 31
+                    };
+                    if safe {
+                        let ((rs, v), na, nb) = self.ac_symbol_from_ab(ac_table, e2, ab, bl)?;
+                        ab = na;
+                        bl = nb;
+                        apply_ac!(rs, v, pos, block, zq, self, ab, bl);
+                        if pos >= 64 {
+                            break;
+                        }
                     }
                 }
             }
         }
-
-        // 环结束：返回局部态（非 EOB 满块）。
+        // 环结束：返回局部态（非 EOB 满块）。skip_ac 未跑 AC 仍返回 64——保持 IDCT 走
+        // 稀疏路径（工作量族与实路径接近），避免退化到 dc_only 捷径污染 AC 份额测量。
         Ok((64, ab, bl))
+    }
+
+    /// 基础（非 BMI2）双符号熵解码内核包装：保持 `#[inline(never)]` 独立函数态；
+    /// `entropy_bmi2()` 关闭 / 无 BMI2 时由 `decode_mcu_block_dual`/`discard_mcu_block_dual`
+    /// 路由至此；逐位语义同 `decode_block_inner_dual_body`。
+    #[inline(never)]
+    fn decode_block_inner_dual<'a>(
+        &mut self,
+        reader: &mut ByteReader<'a>,
+        dc_table: &HuffmanTable,
+        ac_table: &HuffmanTable,
+        qt_table: &[i32; DCT_BLOCK],
+        zq: &[u32; ZIGZAG_QUANT_LEN],
+        block: Option<&mut [i16; 64]>,
+        dc_prediction: &mut i32,
+        ab: u64,
+        bl: u8,
+        ablate: EntropyAblate,
+    ) -> Result<(u16, u64, u8), DecodeError> {
+        self.decode_block_inner_dual_body(
+            reader,
+            dc_table,
+            ac_table,
+            qt_table,
+            zq,
+            block,
+            dc_prediction,
+            ab,
+            bl,
+            ablate,
+        )
+    }
+
+    /// BMI2 双符号熵解码内核（K93 快道）：`#[target_feature(enable="bmi2")]` 内联
+    /// `decode_block_inner_dual_body` 后热环运行期 `ab <<= n` 编为 `shlx`（语义同
+    /// `decode_block_inner_bmi2`）。
+    ///
+    /// SAFETY: 仅当 `entropy_bmi2()` 通过（CPU 支持 BMI2 且 `KIMG_JPEG_NO_BMI2` 未置 1）时
+    /// 才可调用；否则在无 BMI2 的 CPU 上解出 `shlx` 即触发非法指令（#UD）。
+    #[cfg(target_arch = "x86_64")]
+    #[inline(never)]
+    #[target_feature(enable = "bmi2")]
+    unsafe fn decode_block_inner_dual_bmi2<'a>(
+        &mut self,
+        reader: &mut ByteReader<'a>,
+        dc_table: &HuffmanTable,
+        ac_table: &HuffmanTable,
+        qt_table: &[i32; DCT_BLOCK],
+        zq: &[u32; ZIGZAG_QUANT_LEN],
+        block: Option<&mut [i16; 64]>,
+        dc_prediction: &mut i32,
+        ab: u64,
+        bl: u8,
+        ablate: EntropyAblate,
+    ) -> Result<(u16, u64, u8), DecodeError> {
+        self.decode_block_inner_dual_body(
+            reader,
+            dc_table,
+            ac_table,
+            qt_table,
+            zq,
+            block,
+            dc_prediction,
+            ab,
+            bl,
+            ablate,
+        )
     }
 }
 
