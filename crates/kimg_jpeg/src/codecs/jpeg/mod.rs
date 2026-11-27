@@ -55,6 +55,9 @@ pub struct JpegDecoder<'a> {
     width: u32,
     height: u32,
     color_type: ColorType,
+    /// `with_bgra8` 时输出字节序为 BGRA（在 cs 系行核内一次 swap 完成，省消费方整缓冲
+    /// RB 交换第二 pass）；`false`（含 `with_rgba8` 与默认）= 原 RGBA/RGB 字节序。
+    bgra_out: bool,
     orig_color_type: ExtendedColorType,
     limits: Limits,
     orientation: Option<Orientation>,
@@ -107,6 +110,7 @@ impl<'a> JpegDecoder<'a> {
 
         Ok(JpegDecoder {
             color_type: color_type_for(&input_colorspace),
+            bgra_out: false,
             orig_color_type: orig_color_type_for(&input_colorspace),
             input_colorspace,
             width,
@@ -133,6 +137,44 @@ impl<'a> JpegDecoder<'a> {
         }
         self
     }
+
+    /// 显式 BGRA8 直出（alpha=255）：与 [`Self::with_rgba8`] 同语义（4B/px、灰度 L,L,L,255），
+    /// 仅输出字节序为 BGRA（R/B 对调在解码器 cs 系行核内一次 shuffle/换 store 序完成，省
+    /// 消费方整缓冲 `swap_rb` 第二 pass，~6-8% 缩放档墙钟）。已在 `Rgba8`/`La8` 等其它类型的
+    /// 解码器上调用 = no-op（保持原样）。
+    /// env 门控（K93 同二进制 A/B）：`KIMG_JPEG_BGRA=0|false|off`（缺省开）→ 退回
+    /// [`Self::with_rgba8`] 行为（RGBA 输出、viewer 保留 swap）；viewer 与解码器共用
+    /// [`jpeg_bgra_enabled`] 读同 env，两态永远同步。
+    pub fn with_bgra8(mut self) -> Self {
+        match self.color_type {
+            ColorType::L8 | ColorType::Rgb8 => {
+                self.color_type = ColorType::Rgba8;
+                self.bgra_out = jpeg_bgra_enabled();
+            }
+            _ => {}
+        }
+        self
+    }
+}
+
+/// 决策源头值（K215 锁死，勿内联）：解析 `KIMG_JPEG_BGRA` 字符串语义——
+/// `None`（未设置）= 缺省 **ON**；`0|false|off`（忽略大小写/空白）= OFF；其它任意值 = ON。
+/// 独立成纯函数供单测锁定「缺省 ON」，防有人改成 `unwrap_or(false)` 后性能增益静默丢失、
+/// BGRA 判别式全 SKIP 仍绿。
+#[inline]
+pub fn jpeg_bgra_env_on(value: Option<&str>) -> bool {
+    value
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off"))
+        .unwrap_or(true)
+}
+
+/// `KIMG_JPEG_BGRA=0|false|off` → 关闭解码器 BGRA 直出（退回 RGBA + viewer 保留整缓冲
+/// swap），缺省开。viewer（`image_viewer`）与解码器共用本函数读同 env（process 内单一
+/// OnceLock）：两处判定永不失步（避免「decoder 关而 viewer 不 swap」的错色半态）。
+#[inline]
+pub fn jpeg_bgra_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| jpeg_bgra_env_on(std::env::var("KIMG_JPEG_BGRA").ok().as_deref()))
 }
 
 impl<'a> ImageDecoder for JpegDecoder<'a> {
@@ -195,6 +237,7 @@ impl<'a> ImageDecoder for JpegDecoder<'a> {
         // C2：复用构造期缓存好的头部状态（免第二遍 header 解析）；
         // `decode_baseline/progressive` 内部二次 `decode_headers_internal` 亦短路。
         let mut dec = Decoder::new(&self.input);
+        dec.out_bgra = self.bgra_out;
         let t_header = dec.stage.timer();
         dec.restore_header_state(self.seed);
         dec.stage.stop(Stage::Header, t_header);
@@ -268,6 +311,7 @@ impl<'a> JpegDecoder<'a> {
 
         let target_out = output_for_request(self.input_colorspace, self.color_type);
         let mut dec = Decoder::new(&self.input);
+        dec.out_bgra = self.bgra_out;
         let t_header = dec.stage.timer();
         dec.restore_header_state(self.seed);
         dec.stage.stop(Stage::Header, t_header);

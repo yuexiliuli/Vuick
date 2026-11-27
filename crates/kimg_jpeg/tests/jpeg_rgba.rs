@@ -243,3 +243,169 @@ fn rgba8_scaled_eq_expand() {
         failures.join("\n")
     );
 }
+
+/// `with_bgra8` 直出（4B/px，alpha=255）→ (w, h, color_type, bytes)。
+///
+/// 注意：`with_bgra8` 受 `KIMG_JPEG_BGRA` 门控（缺省开）；`0` 时退化为 RGBA（等于
+/// `with_rgba8`），此时 [`Self`] 判别式测试应 SKIP（退化的 bgra == rgba、swap 后必不恒等）。
+fn decode_bgra_direct(bytes: &[u8]) -> Result<(u32, u32, ColorType, Vec<u8>), String> {
+    let dec = NewJpeg::new(Cursor::new(bytes.to_vec()))
+        .map_err(|e| e.to_string())?
+        .with_bgra8();
+    let (w, h) = dec.dimensions();
+    let ct = dec.color_type();
+    let mut buf = vec![0u8; dec.total_bytes() as usize];
+    dec.read_image(&mut buf).map_err(|e| e.to_string())?;
+    Ok((w, h, ct, buf))
+}
+
+/// 单文件：`with_bgra8` 输出 ≡ `with_rgba8` 输出逐像素 r↔b swap（den=1 全解 / den=2,4 缩放）。
+/// 返回 Ok(true) 恒等；Ok(false) 明确不支持/非 L8·Rgb8（计入 SKIP）；Err 为失败。
+///
+/// 判别式（K201/K173/K215）：**撤掉 BGRA 字节序（cs/cs_avx2 换 store 序 / vshufb 掩码）即红**——
+/// 若 bgra 路径退化或失效，`bgra` 缓冲会等于（而非「R/B 对调后」）`rgba` 缓冲，此处先对
+/// `rgba` 做 r↔b swap 再比 → 必然不等（真实图像数据 r≠b 逐像素几乎处处成立）。同时证伪
+/// 「bgra_out 恒 false」：那会使两缓冲相等、同样判红。
+fn assert_bgra_eq_rgba_swap(name: &str, bytes: &[u8], den: u8) -> Result<bool, String> {
+    // 左臂：with_rgba8 + 逐像素 r↔b swap（= 旧的 viewer 输出语义）。
+    let (w, h, ctr, rgba) = match decode_rgba_direct(bytes) {
+        Ok(v) => v,
+        Err(e) if e.contains("not support") || e.contains("Unsupported") => {
+            println!("{name}: SKIP（默认路径不支持：{e}）");
+            return Ok(false);
+        }
+        Err(e) => return Err(format!("{name}: with_rgba8 失败 {e}")),
+    };
+    assert_eq!(ctr, ColorType::Rgba8, "{name}: with_rgba8 应输出 Rgba8，实为 {ctr:?}");
+    // 右臂：with_bgra8（BGRA 直出）。
+    let (w2, h2, ctb, bgra) = match decode_bgra_direct(bytes) {
+        Ok(v) => v,
+        Err(e) if e.contains("not support") || e.contains("Unsupported") => {
+            println!("{name}: SKIP（BGRA 直出不支持：{e}）");
+            return Ok(false);
+        }
+        Err(e) => return Err(format!("{name}: with_bgra8 失败 {e}")),
+    };
+    assert_eq!((w, h), (w2, h2), "{name}: RGBA/BGRA 尺寸不一致 {w}x{h} vs {w2}x{h2}");
+    assert_eq!(ctb, ColorType::Rgba8, "{name}: with_bgra8 应输出 Rgba8，实为 {ctb:?}");
+    let n = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or_else(|| format!("{name}: 尺寸溢出"))?;
+    let (exp, got) = if den == 1 {
+        assert_eq!(rgba.len(), n * 4, "{name}: RGBA 长度异常");
+        assert_eq!(bgra.len(), n * 4, "{name}: BGRA 长度异常");
+        // r↔b swap：bgra[i] = rgba[i+2]、bgra[i+1] = rgba[i+1]、bgra[i+2] = rgba[i]、a 不变。
+        let mut exp = rgba;
+        for o in (0..exp.len()).step_by(4) {
+            exp.swap(o, o + 2);
+        }
+        (exp, bgra)
+    } else {
+        // den=2/4 DCT 缩放：两臂各自 scaled 直出（sizes 经 scaled_dimensions 对账）。
+        let rdec = NewJpeg::new(Cursor::new(bytes.to_vec()))
+            .map_err(|e| e.to_string())?
+            .with_rgba8();
+        let (sw, sh) = match rdec.scaled_dimensions(den) {
+            Some(v) => v,
+            None => return Ok(false),
+        };
+        let n2 = (sw as usize)
+            .checked_mul(sh as usize)
+            .ok_or_else(|| format!("{name}: scaled 尺寸溢出"))?;
+        let mut rbuf = vec![0u8; n2 * 4];
+        if rdec.read_image_scaled(den, &mut rbuf).is_err() {
+            println!("{name} den={den}: SKIP（RGBA scaled 不支持）");
+            return Ok(false);
+        }
+        let bdec = NewJpeg::new(Cursor::new(bytes.to_vec()))
+            .map_err(|e| e.to_string())?
+            .with_bgra8();
+        let mut bbuf = vec![0u8; n2 * 4];
+        if bdec.read_image_scaled(den, &mut bbuf).is_err() {
+            println!("{name} den={den}: SKIP（BGRA scaled 不支持）");
+            return Ok(false);
+        }
+        for o in (0..rbuf.len()).step_by(4) {
+            rbuf.swap(o, o + 2);
+        }
+        (rbuf, bbuf)
+    };
+    assert_eq!(
+        exp,
+        got,
+        "{name} den={den}: with_bgra8 输出 ≠ with_rgba8 输出经 r↔b swap（字节级）"
+    );
+    println!("{name} den={den}: BGRA_EQ_RGBA_SWAP OK {w}x{h}");
+    Ok(true)
+}
+
+/// K215：锁「决策源头值」——`KIMG_JPEG_BGRA` 未设置时必须缺省 **ON**（纯函数直接锁定，
+/// 与进程 env/OnceLock 缓存无关，不会因 SKIP 路径漏检）。把 `unwrap_or(true)` 改成
+/// `unwrap_or(false)` → 本测试立即红（性能增益静默丢失 + bgra 判别式全 SKIP 仍绿的隐患）。
+#[test]
+fn bgra_default_on_locked() {
+    let gate = kimg_jpeg::codecs::jpeg::jpeg_bgra_env_on;
+    assert!(
+        gate(None),
+        "KIMG_JPEG_BGRA 未设置时必须缺省 ON（不能静默认成 false）"
+    );
+    assert!(!gate(Some("0")), "\"0\" 应 OFF");
+    assert!(!gate(Some("false")), "\"false\" 应 OFF");
+    assert!(!gate(Some("off")), "\"off\"(小写) 应 OFF");
+    assert!(!gate(Some("  OFF  ")), "\" OFF \"(大小写+空白) 应 OFF");
+    assert!(gate(Some("1")), "\"1\" 应 ON");
+    assert!(gate(Some("on")), "\"on\" 应 ON");
+    assert!(gate(Some("")), "空串应 ON");
+    // 公共入口与源头保持一致（同一解析函数）；仅当进程 env 确未设置才断言 ON——显式
+    // `KIMG_JPEG_BGRA=0` 的 A/B 跑不在此列（那是显式覆盖，非缺省）。
+    if std::env::var("KIMG_JPEG_BGRA").is_err() {
+        assert!(
+            kimg_jpeg::codecs::jpeg::jpeg_bgra_enabled(),
+            "缺省（未显式置 0）下公共入口 jpeg_bgra_enabled() 必须 ON"
+        );
+    }
+}
+
+#[test]
+fn bgra_eq_rgba_swap() {
+    // env 门控：`KIMG_JPEG_BGRA=0`（BGRA 直出关闭）→ 判别式无意义（bgra == rgba 退化态），SKIP。
+    // 注意：缺省=ON 由 `bgra_default_on_locked` 用纯函数锁定，此处 SKIP 不再构成漏检通道。
+    if !kimg_jpeg::codecs::jpeg::jpeg_bgra_enabled() {
+        println!("KIMG_JPEG_BGRA=0：BGRA 直出已关闭（退化为 RGBA），判别式 SKIP");
+        return;
+    }
+    let dir = corpus_dir();
+    assert!(dir.is_dir(), "语料目录缺失: {}", dir.display());
+    let files = collect_jpegs(&dir);
+    assert!(!files.is_empty(), "语料目录为空: {}", dir.display());
+    let mut oks = 0usize;
+    let mut skips = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    for p in &files {
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let bytes = std::fs::read(p).unwrap_or_else(|e| panic!("{name}: 读文件失败 {e}"));
+        for den in [1u8, 2, 4] {
+            match assert_bgra_eq_rgba_swap(&name, &bytes, den) {
+                Ok(true) => oks += 1,
+                Ok(false) => skips += 1,
+                Err(e) => failures.push(e),
+            }
+        }
+    }
+    for f in &failures {
+        println!("BGRA EQ FAIL: {f}");
+    }
+    println!(
+        "JPEG_BGRA_EQ_RGBA_SWAP SUMMARY ok={oks} skip={skips} fail={}",
+        failures.len()
+    );
+    assert!(
+        failures.is_empty(),
+        "{} 个 BGRA 恒等失败：\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}

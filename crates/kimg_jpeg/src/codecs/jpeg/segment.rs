@@ -556,6 +556,9 @@ pub(crate) struct Decoder<'a> {
     pub(crate) is_interleaved: bool,
     pub(crate) input_colorspace: ColorSpace,
     pub(crate) out_colorspace: ColorSpace,
+    /// BGRA 输出字节序（`with_bgra8` 直出；仅解码级状态，不入 HeaderState，同
+    /// `out_colorspace`/`scaled_den` 的「每 decode 一次设置」生命周期）。
+    pub(crate) out_bgra: bool,
     pub(crate) is_progressive: bool,
     pub(crate) spec_start: u8,
     pub(crate) spec_end: u8,
@@ -648,6 +651,7 @@ pub(crate) struct Decoder<'a> {
             is_interleaved: false,
             input_colorspace: ColorSpace::YCbCr,
             out_colorspace: ColorSpace::RGB,
+            out_bgra: false,
             is_progressive: false,
             spec_start: 0,
             spec_end: 0,

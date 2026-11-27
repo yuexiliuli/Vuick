@@ -761,9 +761,10 @@ fn decode_jpeg_display(
         return Ok(out);
     }
     // 杠杆 A 全解直出：from_bytes → set_limits → 预算预检（K124：不可信 SOF 尺寸不得驱动
-    // GB 级分配）→ with_rgba8（直出 4B/px、alpha=255，跳过 Rgb8→RGBA 展开税）→ read_image
-    // → den==1 直返 / 否则盒式降采样。输出与旧「load_from_memory→to_rgba8」逐像素恒等
-    // （RGB→RGBA、灰度→L,L,L,255，alpha=255；视图层只做 RB 交换进 BGRA）。
+    // GB 级分配）→ with_rgba8/with_bgra8（直出 4B/px、alpha=255，跳过 Rgb8→RGBA 展开税）
+    // → read_image → den==1 直返 / 否则盒式降采样。输出与旧「load_from_memory→to_rgba8」
+    // 逐像素恒等（RGB→RGBA、灰度→L,L,L,255，alpha=255；视图层只做 RB 交换进 BGRA——
+    // BGRA 直出时 R/B 对调已在解码器内完成，本路径不再 swap）。
     let mut dec = kimg::codecs::jpeg::JpegDecoder::from_bytes(bytes)
         .map_err(|e| format!("JPEG 解码失败：{e}"))?;
     dec.set_limits(kimg::Limits::default()).map_err(|e| format!("JPEG 解码失败：{e}"))?;
@@ -771,17 +772,24 @@ fn decode_jpeg_display(
     if !decode_display_within_budget(iw, ih) {
         return Err("JPEG 解码尺寸超过预算".to_string());
     }
-    let dec = dec.with_rgba8();
+    // env 门控（KIMG_JPEG_BGRA）：解码器与 viewer 共用 `jpeg_bgra_enabled` 读同 env（同一
+    // process 内 OnceLock，两处判定永不失步）。`0` → 走旧 with_rgba8 + 保留整缓冲 swap。
+    let bgra_direct = kimg::codecs::jpeg::jpeg_bgra_enabled();
+    let dec = if bgra_direct { dec.with_bgra8() } else { dec.with_rgba8() };
     let den = pick_den(iw, ih, need.0, need.1);
     let mut rgba = vec![0u8; (u64::from(iw) * u64::from(ih) * 4) as usize];
     dec.read_image(&mut rgba).map_err(|e| format!("JPEG 解码失败：{e}"))?;
     if den == 1 {
-        // den=1：全解直出（RGBA→BGRA 交换，尺寸=原始）
-        swap_rb_in_place(rgba.as_mut());
+        // den=1：全解直出（RGBA→BGRA 交换，尺寸=原始；BGRA 直出时已对调、免 swap）
+        if !bgra_direct {
+            swap_rb_in_place(rgba.as_mut());
+        }
         return Ok((rgba, iw, ih, 1));
     }
     let (mut bgra, w, h) = box_downsample_bgra_or_rgba_rayon(&rgba, iw, ih, den);
-    swap_rb_in_place(bgra.as_mut());
+    if !bgra_direct {
+        swap_rb_in_place(bgra.as_mut());
+    }
     Ok((bgra, w, h, den))
 }
 
@@ -802,9 +810,11 @@ fn try_decode_jpeg_scaled(bytes: &[u8], need: (f32, f32)) -> Option<(Vec<u8>, u3
     // 下方 `vec![0; n]` 做出 GB 级分配。
     let mut dec = kimg::codecs::jpeg::JpegDecoder::from_bytes(bytes).ok()?;
     dec.set_limits(kimg::Limits::default()).ok()?;
-    // 杠杆 A：RGB3→RGBA 写回——直出 Rgba8（alpha=255），本节 826 行 `Rgba8` 分支自动跳过
+    // 杠杆 A：RGB3→RGBA 写回——直出 Rgba8（alpha=255），本节 834 行 `Rgba8` 分支自动跳过
     // 自己的 Rgb8→RGBA 展开（保 swap），省掉展开一遍写入税；灰度亦进 RGBA（L,L,L,255）。
-    let dec = dec.with_rgba8();
+    // BGRA 直出时（KIMG_JPEG_BGRA 缺省开）R/B 对调在解码器内完成，本入口不再整缓冲 swap。
+    let bgra = kimg::codecs::jpeg::jpeg_bgra_enabled();
+    let dec = if bgra { dec.with_bgra8() } else { dec.with_rgba8() };
     let (iw, ih) = dec.dimensions();
     // 只放行 {2,4,8}：den=1 → 走旧路径（全解；不降级）。选档与 [`pick_den`] 同口径。
     let den = pick_den(iw, ih, need.0, need.1);
@@ -836,7 +846,11 @@ fn try_decode_jpeg_scaled(bytes: &[u8], need: (f32, f32)) -> Option<(Vec<u8>, u3
     } else {
         expand_png_to_rgba8(&buf, sw, sh, color)?
     };
-    swap_rb_in_place(rgba.as_mut());
+    // BGRA 直出时解码器已对调（R/B 换位在 cs 行核内完成），输出即 BGRA，免整缓冲 swap；
+    // `KIMG_JPEG_BGRA=0` 时仍保旧路径（RGBA + 整缓冲 swap）。
+    if !bgra {
+        swap_rb_in_place(rgba.as_mut());
+    }
     Some((rgba, sw, sh, den))
 }
 
@@ -3299,6 +3313,48 @@ mod tests {
         // 展示需要 ≥ 原图 → 全解（1/1）
         let (_b, w2, _h2, den2) = decode_background(&bytes, (400.0, 400.0)).unwrap();
         assert_eq!((w2, den2), (400, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 判别式（K201/K173）：`decode_jpeg_display` 输出 ≡ kimg 解码器 `with_rgba8` 直出再
+    /// 逐像素 r↔b swap（旧的 viewer 语义）。**与 `KIMG_JPEG_BGRA` 门控状态无关**：BGRA 直出
+    /// （缺省）与 RGBA+swap 回退（`0`）两路径都应收敛到同一 BGRA 字节；撤掉 viewer 的 swap
+    /// 调用（回退态）或 decoder 的 BGRA 直出（直出态，viewer 已删 swap）→ 立即红。
+    #[test]
+    fn jpeg_display_bgra_eq_rgba_swap() {
+        let dir = tmp_dir("jpeg_bgra");
+        let p = dir.join("grad.jpg");
+        write_jpeg(&p, 400, 300);
+        let bytes = std::fs::read(&p).unwrap();
+        // 全解 den=1（need 双轴超原图 400×400 → pick_den=1 → try_decode_jpeg_scaled 回退全解）
+        let (full, w1, h1, d1) = decode_jpeg_display(&bytes, (400.0, 400.0)).unwrap();
+        assert_eq!((w1, h1, d1), (400, 300, 1));
+        // DCT 缩放 den=2
+        let (scaled, w2, h2, d2) = decode_jpeg_display(&bytes, (200.0, 150.0)).unwrap();
+        assert_eq!((w2, h2, d2), (200, 150, 2));
+        // 参考 = with_rgba8 直出（RGBA）+ r↔b swap = 旧 viewer 逐像素输出。
+        let n1 = (w1 * h1 * 4) as usize;
+        let mut ref_full = vec![0u8; n1];
+        kimg::codecs::jpeg::JpegDecoder::from_bytes(&bytes)
+            .unwrap()
+            .with_rgba8()
+            .read_image(&mut ref_full)
+            .unwrap();
+        for o in (0..ref_full.len()).step_by(4) {
+            ref_full.swap(o, o + 2);
+        }
+        assert_eq!(ref_full, full, "decode_jpeg_display den=1 输出 ≠ with_rgba8+swap");
+        let n2 = (w2 * h2 * 4) as usize;
+        let mut ref_scaled = vec![0u8; n2];
+        kimg::codecs::jpeg::JpegDecoder::from_bytes(&bytes)
+            .unwrap()
+            .with_rgba8()
+            .read_image_scaled(2, &mut ref_scaled)
+            .unwrap();
+        for o in (0..ref_scaled.len()).step_by(4) {
+            ref_scaled.swap(o, o + 2);
+        }
+        assert_eq!(ref_scaled, scaled, "decode_jpeg_display den=2 输出 ≠ with_rgba8+swap");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

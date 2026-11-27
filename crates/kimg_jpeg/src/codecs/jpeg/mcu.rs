@@ -1122,7 +1122,7 @@ impl<'a> Decoder<'a> {
             }
 
             let t_col = if sub { self.stage.timer() } else { None };
-            cs::pack_output_row(input_kind, out_bpp, chroma16, &rows, &rows16, row_out, out_x);
+            cs::pack_output_row(input_kind, out_bpp, chroma16, self.out_bgra, &rows, &rows16, row_out, out_x);
             self.stage.stop(Stage::Color, t_col);
             self.cs_out_row += 1;
         }

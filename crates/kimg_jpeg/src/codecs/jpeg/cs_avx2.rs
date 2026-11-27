@@ -734,9 +734,10 @@ mod kernels {
         _mm256_cvtepu16_epi32(_mm_loadu_si128(p as *const __m128i))
     }
 
-    /// 8 像素 YCbCr → 32 字节 RGBA（`Ycc` lane 恒等 + `PackSaturate` bgr=false）。
+    /// 8 像素 YCbCr → 32 字节 RGBA/BGRA（`Ycc` lane 恒等 + `PackSaturate` bgr=false；
+    /// `bgra` 时同一 pack 路径仅换 vshufb 掩码输出 b,g,r,a/px，一次 shuffle、零额外 pass）。
     #[target_feature(enable = "avx2")]
-    unsafe fn ycc_pack_rgba(y: __m256i, cb: __m256i, cr: __m256i) -> __m256i {
+    unsafe fn ycc_pack_rgba(y: __m256i, cb: __m256i, cr: __m256i, bgra: bool) -> __m256i {
         let kr = _mm256_set1_ps(KR);
         let kgb = _mm256_set1_ps(KGB);
         let kgr = _mm256_set1_ps(KGR);
@@ -758,10 +759,22 @@ mod kernels {
         let lo = _mm256_packs_epi32(ri, gi);
         let hi = _mm256_packs_epi32(bi, _mm256_set1_epi32(255));
         let px = _mm256_packus_epi16(lo, hi);
-        let shuf = _mm256_setr_epi8(
-            0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2,
-            6, 10, 14, 3, 7, 11, 15,
-        );
+        // pack 后每 128-lane 字节序 = [r0,r1,r2,r3 | g0,g1,g2,g3 | b0,b1,b2,b3 | a0..a3]
+        // （像素 0-3；高 128-lane 同形装像素 4-7）。RGBA 掩码：out 像素 j 的第 k 通道 =
+        // px[4k+j]（k=0,1,2 为 r,g,b，k=3 为 alpha）。
+        // BGRA 掩码：把每像素输出序换成 b,g,r,a——像素 j 输出 [px[8+j],px[4+j],px[j],px[12+j]]。
+        // 与 RGBA 同一 pack 路径、只换一次掩码，零额外 pass。
+        let shuf = if bgra {
+            _mm256_setr_epi8(
+                8, 4, 0, 12, 9, 5, 1, 13, 10, 6, 2, 14, 11, 7, 3, 15, 8, 4, 0, 12, 9, 5, 1, 13,
+                10, 6, 2, 14, 11, 7, 3, 15,
+            )
+        } else {
+            _mm256_setr_epi8(
+                0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15, 0, 4, 8, 12, 1, 5, 9, 13, 2,
+                6, 10, 14, 3, 7, 11, 15,
+            )
+        };
         _mm256_shuffle_epi8(px, shuf)
     }
 
@@ -793,6 +806,7 @@ mod kernels {
         out: &mut [u8],
         n: usize,
         out_bpp: usize,
+        bgra: bool,
     ) {
         let bias = _mm256_set1_epi32(2048);
         let yp = y.as_ptr();
@@ -803,7 +817,7 @@ mod kernels {
             let yv = load8_u8_epi32(yp.add(i));
             let cbv = _mm256_sub_epi32(load8_u16_epi32(cbp.add(i)), bias);
             let crv = _mm256_sub_epi32(load8_u16_epi32(crp.add(i)), bias);
-            let px = ycc_pack_rgba(yv, cbv, crv);
+            let px = ycc_pack_rgba(yv, cbv, crv, bgra);
             store_bpp8(px, out.as_mut_ptr().add(i * out_bpp), out_bpp);
             i += 8;
         }
@@ -816,9 +830,15 @@ mod kernels {
             let g = (yf + cb * KGB) + cr * KGR;
             let b = yf + cb * KB;
             let o = i * out_bpp;
-            out[o] = (r + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
-            out[o + 1] = (g + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
-            out[o + 2] = (b + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
+            if bgra {
+                out[o] = (b + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
+                out[o + 1] = (g + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
+                out[o + 2] = (r + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
+            } else {
+                out[o] = (r + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
+                out[o + 1] = (g + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
+                out[o + 2] = (b + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
+            }
             for _ in 3..out_bpp {
                 out[o + 3] = 255;
             }
@@ -834,6 +854,7 @@ mod kernels {
         out: &mut [u8],
         n: usize,
         out_bpp: usize,
+        bgra: bool,
     ) {
         let bias = _mm256_set1_epi32(2048);
         let yp = y.as_ptr();
@@ -844,7 +865,7 @@ mod kernels {
             let yv = load8_u8_epi32(yp.add(i));
             let cbv = _mm256_sub_epi32(_mm256_slli_epi32(load8_u8_epi32(cbp.add(i)), 4), bias);
             let crv = _mm256_sub_epi32(_mm256_slli_epi32(load8_u8_epi32(crp.add(i)), 4), bias);
-            let px = ycc_pack_rgba(yv, cbv, crv);
+            let px = ycc_pack_rgba(yv, cbv, crv, bgra);
             store_bpp8(px, out.as_mut_ptr().add(i * out_bpp), out_bpp);
             i += 8;
         }
@@ -857,9 +878,15 @@ mod kernels {
             let g = (yf + cb * KGB) + cr * KGR;
             let b = yf + cb * KB;
             let o = i * out_bpp;
-            out[o] = (r + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
-            out[o + 1] = (g + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
-            out[o + 2] = (b + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
+            if bgra {
+                out[o] = (b + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
+                out[o + 1] = (g + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
+                out[o + 2] = (r + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
+            } else {
+                out[o] = (r + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
+                out[o + 1] = (g + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
+                out[o + 2] = (b + 0.5f32).clamp(0.0, 255.0) as i32 as u8;
+            }
             for _ in 3..out_bpp {
                 out[o + 3] = 255;
             }

@@ -11,6 +11,7 @@ pub mod ico {
     pub use kimg_ico::IcoDecoder;
 }
 pub mod jpeg {
+    pub use kimg_jpeg::codecs::jpeg::jpeg_bgra_enabled;
     pub use kimg_jpeg::JpegDecoder;
 }
 pub mod png {

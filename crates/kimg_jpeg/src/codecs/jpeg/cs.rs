@@ -601,12 +601,13 @@ pub(crate) fn ycc_row16(
     out: &mut [u8],
     n: usize,
     out_bpp: usize,
+    bgra: bool,
 ) {
     debug_assert!(out.len() >= n * out_bpp);
     #[cfg(target_arch = "x86_64")]
     if super::avx2::avx2_enabled() {
         // SAFETY: avx2_enabled() 已保证 CPU 支持 AVX2 且未被 env 关闭。
-        unsafe { super::cs_avx2::ycc_row16_avx2(y, cb16, cr16, out, n, out_bpp) };
+        unsafe { super::cs_avx2::ycc_row16_avx2(y, cb16, cr16, out, n, out_bpp, bgra) };
         return;
     }
     for i in 0..n {
@@ -614,9 +615,15 @@ pub(crate) fn ycc_row16(
         let cr = (i32::from(cr16[i]) - 2048) as f32;
         let (r, g, b) = ycc(f32::from(y[i]), cb, cr);
         let o = i * out_bpp;
-        out[o] = r;
-        out[o + 1] = g;
-        out[o + 2] = b;
+        if bgra {
+            out[o] = b;
+            out[o + 1] = g;
+            out[o + 2] = r;
+        } else {
+            out[o] = r;
+            out[o + 1] = g;
+            out[o + 2] = b;
+        }
         for _ in 3..out_bpp {
             out[o + 3] = 255;
         }
@@ -631,12 +638,13 @@ pub(crate) fn ycc_row8(
     out: &mut [u8],
     n: usize,
     out_bpp: usize,
+    bgra: bool,
 ) {
     debug_assert!(out.len() >= n * out_bpp);
     #[cfg(target_arch = "x86_64")]
     if super::avx2::avx2_enabled() {
         // SAFETY: avx2_enabled() 已保证 CPU 支持 AVX2 且未被 env 关闭。
-        unsafe { super::cs_avx2::ycc_row8_avx2(y, cb, cr, out, n, out_bpp) };
+        unsafe { super::cs_avx2::ycc_row8_avx2(y, cb, cr, out, n, out_bpp, bgra) };
         return;
     }
     for i in 0..n {
@@ -644,9 +652,15 @@ pub(crate) fn ycc_row8(
         let cr = ((i32::from(cr[i]) << 4) - 2048) as f32;
         let (r, g, b) = ycc(f32::from(y[i]), cb, cr);
         let o = i * out_bpp;
-        out[o] = r;
-        out[o + 1] = g;
-        out[o + 2] = b;
+        if bgra {
+            out[o] = b;
+            out[o + 1] = g;
+            out[o + 2] = r;
+        } else {
+            out[o] = r;
+            out[o + 1] = g;
+            out[o + 2] = b;
+        }
         for _ in 3..out_bpp {
             out[o + 3] = 255;
         }
@@ -662,12 +676,18 @@ pub(crate) fn blinn(x: u8, k: u8) -> u8 {
 
 /// 三平面直接复制（输入 RGB）。
 #[inline(always)]
-fn rgb_row(r: &[u8], g: &[u8], b: &[u8], out: &mut [u8], n: usize, out_bpp: usize) {
+fn rgb_row(r: &[u8], g: &[u8], b: &[u8], out: &mut [u8], n: usize, out_bpp: usize, bgra: bool) {
     for i in 0..n {
         let o = i * out_bpp;
-        out[o] = r[i];
-        out[o + 1] = g[i];
-        out[o + 2] = b[i];
+        if bgra {
+            out[o] = b[i];
+            out[o + 1] = g[i];
+            out[o + 2] = r[i];
+        } else {
+            out[o] = r[i];
+            out[o + 1] = g[i];
+            out[o + 2] = b[i];
+        }
         for _ in 3..out_bpp {
             out[o + 3] = 255;
         }
@@ -675,8 +695,9 @@ fn rgb_row(r: &[u8], g: &[u8], b: &[u8], out: &mut [u8], n: usize, out_bpp: usiz
 }
 
 /// 灰度复制（输出 1 压缩 / 或每像素 1B / 或 3/4B 复制，`out_bpp` 控制）。
+/// `bgra` 仅作签名统一：灰度 4B 直出 L,L,L,255 对 R/B 对调**对称** = no-op。
 #[inline(always)]
-fn gray_row(y: &[u8], out: &mut [u8], n: usize, out_bpp: usize) {
+fn gray_row(y: &[u8], out: &mut [u8], n: usize, out_bpp: usize, _bgra: bool) {
     match out_bpp {
         1 => out[..n].copy_from_slice(&y[..n]),
         // 4B（RGBA 直出，`with_rgba8`）：灰度为 L,L,L,255（三通道复制 + alpha=255）。
@@ -703,13 +724,23 @@ fn gray_row(y: &[u8], out: &mut [u8], n: usize, out_bpp: usize) {
 }
 
 /// CMYK：每墨道 `Blinn(ink, K)`。
-pub(crate) fn cmyk_row(c: &[u8], m: &[u8], y: &[u8], k: &[u8], out: &mut [u8], n: usize, out_bpp: usize) {
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn cmyk_row(c: &[u8], m: &[u8], y: &[u8], k: &[u8], out: &mut [u8], n: usize, out_bpp: usize, bgra: bool) {
     for i in 0..n {
         let kk = k[i];
         let o = i * out_bpp;
-        out[o] = blinn(c[i], kk);
-        out[o + 1] = blinn(m[i], kk);
-        out[o + 2] = blinn(y[i], kk);
+        let ck = blinn(c[i], kk);
+        let mk = blinn(m[i], kk);
+        let yk = blinn(y[i], kk);
+        if bgra {
+            out[o] = yk;
+            out[o + 1] = mk;
+            out[o + 2] = ck;
+        } else {
+            out[o] = ck;
+            out[o + 1] = mk;
+            out[o + 2] = yk;
+        }
         for _ in 3..out_bpp {
             out[o + 3] = 255;
         }
@@ -717,6 +748,7 @@ pub(crate) fn cmyk_row(c: &[u8], m: &[u8], y: &[u8], k: &[u8], out: &mut [u8], n
 }
 
 /// YCCK：YCbCr→RGB 反相后用 K 乘（16× 色度版）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ycck_row16(
     y: &[u8],
     cb16: &[u16],
@@ -725,6 +757,7 @@ pub(crate) fn ycck_row16(
     out: &mut [u8],
     n: usize,
     out_bpp: usize,
+    bgra: bool,
 ) {
     for i in 0..n {
         let cb = (i32::from(cb16[i]) - 2048) as f32;
@@ -732,9 +765,18 @@ pub(crate) fn ycck_row16(
         let (r, g, b) = ycc(f32::from(y[i]), cb, cr);
         let kk = k[i];
         let o = i * out_bpp;
-        out[o] = blinn(255 - r, kk);
-        out[o + 1] = blinn(255 - g, kk);
-        out[o + 2] = blinn(255 - b, kk);
+        let ck = blinn(255 - r, kk);
+        let mk = blinn(255 - g, kk);
+        let yk = blinn(255 - b, kk);
+        if bgra {
+            out[o] = yk;
+            out[o + 1] = mk;
+            out[o + 2] = ck;
+        } else {
+            out[o] = ck;
+            out[o + 1] = mk;
+            out[o + 2] = yk;
+        }
         for _ in 3..out_bpp {
             out[o + 3] = 255;
         }
@@ -742,6 +784,7 @@ pub(crate) fn ycck_row16(
 }
 
 /// YCCK（8 位全分辨率色度版）。
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn ycck_row8(
     y: &[u8],
     cb: &[u8],
@@ -750,6 +793,7 @@ pub(crate) fn ycck_row8(
     out: &mut [u8],
     n: usize,
     out_bpp: usize,
+    bgra: bool,
 ) {
     for i in 0..n {
         let cb = ((i32::from(cb[i]) << 4) - 2048) as f32;
@@ -757,9 +801,18 @@ pub(crate) fn ycck_row8(
         let (r, g, b) = ycc(f32::from(y[i]), cb, cr);
         let kk = k[i];
         let o = i * out_bpp;
-        out[o] = blinn(255 - r, kk);
-        out[o + 1] = blinn(255 - g, kk);
-        out[o + 2] = blinn(255 - b, kk);
+        let ck = blinn(255 - r, kk);
+        let mk = blinn(255 - g, kk);
+        let yk = blinn(255 - b, kk);
+        if bgra {
+            out[o] = yk;
+            out[o + 1] = mk;
+            out[o + 2] = ck;
+        } else {
+            out[o] = ck;
+            out[o + 1] = mk;
+            out[o + 2] = yk;
+        }
         for _ in 3..out_bpp {
             out[o + 3] = 255;
         }
@@ -790,31 +843,36 @@ pub(crate) fn pack_output_row(
     input: CsInput,
     out_bpp: usize,
     chroma16: bool,
+    bgra: bool,
     rows: &[&[u8]],
     rows16: &[&[u16]],
     out: &mut [u8],
     n: usize,
 ) {
     debug_assert!(out.len() >= n * out_bpp);
+    // NIT2（评审 CONFIRMED）：BGRA 只随 `with_bgra8`（强制 Rgba8 → out_bpp==4）出现
+    // （cs_avx2::store_bpp8 3B 分支不对 BGRA 换序，靠此不变量保证 3B+bgra 不可达）。
+    debug_assert!(!bgra || out_bpp == 4, "BGRA 输出仅支持 out_bpp==4，实为 {out_bpp}");
     match input {
-        CsInput::Luma => gray_row(rows[0], out, n, out_bpp),
-        CsInput::Rgb => rgb_row(rows[0], rows[1], rows[2], out, n, out_bpp),
-        CsInput::Cmyk => cmyk_row(rows[0], rows[1], rows[2], rows[3], out, n, out_bpp),
+        // 灰度（L,L,L,255）对 R/B 对调对称：bgra 为 no-op（由 gray_row 内注释说明）。
+        CsInput::Luma => gray_row(rows[0], out, n, out_bpp, bgra),
+        CsInput::Rgb => rgb_row(rows[0], rows[1], rows[2], out, n, out_bpp, bgra),
+        CsInput::Cmyk => cmyk_row(rows[0], rows[1], rows[2], rows[3], out, n, out_bpp, bgra),
         CsInput::Ycck => {
             if chroma16 {
-                ycck_row16(rows[0], rows16[1], rows16[2], rows[3], out, n, out_bpp);
+                ycck_row16(rows[0], rows16[1], rows16[2], rows[3], out, n, out_bpp, bgra);
             } else {
-                ycck_row8(rows[0], rows[1], rows[2], rows[3], out, n, out_bpp);
+                ycck_row8(rows[0], rows[1], rows[2], rows[3], out, n, out_bpp, bgra);
             }
         }
         CsInput::Ycc => {
             if chroma16 {
-                ycc_row16(rows[0], rows16[1], rows16[2], out, n, out_bpp);
+                ycc_row16(rows[0], rows16[1], rows16[2], out, n, out_bpp, bgra);
             } else {
-                ycc_row8(rows[0], rows[1], rows[2], out, n, out_bpp);
+                ycc_row8(rows[0], rows[1], rows[2], out, n, out_bpp, bgra);
             }
         }
-        CsInput::Other => gray_row(rows[0], out, n, out_bpp),
+        CsInput::Other => gray_row(rows[0], out, n, out_bpp, bgra),
     }
 }
 
