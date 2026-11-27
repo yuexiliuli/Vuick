@@ -230,3 +230,161 @@ fn ablate_entropy_inner() {
     }
     println!("ABLATE2 done files={done}");
 }
+
+/// 递归收集语料 JPEG（含 moe/ yande.re 等子目录）。
+fn collect_jpegs_recursive(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(collect_jpegs_recursive(&p));
+            } else if p
+                .extension()
+                .map(|x| x.eq_ignore_ascii_case("jpg"))
+                .unwrap_or(false)
+            {
+                out.push(p);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// 浏览缩放宽口径 stage 分账探针（2026-11-27，JPEG 浏览快道战役任务 1）。
+///
+/// 采样 viewer `try_decode_jpeg_scaled` 同构链路：`with_rgba8()`（RGBA8 直出 4B/px）+
+/// `read_image_scaled(den=2)`（半带 4×4 标量 IDCT + 全速率熵 + 4B 颜色换算 + 写缓冲），
+/// 对语料内 ≥8MP 大图（moe/ yande.re 子目录递归）逐张取中位墙钟。配消融得出各段占比：
+/// - 基线（无 `KIMG_JPEG_SKIP_*`）：缩放全 wall；
+/// - `KIMG_JPEG_SKIP_ENTROPY=1`：熵(idct+熵环) ≈ base − skip_e（含消融耦合高估，口径同头注）；
+/// - `KIMG_JPEG_SKIP_IDCT=1`：idct4x4(den2) 标量 ≈ base − skip_i（熵两侧同跑，干净净差）；
+/// - 双消融：post(上采样+color+写缓冲)+header/setup 残差。
+/// 附 (a1) 头房：对解码输出 RGBA 缓冲直接计时 `swap_rb_in_place` 等价循环（r↔b 每 4B 交换，
+/// 与 viewer.rs swap_rb_in_place 同构），即「省整缓冲第二 pass」的净省 ms。
+///
+/// env（KIMG_JPEG_STAGE_PROFILE=1 必需，消融开关才生效；NO_BUSY=1 测量卫生）：
+///   KIMG_JPEG_SKIP_ENTROPY=1 / KIMG_JPEG_SKIP_IDCT=1 各一独立进程（OnceLock 防跨组合缓存污染）
+///   KIMG_JPEG_SCALED_PROBE_MIN_MP=8（可选，像素阈值，缺省 8MP）
+///   KIMG_JPEG_SCALED_PROBE_DEN=2（可选，展示档，缺省 den=2）
+#[test]
+#[ignore]
+fn ablate_scaled() {
+    let skip_e = std::env::var("KIMG_JPEG_SKIP_ENTROPY").as_deref() == Ok("1");
+    let skip_i = std::env::var("KIMG_JPEG_SKIP_IDCT").as_deref() == Ok("1");
+    let den: u8 = std::env::var("KIMG_JPEG_SCALED_PROBE_DEN")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(2);
+    let min_mp: u64 = std::env::var("KIMG_JPEG_SCALED_PROBE_MIN_MP")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(8);
+    // 缓冲新鲜度消歧（2026-11-27）：=1 时各轮复用同一输出缓冲（对齐 C# JpegRef 的
+    // DecodeTo(dest 复用) 同形状）；缺省保持每轮新鲜缓冲（既有口径）——两口径同 binary 同窗对比。
+    let reuse_buf = std::env::var("KIMG_JPEG_SCALED_REUSE_BUF").as_deref() == Ok("1");
+    println!(
+        "ABLATE_SCALED den={den} skip_entropy={skip_e} skip_idct={skip_i} min_mp={min_mp} rounds={ROUNDS} reuse_buf={reuse_buf} (KIMG_JPEG_STAGE_PROFILE=1 必需)"
+    );
+    let dir = corpus_dir();
+    if !dir.is_dir() {
+        println!("ABLATE_SCALED SKIP: 语料目录不可读 {}", dir.display());
+        return;
+    }
+    let files = collect_jpegs_recursive(&dir);
+    if files.is_empty() {
+        println!("ABLATE_SCALED SKIP: 语料为空");
+        return;
+    }
+    let mut done = 0usize;
+    for p in files {
+        let name = p
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let Ok(bytes) = std::fs::read(&p) else {
+            println!("ABLATE_SCALED SKIP {name}: 读文件失败");
+            continue;
+        };
+        let Ok(dec) = NewJpeg::new(Cursor::new(bytes.as_slice())) else {
+            println!("ABLATE_SCALED SKIP {name}: 解码头失败");
+            continue;
+        };
+        let iw = dec.dimensions().0;
+        let ih = dec.dimensions().1;
+        if (u64::from(iw) * u64::from(ih)) < min_mp * 1_000_000 {
+            continue; // 只测大图（浏览快道真场景）
+        }
+        let Some((sw, sh)) = dec.scaled_dimensions(den) else {
+            println!("ABLATE_SCALED SKIP {name}: den={den} 缩放不支持");
+            continue;
+        };
+        let dec = dec.with_rgba8();
+        let n = (sw as usize) * (sh as usize) * 4;
+        // 真实解码一次（基线输出指纹），此后各轮复用同一缓冲
+        let fnv = {
+            let mut buf = vec![0u8; n];
+            dec.read_image_scaled(den, &mut buf).expect("缩放解码已过");
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in buf.iter() {
+                h = (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
+            }
+            h
+        };
+        let t = if reuse_buf {
+            let mut buf = vec![0u8; n];
+            median_ms(
+                || {
+                    let d = kimg_jpeg::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes.as_slice()))
+                        .unwrap()
+                        .with_rgba8();
+                    d.read_image_scaled(den, &mut buf).expect("缩放解码已过");
+                    std::hint::black_box(&buf[0]);
+                },
+                ROUNDS,
+            )
+        } else {
+            median_ms(
+                || {
+                    let d = kimg_jpeg::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes.as_slice()))
+                        .unwrap()
+                        .with_rgba8();
+                    let mut buf = vec![0u8; n];
+                    d.read_image_scaled(den, &mut buf).expect("缩放解码已过");
+                    std::hint::black_box(&buf[0]);
+                },
+                ROUNDS,
+            )
+        };
+        // (a1) swap_rb_in_place 等价 pass（r↔b 每像素交换；前进+返回 = 恒等，只计前进）
+        let mut buf = vec![0u8; n];
+        {
+            let d = kimg_jpeg::codecs::jpeg::JpegDecoder::new(Cursor::new(bytes.as_slice()))
+                .unwrap()
+                .with_rgba8();
+            d.read_image_scaled(den, &mut buf).expect("缩放解码已过");
+        }
+        let t_swap = median_ms(
+            || {
+                for px in buf.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+                // 复原不计时
+                for px in buf.as_chunks_mut::<4>().0 {
+                    px.swap(0, 2);
+                }
+            },
+            ROUNDS,
+        );
+        println!(
+            "ABLATE_SCALED FILE {name:<44} {iw}x{ih} ({:.0}MP) -> {sw}x{sh} den={den} wall={t:.3}ms swap={t_swap:.3}ms",
+            (u64::from(iw) * u64::from(ih)) as f64 / 1e6
+        );
+        if !skip_e && !skip_i {
+            println!("ABLATE_SCALED HASH {name} fnv64={fnv:016x}");
+        }
+        done += 1;
+    }
+    println!("ABLATE_SCALED done files={done}");
+}

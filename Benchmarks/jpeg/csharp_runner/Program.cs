@@ -1,12 +1,17 @@
 // JPEG C# runner：两个子命令。
 //
-// `ref <corpusDir> <refOutDir> [--rgba]` —— 单核参照测量 / 生成器：对语料每张 jpg 用
+// `ref <corpusDir> <refOutDir> [--rgba] [--scale half]` —— 单核参照测量 / 生成器：对语料每张 jpg 用
 // Sdcb.SimdCodecs.Jpeg.DecodeTo 计时（暖机 1 + N 轮中位）。
 //   - 默认（无 --rgba）：彩色 → Rgb24(3B/px)、灰度 → Gray8(1B/px)，dump 一次解码字节到
 //     <refOut>/<stem>.<w>x<h>.{gray|rgb}（jpeg_csharp_parity 的字节恒等参照）。
 //   - `--rgba`：对齐口径 Sdcb 官方基准 —— 一律 Rgba32(4B/px，灰度亦 4B)，
 //     DecodeTo(data, dest, stride, Rgba32, Full)，仅计时输出 `| name | ms |` 表，不 dump。
 //     （rgba 表供「turbo 端对齐测量」matrix 与 tj3-rgba 探针对照。）
+//   - `--scale half`（或 `--scale-half`）：半档缩放路径（JpegScale.Half = 4×4 减化 IDCT，
+//     DCT 域降采样），对比口径强制 Rgba32(4B/px)——与 ours with_rgba8 after 对齐；输出尺寸
+//     ceil(w/2)×ceil(h/2)、stride=outW*4、len=stride*outH（libjpeg scaled 约定）。
+//     注：C# JpegImageDecoder 半档亦支持 Rgb24/Gray8（JpegCore.DecodeInto 五格式均可），
+//     但本测量口径只比对 RGBA，故半档一律 4B。
 //
 // `encode <srcDir> <outDir>` —— 广谱语料生成器（B2 翻正前置验证）：对 srcDir 每个
 // .jpg 用 JpegDecoder.Decode 解成 RGBA 栅格，再经 JpegEncoder.Encode 产出 6 个变体：
@@ -34,17 +39,27 @@ return args[0] switch
 
 static int RunRef(string[] args)
 {
-    // 解析：ref <corpusDir> <refOutDir> [--rgba]（--rgba 位置任意）
+    // 解析：ref <corpusDir> <refOutDir> [--rgba] [--scale half]（flag 位置任意）
     bool rgba = false;
+    bool half = false;
     var positional = new List<string>();
-    foreach (string a in args.Skip(1))
+    for (int i = 1; i < args.Length; i++)
     {
+        string a = args[i];
         if (a == "--rgba") { rgba = true; }
+        else if (a == "--scale-half"
+                 || (a == "--scale" && i + 1 < args.Length && string.Equals(args[i + 1], "half", StringComparison.Ordinal)))
+        {
+            half = true;
+            if (a == "--scale") { i++; } // 消费 `--scale half` 的 `half`
+        }
         else { positional.Add(a); }
     }
+    // 半档对比口径 = RGBA 4B（对齐 ours with_rgba8 after）
+    bool rgbaOut = rgba || half;
     if (positional.Count < 2)
     {
-        Console.Error.WriteLine(rgba ? "用法: JpegRef ref <corpusDir> <refOutDir> --rgba" : "用法: JpegRef ref <corpusDir> <refOutDir>");
+        Console.Error.WriteLine(rgbaOut ? "用法: JpegRef ref <corpusDir> <refOutDir> --rgba [--scale half]" : "用法: JpegRef ref <corpusDir> <refOutDir>");
         return 2;
     }
 
@@ -55,7 +70,7 @@ static int RunRef(string[] args)
         Console.Error.WriteLine($"# ERR corpus 不存在: {corpusDir}");
         return 2;
     }
-    if (!rgba)
+    if (!rgbaOut)
     {
         Directory.CreateDirectory(refOutDir);
     }
@@ -69,6 +84,8 @@ static int RunRef(string[] args)
     }
 
     var files = CollectFiles(corpusDir);
+    // 缩放档：半档走 JpegScale.Half（DCT 域 4×4 减化 IDCT），输出尺寸 ceil(dim/2)
+    var scale = half ? JpegScale.Half : JpegScale.Full;
 
     // 全局暖机（2026-11-08 重基线）：整集解码一遍不计时，令 JIT/Tiered 编译与逐方法 tier0→tier1
     // 提升在计时前全部收敛——否则字典序遍历（CollectFiles/Ordinal）把首调伪影落在语料前几个文件
@@ -81,11 +98,13 @@ static int RunRef(string[] args)
             byte[] wdata = File.ReadAllBytes(path);
             JpegInfo wi = JpegDecoder.ReadInfo(wdata, null);
             bool wGray = wi.Components == 1;
-            int wBpp = rgba ? 4 : (wGray ? 1 : 3);
-            int wStride = checked(wi.Width * wBpp);
-            byte[] wDest = new byte[checked(wStride * wi.Height)];
-            var wFmt = rgba ? JpegPixelFormat.Rgba32 : (wGray ? JpegPixelFormat.Gray8 : JpegPixelFormat.Rgb24);
-            JpegDecoder.DecodeTo(wdata, wDest, wStride, wFmt, JpegScale.Full);
+            int ww = half ? (wi.Width + 1) / 2 : wi.Width;
+            int wh = half ? (wi.Height + 1) / 2 : wi.Height;
+            int wBpp = rgbaOut ? 4 : (wGray ? 1 : 3);
+            int wStride = checked(ww * wBpp);
+            byte[] wDest = new byte[checked(wStride * wh)];
+            var wFmt = rgbaOut ? JpegPixelFormat.Rgba32 : (wGray ? JpegPixelFormat.Gray8 : JpegPixelFormat.Rgb24);
+            JpegDecoder.DecodeTo(wdata, wDest, wStride, wFmt, scale);
         }
         catch
         {
@@ -117,7 +136,7 @@ static int RunRef(string[] args)
             h = info.Height;
             gray = info.Components == 1;
             // rgba 口径：一律 4B/px（等同 Sdcb 官方 Rgba32 计时）；否则彩色3/灰度1
-            bpp = rgba ? 4 : (gray ? 1 : 3);
+            bpp = rgbaOut ? 4 : (gray ? 1 : 3);
         }
         catch (Exception ex)
         {
@@ -125,15 +144,18 @@ static int RunRef(string[] args)
             continue;
         }
 
-        int stride = checked(w * bpp);
-        int len = checked(stride * h);
+        // 半档：输出尺寸 ceil(w/2)×ceil(h/2)（libjpeg scaled 约定，OutX = (ImgX + scale-1)/scale）
+        int outW = half ? (w + 1) / 2 : w;
+        int outH = half ? (h + 1) / 2 : h;
+        int stride = checked(outW * bpp);
+        int len = checked(stride * outH);
         var dest = new byte[len];
-        var format = rgba ? JpegPixelFormat.Rgba32 : (gray ? JpegPixelFormat.Gray8 : JpegPixelFormat.Rgb24);
+        var format = rgbaOut ? JpegPixelFormat.Rgba32 : (gray ? JpegPixelFormat.Gray8 : JpegPixelFormat.Rgb24);
 
         bool decoded = false;
         try
         {
-            JpegDecoder.DecodeTo(data, dest, stride, format, JpegScale.Full);
+            JpegDecoder.DecodeTo(data, dest, stride, format, scale);
             decoded = true;
         }
         catch (Exception ex)
@@ -144,15 +166,15 @@ static int RunRef(string[] args)
 
         double ms = MedianMs(() =>
         {
-            _ = JpegDecoder.DecodeTo(data, dest, stride, format, JpegScale.Full);
+            _ = JpegDecoder.DecodeTo(data, dest, stride, format, scale);
         }, rounds);
 
-        if (!rgba)
+        if (!rgbaOut)
         {
             try
             {
                 string ext = gray ? "gray" : "rgb";
-                string refFile = Path.Combine(refOutDir, $"{stem}.{w}x{h}.{ext}");
+                string refFile = Path.Combine(refOutDir, $"{stem}.{outW}x{outH}.{ext}");
                 if (!decoded) { throw new InvalidOperationException("未解码成功"); }
                 File.WriteAllBytes(refFile, dest);
             }
@@ -167,7 +189,8 @@ static int RunRef(string[] args)
         done++;
     }
 
-    Console.WriteLine($"# DONE ref{(@rgba ? "-rgba" : "")} files={done} total={files.Count}");
+    string doneSuffix = half ? "-half-rgba" : (rgba ? "-rgba" : "");
+    Console.WriteLine($"# DONE ref{doneSuffix} files={done} total={files.Count}");
     return 0;
 }
 

@@ -6,7 +6,8 @@
 use core::cmp::{max, min};
 
 use crate::codecs::jpeg::bitstream::{
-    dual_sym_enabled, entropy_bmi2, BitStream, EntropyAblate, HotStream,
+    acref_on, acref_reset, acref_snapshot, dual_sym_enabled, entropy_bmi2, BitStream,
+    EntropyAblate, HotStream,
 };
 use crate::codecs::jpeg::cs;
 use crate::codecs::jpeg::cs::{CsInput, R_ONE_TO_ONE};
@@ -1327,6 +1328,18 @@ impl<'a> Decoder<'a> {
                 prof.n_scans,
                 pct(other),
             );
+        }
+
+        // 计数探针（镜像 SCANP env 门控；ac-refine 修正位/命中/新显著系数推导「单次成本 ns」）。
+        if acref_on() {
+            let (blocks, pb, fl, ns) = acref_snapshot();
+            println!(
+                "ACREF blocks={blocks} processed_bits={pb} flip_bits={fl} new_sig={ns} flip_rate={:.4} new_per_block={:.3}",
+                if pb > 0 { fl as f64 / pb as f64 } else { 0.0 },
+                if blocks > 0 { ns as f64 / blocks as f64 } else { 0.0 },
+            );
+            // 打印后归零：每次渐进解码只报自身计数（多轮驱动每次打印独立）。
+            acref_reset();
         }
 
         self.finish_progressive_decoding(&block, &prog_mask, pixels)
