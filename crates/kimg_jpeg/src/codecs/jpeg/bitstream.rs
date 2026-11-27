@@ -6,13 +6,49 @@
 #![allow(clippy::too_many_arguments)]
 
 use core::cmp::min;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::codecs::jpeg::error::DecodeError;
 use crate::codecs::jpeg::huffman::{
-    HuffmanTable, HUFF_LOOKAHEAD, CS_CODELEN_SHIFT, CS_LUT_BITS, CS_LUT_FULL, CS_VALUE_SHIFT,
+    HuffmanTable, CS_CODELEN_SHIFT, CS_LUT_BITS, CS_LUT_FULL, CS_VALUE_SHIFT, HUFF_LOOKAHEAD,
 };
 use crate::codecs::jpeg::io::{ByteReader, Marker};
 use crate::codecs::jpeg::segment::{DCT_BLOCK, UN_ZIGZAG, ZIGZAG_QUANT_LEN};
+
+/// ac_refine 计数探针（`KIMG_JPEG_ACREFINE_PROFILE=1`；缺省关=零注入，不改语义/位序）。
+/// 镜像 SCANP/POPMASK 的 env 门控姿势：只统计 processed 修正位 / refine 命中位 / 新显著系数 /
+/// 进入的 AC-refine 块数，供「修正位单次成本 ns + 理论可省» 下界推导（K107 三件套计数面）。
+#[inline]
+pub(crate) fn acref_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("KIMG_JPEG_ACREFINE_PROFILE")
+            .map(|v| v.trim() == "1")
+            .unwrap_or(false)
+    })
+}
+static ACREF_BLOCKS: AtomicU64 = AtomicU64::new(0);
+static ACREF_PROCESSED_BITS: AtomicU64 = AtomicU64::new(0);
+static ACREF_FLIP_BITS: AtomicU64 = AtomicU64::new(0);
+static ACREF_NEW_SIG: AtomicU64 = AtomicU64::new(0);
+
+/// 归零（测量侧单进程用，解码前调用一次）。
+pub(crate) fn acref_reset() {
+    ACREF_BLOCKS.store(0, Ordering::Relaxed);
+    ACREF_PROCESSED_BITS.store(0, Ordering::Relaxed);
+    ACREF_FLIP_BITS.store(0, Ordering::Relaxed);
+    ACREF_NEW_SIG.store(0, Ordering::Relaxed);
+}
+
+/// 读回 (blocks, processed_bits, flip_bits, new_sig)。
+pub(crate) fn acref_snapshot() -> (u64, u64, u64, u64) {
+    (
+        ACREF_BLOCKS.load(Ordering::Relaxed),
+        ACREF_PROCESSED_BITS.load(Ordering::Relaxed),
+        ACREF_FLIP_BITS.load(Ordering::Relaxed),
+        ACREF_NEW_SIG.load(Ordering::Relaxed),
+    )
+}
 
 /// 查表解 Huffman（复刻 zune `decode_huff!`：9 位快速路径 + 慢路径 + 哨兵）。
 macro_rules! decode_huff {
@@ -41,7 +77,8 @@ macro_rules! decode_huff {
 
             $symbol >>= (16 - code_length);
             ($symbol) = i32::from(
-                ($table).values[ (($symbol + ($table).offset[code_length as usize]) & 0xFF) as usize],
+                ($table).values
+                    [(($symbol + ($table).offset[code_length as usize]) & 0xFF) as usize],
             );
         }
         if code_length > i32::from(($stream).bits_left) {
@@ -75,16 +112,16 @@ pub(crate) struct BitStream {
 impl BitStream {
     pub(crate) fn new() -> BitStream {
         BitStream {
-            buffer:              0,
-            aligned_buffer:      0,
-            bits_left:           0,
-            marker:              None,
-            overread_by:         0,
-            seen_eoi:            false,
+            buffer: 0,
+            aligned_buffer: 0,
+            bits_left: 0,
+            marker: None,
+            overread_by: 0,
+            seen_eoi: false,
             successive_low_mask: 1,
-            spec_start:          0,
-            spec_end:            0,
-            eob_run:             0,
+            spec_start: 0,
+            spec_end: 0,
+            eob_run: 0,
         }
     }
 
@@ -92,21 +129,27 @@ impl BitStream {
     #[allow(clippy::redundant_field_names)]
     pub(crate) fn new_progressive(al: u8, spec_start: u8, spec_end: u8) -> BitStream {
         BitStream {
-            buffer:              0,
-            aligned_buffer:      0,
-            bits_left:           0,
-            marker:              None,
-            overread_by:         0,
-            seen_eoi:            false,
+            buffer: 0,
+            aligned_buffer: 0,
+            bits_left: 0,
+            marker: None,
+            overread_by: 0,
+            seen_eoi: false,
             successive_low_mask: 1i16 << al,
-            spec_start:          spec_start,
-            spec_end:            spec_end,
-            eob_run:             0,
+            spec_start: spec_start,
+            spec_end: spec_end,
+            eob_run: 0,
         }
     }
 
     /// 更新渐进 scan 参数（每个新 SOS 后调用）。
-    pub(crate) fn update_progressive_params(&mut self, _ah: u8, al: u8, spec_start: u8, spec_end: u8) {
+    pub(crate) fn update_progressive_params(
+        &mut self,
+        _ah: u8,
+        al: u8,
+        spec_start: u8,
+        spec_end: u8,
+    ) {
         self.successive_low_mask = 1i16 << al;
         self.spec_start = spec_start;
         self.spec_end = spec_end;
@@ -676,7 +719,8 @@ impl BitStream {
     /// P1：A′ 值返回 refill——与 `HotStream::refill_value`（bitstream.rs:863）逐位同义，
     /// 仅宿主改为 `BitStream` 供渐进 A′ 函数使用；`refill` 保留供既有（stream 态）调用方。
     #[inline(always)]
-    fn refill_ab<'a>(        &mut self,
+    fn refill_ab<'a>(
+        &mut self,
         reader: &mut ByteReader<'a>,
         mut ab: u64,
         mut bl: u8,
@@ -900,7 +944,14 @@ impl BitStream {
                 let mag = (ab >> (64 - t)) as i32;
                 ab <<= t;
                 bl = bl.saturating_sub(len + t);
-                (rs, if t != 0 { huff_extend(mag, i32::from(t)) } else { 0 })
+                (
+                    rs,
+                    if t != 0 {
+                        huff_extend(mag, i32::from(t))
+                    } else {
+                        0
+                    },
+                )
             } else {
                 // 码长 > 11：慢路径——落盘 ab/bl，走 `decode_huff!` + get_bits 后读回。
                 self.aligned_buffer = ab;
@@ -983,6 +1034,9 @@ impl BitStream {
         let bit = self.successive_low_mask;
         let s = usize::from(self.spec_start);
         let e = usize::from(self.spec_end);
+        if acref_on() {
+            ACREF_BLOCKS.fetch_add(1, Ordering::Relaxed);
+        }
 
         // 频带内显著位（natural 序）：mask 位 p = 系数 p 显著（!=0）。
         let band = if e == 63 {
@@ -1089,12 +1143,18 @@ impl BitStream {
                     if symbol != 0 {
                         block[UN_ZIGZAG[e] & 63] = symbol as i16;
                         nz |= 1_u64 << e;
+                        if acref_on() {
+                            ACREF_NEW_SIG.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     break 'no_eob;
                 }
                 if symbol != 0 {
                     block[UN_ZIGZAG[t] & 63] = symbol as i16;
                     nz |= 1_u64 << t;
+                    if acref_on() {
+                        ACREF_NEW_SIG.fetch_add(1, Ordering::Relaxed);
+                    }
                 }
                 k = t + 1;
                 if k > e {
@@ -1133,6 +1193,13 @@ impl BitStream {
         bl: &mut u8,
     ) -> Result<(), DecodeError> {
         let mut m = cmask;
+        // 门控提升到调用级（loop-invariant 局部，编译器把 off 分支整体挪出位环=严格零注入）
+        let acr = acref_on();
+        // C3 门控（K93 同二进制 A/B）：默认分支无关代数，`KIMG_JPEG_ACREFINE_BRANCHLESS=0` 回旧分支核。
+        let branchless = acref_branchless_enabled();
+        if acr {
+            ACREF_PROCESSED_BITS.fetch_add(cmask.count_ones() as u64, Ordering::Relaxed);
+        }
         while m != 0 {
             let p = m.trailing_zeros() as usize;
             m &= m - 1;
@@ -1150,15 +1217,32 @@ impl BitStream {
                     ));
                 }
             }
-            let coefficient = &mut block[UN_ZIGZAG[p] & 63];
-            let refine = (*ab >> 63) == 1;
+            // 修正位 = 移位前的最高位（两路径同一 bit 消费、同一位序）
+            let set = ((*ab >> 63) & 1) as i32;
             *ab <<= 1;
             *bl = bl.saturating_sub(1);
-            if refine && (*coefficient & bit) == 0 {
-                if *coefficient > 0 {
-                    *coefficient = coefficient.wrapping_add(bit);
-                } else {
-                    *coefficient = coefficient.wrapping_sub(bit);
+            let coefficient = &mut block[UN_ZIGZAG[p] & 63];
+            if branchless {
+                // 分支无关代数（C# Correct 同构）：need = set & ((v & bit) - 1) >> 31
+                // （=1 当读到 1 且 v 尚未含该位）；v' = v + need*((v>>31)|1)*bit
+                // （>0 加位、<0 减位，int 运算截断回 i16，数学恒等 → 字节恒等）。
+                let v = i32::from(*coefficient);
+                let need = set & (((v & i32::from(bit)) - 1) >> 31);
+                if acr && need != 0 {
+                    ACREF_FLIP_BITS.fetch_add(1, Ordering::Relaxed);
+                }
+                *coefficient = (v + need * ((v >> 31) | 1) * i32::from(bit)) as i16;
+            } else {
+                let refine = set != 0;
+                if refine && (*coefficient & bit) == 0 {
+                    if acr {
+                        ACREF_FLIP_BITS.fetch_add(1, Ordering::Relaxed);
+                    }
+                    if *coefficient > 0 {
+                        *coefficient = coefficient.wrapping_add(bit);
+                    } else {
+                        *coefficient = coefficient.wrapping_sub(bit);
+                    }
                 }
             }
         }
@@ -1167,8 +1251,38 @@ impl BitStream {
 }
 
 /// P2：返回 `m` 中第 (n+1) 个置位的位置（0 起始），无则 None（n ≤ 15：run 半字节）。
+/// BMI2 `_pdep_u64` 快道（镜像 C# `NthSetBit`：把 `1<<n` 单源位散布到 `m` 的置位槽，
+/// 落点 = 第 n+1 个置位位，`_tzcnt` 取位置；`m` 置位不足 n+1 个 → 散布结果 0 → None）
+/// + 标量回退（≤15 次循环逐位清位找位）。语义与位序不变：找位结果逐位相等（#4 判别式）。
 #[inline(always)]
-fn nth_set_bit_pos(mut m: u64, n: usize) -> Option<usize> {
+fn nth_set_bit_pos(m: u64, n: usize) -> Option<usize> {
+    // n ≥ 64：源位 `1<<n` 溢出（真实调用 n≤15：run 半字节；全置位 mask 兜底后置位不足 → None）
+    if n >= 64 {
+        return None;
+    }
+    if entropy_bmi2() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            // SAFETY: entropy_bmi2() 通过 = CPU 支持 BMI2（含 BMI1 tzcnt）且 `KIMG_JPEG_NO_BMI2` 未关。
+            unsafe {
+                let deposited = std::arch::x86_64::_pdep_u64(1_u64 << n, m);
+                if deposited == 0 {
+                    return None;
+                }
+                return Some(std::arch::x86_64::_tzcnt_u64(deposited) as usize);
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            return nth_set_bit_pos_scalar(m, n);
+        }
+    }
+    nth_set_bit_pos_scalar(m, n)
+}
+
+/// P2 标量回退：逐位清最低置位找第 (n+1) 个置位的位置（与 BMI2 快道语义一致）。
+#[inline(always)]
+fn nth_set_bit_pos_scalar(mut m: u64, n: usize) -> Option<usize> {
     let mut i = 0;
     loop {
         if m == 0 {
@@ -1268,6 +1382,43 @@ pub(crate) fn refine_clut_enabled() -> bool {
     })
 }
 
+/// C3 渐进 AC-refine 修正环**分支无关代数**开关（K93 双路径，2026-11-27）：**默认开**。
+/// `KIMG_JPEG_ACREFINE_BRANCHLESS=0|false|off` 强制关 → 回 C3 前 `if refine && (coef&bit)==0`
+/// 分支核（A/B 对照、灰度回退零代码，位序逐位一致），其它任意值（含 `1|true|on`）= 开。
+/// 改的是 C# `Correct`（JpegCore.cs:1516-1532）同构分支无关代数：
+/// `need = set & ((v & bit) - 1) >> 31;  v' = v + need * ((v>>31)|1) * bit`——修正位近随机，
+/// 分支预测约一半失败，代数化后每修正位省一次预测失误（K92 指令级族）。
+/// 进程内一次读（OnceLock），热环内零开销。
+
+/// 决策源头值（K215 锁死，勿内联）：解析 `KIMG_JPEG_ACREFINE_BRANCHLESS` 字符串语义——
+/// `None`（未设置）= 缺省 **ON**；`0|false|off`（忽略大小写/空白）= OFF；其它任意值 = ON。
+/// 独立成纯函数供单测锁定「缺省 ON」，防有人改成 `unwrap_or(false)` 后性能增益静默丢失、
+/// 判别式（parity 双态）全绿仍漏检。镜像 `jpeg_bgra_env_on`（mod.rs）同款姿势，注释中文。
+#[inline]
+pub(crate) fn acref_branchless_env_on(value: Option<&str>) -> bool {
+    value
+        .map(|v| {
+            !matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            )
+        })
+        .unwrap_or(true)
+}
+
+/// 公共入口委派纯函数（OnceLock 进程内一次读，热环内零开销）。
+#[inline(always)]
+pub(crate) fn acref_branchless_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        acref_branchless_env_on(
+            std::env::var("KIMG_JPEG_ACREFINE_BRANCHLESS")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
 /// BMI2 熵解码快道开关（K93 双路径，2026-11-26 候选#1）：**默认开**。
 /// `KIMG_JPEG_NO_BMI2=1|true|on` 强制回基础 `decode_block_inner` 路径（A/B 对照、灰度回退零代码）。
 /// 背景：x86_64-pc-windows-msvc 默认无 `bmi2` target-feature → AC 熵环每符号运行期
@@ -1282,7 +1433,8 @@ pub(crate) fn entropy_bmi2() -> bool {
         *ON.get_or_init(|| {
             let t = std::env::var("KIMG_JPEG_NO_BMI2").unwrap_or_default();
             let t = t.trim();
-            let no_bmi2 = t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on");
+            let no_bmi2 =
+                t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on");
             !no_bmi2 && std::arch::is_x86_feature_detected!("bmi2")
         })
     }
@@ -1909,7 +2061,18 @@ impl HotStream {
             // `bl >= len + t` 显式保证才直解 → bl≥len+t 恒成立，wrapping_sub 字节恒等。
             debug_assert!(bl >= len + t);
             bl = bl.wrapping_sub(len + t);
-            Ok(((rs, if t != 0 { huff_extend(mag, i32::from(t)) } else { 0 }), ab, bl))
+            Ok((
+                (
+                    rs,
+                    if t != 0 {
+                        huff_extend(mag, i32::from(t))
+                    } else {
+                        0
+                    },
+                ),
+                ab,
+                bl,
+            ))
         } else {
             // 码长 > 11：慢路径——先落盘局部态，走 &mut self 慢路径后回读。
             self.aligned_buffer = ab;
@@ -2127,7 +2290,14 @@ impl HotStream {
                     ab <<= t;
                     debug_assert!(bl >= len + t);
                     bl = bl.wrapping_sub(len + t);
-                    (rs, if t != 0 { huff_extend(mag, i32::from(t)) } else { 0 })
+                    (
+                        rs,
+                        if t != 0 {
+                            huff_extend(mag, i32::from(t))
+                        } else {
+                            0
+                        },
+                    )
                 } else {
                     // 码长 > 11：慢路径——先落盘局部态，走 &mut self 慢路径后回读。
                     self.aligned_buffer = ab;
@@ -2523,4 +2693,135 @@ const fn has_zero(v: u32) -> bool {
 
 const fn has_byte(b: u32, val: u8) -> bool {
     has_zero(b ^ ((!0_u32 / 255) * (val as u32)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// K173/K201 判别式：#1 分支无关 vs #0 分支幅值更新在全部 i16 系数（v≠0，JPEG 修正环
+    /// 有效域——`Correct` 调用方只传非零显著系数 `nz & passed`）× JPEG 位权 × set 组合上逐位恒等；
+    /// 撤掉任一公式实现错误即红（数学恒等 → 字节恒等，parity-27 双态再兜底）。
+    fn branch_update(v0: i16, bit: i16, set: bool) -> i16 {
+        if set && (v0 & bit) == 0 {
+            if v0 > 0 {
+                v0.wrapping_add(bit)
+            } else {
+                v0.wrapping_sub(bit)
+            }
+        } else {
+            v0
+        }
+    }
+
+    fn branchless_update(v0: i16, bit: i16, set: bool) -> i16 {
+        // 与 hot path `correct_refine` 分支无关代数同构（独立写一份，非引用实现，防同误同绿）
+        let v = i32::from(v0);
+        let need = (i32::from(set) & (((v & i32::from(bit)) - 1) >> 31)) as i16;
+        (v + i32::from(need) * ((v >> 31) | 1) * i32::from(bit)) as i16
+    }
+
+    #[test]
+    fn ac_refine_branchless_equiv_full_grid() {
+        // v=0 不在有效域（修正位只落在已显著非零系数上）；此处对 v≠0 全 i16 + 全位权 +
+        // 全 set 穷举。v=0 的语义差（旧分支 -bit vs C# 代数 +bit）永远不会触达，不纳入断言。
+        let bits: [i16; 11] = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024];
+        for bit in bits {
+            for set in [false, true] {
+                for v in i16::MIN..=i16::MAX {
+                    if v == 0 {
+                        continue;
+                    }
+                    let a = branch_update(v, bit, set);
+                    let b = branchless_update(v, bit, set);
+                    assert_eq!(a, b, "v={v} bit={bit} set={set}");
+                }
+            }
+        }
+    }
+
+    /// K173/K201 判别式：#2 找零位快道（pdep/tzcnt）与标量回退在随机 mask × n 上逐位一致。
+    #[cfg(target_arch = "x86_64")]
+    fn pdep_pos(m: u64, n: usize) -> Option<usize> {
+        if n >= 64 {
+            return None;
+        }
+        if std::arch::is_x86_feature_detected!("bmi2") {
+            // SAFETY: 测试内显式检测 BMI2 才走 pdep/tzcnt
+            unsafe {
+                let d = std::arch::x86_64::_pdep_u64(1_u64 << n, m);
+                if d == 0 {
+                    None
+                } else {
+                    Some(std::arch::x86_64::_tzcnt_u64(d) as usize)
+                }
+            }
+        } else {
+            nth_set_bit_pos_scalar(m, n)
+        }
+    }
+
+    fn set_positions(m: u64) -> Vec<usize> {
+        (0..64).filter(|&i| (m >> i) & 1 == 1).collect()
+    }
+
+    #[test]
+    fn nth_set_bit_pos_equiv() {
+        // 边界 + 确定性伪随机 mask（含稀疏/稠密混排）
+        let mut masks: Vec<u64> = vec![
+            0,
+            u64::MAX,
+            1,
+            1 << 63,
+            0xF0F0_F0F0_F0F0_F0F0,
+            0x8000_0000_0000_0001,
+        ];
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        for _ in 0..2500 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            masks.push(x);
+            masks.push(x & (x >> 3));
+        }
+        for m in masks {
+            let pos = set_positions(m);
+            for i in 0..=pos.len() {
+                let exp = if i < pos.len() { Some(pos[i]) } else { None };
+                assert_eq!(nth_set_bit_pos(m, i), exp, "dispatch m={m:#018x} n={i}");
+                assert_eq!(
+                    nth_set_bit_pos_scalar(m, i),
+                    exp,
+                    "scalar m={m:#018x} n={i}"
+                );
+                #[cfg(target_arch = "x86_64")]
+                assert_eq!(pdep_pos(m, i), exp, "pdep m={m:#018x} n={i}");
+            }
+        }
+    }
+
+    /// K215：锁「决策源头值」——`KIMG_JPEG_ACREFINE_BRANCHLESS` 未设置时必须缺省 **ON**
+    ///（纯函数直接锁定，与进程 env/OnceLock 缓存无关）。把 `unwrap_or(true)` 改成
+    /// `unwrap_or(false)` → 本测试立即红（性能增益静默丢失 + parity 双态全绿仍漏检的隐患）。
+    /// 镜像 `jpeg_rgba.rs bgra_default_on_locked` 同款姿势（注释中文）。
+    #[test]
+    fn acref_branchless_default_on_locked() {
+        let gate = super::acref_branchless_env_on;
+        assert!(gate(None), "未设置时必须缺省 ON（不能静默转 false）");
+        assert!(!gate(Some("0")), "\"0\" 应 OFF");
+        assert!(!gate(Some("false")), "\"false\" 应 OFF");
+        assert!(!gate(Some("off")), "\"off\"(小写) 应 OFF");
+        assert!(!gate(Some("  OFF  ")), "\" OFF \"(大小写+空白) 应 OFF");
+        assert!(gate(Some("1")), "\"1\" 应 ON");
+        assert!(gate(Some("on")), "\"on\" 应 ON");
+        assert!(gate(Some("")), "空串应 ON");
+        // 公共入口与源头保持一致（同一解析函数）；仅当进程 env 确未设置才断言 ON——
+        // 显式 `KIMG_JPEG_ACREFINE_BRANCHLESS=0` 的 A/B 跑不在此列（那是显式覆盖，非缺省）。
+        if std::env::var("KIMG_JPEG_ACREFINE_BRANCHLESS").is_err() {
+            assert!(
+                super::acref_branchless_enabled(),
+                "缺省（未显式置 0）下公共入口 acref_branchless_enabled() 必须 ON"
+            );
+        }
+    }
 }
