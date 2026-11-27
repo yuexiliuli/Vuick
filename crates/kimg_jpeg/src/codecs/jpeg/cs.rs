@@ -195,6 +195,17 @@ fn idct4_1d(f0: f32, f1: f32, f2: f32, f3: f32) -> (f32, f32, f32, f32) {
 /// `out` 以 `(offset, stride)` 写 4×4 字节块（scaled 环）。调用侧保证
 /// `offset + 4*stride <= out.len()`（B 契约插桩由 mcu 侧 debug_assert）。
 pub(crate) fn idct4x4(data: &[i16; 64], out: &mut [u8], offset: usize, stride: usize) {
+    #[cfg(target_arch = "x86_64")]
+    if super::avx2::avx2_enabled() {
+        // SAFETY: avx2_enabled() 已保证 CPU 支持 AVX2 且未被 env 关闭。
+        unsafe { super::cs_avx2::idct4x4_avx2(data, out, offset, stride) };
+        return;
+    }
+    idct4x4_scalar(data, out, offset, stride);
+}
+
+/// 标量实现（CSS 逐句镜像：先列 pass 存入转置 `t`，再行 pass）。AVX2 内核的字节恒等参照。
+fn idct4x4_scalar(data: &[i16; 64], out: &mut [u8], offset: usize, stride: usize) {
     let mut t = [0.0f32; 16];
     for u in 0..4 {
         let (s0, s1, s2, s3) = idct4_1d(
@@ -1175,6 +1186,56 @@ mod tests {
         // 容差外的系统偏差会被上式拦下；此处仅把最大差打进报告供核查
         // （≤3 = 折叠常数族 vs 直算 cos 两套 f32 代数路径的浮点累计差，非语义偏差）。
         println!("idct4x4 vs box-of-bandlimited max diff = {max_diff}");
+    }
+
+    /// AVX2 4×4 半带核 ≡ 标量核（逐字节恒等，撤 AVX2 = 红）。
+    /// 覆盖全零 / 纯 DC / 稀疏 / 稠密 4 态 × 对齐/非对齐 3 几何，直接对拍
+    /// `cs_avx2::idct4x4_avx2` vs `idct4x4_scalar`——独立于 `cs::idct4x4` 分发
+    /// （若借分发对比则两侧同跑一条路径，无判别力，K201）。
+    #[test]
+    fn idct4x4_avx2_eq_scalar() {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !super::super::avx2::avx2_enabled() {
+                return;
+            }
+            let mut rng = Lcg(0xABCD_2468);
+            for (offset, stride) in [(3usize, 11usize), (7usize, 19usize), (0usize, 8usize)] {
+                for case in 0..500 {
+                    let mut data = [0i16; 64];
+                    match case % 4 {
+                        0 => {}
+                        1 => {
+                            data[0] = rng.i16(40000);
+                        }
+                        2 => {
+                            for i in 0..16 {
+                                data[i] = rng.i16(30000);
+                            }
+                        }
+                        _ => {
+                            for v in data.iter_mut() {
+                                *v = rng.i16(32000);
+                            }
+                        }
+                    }
+                    let mut out_s = [0u8; 160];
+                    let mut out_v = [0u8; 160];
+                    idct4x4_scalar(&data, &mut out_s, offset, stride);
+                    // SAFETY: 测试已门控 AVX2
+                    unsafe {
+                        crate::codecs::jpeg::cs_avx2::idct4x4_avx2(&data, &mut out_v, offset, stride)
+                    };
+                    assert_eq!(
+                        out_s[..],
+                        out_v[..],
+                        "cs::idct4x4 AVX2 vs scalar 案例 {case} geom({offset},{stride})"
+                    );
+                }
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {}
     }
 
     /// 2×2 半带核 ≡ 「带限重建（只留左上 4×4 系数）的 4×4 盒平均」参考（B2 契约，den=4）。

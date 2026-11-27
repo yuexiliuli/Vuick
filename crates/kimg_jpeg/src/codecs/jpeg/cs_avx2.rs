@@ -19,8 +19,8 @@
 #![allow(clippy::too_many_arguments)]
 
 use super::cs::{
-    output_count, BIAS, C1, C2, C3, C5, C6, C7, K4, KB, KGB, KGR, KR, R_H2, R_HV2, R_ONE_TO_ONE,
-    R_V2,
+    output_count, BIAS, C1, C2, C3, C5, C6, C7, IDCT4_A1, IDCT4_A2, IDCT4_A3, IDCT4_B1,
+    IDCT4_B3, K4, KB, KGB, KGR, KR, R_H2, R_HV2, R_ONE_TO_ONE, R_V2,
 };
 
 #[cfg(target_arch = "x86_64")]
@@ -574,6 +574,120 @@ mod kernels {
     }
 
     // ------------------------------------------------------------------
+    // 4×4 半带 DCT 缩放 IDCT（den=2 展示档；`cs::idct4x4` AVX2 端口）
+    // ------------------------------------------------------------------
+
+    /// 4 个 i16（natural-order 一行的前 4 个系数）→ 4 个 f32（lane j = 列 j）。
+    #[target_feature(enable = "avx2")]
+    unsafe fn load4_i16_f32(p: *const i16, row: usize) -> __m128 {
+        let p = p.add(row * 8) as *const __m128i;
+        let v = _mm_cvtepi16_epi32(_mm_loadl_epi64(p));
+        _mm_cvtepi32_ps(v)
+    }
+
+    /// `idct4_1d`（`cs.rs`）逐句镜像：每 lane 的 op 序 = 标量的左结合链
+    /// `((a0 + f1·A) + f2·B) + f3·C`（含同构减法），**禁 FMA/重结合**（K122）。
+    /// `#[inline]`：4×`__m128` 元组返回，非内联沿 sret 落栈（同 `idct_1d256`）。
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn idct4_1d_ps(
+        f0: __m128,
+        f1: __m128,
+        f2: __m128,
+        f3: __m128,
+    ) -> (__m128, __m128, __m128, __m128) {
+        let k4 = _mm_set1_ps(K4);
+        let ka1 = _mm_set1_ps(IDCT4_A1);
+        let kb1 = _mm_set1_ps(IDCT4_B1);
+        let ka2 = _mm_set1_ps(IDCT4_A2);
+        let ka3 = _mm_set1_ps(IDCT4_A3);
+        let kb3 = _mm_set1_ps(IDCT4_B3);
+        let a0 = _mm_mul_ps(f0, k4);
+        let m1a1 = _mm_mul_ps(f1, ka1);
+        let m1b1 = _mm_mul_ps(f1, kb1);
+        let m2a2 = _mm_mul_ps(f2, ka2);
+        let m3a3 = _mm_mul_ps(f3, ka3);
+        let m3b3 = _mm_mul_ps(f3, kb3);
+        let s0 = _mm_add_ps(_mm_add_ps(_mm_add_ps(a0, m1a1), m2a2), m3b3);
+        let s1 = _mm_sub_ps(_mm_sub_ps(_mm_add_ps(a0, m1b1), m2a2), m3a3);
+        let s2 = _mm_add_ps(_mm_sub_ps(_mm_sub_ps(a0, m1b1), m2a2), m3a3);
+        let s3 = _mm_sub_ps(_mm_add_ps(_mm_sub_ps(a0, m1a1), m2a2), m3b3);
+        (s0, s1, s2, s3)
+    }
+
+    /// 4×4 f32 转置（rows → cols；`transpose_ps` 的 128-bit 版，逐句镜像 C# Transpose）。
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn transpose4_ps(r0: &mut __m128, r1: &mut __m128, r2: &mut __m128, r3: &mut __m128) {
+        let t0 = _mm_unpacklo_ps(*r0, *r1);
+        let t1 = _mm_unpackhi_ps(*r0, *r1);
+        let t2 = _mm_unpacklo_ps(*r2, *r3);
+        let t3 = _mm_unpackhi_ps(*r2, *r3);
+        *r0 = _mm_shuffle_ps(t0, t2, 0x44);
+        *r1 = _mm_shuffle_ps(t0, t2, 0xEE);
+        *r2 = _mm_shuffle_ps(t1, t3, 0x44);
+        *r3 = _mm_shuffle_ps(t1, t3, 0xEE);
+    }
+
+    /// 4 个「列向量」c_n（n = 输出第 n 列，4 lane = 4 行）→ 逐行写 4×4 字节块：
+    /// trunc(s + BIAS) + 饱和 pack（packssdw→packuswb = `to_sample` 的 trunc+clamp[0,255]，
+    /// 与 `write_rows_from_columns_avx2` 同款论证）。列主 → 行主经一次 vshufb，行按
+    /// `(offset, stride)` 以 u32 写（未对齐安全，末字节不超过调用侧 B 契约界）。
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    unsafe fn write_rows4_avx2(
+        c0: __m128,
+        c1: __m128,
+        c2: __m128,
+        c3: __m128,
+        out: &mut [u8],
+        offset: usize,
+        stride: usize,
+    ) {
+        let bias = _mm_set1_ps(BIAS);
+        let i0 = _mm_cvttps_epi32(_mm_add_ps(c0, bias));
+        let i1 = _mm_cvttps_epi32(_mm_add_ps(c1, bias));
+        let i2 = _mm_cvttps_epi32(_mm_add_ps(c2, bias));
+        let i3 = _mm_cvttps_epi32(_mm_add_ps(c3, bias));
+        // 列主字节：b = [c0r0.c0r1,c0r2,c0r3 | c1… | c2… | c3…]（packssdw→packuswb 饱和 clamp[0,255]）
+        let p01 = _mm_packs_epi32(i0, i1);
+        let p23 = _mm_packs_epi32(i2, i3);
+        let col_major = _mm_packus_epi16(p01, p23);
+        // 列主 → 行主：行 m = [col0[m], col1[m], col2[m], col3[m]]
+        let m_rows = _mm_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, 3, 7, 11, 15);
+        let rows = _mm_shuffle_epi8(col_major, m_rows);
+        let dst = out.as_mut_ptr().add(offset);
+        core::ptr::write_unaligned(dst as *mut u32, _mm_extract_epi32::<0>(rows) as u32);
+        core::ptr::write_unaligned(dst.add(stride) as *mut u32, _mm_extract_epi32::<1>(rows) as u32);
+        core::ptr::write_unaligned(dst.add(2 * stride) as *mut u32, _mm_extract_epi32::<2>(rows) as u32);
+        core::ptr::write_unaligned(dst.add(3 * stride) as *mut u32, _mm_extract_epi32::<3>(rows) as u32);
+    }
+
+    /// 4×4 半带 IDCT（`cs::idct4x4` AVX2 端口）。列 pass（4 lane = 4 列，左上 4×4 系数
+    /// 区）→ 转置（r_k = t 的 k 行 → 转成行 pass 所需行序）→ 行 pass（lane = 行）→
+    /// 写 4×4 字节块。算术/取整与 `cs::idct4_1d` / `to_sample` 一字不差（禁 FMA、
+    /// 左结合链镜像，K122）。调用侧必须 `avx2_enabled()` 门控。
+    #[target_feature(enable = "avx2")]
+    pub(crate) unsafe fn idct4x4_avx2(
+        data: &[i16; 64],
+        out: &mut [u8],
+        offset: usize,
+        stride: usize,
+    ) {
+        let d = data.as_ptr();
+        let f0 = load4_i16_f32(d, 0);
+        let f1 = load4_i16_f32(d, 1);
+        let f2 = load4_i16_f32(d, 2);
+        let f3 = load4_i16_f32(d, 3);
+        // 列 pass（lane j = 列 j）→ r_k[lane j] = 标量 t[k*4+j]（t 的 k 行）
+        let (mut r0, mut r1, mut r2, mut r3) = idct4_1d_ps(f0, f1, f2, f3);
+        transpose4_ps(&mut r0, &mut r1, &mut r2, &mut r3);
+        // 行 pass（lane j = 行 j）→ c_n[lane j] = 输出 (行 j, 列 n) = 第 n 列
+        let (c0, c1, c2, c3) = idct4_1d_ps(r0, r1, r2, r3);
+        write_rows4_avx2(c0, c1, c2, c3, out, offset, stride);
+    }
+
+    // ------------------------------------------------------------------
     // 16× 整数色度上采样（`JpegResample.*V256` + 标量尾；纯整数无取整）
     // ------------------------------------------------------------------
 
@@ -1059,6 +1173,6 @@ mod kernels {
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) use kernels::{
-    dequant_idct8x8_avx2, dequant_idct8x8_sparse_avx2, idct8x8_avx2, idct8x8_sparse_avx2,
-    row16_avx2, row8_avx2, ycc_row16_avx2, ycc_row8_avx2,
+    dequant_idct8x8_avx2, dequant_idct8x8_sparse_avx2, idct4x4_avx2, idct8x8_avx2,
+    idct8x8_sparse_avx2, row16_avx2, row8_avx2, ycc_row16_avx2, ycc_row8_avx2,
 };
