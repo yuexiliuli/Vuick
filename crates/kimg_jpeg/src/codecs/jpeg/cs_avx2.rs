@@ -163,6 +163,34 @@ mod kernels {
         _mm256_cvtepi32_ps(i32v)
     }
 
+    /// 8 行 f32 → 输出字节平面（列 pass → 行 pass → 折叠转置装配）的**内联宏**。
+    ///
+    /// 历史教训：写成 `idct_from_rows_*` 独立 `#[inline]` 函数时，8 个 `__m256` 行参数
+    /// 超过 Win64 向量参数寄存器上限（仅 4 个）→ LLVM 每块 256B store+load 往返 + 一次
+    /// 调用/栈框；`#[inline(always)]` 配 `#[target_feature]` 是 E0658 硬错（rustc 1.96），
+    /// 无法强制内联。改经宏展开进各入口核（`idct8x8_avx2`/`idct8x8_sparse_avx2`/
+    /// `dequant_idct8x8_*_avx2`），行值全程驻寄存器——逐字节恒等（算术不动，只换
+    /// 数据落点），删每块固定 ~30 条搬运 + 512B 栈流量。
+    macro_rules! idct_body {
+        ($f0:expr, $f1:expr, $f2:expr, $f3:expr, $f4:expr, $f5:expr, $f6:expr, $f7:expr,
+         $half_rows:expr, $half_cols:expr, $out:expr, $offset:expr, $stride:expr) => {{
+            // 列 pass（lane j = 列 j）；half_rows → 半 pass
+            let (mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7) = if $half_rows {
+                idct_1d_half256($f0, $f1, $f2, $f3)
+            } else {
+                idct_1d256($f0, $f1, $f2, $f3, $f4, $f5, $f6, $f7)
+            };
+            transpose_ps(&mut r0, &mut r1, &mut r2, &mut r3, &mut r4, &mut r5, &mut r6, &mut r7);
+            // 行 pass（lane j = 行 j）→ 输出即 M2 各列（c_k = 第 k 列），无第二次全转置。
+            let (c0, c1, c2, c3, c4, c5, c6, c7) = if $half_cols {
+                idct_1d_half256(r0, r1, r2, r3)
+            } else {
+                idct_1d256(r0, r1, r2, r3, r4, r5, r6, r7)
+            };
+            write_rows_from_columns_avx2(c0, c1, c2, c3, c4, c5, c6, c7, $out, $offset, $stride);
+        }};
+    }
+
     /// 完整 8×8 IDCT（`JpegIdct.Idct8x8V256`；无 half/sparse 化简，与 `cs::idct8x8` 全量一致）。
     ///
     /// P-B1：pass2 输出是 8 个「列向量」（c_k = M2 第 k 列），旧实现先一次 8×8 f32 全转置
@@ -180,9 +208,12 @@ mod kernels {
         let f5 = load_row_f32(d, 5);
         let f6 = load_row_f32(d, 6);
         let f7 = load_row_f32(d, 7);
-        idct_from_rows_avx2(f0, f1, f2, f3, f4, f5, f6, f7, out, offset, stride);
+        idct_body!(f0, f1, f2, f3, f4, f5, f6, f7, false, false, out, offset, stride);
     }
 
+    /// dormancy（K24）：IDCT 公共尾部旧独立函数（`#[inline]` 提示下 LLVM 仍不内联，8 向量
+    /// 参数按 Win64 落栈 = 每块 256B store+load + 调用/栈框）。已由 ``idct_body!`` 宏在
+    /// 各入口核内联接管，无调用方；保留作参考与单测对照，勿再引回热路径。
     /// IDCT 公共尾部：8 行 f32 → 输出字节平面（列 pass → 行 pass → 折叠转置装配）。
     /// 与旧 `idct8x8_avx2` 从「列 pass」起的逐条指令一致；f0..f7 的来源（`load_row_f32`
     /// 或 fused 反量化后的 `dequant_row_f32`）不影响逐字节结果。
@@ -309,6 +340,9 @@ mod kernels {
         (s0, s1, s2, s3, s4, s5, s6, s7)
     }
 
+    /// dormancy（K24）：稀疏 IDCT 公共体旧独立函数（`#[inline]` 提示下 LLVM 仍不内联，
+    /// 8 行参数 + 8 列输出按 Win64 双双落栈 = 每块 256B 往返 + 调用/栈框）。已由
+    /// ``idct_body!`` 宏在稀疏/融合入口核内联接管，无调用方；保留作参考，勿再引回热路径。
     /// 稀疏 IDCT 公共体（`JpegIdct.TransformV256Rows` 镜像）：`half_rows` → 列 pass 半
     /// （f4..f7 视为 +0），`half_cols` → 行 pass 半；转置 + 输出尾部与全量共用。
     /// `#[inline]`：8 行参数 + 8 列输出，非内联按 Win64 双双落栈（sret/栈参），
@@ -381,7 +415,7 @@ mod kernels {
                 load_row_f32(d, 7),
             )
         };
-        idct_from_rows_sparse_avx2(f0, f1, f2, f3, f4, f5, f6, f7, half_rows, half_cols, out, offset, stride);
+        idct_body!(f0, f1, f2, f3, f4, f5, f6, f7, half_rows, half_cols, out, offset, stride);
     }
 
     /// 反量化 ∘ 稀疏 IDCT 融合内核（S4）：mullo 得 4×`__m256i` i16 lane 后直喂
@@ -438,7 +472,7 @@ mod kernels {
                 dequant_row_f32(p3, true),
             )
         };
-        idct_from_rows_sparse_avx2(f0, f1, f2, f3, f4, f5, f6, f7, half_rows, half_cols, out, offset, stride);
+        idct_body!(f0, f1, f2, f3, f4, f5, f6, f7, half_rows, half_cols, out, offset, stride);
     }
 
     /// 反量化 ∘ IDCT 融合内核（候选 B）：mullo 得 4×`__m256i` i16 lane 后直喂
@@ -478,7 +512,7 @@ mod kernels {
         let f5 = dequant_row_f32(p2, true);
         let f6 = dequant_row_f32(p3, false);
         let f7 = dequant_row_f32(p3, true);
-        idct_from_rows_avx2(f0, f1, f2, f3, f4, f5, f6, f7, out, offset, stride);
+        idct_body!(f0, f1, f2, f3, f4, f5, f6, f7, false, false, out, offset, stride);
     }
 
     /// P-B1 输出装配：8 个「列向量」i32（I_k = M2 第 k 列的取整样本）→ 两段行主序

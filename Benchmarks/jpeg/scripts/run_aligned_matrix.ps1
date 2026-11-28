@@ -73,10 +73,14 @@ foreach ($c in $corpora) {
         $first = $false
         $plog = Join-Path $logDir "aligned_probe_$($c.Label)_$($m.Replace('-','_'))_$stamp.log"
         Write-Log "== probe $($c.Label)/$m =="
+        # 杠杆 A：tj3-rgba cell 让自研侧 also 走 with_rgba8 直出（4B/4B 同口径对比）；
+        # 其它口径（tj2-rgb）确保不带该 env（防泄漏到 3B 锚 cell）。
+        if ($m -eq 'tj3-rgba') { $env:KIMG_JPEG_OUT_RGBA = '1' } else { Remove-Item Env:KIMG_JPEG_OUT_RGBA -ErrorAction SilentlyContinue }
         $env:KIMG_JPEG_TURBO_MODE = $m
         $out = cargo run --release --manifest-path $probeManifest -- --corpus $c.Dir 2>&1 |
             ForEach-Object { "$_" } | Where-Object { $_ -match 'KIMG_JPEG_VS_TURBO' }
         Remove-Item Env:KIMG_JPEG_TURBO_MODE -ErrorAction SilentlyContinue
+        Remove-Item Env:KIMG_JPEG_OUT_RGBA -ErrorAction SilentlyContinue
         [System.IO.File]::WriteAllLines($plog, $out, $utf8)
         $probeLogs["$($c.Label):$m"] = $plog
         Write-Log "  log=$plog rows=$($out.Count) last=$($out[-1])"

@@ -679,6 +679,17 @@ fn rgb_row(r: &[u8], g: &[u8], b: &[u8], out: &mut [u8], n: usize, out_bpp: usiz
 fn gray_row(y: &[u8], out: &mut [u8], n: usize, out_bpp: usize) {
     match out_bpp {
         1 => out[..n].copy_from_slice(&y[..n]),
+        // 4B（RGBA 直出，`with_rgba8`）：灰度为 L,L,L,255（三通道复制 + alpha=255）。
+        // 此前不可达（gray 只经 out_bpp==1/3），是 RGBA 直出唯一数值修正。
+        4 => {
+            for i in 0..n {
+                let o = i * 4;
+                out[o] = y[i];
+                out[o + 1] = y[i];
+                out[o + 2] = y[i];
+                out[o + 3] = 255;
+            }
+        }
         _ => {
             for i in 0..n {
                 let o = i * out_bpp;

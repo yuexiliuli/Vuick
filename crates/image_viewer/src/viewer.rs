@@ -760,22 +760,27 @@ fn decode_jpeg_display(
     if let Some(out) = try_decode_jpeg_scaled(bytes, need) {
         return Ok(out);
     }
-    let img = kimg::load_from_memory(bytes).map_err(|e| format!("JPEG 解码失败：{e}"))?;
-    let (iw, ih) = img.dimensions();
-    // K124：全解兜底路径（try_decode_jpeg_scaled 已因 scaled 输出超预算回退到本路径）在
-    // `to_rgba8` 分配前同款预检——SOF 声明超大尺寸 → 分配前拒绝（Err → decode_background
-    // 回退 decode_generic 全解，其中 decode_static_first_frame 同款预检继续拦，绝不 OOM）。
+    // 杠杆 A 全解直出：from_bytes → set_limits → 预算预检（K124：不可信 SOF 尺寸不得驱动
+    // GB 级分配）→ with_rgba8（直出 4B/px、alpha=255，跳过 Rgb8→RGBA 展开税）→ read_image
+    // → den==1 直返 / 否则盒式降采样。输出与旧「load_from_memory→to_rgba8」逐像素恒等
+    // （RGB→RGBA、灰度→L,L,L,255，alpha=255；视图层只做 RB 交换进 BGRA）。
+    let mut dec = kimg::codecs::jpeg::JpegDecoder::from_bytes(bytes)
+        .map_err(|e| format!("JPEG 解码失败：{e}"))?;
+    dec.set_limits(kimg::Limits::default()).map_err(|e| format!("JPEG 解码失败：{e}"))?;
+    let (iw, ih) = dec.dimensions();
     if !decode_display_within_budget(iw, ih) {
         return Err("JPEG 解码尺寸超过预算".to_string());
     }
+    let dec = dec.with_rgba8();
     let den = pick_den(iw, ih, need.0, need.1);
-    let mut rgba = img.to_rgba8();
+    let mut rgba = vec![0u8; (u64::from(iw) * u64::from(ih) * 4) as usize];
+    dec.read_image(&mut rgba).map_err(|e| format!("JPEG 解码失败：{e}"))?;
     if den == 1 {
         // den=1：全解直出（RGBA→BGRA 交换，尺寸=原始）
         swap_rb_in_place(rgba.as_mut());
-        return Ok((rgba.into_raw(), iw, ih, 1));
+        return Ok((rgba, iw, ih, 1));
     }
-    let (mut bgra, w, h) = box_downsample_bgra_or_rgba_rayon(rgba.as_raw(), iw, ih, den);
+    let (mut bgra, w, h) = box_downsample_bgra_or_rgba_rayon(&rgba, iw, ih, den);
     swap_rb_in_place(bgra.as_mut());
     Ok((bgra, w, h, den))
 }
@@ -797,6 +802,9 @@ fn try_decode_jpeg_scaled(bytes: &[u8], need: (f32, f32)) -> Option<(Vec<u8>, u3
     // 下方 `vec![0; n]` 做出 GB 级分配。
     let mut dec = kimg::codecs::jpeg::JpegDecoder::from_bytes(bytes).ok()?;
     dec.set_limits(kimg::Limits::default()).ok()?;
+    // 杠杆 A：RGB3→RGBA 写回——直出 Rgba8（alpha=255），本节 826 行 `Rgba8` 分支自动跳过
+    // 自己的 Rgb8→RGBA 展开（保 swap），省掉展开一遍写入税；灰度亦进 RGBA（L,L,L,255）。
+    let dec = dec.with_rgba8();
     let (iw, ih) = dec.dimensions();
     // 只放行 {2,4,8}：den=1 → 走旧路径（全解；不降级）。选档与 [`pick_den`] 同口径。
     let den = pick_den(iw, ih, need.0, need.1);

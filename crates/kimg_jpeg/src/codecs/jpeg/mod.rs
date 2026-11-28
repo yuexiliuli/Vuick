@@ -121,6 +121,18 @@ impl<'a> JpegDecoder<'a> {
             seed,
         })
     }
+
+    /// 显式 RGBA8 直出（alpha=255）：把 `L8`/`Rgb8` 输出翻转成 `Rgba8`（4B/px），其余字段/
+    /// 尺寸/解码语义不变。消费方（viewer 展示链 / 性能探针）借此跳过自己的 Rgb8→RGBA 展开
+    /// （保 swap），省掉展开一遍写入税；灰度（L8）亦进 RGBA（L,L,L,255）。
+    /// 已在 `Rgba8`/`La8` 等其它类型的解码器上调用 = no-op（保持原样）。
+    pub fn with_rgba8(mut self) -> Self {
+        match self.color_type {
+            ColorType::L8 | ColorType::Rgb8 => self.color_type = ColorType::Rgba8,
+            _ => {}
+        }
+        self
+    }
 }
 
 impl<'a> ImageDecoder for JpegDecoder<'a> {
@@ -179,7 +191,7 @@ impl<'a> ImageDecoder for JpegDecoder<'a> {
 
         self.limits.check_dimensions(self.width, self.height)?;
 
-        let target_out = output_for_input(self.input_colorspace);
+        let target_out = output_for_request(self.input_colorspace, self.color_type);
         // C2：复用构造期缓存好的头部状态（免第二遍 header 解析）；
         // `decode_baseline/progressive` 内部二次 `decode_headers_internal` 亦短路。
         let mut dec = Decoder::new(&self.input);
@@ -254,7 +266,7 @@ impl<'a> JpegDecoder<'a> {
         // `Limits` 错误，绝不先按不可信头尺寸分配（本入口不分配输出，由调用方按本长度预配）。
         self.limits.reserve(advertised as u64)?;
 
-        let target_out = output_for_input(self.input_colorspace);
+        let target_out = output_for_request(self.input_colorspace, self.color_type);
         let mut dec = Decoder::new(&self.input);
         let t_header = dec.stage.timer();
         dec.restore_header_state(self.seed);
@@ -328,6 +340,17 @@ fn output_for_input(orig: ColorSpace) -> ColorSpace {
     match orig {
         ColorSpace::RGB | ColorSpace::RGBA | ColorSpace::Luma | ColorSpace::LumaA => orig,
         _ => ColorSpace::RGB,
+    }
+}
+
+/// 由「输入颜色空间 × 请求输出颜色类型」决定解码输出目标颜色空间：
+/// `with_rgba8`（`color_type == Rgba8`）→ 强制 `ColorSpace::RGBA`（4B/px 直出、alpha=255，
+/// 灰度也写 L,L,L,255）；其余走 [`output_for_input`]（自然类型），缺省行为不变。
+fn output_for_request(input: ColorSpace, color_type: ColorType) -> ColorSpace {
+    if color_type == ColorType::Rgba8 {
+        ColorSpace::RGBA
+    } else {
+        output_for_input(input)
     }
 }
 

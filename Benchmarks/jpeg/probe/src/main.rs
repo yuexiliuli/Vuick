@@ -321,10 +321,20 @@ fn parse_mode() -> Option<TurboMode> {
 // ---------------------------------------------------------------------------
 
 fn ours_decode(bytes: &[u8], out: &mut [u8]) -> Result<(), String> {
-    OursJpeg::new(Cursor::new(bytes))
-        .map_err(|e| e.to_string())?
-        .read_image(out)
-        .map_err(|e| e.to_string())
+    let dec = OursJpeg::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    let dec = if ours_out_rgba() {
+        dec.with_rgba8()
+    } else {
+        dec
+    };
+    dec.read_image(out).map_err(|e| e.to_string())
+}
+
+/// 杠杆 A 门控：`KIMG_JPEG_OUT_RGBA=1` 时自研侧走 `with_rgba8` 直出（4B/px，灰度亦 4B），
+/// 输出缓冲须按 `w*h*4` 分（跨 SDK warning-free 的 helper；OnceLock 一次判定）。
+fn ours_out_rgba() -> bool {
+    static RGBA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *RGBA.get_or_init(|| std::env::var("KIMG_JPEG_OUT_RGBA").as_deref() == Ok("1"))
 }
 
 fn median_ms<F: FnMut()>(mut f: F, rounds: usize) -> f64 {
@@ -434,9 +444,10 @@ fn main() {
     }
     let profile = if cfg!(debug_assertions) { "debug" } else { "release" };
     println!(
-        "KIMG_JPEG_VS_TURBO profile={profile} rounds={rounds} mode={} corpus={corpus_display} files={}",
+        "KIMG_JPEG_VS_TURBO profile={profile} rounds={rounds} mode={} corpus={corpus_display} files={} ours_out={}",
         mode.key(),
-        files.len()
+        files.len(),
+        if ours_out_rgba() { "rgba" } else { "native" }
     );
 
     // 冒烟：turbo 解码头拿 w/h；两种口径各自 turbo 预解 + 自研 new+read_image 预解；任一失败 → SKIP。
@@ -477,7 +488,11 @@ fn main() {
                 continue;
             }
         };
-        let n_ours = w * h * if gray { 1 } else { 3 };
+        let n_ours = if ours_out_rgba() {
+            w * h * 4
+        } else {
+            w * h * if gray { 1 } else { 3 }
+        };
         let mut ours_buf = vec![0u8; n_ours];
         let ok_t = match mode {
             TurboMode::Tj2Rgb => tj
