@@ -4641,6 +4641,270 @@
         }
     }
 
+    /// 批G1 P0：网格首屏「低清铺满 → 升级」判别式（行为断言、不测请求数，K201）。
+    /// **不滚不风暴**：静止直接进入网格 idle（`open_grid_host_fixture` 只进网格、无滚动）。
+    /// - 判别力主闸（K173 反假绿）：首内容期必须出现**低清桶纹理**——本线把 idle 改成
+    ///   「段A 低清铺满 → 段B 全清升级」，静止进网格先落低清；**撤掉本线** → idle 只派
+    ///   全清、带内恒无低清 → `saw_quick` 恒 false → 断言红；
+    /// - 收敛：≤300 帧内可视带全部升级为**全清桶**（无低清残留）。
+    /// 退化（低清与全清同桶，`grid_test_buckets` 判）时跳过判别主闸（既有姿势）。
+    #[gpui::test]
+    async fn grid_first_screen_lowres_fill_then_upgrade(cx: &mut TestAppContext) {
+        if test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _pdf_guard = test_util::lock().lock().unwrap();
+        let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+        let (_root, cx) = open_grid_host_fixture(&holder, cx, 1);
+        let (fb, qb) = grid_test_buckets(&holder, cx);
+        let qb_distinct = qb != fb;
+        let mut saw_quick = false;
+        let mut all_full = false;
+        for _ in 0..300 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            let _ = cx.refresh();
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let (full_now, quick_now) = cx.update(|_w, cx| {
+                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let b = v.grid_scroll.bounds();
+                let l = grid_layout(
+                    &v.dims,
+                    GRID_CARD_WIDTH,
+                    GRID_GAP,
+                    GRID_PADDING,
+                    b.size.width.as_f32(),
+                );
+                let off = f32::from(-v.grid_scroll.offset().y);
+                let fb = grid_bucket_width(v.grid_card_width());
+                let mut all_full = true;
+                let mut quick_now = false;
+                if let Some((s, e)) = grid_visible_range(&l, off, b.size.height.as_f32()) {
+                    for p in s..=e {
+                        match v.grid_thumbs.get(&p) {
+                            Some(t) => {
+                                if t.bucket != fb {
+                                    all_full = false;
+                                }
+                                if t.bucket == qb {
+                                    quick_now = true;
+                                }
+                            }
+                            None => all_full = false,
+                        }
+                    }
+                }
+                (all_full, quick_now)
+            });
+            if qb_distinct && quick_now {
+                saw_quick = true;
+            }
+            if full_now {
+                all_full = true;
+                break;
+            }
+        }
+        if qb_distinct {
+            assert!(
+                saw_quick,
+                "静止进网格 idle 首内容期应出现低清桶纹理（低清铺满生效；撤档 → idle 只派全清、恒无低清 → 红）"
+            );
+        }
+        assert!(all_full, "静止进网格 idle 后 300 帧内可视带应全部升级到全清桶（无低清残留）");
+        eprintln!(
+            "DIAG_GRID_G1|discriminant saw_quick={saw_quick} all_full={all_full} qb={qb} fb={fb} qb_distinct={qb_distinct}"
+        );
+    }
+
+    /// 批G1 P0：网格首屏带**墙钟探针**（`#[ignore]` 手动跑，只打桩 `DIAG_GRID_G1|`、无硬断言
+    /// 防 flaky）。沿**真实调度路径**静止进入网格（不经风暴、不经同步 request_grid），测：
+    /// - `vis_first_content`：进入网格到**首屏可见行**（`first_visible_grid_row` 直接行区间，
+    ///   = 用户真看到的那几行，与基线「15 卡」同口径）全部有图（任意档 low/全清）的墙钟与
+    ///   帧数——此前 image 长档基线 ~565ms/15 卡（idle 全清 4/帧）；本线低清铺满目标 ≤150ms；
+    /// - `band_first_content`：含 ±2 缓冲行的整带（`grid_visible_range` 物化全集合）全部有图
+    ///   （口径更严，供参考）；
+    /// - `first_quick_frame`：首个低清桶纹理落图帧序（低清先落 = 铺满机制生效）；
+    /// - `vis_all_full`：首屏可见行全部升级到全清桶（升级收敛，诊断用）。
+    /// 帧泵 = `advance_clock(16ms)+refresh+park+2ms 真实 sleep`（worker pdfium 真处理）；时序
+    /// = `Instant::now` 真实墙钟外包。
+    #[gpui::test]
+    #[ignore]
+    async fn grid_first_screen_band_timing_g1(cx: &mut TestAppContext) {
+        if test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库）");
+            return;
+        }
+        let _guard = test_util::lock().lock().unwrap();
+        let long = test_util::test_pdf_paths()[0]
+            .parent()
+            .expect("夹具父目录")
+            .join("pdf测试长.pdf");
+        if !long.exists() {
+            eprintln!("SKIP-LONG: missing {}", long.display());
+            return;
+        }
+        let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+        let (_root, vcx) = cx.add_window_view(|_window, cx| {
+            let pdf = cx.new(|cx| PdfViewer::new(long.clone(), cx));
+            holder.borrow_mut().replace(pdf.clone());
+            StormHost { pdf }
+        });
+        vcx.simulate_resize(gpui::size(px(1500.), px(900.)));
+        for _ in 0..3 {
+            vcx.run_until_parked();
+        }
+        let mut loaded = false;
+        for _ in 0..800 {
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            let _ = vcx.refresh();
+            vcx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            if vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded()) {
+                loaded = true;
+                break;
+            }
+        }
+        assert!(loaded, "长档应加载完成");
+        // 清尾：读侧首屏在途封面/瓦片落定，排除进入网格瞬间读侧调度噪声（读侧已在闲）。
+        for _ in 0..120 {
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            let _ = vcx.refresh();
+            vcx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        let n = vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.len());
+        // 同步微基准（ground truth，诊断用）：低清 vs 全清**同步栅格带**成本——不经调度
+        // 路径，直接 `worker.request_grid` 串行 recv（对齐 `pdf_long_stage_timings` 的
+        // `grid_band_ms=577.8/15 卡` 全清口径），给「低清档实际栅格成本」真值，判首屏
+        // 理论下限（面积 1/4 ⇒ ~9-10ms/卡）在本机/本夹具是否成立（image 档解码可能不随
+        // 出图尺寸线性缩——`低清卡也触发整图解码`）。
+        let (sync_full_ms, sync_quick_ms, sync_cards) = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let w = v.worker.clone().expect("worker 应就绪");
+            let doc_id = v.doc_id;
+            let sc = v.scale_factor.max(1.0);
+            let full_card = v.grid_card_width();
+            let quick_card = grid_quick_target_px(full_card * sc) / sc;
+            let cards = 15usize;
+            let run = |card: f32| {
+                let t = std::time::Instant::now();
+                for p in 0..cards {
+                    let rx = w.request_grid(doc_id, p, card, sc, 0, 0);
+                    let _ = rx
+                        .recv_timeout(std::time::Duration::from_secs(30))
+                        .expect("网格卡同步渲染应成功");
+                }
+                t.elapsed().as_secs_f64() * 1e3
+            };
+            (run(full_card), run(quick_card), cards)
+        });
+        let t0 = std::time::Instant::now();
+        vcx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_grid_mode(true, cx);
+            });
+        });
+        let (fb, qb) = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let sc = v.scale_factor.max(1.0);
+            (
+                grid_bucket_width(v.grid_card_width()),
+                grid_bucket_width(grid_quick_target_px(v.grid_card_width() * sc) / sc),
+            )
+        });
+        let qb_distinct = qb != fb;
+        let mut vis_first_content: Option<(usize, f64)> = None;
+        let mut band_first_content: Option<(usize, f64)> = None;
+        let mut first_quick_frame: Option<usize> = None;
+        let mut vis_all_full: Option<(usize, f64)> = None;
+        for fi in 0..900usize {
+            vcx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            let _ = vcx.refresh();
+            vcx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let frame = fi + 1;
+            // K138 锁真实对位量：可见行 = `first_visible_grid_row` 直接行区间（= 用户首屏
+            // 真看到的那几行，与基线「15 卡」同口径）；带 = `grid_visible_range`（含 ±2 缓冲
+            // 行，物化全集合）。分别报「首屏可见有内容」与「整带铺满」两个墙钟。
+            let (vis_textured_all, band_textured_all, vis_full_all, any_quick) =
+                vcx.update(|_w, cx| {
+                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let b = v.grid_scroll.bounds();
+                    let l = grid_layout(
+                        &v.dims,
+                        GRID_CARD_WIDTH,
+                        GRID_GAP,
+                        GRID_PADDING,
+                        b.size.width.as_f32().max(1.0),
+                    );
+                    let off = f32::from(-v.grid_scroll.offset().y);
+                    let (vis_s, vis_e) = l
+                        .first_visible_grid_row(off, b.size.height.as_f32().max(1.0))
+                        .map(|(r0, r1)| {
+                            (
+                                l.row_page_start[r0],
+                                l.row_page_start[r1 + 1].saturating_sub(1),
+                            )
+                        })
+                        .unwrap_or((0, 0));
+                    let Some((s, e)) =
+                        grid_visible_range(&l, off, b.size.height.as_f32().max(1.0))
+                    else {
+                        return (false, false, false, false);
+                    };
+                    let mut vis_textured = 0usize;
+                    let mut vis_full = 0usize;
+                    let mut band_textured = 0usize;
+                    let mut quick = false;
+                    for p in s..=e {
+                        if let Some(t) = v.grid_thumbs.get(&p) {
+                            band_textured += 1;
+                            if t.bucket == qb {
+                                quick = true;
+                            }
+                            if p >= vis_s && p <= vis_e {
+                                vis_textured += 1;
+                                if t.bucket == fb {
+                                    vis_full += 1;
+                                }
+                            }
+                        }
+                    }
+                    (
+                        vis_textured == vis_e.saturating_sub(vis_s) + 1,
+                        band_textured == e - s + 1,
+                        vis_full == vis_e.saturating_sub(vis_s) + 1,
+                        quick,
+                    )
+                });
+            if vis_first_content.is_none() && vis_textured_all {
+                vis_first_content = Some((frame, t0.elapsed().as_secs_f64() * 1e3));
+            }
+            if band_first_content.is_none() && band_textured_all {
+                band_first_content = Some((frame, t0.elapsed().as_secs_f64() * 1e3));
+            }
+            if first_quick_frame.is_none() && qb_distinct && any_quick {
+                first_quick_frame = Some(frame);
+            }
+            if vis_all_full.is_none() && vis_textured_all && vis_full_all {
+                vis_all_full = Some((frame, t0.elapsed().as_secs_f64() * 1e3));
+                break;
+            }
+        }
+        eprintln!(
+            "DIAG_GRID_G1|sync full={sync_full_ms:.0}ms quick={sync_quick_ms:.0}ms / {sync_cards}卡（全清 vs 低清同步栅格带真值）| vis_first_content={:?} | band_first_content={:?} | vis_all_full={:?} | first_quick_frame={:?} (qb={qb} fb={fb} distinct={qb_distinct}) | pages={n}",
+            vis_first_content.map(|(f, ms)| format!("{f}({ms:.0}ms)")),
+            band_first_content.map(|(f, ms)| format!("{f}({ms:.0}ms)")),
+            vis_all_full.map(|(f, ms)| format!("{f}({ms:.0}ms)")),
+            first_quick_frame,
+        );
+    }
+
     /// 3：低清快速档「风暴占位有界」——`grid_placeholder_hits` 是渲染路径**每帧每无图卡**计
     /// 一次的脉冲计数（语义不随本线改；风暴泵 notify 会多叠渲染帧 ⇒ 实际 delta ≈ Σ帧×无图
     /// 卡数，本机 ≈25 卡×~2.7 渲染/帧×5 帧 = 3xx，旧值 213/5 帧同口径）。本测试断有意义的

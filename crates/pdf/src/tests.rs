@@ -24,7 +24,8 @@
     }
 
     /// raw 缓存预算覆盖的测试守卫（对称于 `GpuGateGuard`）：构造时把预算压到极小（钉死
-    /// FIFO 挤出语义），Drop（含 panic）时还原。仅可在持 `pdf_lock` 时用。
+    /// 逐出语义：预算紧张下部分刷新，批G3 起逐出为 LRU），Drop（含 panic）时还原。仅可在
+    /// 持 `pdf_lock` 时用。
     struct RawBudgetGuard {
         prev: u64,
     }
@@ -9290,9 +9291,9 @@
     /// 断言：切档后 worker 回传条目的 key **集合 ⊆ view 圈定的可见集 scope**（只刷可见集，
     /// 绝不越界发窗内容）+ 回传非空 + 切档 0 新栅格 —— 证明新路径把旧「刷全部缓存」收敛为
     /// 「只刷可见集」。**48MB 预算语义**（`RAW_CACHE_BYTES` = 高倍可见集 3×封面 + 瓦片）：
-    /// FIFO 按最早写入回收最旧，滚动路过页/旧全页封面原图超出预算即被回收 → 不再断言
-    /// 「在位封面必全部回传」（96MB 时代的强保证，随预算收窄为「缓存内可见集原图必回传、
-    /// 不在缓存的可由后续交互重渲恢复」）。首条回传（若有）= 距当前可见中心最近页（按近
+    /// LRU 按最近最少用回收最久未用（队首），滚动路过页/旧全页封面原图超出预算即被回收 →
+    /// 不再断言「在位封面必全部回传」（96MB 时代的强保证，随预算收窄为「缓存内可见集原图必
+    /// 回传、不在缓存的可由后续交互重渲恢复」）。首条回传（若有）= 距当前可见中心最近页（按近
     /// 中心排序 → 首帧即首可视页）。切档 0 新栅格另由
     /// `recolor_switch_sends_zero_raster_commands` 独证，此处另断言计数不变。
     #[gpui::test]
@@ -9473,13 +9474,13 @@
             );
         }
 
-        // CPU 模式缓存仍在（48MB 预算下按 FIFO 回收最旧，但缓存非空、刷新确有回传——
+        // CPU 模式缓存仍在（48MB 预算下按 LRU 回收最久未用，但缓存非空、刷新确有回传——
         // 回传证明 worker 对缓存的可见集原图现算着色副本的机制链路在 CPU 模式下完好）。
         assert!(full_cache > 0, "CPU 模式 raw 缓存应非空");
         assert!(!received.is_empty(), "CPU 模式重着色刷新应有回传条目");
         // 「全缓存 ⊇ 可见集回传」：缓存持有多于刷新回传的残留条目（滚动路过的毒页/非可见
         // 封面原图可留在缓存中不被回传）——证明刷新只消费可见集、不越界刷全缓存。48MB
-        // FIFO 预算下旧/非可见封面原图可能已被回收，故此处为「≥」而非原「>」——缓存计数
+        // LRU 预算下旧/非可见封面原图可能已被回收，故此处为「≥」而非原「>」——缓存计数
         // 与回传计数都是预算相关的派生量，匹配新语义（见 [`config::pdf::RAW_CACHE_BYTES`]）。
         assert!(
             full_cache >= received_set.len(),
@@ -9597,10 +9598,11 @@
     }
 
     /// WARN-2 正向钉死（真实渲染路径 + 真夹具 + 极小预算）：**48MB 预算紧张下的部分刷新是
-    /// 预期行为**——把 raw 缓存预算压到 2MB（≈ 1 瓦片；整页封面 ~11MB 永不驻留），「首可视
-    /// 页封面（最早写入）被 FIFO 挤出」成为确定事实：切档刷新只回传**仍驻留缓存的可见集
-    /// 子集**（驻留瓦片按新参数重着色回传）、**被挤出的封面 key 不回传**、切档 0 新栅格、
-    /// 过程不崩（drained）——「部分刷新」不是缺陷（配套 WARN-1 注释）。
+    /// 预期行为**——把 raw 缓存预算压到 2MB（≈ 1 瓦片；整页封面 ~11MB 单条即超预算 →
+    /// 无论 LRU/FIFO 都**永不驻留**），「在位封面被挤出」成为确定事实：切档刷新只回传
+    /// **仍驻留缓存的可见集子集**（驻留瓦片按新参数重着色回传）、**被挤出的封面 key
+    /// 不回传**、切档 0 新栅格、过程不崩（drained）——「部分刷新」不是缺陷（配套 WARN-1
+    /// 注释）。
     #[gpui::test]
     async fn recolor_switch_partial_refresh_when_visible_cover_evicted(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
@@ -9732,7 +9734,7 @@
                 "回传 {k:?} 不在可见集 scope 内（只刷可见集被破坏）"
             );
         }
-        // ③ 被 FIFO 挤出的封面 key 不回传（「部分刷新」的直接证据）。
+        // ③ 被预算挤出的封面 key 不回传（「部分刷新」的直接证据）。
         for k in &scope_covers {
             assert!(
                 !received_set.contains(k),
@@ -12094,4 +12096,135 @@
             (frac_new - frac).abs() < 1e-3,
             "缩放锚应保持行内比例 {frac}，got {frac_new}"
         );
+    }
+
+    /// 批G2-P1a **路径直开 vs 字节整读 探针**（`target/pdf测试长.pdf`：**中文路径**、242 页、
+    /// 16MB image 型，同 `pdf_long_stage_timings` 语料）——子项 A「探针先行」的裁决证据：
+    /// ① 中文路径 `load_pdf_from_file` 能否开、页数一致；② 第 0 页渲染等价（路径 vs 字节
+    /// 逐字节）；③ 墙钟（open wall / 首帧，多轮交错中位）+ 结构性内存（字节整读在 doc
+    /// 存活期驻留 `file_len` 字节 vs 路径直开 ≈0）。`--ignored` 手动跑，输出 `PROBE-PATH-OPEN`
+    /// 行；硬断言只打在①/②（正确性），③打桩供主 agent 裁决。
+    ///
+    /// ```text
+    /// cargo test -p pdf probe_path_open_vs_byte_cjk_long --release -- --ignored --nocapture
+    /// ```
+    #[test]
+    #[ignore]
+    fn probe_path_open_vs_byte_cjk_long() {
+        skip_if_missing_pdf_fixture!();
+        let _guard = pdf_lock().lock().unwrap();
+        use std::time::Instant;
+        let long = test_pdf_paths()[0]
+            .parent()
+            .expect("夹具父目录")
+            .join("pdf测试长.pdf");
+        if !long.exists() {
+            eprintln!("SKIP-LONG: missing {}", long.display());
+            return;
+        }
+        assert!(
+            long.to_string_lossy().contains("测试"),
+            "探针语料应为中文路径：{}",
+            long.display()
+        );
+        let file_len = std::fs::metadata(&long).map(|m| m.len()).unwrap_or(0);
+        eprintln!(
+            "PROBE-PATH-OPEN fixture={} len={file_len}B ({:.1}MiB)",
+            long.display(),
+            file_len as f64 / 1048576.0
+        );
+
+        // ① 中文路径直开 + 页数一致
+        let (wpath, dpath, dims_p) =
+            PdfWorker::open_from_path(&long).expect("中文路径直开应成功");
+        let bytes = std::fs::read(&long).expect("读字节应成功");
+        // ⚠️ bytes 在全探针结束前保持存活（模拟生产 byte-vec 路径的整档驻留），供③内存对比。
+        let (wball, dball, dims_b) = PdfWorker::open_and_dims(bytes).expect("字节打开应成功");
+        assert_eq!(dims_p, dims_b, "路径直开与字节打开页尺寸序列应一致");
+        assert_eq!(dims_p.len(), 242, "长档应 242 页，实际 {}", dims_p.len());
+        eprintln!(
+            "PROBE-PATH-OPEN ① pages path={} byte={} dims_equal",
+            dims_p.len(),
+            dims_b.len()
+        );
+
+        // ② 首屏渲染等价（第 0 页整页 @1.0；同窗两档并存、同引擎 → 逐字节一致）
+        let rp = wpath
+            .request_render(dpath, RenderRequest { page: 0, scale: 1.0 }, 0, 0)
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("路径档首封应成功")
+            .expect("路径档渲染应为 Some");
+        let rb = wball
+            .request_render(dball, RenderRequest { page: 0, scale: 1.0 }, 0, 0)
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("字节档首封应成功")
+            .expect("字节档渲染应为 Some");
+        assert_eq!((rp.width, rp.height), (rb.width, rb.height), "两通道首屏几何应一致");
+        assert_eq!(rp.bgra, rb.bgra, "路径与字节第 0 页渲染应逐字节一致");
+        eprintln!(
+            "PROBE-PATH-OPEN ② render0 {}x{} bgra_equal ({}B)",
+            rp.width,
+            rp.height,
+            rp.bgra.len()
+        );
+
+        // ③ 墙钟：open wall（路径直开 vs 字节整读+打开）多轮交错中位；首帧 wall。
+        //    首轮含 pdfium 绑定/缓存冷加载，弃；取第 2..4 轮中位。
+        let mut path_ms = Vec::new();
+        let mut byte_ms = Vec::new();
+        let mut first_path = Vec::new();
+        let mut first_byte = Vec::new();
+        for i in 0..4 {
+            let t = Instant::now();
+            let (w, d, _) = PdfWorker::open_from_path(&long).expect("路径直开应成功");
+            if i >= 1 {
+                path_ms.push(t.elapsed().as_secs_f64() * 1e3);
+            }
+            let tf = Instant::now();
+            let _ = w
+                .request_render(d, RenderRequest { page: 0, scale: 1.0 }, 0, 0)
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("路径档渲染应成功");
+            if i >= 1 {
+                first_path.push(tf.elapsed().as_secs_f64() * 1e3);
+            }
+            w.close(d);
+
+            let bs = std::fs::read(&long).expect("读字节应成功");
+            let tb = Instant::now();
+            let (w2, d2, _) = PdfWorker::open_and_dims(bs).expect("字节打开应成功");
+            if i >= 1 {
+                byte_ms.push(tb.elapsed().as_secs_f64() * 1e3);
+            }
+            let tf2 = Instant::now();
+            let _ = w2
+                .request_render(d2, RenderRequest { page: 0, scale: 1.0 }, 0, 0)
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("字节档渲染应成功");
+            if i >= 1 {
+                first_byte.push(tf2.elapsed().as_secs_f64() * 1e3);
+            }
+            w2.close(d2);
+        }
+        let med = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        let (path_open_med, byte_open_med) = (med(path_ms.clone()), med(byte_ms.clone()));
+        let (first_path_med, first_byte_med) = (med(first_path.clone()), med(first_byte.clone()));
+        eprintln!(
+            "PROBE-PATH-OPEN ③ open_wall_med path={path_open_med:.2}ms byte={byte_open_med:.2}ms \
+             | first_frame_med path={first_path_med:.2}ms byte={first_byte_med:.2}ms \
+             | raw = path_open_ms={path_ms:?} byte_open_ms={byte_ms:?} first_path={first_path:?} first_byte={first_byte:?}"
+        );
+        // 内存（结构性，确定值）：字节路径 doc 存活期持有整档 Vec（file_len 字节）+ pdfium
+        // source_byte_buffer 再引用同份 = ≈1× file_len 驻留；路径直开 = Rust File 惰性按需读块
+        // （pdfium FPDF_LoadCustomDocument 回调），无整档缓冲驻留 ≈0。
+        eprintln!(
+            "PROBE-PATH-OPEN ③ mem_structural byte_retained={file_len}B ({:.1}MiB) vs path_retained=0B ({:.1}MiB saved)",
+            file_len as f64 / 1048576.0,
+            file_len as f64 / 1048576.0,
+        );
+        wpath.close(dpath);
+        wball.close(dball);
     }

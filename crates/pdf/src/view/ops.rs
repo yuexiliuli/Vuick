@@ -1107,17 +1107,20 @@ impl PdfViewer {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    PdfWorker::open_and_dims_full(bytes)
+                    // 批G2-B：内存打开同样只回 dims（不再同步 outline），目录随
+                    // `spawn_outline_fetch` 后台异步送达——页操作重载首帧不被 TOC 拖后。
+                    PdfWorker::open_and_dims(bytes)
                         .map_err(|e| format!("无法启动 pdfium：{e}"))
                 })
                 .await;
             // 与 `start_load` 同款 H1 防泄漏：打开成功即已登记 worker 文档，实体若在加载中
             // 被释放（`weak.update` Err）须补 `close(doc_id)`，否则 pdfium 句柄 + 字节附件残留。
             match result {
-                Ok((worker, doc_id, dims, outlines)) => {
+                Ok((worker, doc_id, dims)) => {
                     if weak
                         .update(cx, |this, cx| {
-                            this.apply_loaded(worker.clone(), doc_id, dims, outlines, cx);
+                            this.apply_loaded(worker.clone(), doc_id, dims, Vec::new(), cx);
+                            this.spawn_outline_fetch(worker.clone(), doc_id, cx);
                         })
                         .is_err()
                     {

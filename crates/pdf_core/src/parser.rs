@@ -42,7 +42,7 @@ pub use writeback::*;
 
 use std::collections::{HashMap, VecDeque};
 use std::os::raw::c_int;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 
@@ -70,12 +70,40 @@ pub fn grid_render_started() -> u64 {
     crate::parser::grid::grid_render_count()
 }
 
+/// 批G2-P1a：worker **路径直开成功**计数（`WorkerMsg::OpenPath` 里 `load_pdf_from_file`
+/// 成功并登记文档后 +1）。给「路径直开分支真实执行、非静默回退字节」判别式一个可断言的
+/// 通道（判定与 [`COVER_RENDER_STARTS`] 同姿势：只用差值，不依赖绝对数）。
+static PATH_OPEN_OK: AtomicU64 = AtomicU64::new(0);
+pub fn path_open_started() -> u64 {
+    PATH_OPEN_OK.load(Ordering::Relaxed)
+}
+
+/// 批G2-B：worker **实际启动 outline 提取**计数（`WorkerMsg::Outline` 出队真调
+/// `extract_outline` 时 +1）。判别式「Open 返回不阻塞 outline（撤异步=红）/ 后台提取
+/// 必达（撤后台=红）」用差值——`VUICK_PDF_TIMING` 只打 stderr、无法在测试内断言，
+/// 计数器才是可断言的通道（同 [`COVER_RENDER_STARTS`] 姿势）。
+static OUTLINE_EXTRACT_STARTS: AtomicU64 = AtomicU64::new(0);
+pub fn outline_extract_started() -> u64 {
+    OUTLINE_EXTRACT_STARTS.load(Ordering::Relaxed)
+}
+
 enum WorkerMsg {
     Open(
         DocId,
         Vec<u8>,
         mpsc::Sender<Result<OpenPayload>>,
     ),
+    /// **路径直开（批G2-P1a）**：用 `load_pdf_from_file`（Rust `File::open` + 经
+    /// `FPDF_LoadCustomDocument` 的惰性按需读块）打开磁盘 PDF，**不整档读入内存**——超大
+    /// 扫描书不再 `fs::read` 整份 + pdfium 各持一份 ≈ 2× 源字节驻留。中文路径安全：
+    /// Path 不经过 `FPDF_LoadDocument` 的 UTF-8 C 串，由 std `File::open` 走平台宽字符；
+    /// 失败回 Err（view 层 [`PdfWorker::open_from_path_fallback`] 回退字节打开，永不回归
+    /// 旧路径）。回传页尺寸（结构解析，同 [`WorkerMsg::Open`]，见 `OpenPath` 分支）。
+    OpenPath(DocId, PathBuf, mpsc::Sender<Result<PageDims>>),
+    /// **后台 outline 提取（批G2-B）**：[`WorkerMsg::Open`] 只回 dims（打开首帧不被 TOC
+    /// 重文档拖后），目录由本消息在 worker 后台提取并经 `tx` 送回；view 异步填入 +
+    /// notify（侧边栏目录刷新）。文档不存在/已关 → 回空目录（view 侧保持现状）。
+    Outline(DocId, mpsc::Sender<Vec<PdfOutlineEntry>>),
     #[allow(dead_code)] // 回归测试渲染整页（文本对齐、贴片比对）使用
     Render(DocId, RenderRequest, mpsc::Sender<Option<RenderResult>>),
     /// F4 预取走廊的**半密度整页预览**渲染（0.5× 封面密度，`request_render_preview` 发送）：
@@ -313,27 +341,78 @@ fn shared_worker() -> Result<&'static PdfWorker> {
 
 impl PdfWorker {
     /// 打开文档并取每页尺寸（结构解析，快）。成功则返回 (DocId, dims)，
-    /// 便于调用方同时得到文档句柄与页面布局数据。书签目录由 [`Self::open_and_dims_full`] 取。
+    /// 便于调用方同时得到文档句柄与页面布局数据。
+    ///
+    /// **批G2-B**：Open 不再同步返回书签目录（打开通信口径 = dims 即完成）；目录改由
+    /// [`Self::request_outlines`] 在 worker 后台提取、异步送达。需要同步目录的测试/调用方
+    /// 用 [`Self::open_and_dims_full`]。
     pub fn open_and_dims(bytes: Vec<u8>) -> Result<(Self, DocId, PageDims)> {
-        let (w, id, dims, _outlines) = Self::open_and_dims_full(bytes)?;
-        Ok((w, id, dims))
-    }
-
-    /// 打开文档并取每页尺寸 + 书签目录（结构解析，快）。
-    /// 成功则返回 (DocId, dims, outlines)，便于调用方同时得到文档句柄与页面布局、目录。
-    pub fn open_and_dims_full(
-        bytes: Vec<u8>,
-    ) -> Result<(Self, DocId, PageDims, Vec<PdfOutlineEntry>)> {
         let worker = shared_worker()?;
         let (tx, rx) = mpsc::channel();
         let doc_id = next_doc_id();
         let _ = worker.tx.send((0, 0, WorkerMsg::Open(doc_id, bytes, tx)));
-        let (dims, outlines) = match rx.recv() {
+        let dims = match rx.recv() {
             Ok(Ok(v)) => v,
             Ok(Err(e)) => return Err(anyhow::anyhow!("{e}")),
             Err(_) => return Err(anyhow::anyhow!("pdfium 工作线程已退出")),
         };
-        Ok((worker.clone(), doc_id, dims, outlines))
+        Ok((worker.clone(), doc_id, dims))
+    }
+
+    /// 打开文档并取每页尺寸 + 书签目录（**同步**组合：`open_and_dims` + 一次
+    /// [`Self::request_outlines`]。批G2-B 后目录提取在 worker 是独立消息，但本方法把两步
+    /// 串行等齐，供测试/少处同步需要目录的调用方使用；生产 view 打开路径走
+    /// [`Self::open_from_path_fallback`] / [`Self::open_and_dims`] + 异步目录。
+    pub fn open_and_dims_full(
+        bytes: Vec<u8>,
+    ) -> Result<(Self, DocId, PageDims, Vec<PdfOutlineEntry>)> {
+        let (worker, doc_id, dims) = Self::open_and_dims(bytes)?;
+        let outlines = worker.request_outlines(doc_id).recv().unwrap_or_default();
+        Ok((worker, doc_id, dims, outlines))
+    }
+
+    /// **路径直开**（批G2-P1a）：worker 用 `load_pdf_from_file`（Rust `File::open` +
+    /// `FPDF_LoadCustomDocument` 惰性读块）打开磁盘 PDF，**不整档读入内存**。中文路径
+    /// 安全（path 不经 UTF-8 C 串，`File::open` 走平台宽字符）。路径直开失败 → Err（调用方
+    /// 用 [`Self::open_from_path_fallback`] 自动回退字节打开）。
+    pub fn open_from_path(path: &Path) -> Result<(Self, DocId, PageDims)> {
+        let worker = shared_worker()?;
+        let (tx, rx) = mpsc::channel();
+        let doc_id = next_doc_id();
+        let _ = worker
+            .tx
+            .send((0, 0, WorkerMsg::OpenPath(doc_id, path.to_path_buf(), tx)));
+        let dims = match rx.recv() {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return Err(anyhow::anyhow!("{e}")),
+            Err(_) => return Err(anyhow::anyhow!("pdfium 工作线程已退出")),
+        };
+        Ok((worker.clone(), doc_id, dims))
+    }
+
+    /// **路径直开 + 字节回退**（批G2-P1a 生产入口）：先 [`Self::open_from_path`]（超大文件
+    /// 免整档入读）；任何失败 → 回退既有字节整读打开（`fs::read` + [`Self::open_and_dims`]），
+    /// **永不回归旧路径语义**（回退仅在路径直开失败时发生，成功时零多余读盘）。
+    /// 测试可用 `VUICK_PDF_FORCE_BYTE_OPEN=1` 强制路径直开分支出错，驱动回退判别式。
+    pub fn open_from_path_fallback(path: &Path) -> Result<(Self, DocId, PageDims)> {
+        match Self::open_from_path(path) {
+            Ok(v) => Ok(v),
+            Err(path_err) => {
+                let bytes = std::fs::read(path)
+                    .map_err(|e| anyhow!("无法读取 {}：{e}", path.display()))?;
+                Self::open_and_dims(bytes).map_err(|byte_err| {
+                    anyhow!("路径直开失败（{path_err}）且字节回退也失败：{byte_err}")
+                })
+            }
+        }
+    }
+
+    /// 请求某文档的**书签目录**（批G2-B 异步送达）：worker 在后台经 `extract_outline`
+    /// 提取后经返回通道送回；文档不存在/已关 → 空目录。低优先级（rest 类，不抢栅格化）。
+    pub fn request_outlines(&self, doc_id: DocId) -> mpsc::Receiver<Vec<PdfOutlineEntry>> {
+        let (tx, rx) = mpsc::channel();
+        let _ = self.tx.send((0, 0, WorkerMsg::Outline(doc_id, tx)));
+        rx
     }
 
     /// 请求渲染某页（异步）。生产用于「首屏整页锐化封面」（廉价密度一渲铺满首屏，
@@ -1095,18 +1174,29 @@ impl PdfWorker {
                         let p = recolor.get(&doc_id).copied().flatten();
                         let epoch = recolor_epoch.get(&doc_id).copied().unwrap_or(0); // W1
                         let gpu = crate::recolor::gpu_recolor_gate();
-                        let doc_cache = raw_cache.entry(doc_id).or_default();
-                        let result = docs
-                            .get(&doc_id)
-                            .and_then(|doc| {
-                                active_page.get(doc, doc_id, req.page).and_then(|page| {
-                                    render_page(page, req, p, doc_cache, RawKind::Cover, gpu)
+                        let result = {
+                            // 内层作用域：doc_cache 的 raw_cache 借用在 result 算完后即结束，
+                            // 好让下方批G3-P1b 的全局预算收敛能再 &mut raw_cache。
+                            let doc_cache = raw_cache.entry(doc_id).or_default();
+                            docs
+                                .get(&doc_id)
+                                .and_then(|doc| {
+                                    active_page.get(doc, doc_id, req.page).and_then(|page| {
+                                        render_page(page, req, p, doc_cache, RawKind::Cover, gpu)
+                                    })
                                 })
-                            })
-                            .map(|mut r| {
-                                r.recolor_epoch = epoch;
-                                r
-                            }); // W1 世代回填
+                                .map(|mut r| {
+                                    r.recolor_epoch = epoch;
+                                    r
+                                }) // W1 世代回填
+                        };
+                        // 批G3-P1b：刚可能写入 raw 缓存（Cover）→ 收敛多 tab 全局预算
+                        // （总和 ≤ RAW_CACHE_GLOBAL_BYTES、每 doc 保底 DOC_FLOOR）。
+                        enforce_raw_global_budget(
+                            &mut raw_cache,
+                            config::pdf::RAW_CACHE_GLOBAL_BYTES,
+                            config::pdf::RAW_CACHE_DOC_FLOOR_BYTES,
+                        );
                         let _ = tx.send(result);
                     }
                     WorkerMsg::RenderPreview(doc_id, req, tx) => {
@@ -1133,18 +1223,26 @@ impl PdfWorker {
                         let p = recolor.get(&doc_id).copied().flatten();
                         let epoch = recolor_epoch.get(&doc_id).copied().unwrap_or(0); // W1
                         let gpu = crate::recolor::gpu_recolor_gate();
-                        let doc_cache = raw_cache.entry(doc_id).or_default();
-                        let result = docs
-                            .get(&doc_id)
-                            .and_then(|doc| {
-                                active_page
-                                    .get(doc, doc_id, req.page)
-                                    .and_then(|page| render_tile(page, req, p, doc_cache, gpu))
-                            })
-                            .map(|mut r| {
-                                r.recolor_epoch = epoch;
-                                r
-                            }); // W1 世代回填
+                        let result = {
+                            let doc_cache = raw_cache.entry(doc_id).or_default();
+                            docs
+                                .get(&doc_id)
+                                .and_then(|doc| {
+                                    active_page.get(doc, doc_id, req.page).and_then(|page| {
+                                        render_tile(page, req, p, doc_cache, gpu)
+                                    })
+                                })
+                                .map(|mut r| {
+                                    r.recolor_epoch = epoch;
+                                    r
+                                }) // W1 世代回填
+                        };
+                        // 批G3-P1b：刚可能写入 raw 缓存（Tile）→ 收敛多 tab 全局预算。
+                        enforce_raw_global_budget(
+                            &mut raw_cache,
+                            config::pdf::RAW_CACHE_GLOBAL_BYTES,
+                            config::pdf::RAW_CACHE_DOC_FLOOR_BYTES,
+                        );
                         let _ = tx.send(result);
                     }
                     _ => unreachable!("render_q 只入 Render/RenderTile/RenderPreview"),
@@ -1245,40 +1343,70 @@ impl PdfWorker {
                         let result = match pdfium.load_pdf_from_byte_vec(bytes, None) {
                             Ok(doc) => {
                                 let t1 = std::time::Instant::now();
-                                // 优先用 FPDF_GetPageSizeByIndexF（页树 MediaBox，**不加载页对象**，
-                                // 免去逐页 Resources/字体解析，实测 87 页 284ms → ~5ms）；个别 PDF
-                                // 该 API 失败时回退逐页加载量尺寸。
-                                let dims: Vec<(f32, f32)> = match doc.pages().page_sizes() {
-                                    Ok(sizes) => sizes
-                                        .into_iter()
-                                        .map(|r| (r.width().value, r.height().value))
-                                        .collect(),
-                                    Err(_) => doc
-                                        .pages()
-                                        .iter()
-                                        .map(|p| (p.width().value, p.height().value))
-                                        .collect(),
-                                };
+                                let dims = doc_page_dims(&doc);
                                 let t2 = std::time::Instant::now();
-                                let outlines = extract_outline(&doc);
-                                let t3 = std::time::Instant::now();
+                                // 批G2-B：outline 提取**不再同步**——Open 返回即 dims 完成，
+                                // 目录由独立的 [`WorkerMsg::Outline`] 在后台提取、异步送达 view
+                                // （打开首帧不被 TOC 重文档拖后）。重文档的 outline 开销移出
+                                // Open 关键路径。
                                 if timing() {
                                     eprintln!(
-                                        "[{:.1}ms] [OPEN-STRUCT] load={:.1}ms dims({})={:.1}ms outline={:.1}ms total={:.1}ms",
+                                        "[{:.1}ms] [OPEN-STRUCT] load={:.1}ms dims({}) total={:.1}ms (outline 已异步化)",
                                         crate::pdf::timing_ms(),
                                         t1.duration_since(t0).as_secs_f64() * 1e3,
                                         dims.len(),
-                                        t2.duration_since(t1).as_secs_f64() * 1e3,
-                                        t3.duration_since(t2).as_secs_f64() * 1e3,
-                                        t3.duration_since(t0).as_secs_f64() * 1e3,
+                                        t2.duration_since(t0).as_secs_f64() * 1e3,
                                     );
                                 }
                                 docs.insert(doc_id, doc);
-                                Ok((dims, outlines))
+                                Ok(dims)
                             }
                             Err(e) => Err(anyhow::anyhow!("PDF 解析失败：{e}")),
                         };
                         let _ = tx.send(result);
+                    }
+                    // 批G2-P1a：路径直开（免整档入读）。中文路径安全——见 [`PdfWorker::open_from_path`]。
+                    // 失败给 Err，view 层 `open_from_path_fallback` 回退字节打开。
+                    WorkerMsg::OpenPath(doc_id, path, tx) => {
+                        let t0 = std::time::Instant::now();
+                        let result = if force_byte_open_for_test() {
+                            // 测试专用强制回退门：让「路径失败 → 字节回退仍可用」判别式
+                            // 真实执行（K173：证明防御路径被走到，非假绿）。
+                            Err(anyhow!(
+                                "测试强制回退字节打开（VUICK_PDF_FORCE_BYTE_OPEN=1）"
+                            ))
+                        } else {
+                            match pdfium.load_pdf_from_file(&path, None) {
+                                Ok(doc) => {
+                                    PATH_OPEN_OK.fetch_add(1, Ordering::Relaxed);
+                                    let dims = doc_page_dims(&doc);
+                                    if timing() {
+                                        eprintln!(
+                                            "[{:.1}ms] [OPEN-PATH] {:?} pages={} load+dims={:.1}ms",
+                                            crate::pdf::timing_ms(),
+                                            path,
+                                            dims.len(),
+                                            t0.elapsed().as_secs_f64() * 1e3,
+                                        );
+                                    }
+                                    docs.insert(doc_id, doc);
+                                    Ok(dims)
+                                }
+                                Err(e) => Err(anyhow::anyhow!("路径直开失败（{path:?}）：{e}")),
+                            }
+                        };
+                        let _ = tx.send(result);
+                    }
+                    // 批G2-B：后台 outline 提取（低优先级 rest 类，不抢栅格化）；异步送达 view。
+                    WorkerMsg::Outline(doc_id, tx) => {
+                        let outlines = match docs.get(&doc_id) {
+                            Some(doc) => {
+                                OUTLINE_EXTRACT_STARTS.fetch_add(1, Ordering::Relaxed);
+                                extract_outline(doc)
+                            }
+                            None => Vec::new(),
+                        };
+                        let _ = tx.send(outlines);
                     }
                     WorkerMsg::Close(doc_id) => {
                         // 问题 A：先释放活跃页缓存句柄（FPDF_ClosePage）再关闭文档
@@ -2060,6 +2188,30 @@ fn next_doc_id() -> DocId {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// 取文档每页尺寸（结构解析，快）：优先 `FPDF_GetPageSizeByIndexF`（页树 MediaBox，
+/// **不加载页对象**，免去逐页 Resources/字体解析，实测 87 页 284ms → ~5ms）；个别 PDF
+/// 该 API 失败时回退逐页加载量尺寸。`Open` / `OpenPath` 两分支共用（逐字节同口径）。
+fn doc_page_dims(doc: &PdfDocument<'_>) -> PageDims {
+    match doc.pages().page_sizes() {
+        Ok(sizes) => sizes
+            .into_iter()
+            .map(|r| (r.width().value, r.height().value))
+            .collect(),
+        Err(_) => doc
+            .pages()
+            .iter()
+            .map(|p| (p.width().value, p.height().value))
+            .collect(),
+    }
+}
+
+/// 测试专用强制回退门（`VUICK_PDF_FORCE_BYTE_OPEN=1`）：让 [`WorkerMsg::OpenPath`] 恒
+/// Err → 驱动 `open_from_path_fallback` 的「路径失败 → 字节回退仍可用」判别式。每次读取
+///（不缓存）：测试在持 pdfium 锁时设置后再清除，保证判别式真实命中（K173 防假绿）。
+fn force_byte_open_for_test() -> bool {
+    std::env::var_os("VUICK_PDF_FORCE_BYTE_OPEN").is_some_and(|v| v == "1" || v == "true")
 }
 
 #[cfg(test)]

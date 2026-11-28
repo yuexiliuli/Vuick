@@ -7,8 +7,9 @@
 
 /// 页尺寸对（宽, 高）。
 pub(crate) type PageDims = Vec<(f32, f32)>;
-/// 打开成功载荷：页尺寸 + 书签条目。
-pub(crate) type OpenPayload = (PageDims, Vec<PdfOutlineEntry>);
+/// 打开成功载荷：页尺寸（批G2-B：outline 提取已异步化为独立 [`WorkerMsg::Outline`]，
+/// 不再随 Open 同步返回——打开通信口径 = dims 即完成）。
+pub(crate) type OpenPayload = PageDims;
 
 /// 打开的文档在本进程内的唯一编号。
 pub type DocId = u64;

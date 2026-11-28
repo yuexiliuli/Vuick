@@ -266,22 +266,24 @@ impl PdfViewer {
         this
     }
 
-    /// 后台加载：读文件 + 经单例 pdfium 工作线程解析 + 量页 + 书签目录，完成后在主线程铺页槽。
+    /// 后台加载：读文件 + 经单例 pdfium 工作线程解析 + 量页，完成后在主线程铺页槽。
+    /// 批G2-P1a/B：优先**路径直开**（超大文件免整档入读内存）；书签目录不再随 Open 同步
+    /// 返回（首帧不被 TOC 重文档拖后），由 [`Self::spawn_outline_fetch`] 后台异步送达填入。
     pub(super) fn start_load(&mut self, cx: &mut Context<Self>) {
         let path = self.path.clone();
         cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                    // 进程级单例工作线程：打开文档 + 量页 + 书签目录，返回句柄与 DocId
-                    let (worker, doc_id, dims, outlines) = PdfWorker::open_and_dims_full(bytes)
+                    // 路径直开（中文路径安全：path 不经 UTF-8 C 串，File::open 走平台宽字符）；
+                    // 失败自动回退既有字节整读打开（永不回归旧路径）。
+                    let (worker, doc_id, dims) = PdfWorker::open_from_path_fallback(&path)
                         .map_err(|e| format!("无法启动 pdfium：{e}"))?;
-                    Ok::<_, String>((worker, doc_id, dims, outlines))
+                    Ok::<_, String>((worker, doc_id, dims))
                 })
                 .await;
             match result {
-                Ok((worker, doc_id, dims, outlines)) => {
+                Ok((worker, doc_id, dims)) => {
                     // 打开成功：worker 侧此刻已登记 `doc_id`（`docs`/`stores` 插表）。若实体在
                     // 加载中已被释放（关标签页 / 丢弃视图），`weak.update` 返回 Err → 无人落地
                     // `apply_loaded` → 也无人 close → 每次加载中关 tab 泄漏整份 pdfium 句柄 +
@@ -289,7 +291,10 @@ impl PdfViewer {
                     // 失败分支补上 close，防 worker 文档表残留。
                     if weak
                         .update(cx, |this, cx| {
-                            this.apply_loaded(worker.clone(), doc_id, dims, outlines, cx);
+                            // outline 不随 Open 同步返回：先装 dims（首帧可用）；目录由后台
+                            // 异步提取送达后填入 + notify（批G2-B）。
+                            this.apply_loaded(worker.clone(), doc_id, dims, Vec::new(), cx);
+                            this.spawn_outline_fetch(worker.clone(), doc_id, cx);
                         })
                         .is_err()
                     {
@@ -304,6 +309,31 @@ impl PdfViewer {
                     });
                 }
             }
+        })
+        .detach();
+    }
+
+    /// 批G2-B：后台异步提取书签目录并填入 `self.outlines`（打开返回时 outline 未阻塞）。
+    /// 完成送达后 `notify`：侧边栏目录经 [`Self::outlines`] 读取、`notify` 触发重渲染
+    /// （gpui 实体读依赖），TOC/大纲填充后 UI 自动刷新不丢。实体已在加载中被释放 →
+    /// 结果丢弃（worker 文档由既有 Close 纪律回收）。
+    pub(super) fn spawn_outline_fetch(
+        &self,
+        worker: PdfWorker,
+        doc_id: DocId,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |weak, cx| {
+            let outlines = worker.request_outlines(doc_id).recv().unwrap_or_default();
+            let _ = weak.update(cx, |this, cx| {
+                // doc_id 守卫：仅当实体仍是同一文档（加载/重载未切走 doc_id）才写入——防
+                // 「同实体重载」后旧文档迟到的 async outline 盖掉新文档目录；notify 也随之
+                // 只在新值真实落地时发出。
+                if this.doc_id == doc_id {
+                    this.outlines = outlines;
+                    cx.notify();
+                }
+            });
         })
         .detach();
     }

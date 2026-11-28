@@ -717,3 +717,53 @@
         assert_eq!(dims1, dims, "identity 重排页面序不变");
         assert!(!err, "identity 重排不应置错");
     }
+
+    /// 批G2-B（view 层）：PdfViewer 打开后书签目录**异步送达**并填入 `view.outlines()`，
+    /// 且与同步全开（`open_and_dims_full`）的**地真值**完全一致（含双通道均为空的情形——
+    /// 无书签夹具下仍验证了送达机制真实执行）。判别责任：worker 层计数测试
+    /// `open_does_not_extract_outline_synchronously_then_arrives` 承担「Open 不阻塞」；
+    /// 本测试锁「view 填充与等内容就位：`outlines()` 读到与地真值等齐的新值」。
+    #[gpui::test]
+    async fn outline_populates_view_asynchronously(cx: &mut TestAppContext) {
+        if test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _pdf_guard = test_util::lock().lock().unwrap();
+        let pdf_path = test_util::test_pdf_paths()[1].clone(); // pdf测试2.pdf：长文多页
+        // 地真值：同步全开（open_and_dims_full 串行等 outline）——view 异步填充须等于它。
+        let bytes = std::fs::read(&pdf_path).expect("读取 PDF 应成功");
+        let (_, _, _dims, ground) =
+            PdfWorker::open_and_dims_full(bytes).expect("同步全开应成功");
+        let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+        let (_root, mut vcx) = cx.add_window_view(|_window, cx| {
+            let pdf = cx.new(|cx| PdfViewer::new(pdf_path.clone(), cx));
+            *holder.borrow_mut() = Some(pdf.clone());
+            PageOpHost { pdf }
+        });
+        wait_loaded(&mut vcx, &holder);
+        // PdfOutlineEntry 未实现 PartialEq → 逐字段三元组对拍（title/level/page_index）。
+        let canon = |v: &[PdfOutlineEntry]| -> Vec<(String, usize, usize)> {
+            v.iter()
+                .map(|e| (e.title.clone(), e.level, e.page_index))
+                .collect()
+        };
+        let ground_c = canon(&ground);
+        // 泵帧直到异步 outline 送达并与地真值等齐（1200 帧上限，同 wait_until 约定）。
+        let mut filled = false;
+        for _ in 0..1200 {
+            cx.run_until_parked();
+            let ok = cx.update(|app| {
+                canon(holder.borrow().as_ref().unwrap().read(app).outlines()) == ground_c
+            });
+            if ok {
+                filled = true;
+                break;
+            }
+        }
+        assert!(
+            filled,
+            "outline 应异步送达并填入 view（ground={} 条），实际未等齐",
+            ground.len()
+        );
+    }

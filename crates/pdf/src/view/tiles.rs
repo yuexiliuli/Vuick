@@ -1169,8 +1169,9 @@ impl PdfViewer {
     ///   且不在途」的页派 **Quick**（`grid_quick_target_px` 钳低栅格宽，面积 ↓4× ⇒ pdfium
     ///   ≈4× 快），预算 [`config::pdf::GRID_QUICK_PREFETCH_INFLIGHT`]/帧——已有任何图
     ///   （含旧桶桥）的页快滚期不碰；
-    /// - **idle 期**：升级派全清——带内「bucket != 全清桶」的页（含低清图与跨缩放旧桶桥，
-    ///   以及完全无图的页）补派全清，预算 [`config::pdf::GRID_PREFETCH_INFLIGHT`]/帧。
+    /// - **idle 期**：两段式升级——先以低清档把带内「完全无图」页整带铺满（预算
+    ///   [`config::pdf::GRID_QUICK_PREFETCH_INFLIGHT`]/帧，首屏立即可见），再对「已有低清/
+    ///   旧桶桥」页补派全清（预算 [`config::pdf::GRID_PREFETCH_INFLIGHT`]/帧）替换桥。
     ///
     /// 升级期间低清/旧桶图保留作桥，Full 到达由 `collect_grid_results` 替换 + `pending_drops`
     /// 释放（桥语义既有无需改）。卡宽 = `grid_card_width()`（derived from `grid_zoom`）；
@@ -1281,34 +1282,94 @@ impl PdfViewer {
             return;
         }
 
-        // 🐢 idle 分支：升级派全清——带内「bucket != 全清桶」的页（含低清/旧桶桥）补派，
-        // 已有当前全清桶图 → 复用跳过；预算 GRID_PREFETCH_INFLIGHT、中心优先。
-        let mut budget = config::pdf::GRID_PREFETCH_INFLIGHT;
-        for i in band_pages {
-            if budget == 0 {
-                break;
+        // 🐢 idle 分支：**两段式「低清铺满 → 全清升级」**（批G1 首屏优化）——进入网格/划入
+        // 新带先以**低清档**（[`grid_quick_target_px`]，面积 1/4 ⇒ 栅格 ROP 部分 ≈4× 快；
+        // **注意** image 重档受「整图解码」主导、低清不省解码，实测仅 ~1.2×，见批G1 探针
+        // `grid_first_screen_band_timing_g1` 的 sync 行）把带内「完全无图」页整带铺满、立即可见
+        // （首张低清 ~90ms 落位，text 档≈4×），随后 idle 预算逐张升级全清替换（低清/旧桶图
+        // 作桥保留，由 `collect_grid_results` 替换释放）。
+        // 低清与全清同桶（病态小卡宽退化无收益）→ 直接派全清（既有单段行为不截断升级）。
+        if grid_bucket_width(quick_card) != full_bucket {
+            // 段 A：低清铺满——带内「完全无图（无任何桶）」页派低清，预算
+            // GRID_QUICK_PREFETCH_INFLIGHT/帧（与风暴分支同款预算：低清便宜可多落几张）。
+            let mut quick_budget = config::pdf::GRID_QUICK_PREFETCH_INFLIGHT;
+            for &i in &band_pages {
+                if quick_budget == 0 {
+                    break;
+                }
+                if self.pending_grid.contains_key(&i) || self.grid_thumbs.contains_key(&i) {
+                    continue;
+                }
+                let rx = worker.request_grid(
+                    self.doc_id,
+                    i,
+                    quick_card,
+                    self.scale_factor,
+                    self.grid_gen,
+                    self.zoom_epoch,
+                );
+                self.pending_grid.insert(i, (self.grid_gen, quick_card, rx));
+                self.grid_dispatch_order.push(i);
+                quick_budget -= 1;
             }
-            if self.pending_grid.contains_key(&i) {
-                continue;
+            // 段 B：全清升级——带内「已有图（低清/旧桶桥）」页派全清替换（预算
+            // GRID_PREFETCH_INFLIGHT、中心优先）；完全无图页留给段 A（下帧补低清铺满），
+            // 已有当前全清桶图 → 复用跳过（同桶不重取，R-D 之外的事；低清/旧桶图只作桥
+            // 回退且**仍要重派**全清替换桥——R-D：不因桥存在而跳过）。
+            let mut full_budget = config::pdf::GRID_PREFETCH_INFLIGHT;
+            for &i in &band_pages {
+                if full_budget == 0 {
+                    break;
+                }
+                if self.pending_grid.contains_key(&i) {
+                    continue;
+                }
+                let bridge = match self.grid_thumbs.get(&i) {
+                    Some(t) if t.bucket != full_bucket => true,
+                    _ => false,
+                };
+                if !bridge {
+                    continue;
+                }
+                let rx = worker.request_grid(
+                    self.doc_id,
+                    i,
+                    full_card,
+                    self.scale_factor,
+                    self.grid_gen,
+                    self.zoom_epoch,
+                );
+                self.pending_grid.insert(i, (self.grid_gen, full_card, rx));
+                self.grid_dispatch_order.push(i);
+                full_budget -= 1;
             }
-            // 「当前全清桶」就绪图存在 → 复用跳过（同桶不重取，R-D 之外的事）；低清/旧桶
-            // 图只作桥回退（渲染照画），**仍要重派**全清替换桥（R-D：不因桥存在而跳过）。
-            if let Some(t) = self.grid_thumbs.get(&i)
-                && t.bucket == full_bucket
-            {
-                continue;
+        } else {
+            // 病态退化：低清与全清同桶（无收益）→ 直派全清（既有行为）。
+            let mut budget = config::pdf::GRID_PREFETCH_INFLIGHT;
+            for &i in &band_pages {
+                if budget == 0 {
+                    break;
+                }
+                if self.pending_grid.contains_key(&i) {
+                    continue;
+                }
+                if let Some(t) = self.grid_thumbs.get(&i)
+                    && t.bucket == full_bucket
+                {
+                    continue;
+                }
+                let rx = worker.request_grid(
+                    self.doc_id,
+                    i,
+                    full_card,
+                    self.scale_factor,
+                    self.grid_gen,
+                    self.zoom_epoch,
+                );
+                self.pending_grid.insert(i, (self.grid_gen, full_card, rx));
+                self.grid_dispatch_order.push(i);
+                budget -= 1;
             }
-            let rx = worker.request_grid(
-                self.doc_id,
-                i,
-                full_card,
-                self.scale_factor,
-                self.grid_gen,
-                self.zoom_epoch,
-            );
-            self.pending_grid.insert(i, (self.grid_gen, full_card, rx));
-            self.grid_dispatch_order.push(i);
-            budget -= 1;
         }
     }
 

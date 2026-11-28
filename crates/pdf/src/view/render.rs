@@ -1437,25 +1437,45 @@ impl PdfViewer {
                     // `loading_placeholder_hits` 对称但独立（单列计数不覆盖网格卡路径）。
                     self.grid_placeholder_hits
                         .set(self.grid_placeholder_hits.get() + 1);
-                    // 风暴期（快滚）占位**弱化**：只画中性底色、不画「第 N 页」文本（快滚
-                    // 满屏页码文本闪烁干扰观感、高对比更刺眼）；idle 期保留既有提示语义。
-                    // 计数不变（回归断言口径保持）：仅视觉降噪，不改卡盒布局/颜色来源。
-                    let body = div()
-                        .size_full()
-                        .bg(page_bg)
-                        .flex()
-                        .items_center()
-                        .justify_center();
-                    if self.grid_storm {
-                        body.into_any_element()
+                    // 批G1 跨模式底图复用（接缝最小）：可视带内页若已有**阅读缓存/槽位底图**
+                    // （cover → mid → prefetch_cover → thumb 依次取可用者），以其作首屏底图
+                    // CSS 拉伸铺满卡盒，替换纯「第 N 页」占位——进入网格瞬间读侧已就位的页
+                    // 立即可见；网格低清/全清图异步就位后由 `grid_thumbs` 分支接管替换。
+                    // 占位计数不变（计数语义 = 「网格图缺席」，复用读侧底图不改变它），
+                    // 且复用图不落 `grid_thumbs`、不进网格字节账/淘汰（属瞬态展示兜底）。
+                    if let Some(base) = self.slots.get(i).and_then(|s| {
+                        s.cover
+                            .as_ref()
+                            .or(s.mid.as_ref())
+                            .or(s.prefetch_cover.as_ref())
+                            .or(s.thumb.as_ref())
+                            .cloned()
+                    }) {
+                        img(ImageSource::Render(base))
+                            .w(px(w))
+                            .h(px(h))
+                            .into_any_element()
                     } else {
-                        body.child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(page_border)
-                                .child(format!("第 {} 页", i + 1)),
-                        )
-                        .into_any_element()
+                        // 风暴期（快滚）占位**弱化**：只画中性底色、不画「第 N 页」文本（快滚
+                        // 满屏页码文本闪烁干扰观感、高对比更刺眼）；idle 期保留既有提示语义。
+                        // 计数不变（回归断言口径保持）：仅视觉降噪，不改卡盒布局/颜色来源。
+                        let body = div()
+                            .size_full()
+                            .bg(page_bg)
+                            .flex()
+                            .items_center()
+                            .justify_center();
+                        if self.grid_storm {
+                            body.into_any_element()
+                        } else {
+                            body.child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(page_border)
+                                    .child(format!("第 {} 页", i + 1)),
+                            )
+                            .into_any_element()
+                        }
                     }
                 }
             };

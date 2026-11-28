@@ -19,7 +19,7 @@ use crate::recolor::{RecolorParams, apply_recolor};
 
 use super::{
     DocId, RawEntry, RawKind, RecolorEntry, RecolorKey, RenderRequest, RenderResult, TileRequest,
-    TileResult, cache_raw, raw_cache_budget,
+    TileResult, cache_raw, raw_cache_budget, raw_cache_touch,
 };
 
 /// 是否开启 worker 渲染计时日志（`VUICK_PDF_TIMING=1`）：打印每次瓦片/整页渲染的
@@ -95,6 +95,8 @@ pub(crate) fn finalize_render(
         });
         if already {
             // 已缓存同密度同尺寸原图（重渲同格）：缓存 raw 不重复写入，出口用本轮 raw（内容一致）。
+            // 批G3-P1b LRU：重渲同格 = 再次使用 → bump 到队尾，防「最早写入的可见页」先被逐出。
+            raw_cache_touch(cache, kind, page, row, col);
             if let Some(p) = recolor {
                 apply_recolor(&mut bgra, p);
             }

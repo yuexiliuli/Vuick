@@ -424,9 +424,10 @@
 
     /// 切档不重栅（worker 侧纯逻辑）：`cache_raw` 同密度同尺寸复用既有原图（不重复占内存）、
     /// 异密度替换旧条目；`finalize_render` 的「已缓存同密度 → 直用本轮 raw 作出口、不重复
-    /// 写入缓存」分支保持缓存条目数不变。预算超支时先入先出回收最旧（传极小预算直接验证）。
+    /// 写入缓存」分支保持缓存条目数不变。预算超支时**最久未用（LRU）**回收队首（传极小预算
+    /// 直接验证；全 distinct 插入序下 LRU 与旧 FIFO 同形，语义见 `…_lru_keeps_…` 判别式）。
     #[test]
-    fn raw_cache_reuses_same_density_and_budgets_fifo() {
+    fn raw_cache_reuses_same_density_and_budgets_lru() {
         let mut cache: Vec<RawEntry> = Vec::new();
         let entry = |scale: f32, r: u8, row: u32, col: u32| RawEntry {
             kind: RawKind::Tile,
@@ -476,23 +477,120 @@
         assert_eq!(cache.len(), 1, "同密度复用不应新增条目");
         let _ = out;
 
-        // 预算收敛（FIFO 先入先出）：总预算 = 12 字节（= 3 条 × 4 字节）→ 第 4 条写入即
-        // 超支，回收最旧（队首 = 首个写入），缓存保留最近 3 条。
+        // 预算收敛（LRU 最近最少用；全 distinct 插入序 → 队首 = 最先写入）：总预算 =
+        // 12 字节（= 3 条 × 4 字节）→ 第 4 条写入即超支，回收队首，缓存保留最近 3 条。
         let mut tiny: Vec<RawEntry> = Vec::new();
         let budget = 12u64;
         let keys = [(0u32, 1u32), (1u32, 1u32), (1u32, 2u32), (0u32, 2u32)];
         for (i, &(row, col)) in keys.iter().enumerate() {
             cache_raw(&mut tiny, entry(1.0, 10 + i as u8, row, col), budget);
         }
-        assert_eq!(tiny.len(), 3, "超预算应变回 3 条（挤出最旧）");
+        assert_eq!(tiny.len(), 3, "超预算应变回 3 条（挤出队首）");
         assert!(
             !tiny.iter().any(|e| e.row == 0 && e.col == 1 && e.bgra[0] == 10),
-            "最旧（首个写入 10）应被 FIFO 挤出"
+            "最久未用（首个写入 10）应被挤出"
         );
         assert!(
             tiny.iter().any(|e| e.row == 0 && e.col == 2 && e.bgra[0] == 13),
-            "最新（末个写入 13）应存活"
+            "最近写入（末个写入 13）应存活"
         );
+    }
+
+    /// **批G3-P1b 判别式（LRU 使用序）**：raw 缓存压力下（灌满超预算），**近期命中页存活、
+    /// 最早最旧页被逐**。机制：先按序写入 3 条（满预算）→ 命中队首老条目（bump 到队尾）→
+    /// 再写第 4 条超支 → 逐队首 = 未命中的第二老条目，而非被命中的第一条。判别：
+    /// 若把 evict/命中还回 FIFO（命中不 bump），则超支会逐被命中的第一条 → 本测试红。
+    #[test]
+    fn raw_cache_lru_keeps_recently_used_over_old() {
+        let mut cache: Vec<RawEntry> = Vec::new();
+        let entry = |r: u8, row: u32, col: u32| RawEntry {
+            kind: RawKind::Tile,
+            page: 0,
+            row,
+            col,
+            x0: 0,
+            y0: 0,
+            w: 1,
+            h: 1,
+            full_w: 16,
+            full_h: 16,
+            scale: 1.0,
+            bgra: vec![r, r, r, 255],
+        };
+        let budget = 12u64; // 3 条 × 4 字节，恰好满
+        // 写顺序：A(0,1)=10、B(1,1)=11、C(1,2)=12 → 队首 = A（最久未用）。
+        cache_raw(&mut cache, entry(10, 0, 1), budget);
+        cache_raw(&mut cache, entry(11, 1, 1), budget);
+        cache_raw(&mut cache, entry(12, 1, 2), budget);
+        assert_eq!(cache.len(), 3);
+        // 命中 A（同 key 同密度同尺寸）→ bump 到队尾：现在队首 = B(1,1)。
+        assert!(!cache_raw(&mut cache, entry(10, 0, 1), budget), "命中应复用");
+        // 再写 D(2,2)=13 → 超支逐队首：被逐的是 B（最早写入且未被命中），A 因近期使用存活。
+        cache_raw(&mut cache, entry(13, 2, 2), budget);
+        assert_eq!(cache.len(), 3, "超支应回到 3 条");
+        assert!(
+            cache.iter().any(|e| e.row == 0 && e.col == 1),
+            "被命中的老条目 A(0,1) 因近期使用应存活（LRU，判别式）"
+        );
+        assert!(
+            !cache.iter().any(|e| e.row == 1 && e.col == 1),
+            "最早的未命中条目 B(1,1) 应被 LRU 逐出（若逐 A 则此断言红=回退 FIFO）"
+        );
+        assert!(
+            cache.iter().any(|e| e.row == 2 && e.col == 2),
+            "新写入 D(2,2) 应存活"
+        );
+    }
+
+    /// **批G3-P1b 判别式（多 tab 全局预算）**：两 doc 各近上限 → `enforce_raw_global_budget`
+    /// 收敛后总量不超全局上限、且双方仍各有保底（不低于 floor）；最重 doc 被逐、较轻 doc
+    /// 若非必要不碰。判别：去掉全局封顶/只看单 doc 预算 → 总量不降（红）。
+    #[test]
+    fn raw_global_budget_evicts_biggest_keeps_floor() {
+        use std::collections::HashMap;
+        let mut doc_a = Vec::new();
+        let mut doc_b = Vec::new();
+        let entry = |r: u8, row: u32, col: u32| RawEntry {
+            kind: RawKind::Tile,
+            page: 0,
+            row,
+            col,
+            x0: 0,
+            y0: 0,
+            w: 1,
+            h: 1,
+            full_w: 16,
+            full_h: 16,
+            scale: 1.0,
+            // 10 字节/条（非 4B RGBA）：doc A = 16×10 = 160、doc B = 8×10 = 80，
+            // 总 240 > 全局 100 才会**真正触发逐出**——判别式必须让 while 循环跑起来，
+            // 否则（4B/条 → 总 96 < 100）免收口断言天然全绿 = 假绿（K173）。
+            bgra: vec![r; 10],
+        };
+        // 构造：doc A = 16 条 × 10 字节 = 160；doc B = 8 条 × 10 字节 = 80；全局 = 100，floor = 30。
+        for r in 0..16 {
+            doc_a.push(entry(10 + r as u8, r as u32, 0));
+        }
+        for r in 0..8 {
+            doc_b.push(entry(40 + r as u8, r as u32, 0));
+        }
+        let mut raw: HashMap<DocId, Vec<RawEntry>> = HashMap::new();
+        raw.insert(11, doc_a);
+        raw.insert(22, doc_b);
+
+        enforce_raw_global_budget(&mut raw, 100, 30);
+
+        let bytes = |v: &[RawEntry]| -> u64 { v.iter().map(RawEntry::bytes).sum() };
+        let total: u64 = raw.values().map(|v| bytes(v)).sum();
+        let a = bytes(&raw[&11]);
+        let b = bytes(&raw[&22]);
+        // 判别式：总量 ≤ 全局上限（去掉封顶则 total=240 红）。
+        assert!(total <= 100, "全局封顶应生效：total={total} > 100");
+        // 保底：双方都不低于 floor（防饿死某个 tab）。
+        assert!(a >= 30, "doc A 应保底 ≥ floor：a={a}");
+        assert!(b >= 30, "doc B 应保底 ≥ floor：b={b}");
+        // 用量最大者确实被逐（总重 240 → ≤100）：至少一方比初始小。
+        assert!(a < 160 || b < 80, "全局封顶应逐过最重 doc（a={a}/b={b} 未见逐出）");
     }
 
     /// 内存去冗余（worker 侧缓存条件化，纯逻辑零 pdfium）：GPU 门控（`gpu=true`）下
@@ -1706,3 +1804,154 @@
         let after = worker.mem_bytes(doc_id).expect("应取回操作后镜像");
         assert_eq!(after, before, "非法合并后当前镜像原样（无副作用）");
     }
+
+    // -----------------------------------------------------------------------
+    // 批G2：P1a 路径直开（探针裁决 → 实现）+ outline 懒取（无条件交付）判别式
+    // -----------------------------------------------------------------------
+
+    /// **批G2-B 判别式（worker 层）**：`Open` 返回时 outline **未**同步提取（撤异步 =
+    /// 把提取放回 Open 里 = 红）；随后 `request_outlines` 后台提取**必达**且计数递增
+    /// （撤后台 = 从不发 Outline 消息 = 超时红）。用计数器快照防假绿（K201/K173）：
+    /// `outline_extract_started` 在 worker 真调 `extract_outline` 处 +1。
+    #[test]
+    fn open_does_not_extract_outline_synchronously_then_arrives() {
+        if crate::pdf::test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        let p = target_pdf_paths()[1].clone(); // pdf测试2.pdf：长文多页
+        let bytes = std::fs::read(&p).expect("读取 PDF 应成功");
+        let before = outline_extract_started();
+        let (worker, doc_id, dims) = PdfWorker::open_and_dims(bytes).expect("打开应成功");
+        assert!(
+            !dims.is_empty(),
+            "Open 应回传尺寸（首帧可用），页数 = {}",
+            dims.len()
+        );
+        // Open 返回瞬间：outline 提取计数未动 → Open 关键路径不含 outline（判别式）。
+        assert_eq!(
+            outline_extract_started(),
+            before,
+            "Open 返回时 outline 不应已同步提取（批G2-B 异步化）"
+        );
+        // 后台提取必达：await 一次 Outline 消息，结果可用且计数递增（真路径，非假绿）。
+        let rx = worker.request_outlines(doc_id);
+        let outlines = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("outline 应后台异步送达");
+        assert!(
+            outline_extract_started() > before,
+            "outline 应经异步 Outline 消息真实提取（撤后台 = 红）"
+        );
+        // 条目页码合法性（与同步全开同口径）。
+        for e in &outlines {
+            if e.page_index != usize::MAX {
+                assert!(e.page_index < dims.len(), "书签页码越界：{}", e.title);
+            }
+        }
+    }
+
+    /// **批G2-P1a 判别式**：`open_from_path` 在**中文路径**（`target/pdf测试.pdf` = 测试）
+    /// 上成功打开、页尺寸与字节打开一致，且 `path_open_started` 计数递增——证明走的是
+    /// **路径直开分支**（非静默回退字节）。撤路径直开（回退字节）= 计数不增 = 红。
+    #[test]
+    fn open_from_path_opens_cjk_and_matches_byte_dims() {
+        if crate::pdf::test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        let p = target_pdf_paths()[0].clone(); // 中文路径（「测试」）
+        assert!(
+            p.to_string_lossy().contains("测试"),
+            "夹具路径应为中文路径：{}",
+            p.display()
+        );
+        let bytes = std::fs::read(&p).expect("读取 PDF 应成功");
+        let (wb, db, dims_b) = PdfWorker::open_and_dims(bytes).expect("字节打开应成功");
+        let before = path_open_started();
+        let (wp, dp, dims_p) = PdfWorker::open_from_path(&p).expect("中文路径直开应成功");
+        assert!(
+            path_open_started() > before,
+            "应走路径直开分支（path_open 计数递增，撤直开回退字节 = 红）"
+        );
+        assert_eq!(dims_p, dims_b, "路径直开与字节打开页尺寸序列应一致");
+        assert!(!dims_p.is_empty(), "路径直开应有页");
+        // 同步全开拿 outline（两打开通道的目录应一致——同源文件）。
+        // PdfOutlineEntry 未实现 PartialEq → 逐字段三元组对拍。
+        let canon = |v: Vec<PdfOutlineEntry>| -> Vec<(String, usize, usize)> {
+            v.into_iter()
+                .map(|e| (e.title, e.level, e.page_index))
+                .collect()
+        };
+        let outlines_b = canon(wb.request_outlines(db).recv().unwrap_or_default());
+        let outlines_p = canon(wp.request_outlines(dp).recv().unwrap_or_default());
+        assert_eq!(outlines_p, outlines_b, "两通道目录应一致（同源文件）");
+        wp.close(dp);
+        wb.close(db);
+    }
+
+    /// **批G2-P1a 判别式（渲染等价）**：同一文件经路径直开与字节打开各开一档，第 0 页
+    /// 整页渲染逐字节一致（同 pdfium 引擎从同一文件解析，页树/资源同源断言不漂移）。
+    #[test]
+    fn open_from_path_renders_identical_to_byte_open() {
+        if crate::pdf::test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        let p = target_pdf_paths()[0].clone();
+        let bytes = std::fs::read(&p).expect("读取 PDF 应成功");
+        let (wb, db, dims_b) = PdfWorker::open_and_dims(bytes).expect("字节打开应成功");
+        let (wp, dp, _) = PdfWorker::open_from_path(&p).expect("路径直开应成功");
+        let (w0, h0, hash_b) = render_page_probe(&wb, db, 0);
+        let (w1, h1, hash_p) = render_page_probe(&wp, dp, 0);
+        assert_eq!((w0, h0), (w1, h1), "两通道首屏几何应一致");
+        assert_eq!(hash_b, hash_p, "路径直开与字节打开第 0 页渲染哈希应逐字节一致");
+        // 批G3-NIT-2：补非首页点位（末尾页）像素对拍——首页多为封面/纯版式页，末尾页覆盖
+        // 正文长文本/多源资源路径；两通道同源解析保证逐字节一致（几何 + 哈希）。
+        let last_page = dims_b.len().saturating_sub(1);
+        if last_page != 0 {
+            let (wl0, hl0, hash_bl) = render_page_probe(&wb, db, last_page);
+            let (wl1, hl1, hash_pl) = render_page_probe(&wp, dp, last_page);
+            assert_eq!((wl0, hl0), (wl1, hl1), "两通道末尾页几何应一致");
+            assert_eq!(hash_bl, hash_pl, "路径直开与字节打开末尾页渲染哈希应逐字节一致");
+        }
+        wp.close(dp);
+        wb.close(db);
+    }
+
+    /// **批G2-P1a 判别式（失败回退仍可用）**：`VUICK_PDF_FORCE_BYTE_OPEN=1` 强制路径直开
+    /// 分支出错 → `open_from_path_fallback` 自动回退字节打开并**仍成功**、页尺寸正确、
+    /// path_open 计数不增（字节回退分支真实执行，K173 防假绿）。测试后清除 env（持锁，
+    /// 与环境工具 reads 每次读取的语义一致）。
+    #[test]
+    fn open_from_path_fallback_recovers_when_path_open_fails() {
+        if crate::pdf::test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        let p = target_pdf_paths()[0].clone();
+        let bytes = std::fs::read(&p).expect("读取 PDF 应成功");
+        let before = path_open_started();
+        // 强制路径直开出错：OpenPath 分支恒 Err → fallback 走字节打开（判别式真实命中）。
+        // Rust 2024 版 std::env::set_var/remove_var 为 unsafe。
+        unsafe { std::env::set_var("VUICK_PDF_FORCE_BYTE_OPEN", "1") };
+        let fallback = PdfWorker::open_from_path_fallback(&p).expect("回退字节打开应成功");
+        unsafe { std::env::remove_var("VUICK_PDF_FORCE_BYTE_OPEN") };
+        let (wf, df, dims_f) = fallback;
+        assert!(!dims_f.is_empty(), "回退打开应有页");
+        assert_eq!(
+            path_open_started(),
+            before,
+            "强制失败下不应走路径直开分支（确为字节回退）"
+        );
+        // 与直接字节打开同口径。
+        let (wb, db, dims_b) = PdfWorker::open_and_dims(bytes).expect("字节打开应成功");
+        assert_eq!(dims_f, dims_b, "回退打开的页尺寸应与直接字节打开一致");
+        wf.close(df);
+        wb.close(db);
+    }
+

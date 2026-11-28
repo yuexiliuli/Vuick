@@ -128,7 +128,19 @@ pub const TILE_BUDGET_KEEP_FACTOR: f32 = 1.25;
 /// 页封面**暂不重着色**，靠下一交互（滚回/缩放重渲）按新参数现算恢复——这是预算取舍下的
 /// **预期行为**，不是缺陷（专项测试 `recolor_switch_partial_refresh_when_visible_cover_evicted`
 /// 正向钉死：回传 ⊆ 仍驻留缓存的可见集子集、被挤出 key 不回传、切档 0 重栅、不崩）。
+/// 注：批G3-P1b 起逐出语义升级为 **LRU（最近最少用）**（见 cache.rs），「最早写入」改为
+/// 「最久未用」——近期/可见页的封面不再因「先写入」被先逐出。
 pub const RAW_CACHE_BYTES: u64 = 48 * 1024 * 1024;
+/// worker 侧 raw 缓存**跨文档全局上限**（字节，批G3-P1b）：单文档自限 [`RAW_CACHE_BYTES`]，
+/// 多 tab 各自近满则总内存随 tab 数无界叠加。本值为所有已打开文档 raw 字节总和封顶——
+/// 超限时 worker 从「当前用量最大」的文档逐最久未用条目（逐出方向见 cache.rs），且每文档
+/// 不逐到低于 [`RAW_CACHE_DOC_FLOOR_BYTES`]。取 128MiB ≈ 2.7 个满载单 doc：常规 2-3 个
+/// PDF tab 各自近满（≤3×48MiB）也不触发；再多的 tab 才把最重者压缩向 floor——总量恒有界。
+pub const RAW_CACHE_GLOBAL_BYTES: u64 = 128 * 1024 * 1024;
+/// worker 侧 raw 缓存**每文档保底**（字节，批G3-P1b，全局封顶的 floor）：跨 doc 全局逐出时
+/// 任何一文档不被逐到低于本值——保该 tab 的「当前可见 cover+瓦片」原图仍在（≈ 一页顶配可见
+/// 集量级），滚回/切档不整页重栅。取 16MiB ≈ [`RAW_CACHE_BYTES`] 的 ⅓（约 1.7 个整页封面）。
+pub const RAW_CACHE_DOC_FLOOR_BYTES: u64 = 16 * 1024 * 1024;
 // ---- 首屏“整页锐化封面”（SumatraPDF 首遍同款）：档廉价时整页一渲即铺满首屏，
 // 瓦片再在下层精修——消除“首屏几十片瓦片串行渲染 → 模糊十几秒”----
 /// 封面整页位图字节上限：≤ 本值才走「整页一渲」封面（高倍缩放/超大页超预算 → 纯瓦片）。
