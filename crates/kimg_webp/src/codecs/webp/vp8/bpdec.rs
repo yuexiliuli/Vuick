@@ -5,11 +5,21 @@ use super::*;
 // V1：RFC 6386 §7 boolean 熵解码器（宽窗口版）
 // ---------------------------------------------------------------------------
 
-/// 熵 renorm 跳过开关：`KIMG_WEBP_ENT_RENORM_SKIP`（默认「开」＝启用跳过）：
-/// range≥128 时 renorm 位移恒为 0（no-op），跳过 lzcnt+shl；设 `0`/`false`/`off` 装回
-/// 无条件 renorm（同二进制 A/B 与双路径字节恒等交叉验证）。首次访问读一次 env 并缓存
+/// 熵 renorm 跳过开关：`KIMG_WEBP_ENT_RENORM_SKIP`（默认「关」＝无条件 renorm，快路径）。
+/// 无条件版每 bit 只剩 lzcnt（数据分支被短路移除）；按位跳过版（range≥128 时 renorm 位移恒
+/// 为 0，跳过 lzcnt+shl）每 bit 有 `cmpb $1,%bl`（不变量）+`cmpl $127`（数据分支）双分支。
+/// 2026-11-27 同窗 A/B 探针（libwebp 锚平两窗一致）证无条件更快：ST −11.7%（geomean
+/// kimg/C# 1.039→0.916）、MT −15.3%（0.812→0.690）；字节恒等（range≥128 时
+/// `(range<<0)-1≡range-1`、`bits-=0`）。默认不设 = 关闭 skip；显式 `1`/`true`/`on` 强制开
+/// skip（同二进制 A/B 与回归对照）；`0`/`false`/`off` 显式关。首次访问读一次 env 并缓存
 /// （同 `kimg_core::simd::gate` / `yuv_u16_enabled` 的惰性 OnceLock 姿势，不引新依赖）。
 /// `#[cfg(test)]` 可经 `set_renorm_skip_override` 进程内翻转（优先于 env，RC2 同窗 A/B 用）。
+#[inline]
+fn ent_renorm_skip_from_env(raw: &str) -> bool {
+    let t = raw.trim();
+    t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("on")
+}
+
 #[inline]
 pub(crate) fn ent_renorm_skip() -> bool {
     #[cfg(test)]
@@ -19,11 +29,8 @@ pub(crate) fn ent_renorm_skip() -> bool {
     use std::sync::OnceLock;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let v = std::env::var("KIMG_WEBP_ENT_RENORM_SKIP")
-            .unwrap_or_default()
-            .trim()
-            .to_string();
-        !(v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off"))
+        let raw = std::env::var("KIMG_WEBP_ENT_RENORM_SKIP").unwrap_or_default();
+        ent_renorm_skip_from_env(&raw)
     })
 }
 
@@ -52,6 +59,56 @@ mod renorm_skip_override {
 #[cfg(test)]
 pub(crate) fn set_renorm_skip_override(v: Option<bool>) {
     renorm_skip_override::set(v);
+}
+
+/// `#[cfg(test)]` renorm skip 分支命中探针（K173 防假绿）：统计 skip 分支 / lzcnt 分支进入
+/// 次数，字节硬闸测试据此证明「skip-on vs skip-off」两路**真实**执行了不同分支（防同一
+/// 路径自对假绿——若 override 未生效，两路字节相同只是同一路径，探针会抓到 skip 命中异常）。
+/// 生产 zero-cost：仅 `#[cfg(test)]` 存在，release/产品路径无此模块（同 `p255_probe` 姿势）。
+#[cfg(test)]
+pub(crate) mod renorm_skip_probe {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static SKIP_HIT: AtomicU64 = AtomicU64::new(0);
+    static LZCNT_HIT: AtomicU64 = AtomicU64::new(0);
+    pub(crate) fn reset() {
+        SKIP_HIT.store(0, Relaxed);
+        LZCNT_HIT.store(0, Relaxed);
+    }
+    pub(crate) fn bump_skip() {
+        SKIP_HIT.fetch_add(1, Relaxed);
+    }
+    pub(crate) fn bump_lzcnt() {
+        LZCNT_HIT.fetch_add(1, Relaxed);
+    }
+    pub(crate) fn skip_hits() -> u64 {
+        SKIP_HIT.load(Relaxed)
+    }
+    pub(crate) fn lzcnt_hits() -> u64 {
+        LZCNT_HIT.load(Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod renorm_skip_default_tests {
+    use super::*;
+
+    /// 默认翻转判别式（撤掉翻转=红，K173/K184）：skip-on 与无条件 renorm 两分支**算术恒等**，
+    /// 字节对拍无法判别默认值——判别必须锁 gate 值本身。本测试锁纯函数 `ent_renorm_skip_from_env`：
+    /// env 未设（空/空白）必须解析为「关 skip」；显式 truthy 强制开；显式 falsy 关。纯函数
+    /// 不受 OnceLock 缓存/测试顺序影响，是最稳的翻转判别。
+    #[test]
+    fn renorm_skip_from_env_default_off_and_semantics() {
+        assert!(!ent_renorm_skip_from_env(""), "默认（env 未设）应关 skip");
+        assert!(!ent_renorm_skip_from_env("   "), "空白应关 skip");
+        assert!(ent_renorm_skip_from_env("1"), "KIMG_WEBP_ENT_RENORM_SKIP=1 应强制开 skip");
+        assert!(ent_renorm_skip_from_env("true"));
+        assert!(ent_renorm_skip_from_env("TRUE"));
+        assert!(ent_renorm_skip_from_env("on"));
+        assert!(!ent_renorm_skip_from_env("0"));
+        assert!(!ent_renorm_skip_from_env("false"));
+        assert!(!ent_renorm_skip_from_env("off"));
+        assert!(!ent_renorm_skip_from_env("OFF"));
+    }
 }
 
 /// RFC 6386 §7 宽窗口 bool 解码器：`value` 持有 8 位比较窗口 + 其下 `bits` 位后续输入，
@@ -254,9 +311,14 @@ pub(crate) fn ent_renorm_apply(bits: &mut i32, range_minus1: &mut u32, range: u3
     // renorm 跳过 = `renorm_skip && range >= 128`（原 `range < 128 || !renorm_skip` 的德摩根等价，
     // 输出逐字节一致）。写成分支嵌套：先测 renorm_skip（宏块级不变量，可留寄存器），再对 range
     // 直接 `cmp+jb`（用 `cmpl` 旗标，免 `seta` 物化 `range>=128` 后再 `testb` 合并）。
+    // 默认翻转后 renorm_skip 恒 false（无条件 renorm 快路径），数据分支被短路移除，只剩 lzcnt。
     if renorm_skip && range >= 128 {
+        #[cfg(test)]
+        renorm_skip_probe::bump_skip();
         *range_minus1 = range - 1;
     } else {
+        #[cfg(test)]
+        renorm_skip_probe::bump_lzcnt();
         let shift = range.leading_zeros() - 24;
         *range_minus1 = (range << shift) - 1;
         *bits -= shift as i32;

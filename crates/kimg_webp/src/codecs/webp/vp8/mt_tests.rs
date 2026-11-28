@@ -357,6 +357,115 @@
         );
     }
 
+    /// 整链判别（K173/K184 呼应 bpdec `renorm_skip_from_env_default_off_and_semantics` 纯函数
+    /// 单测）：override 复位 + env 清除后上游 `ent_renorm_skip()` 返回 false（走默认 OnceLock=关）。
+    /// env 已被外部显式置 truthy 的进程会「强制开 skip」而失败（等价用户覆盖默认，属预期）；
+    /// 正常测试进程不设该 env。
+    #[test]
+    fn ent_renorm_skip_gate_default_value() {
+        let _g = ENV_LOCK.lock().unwrap();
+        set_renorm_skip_override(None);
+        unsafe {
+            std::env::remove_var("KIMG_WEBP_ENT_RENORM_SKIP");
+        }
+        assert!(!ent_renorm_skip(), "默认 gate 值必须为 false（关 skip，走无条件 renorm 快路径）");
+        set_renorm_skip_override(None);
+    }
+
+    /// 硬闸：renorm skip 开关（`KIMG_WEBP_ENT_RENORM_SKIP` 默认=关）on/off 双路径输出
+    /// **逐字节一致**——skip-on 与无条件 renorm 是德摩根等价的两分支、算术单源（range≥128 时
+    /// `(range<<0)-1≡range-1`、`bits-=0`）。**K173 防假绿**：经 `#[cfg(test)]` 分支命中计数器
+    /// 证明 skip-on 运行**真的**走了 skip 分支（>0 次）、skip-off 运行 skip 分支 **0 次**（全走
+    /// lzcnt）——否则「两路字节相同」只是同一路径自对=假绿（override 未生效等）。再补「默认态
+    /// （override None → 默认 OnceLock）解码 == 显式关态」锁默认翻转。外部语料缺失 SKIP 是常态。
+    #[test]
+    fn renorm_skip_on_off_byte_exact_and_default_off() {
+        let _g = ENV_LOCK.lock().unwrap();
+        // 清外部 env，避免默认态污染（本测试以进程内 override 驱动双路径）。
+        unsafe {
+            std::env::remove_var("KIMG_WEBP_ENT_RENORM_SKIP");
+        }
+        let mut checked = 0usize;
+        let mut names: Vec<String> = webp_fixtures_support::webp_fixture_names();
+        names.sort();
+        for name in names {
+            let Some(p) = webp_fixtures_support::webp_fixture_path(&name) else {
+                continue;
+            };
+            let data = std::fs::read(&p).expect("read fixture");
+            let Ok(c) = container::parse(&data) else {
+                continue;
+            };
+            if c.family != container::Family::StaticLossy
+                && c.family != container::Family::LossyAlpha
+            {
+                continue;
+            }
+            // 对照侧 A：override true → 每宏块 renorm_skip=true（强制走 skip 分支）。
+            super::renorm_skip_probe::reset();
+            set_renorm_skip_override(Some(true));
+            let Some((on_yuv, on_rgba)) = decode_with_threads(&data, "0") else {
+                eprintln!("SKIP {name} skip-on 串行解码失败（外部语料不可解）");
+                continue;
+            };
+            let on_skip_hits = super::renorm_skip_probe::skip_hits();
+            // 对照侧 B（= 新的默认态）：override false → 无条件 renorm（全走 lzcnt）。
+            super::renorm_skip_probe::reset();
+            set_renorm_skip_override(Some(false));
+            let Some((off_yuv, off_rgba)) = decode_with_threads(&data, "0") else {
+                panic!("{name} skip-off 串行解码失败（skip-on 已成功）");
+            };
+            let off_skip_hits = super::renorm_skip_probe::skip_hits();
+            let off_lzcnt_hits = super::renorm_skip_probe::lzcnt_hits();
+            // K173：两路**真实执行**了不同分支，防同一路径自对假绿。
+            assert!(
+                on_skip_hits > 0,
+                "{name}: skip-on 运行应真实走 renorm skip 分支（当前 {on_skip_hits} 次）——若为 0 说明两路测了同一路径=假绿"
+            );
+            assert_eq!(
+                off_skip_hits, 0,
+                "{name}: skip-off 运行不应走 renorm skip 分支（当前 {off_skip_hits} 次）"
+            );
+            assert!(
+                off_lzcnt_hits > 0,
+                "{name}: skip-off 运行应真实走 lzcnt renorm 分支（当前 {off_lzcnt_hits} 次）"
+            );
+            assert_eq!(
+                on_yuv, off_yuv,
+                "{name}: renorm skip on/off YUV 平面逐字节一致"
+            );
+            assert_eq!(
+                on_rgba, off_rgba,
+                "{name}: renorm skip on/off RGBA 逐字节一致"
+            );
+            // 默认态（override None → 默认 OnceLock）解码 == 显式关态（锁默认翻转后默认为 off）。
+            set_renorm_skip_override(None);
+            let Some((def_yuv, def_rgba)) = decode_with_threads(&data, "0") else {
+                panic!("{name} 默认态串行解码失败");
+            };
+            assert_eq!(
+                def_yuv, off_yuv,
+                "{name}: 默认态与显式关态 YUV 平面逐字节一致"
+            );
+            assert_eq!(
+                def_rgba, off_rgba,
+                "{name}: 默认态与显式关态 RGBA 逐字节一致"
+            );
+            checked += 1;
+        }
+        set_renorm_skip_override(None);
+        unsafe {
+            std::env::remove_var("KIMG_WEBP_THREADS");
+        }
+        assert!(
+            checked >= 3,
+            "应至少对拍 3 个有损 fixture（当前 {checked}；缺外部语料）"
+        );
+        eprintln!(
+            "WEBP_RENORM_SKIP_PARITY_OK\t{checked}\t(skip_on≡skip_off ∧ default≡off; hit: on>0 ∧ off==0)"
+        );
+    }
+
     /// RC3 A/B 同窗对拍（release 手动跑 `-- --ignored`）：进程内 override 只翻「分支形开/关」，
     /// 同二进制同布局——隔离的恰是本改动的控制流差异（比跨构建对比更公平）。
     /// 输出 tri：`entropy_stage`（stage_clock 熵段累计，含 per-MB Instant 插桩，看相对变化）、
@@ -706,12 +815,13 @@
         }
     }
 
-    /// RC2 A/B：熵快道（ent 强制 ON）上 `KIMG_WEBP_ENT_RENORM_SKIP` 开（默认，range≥128 跳过
+    /// RC2 A/B：熵快道（ent 强制 ON）上 `KIMG_WEBP_ENT_RENORM_SKIP` 开（range≥128 跳过
     /// lzcnt+shl）vs 关（无条件 renorm）——lzcnt=1c 后「跳过」收益变化，本探针重新对拍。
     /// 进程内 override（`set_renorm_skip_override`）交错同窗，测 noise/testsrc2/photo。
-    /// 【评审实测结论（2026-11-03）】净口径「持平偏正」：noise 反而嫌 skipped（decode
-    /// ratio~0.96，无 skip 略快），testsrc2/photo 持平/略负——即 skip 分支整体不带来可测收益，
-    /// 亦无系统性伤害。因净口径不显著，保留默认开（既有语义）、不做外提/移除（证据驱动不硬动）。
+    /// 【2026-11-03 评审实测】原净口径「持平偏正」；【2026-11-27 默认翻转】同窗 A/B（libwebp
+    /// 锚平两窗一致）证无条件 renorm 更快：ST −11.7%（geomean kimg/C# 1.039→0.916）、
+    /// MT −15.3%（0.812→0.690）；已把默认翻转为「关 skip」（无条件 renorm，快路径），
+    /// `KIMG_WEBP_ENT_RENORM_SKIP=1` 保留供 A/B/回归强制开。本探针留作按需复核。
     #[test]
     #[ignore = "手动运行（release；RC2）"]
     fn ent_renorm_skip_ab_probe() {

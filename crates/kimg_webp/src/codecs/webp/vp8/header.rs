@@ -252,7 +252,8 @@ fn read_partitions(data: &[u8], count: usize) -> Result<Vec<&[u8]>> {
     }
     let mut offset = table_length;
     let mut parts = Vec::with_capacity(count);
-    for (i, &stored) in sizes[..count].iter().enumerate() {
+    for i in 0..count {
+        let stored = if i < size_count { sizes[i] } else { 0 };
         let size = if i == size_count {
             data.len() - offset
         } else {
@@ -316,4 +317,31 @@ pub(crate) fn compute_segment_parameters(
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// RFC 6386 §19.4：token 分区数 1..=8（`partition_count = 1 << read_literal(2)`，
+    /// 即 {1,2,4,8}）。尺寸表只装 count-1 个 3 字节分隔符，最后分区取余量；
+    /// `sizes: [usize; 7]` 恰好容纳 8 分区的分隔符，循环不得按 count 越界切片
+    /// （历史 bug：count=8 时 `sizes[..count]` panic）。
+    #[test]
+    fn read_partitions_supports_legal_1_to_8_partitions() {
+        for count in [1usize, 2, 4, 8] {
+            let size_count = count - 1;
+            let data = vec![0u8; size_count * 3 + 8];
+            let parts = read_partitions(&data, count).expect("合法分区数应成功");
+            assert_eq!(parts.len(), count, "count={count} 分区数");
+            for (i, p) in parts.iter().enumerate() {
+                if i < size_count {
+                    assert_eq!(p.len(), 0, "count={count} 分区 {i} 为尺寸表 0 分隔");
+                } else {
+                    assert_eq!(p.len(), 8, "count={count} 最后分区取余量");
+                }
+            }
+        }
+    }
+}
+
 
