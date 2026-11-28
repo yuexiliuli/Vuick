@@ -37,7 +37,7 @@ mod rows;
 #[allow(dead_code)]
 mod find_goto;
 
-pub(crate) use find_goto::{FindBtn, FindTipState};
+pub(crate) use find_goto::{FindBtn, FindTipState, FindToggle};
 
 pub(crate) use render::merge_highlights;
 // 超长行深横滚快道的前缀宽索引类型（RowData 携带、`build_rows` 建/取，见
@@ -554,6 +554,9 @@ pub struct CodeEditor {
     pending_scroll_line: Option<usize>,
 
     // —— 配置 ——
+    /// 文档是否只读（宿主标志）：只读时替换按钮置灰、替换动作 no-op，禁止在只读缓冲上
+    /// 落编辑。默认 `false`；shell（EPUB/PDF 只读预览等）经 [`Self::set_readonly`] 设置。
+    readonly: bool,
     tab_size: usize,
     /// 代码折叠（视图层投影：视觉行 ↔ 逻辑行映射；不改 Rope）。
     folds: FoldMap,
@@ -633,6 +636,12 @@ pub struct CodeEditor {
     find_input: Option<gpui::Entity<ui::input::InputState>>,
     /// find 卡片图标按钮的悬停提示状态（按钮内 hover + 卡片内小浮层）。
     find_tip: FindTipState,
+    /// 查找替换输入框实体（`ui::InputState`，IME/编辑/焦点自理；首次打开懒创建）。
+    find_replace: Option<gpui::Entity<ui::input::InputState>>,
+    /// 查找替换输入框「文本变化向 / Enter 单处替换」订阅句柄（首开时懒创建）。
+    _find_replace_sub: Option<gpui::Subscription>,
+    /// 查找替换串（与替换输入框文本同步；关条后保留供下次复用，同 `find.query` 持久化）。
+    find_replace_text: String,
     // —— 编辑区内跳转行（Ctrl+G）——
     /// 跳转行状态机/输入缓存/防抖代号/内联提示（纯逻辑，见 `crate::editor::goto`）。
     goto: crate::editor::goto::GoToOverlay,

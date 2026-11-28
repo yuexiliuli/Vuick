@@ -7,3 +7,4 @@ include!("tests/find.rs");
 include!("tests/goto.rs");
 include!("tests/tab.rs");
 include!("tests/focus_caret.rs");
+include!("tests/row_layout_cache_probe.rs");

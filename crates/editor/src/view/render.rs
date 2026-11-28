@@ -27,8 +27,8 @@ use ui::scrollbar::{Scrollbar, ScrollbarHandle, ScrollbarMode};
 
 use super::editing::bracket_guide_color;
 use super::{
-    CARET_WIDTH_PX, CodeEditor, EditorEvent, FOLD_ARROW_SLOT_PX, FindBtn, GUTTER_LEFT_PAD_PX,
-    GUTTER_RIGHT_PAD_PX, MIN_VISIBLE_ROWS, RowData, RowView,
+    CARET_WIDTH_PX, CodeEditor, EditorEvent, FOLD_ARROW_SLOT_PX, FindBtn, FindToggle,
+    GUTTER_LEFT_PAD_PX, GUTTER_RIGHT_PAD_PX, MIN_VISIBLE_ROWS, RowData, RowView,
 };
 use config::layout::{
     BRACKET_GUIDE_ACTIVE_WIDTH, BRACKET_GUIDE_WIDTH, BRACKET_GUIDES_MODE, BracketGuidesMode,
@@ -884,8 +884,11 @@ impl CodeEditor {
             .absolute()
             .top(px(8.))
             .right(card_w)
+            // 两行布局：第 1 行 = 查询输入 + 计数 + 导航/关闭；第 2 行 = 开关 + 替换输入
+            // + 替换/全部替换。列方向让两行各自紧凑、整卡宽仍受控（既有「紧凑卡」几何断言）。
             .flex()
-            .items_center()
+            .flex_col()
+            .items_end()
             .gap(px(4.))
             .pl(px(8.))
             .pr(px(4.))
@@ -903,8 +906,9 @@ impl CodeEditor {
             // 为 Submit/Cancel 事件上抛（find_goto.rs 订阅处理），不再挂容器 on_key_down。
             .on_mouse_down(MouseButton::Left, cx.listener(Self::find_bar_mouse_down));
 
-        // ①输入框（`ui::InputState`，IME/组合/UTF-16 依赖其既有实现，本任务不动）。
-        card = card.child(
+        // 第 1 行：①输入框 ②index/count 计数 ③④⑤ 上一项 / 下一项 / 关闭（图标钮）。
+        let mut row1 = div().flex().items_center().gap(px(4.));
+        row1 = row1.child(
             div()
                 .id("find-bar-input-wrap")
                 .debug_selector(|| "find-bar-input-wrap".into())
@@ -916,8 +920,7 @@ impl CodeEditor {
                         .unwrap_or_else(|| div().into_any_element()),
                 ),
         );
-        // ②index/count 计数（紧凑「i/N / 无匹配 / i/N+」）。
-        card = card.child(
+        row1 = row1.child(
             div()
                 .id("find-count")
                 .debug_selector(|| "find-count".into())
@@ -930,22 +933,67 @@ impl CodeEditor {
                 .text_size(px(12.))
                 .child(status),
         );
-        // ③④⑤ 上一项 / 下一项 / 关闭（图标钮，`FindBtn` 自管 glyph/id/提示文案）。
         for (btn, enabled) in [
             (FindBtn::Prev, self.find_btn_enabled(FindBtn::Prev)),
             (FindBtn::Next, self.find_btn_enabled(FindBtn::Next)),
             (FindBtn::Close, true),
         ] {
-            card = card.child(self.find_icon_button(btn, enabled, fg, fg_disabled, hover_fill, cx));
+            row1 = row1.child(self.find_icon_button(btn, enabled, fg, fg_disabled, hover_fill, cx));
         }
-        // 悬停提示小浮层：按钮 hover 延迟后显示中文提示，锚在卡片下方右缘（按钮簇右侧
-        // 下方），无 id → 无 hitbox → 不拦鼠标、不抢焦点。
+        card = card.child(row1);
+
+        // 第 2 行：⑥正则开关 ⑦大小写开关 ⑧替换输入框 ⑨替换 ⑩全部替换。
+        let mut row2 = div().flex().items_center().gap(px(4.));
+        for toggle in [FindToggle::Regex, FindToggle::Case] {
+            row2 = row2.child(self.find_toggle_chip(toggle, fg, fg_muted, hover_fill, cx));
+        }
+        row2 = row2.child(
+            div()
+                .id("find-replace-input-wrap")
+                .debug_selector(|| "find-replace-input-wrap".into())
+                .w(px(120.))
+                .h(px(24.))
+                .child(
+                    self.find_replace
+                        .clone()
+                        .map(|i| i.into_any_element())
+                        .unwrap_or_else(|| div().into_any_element()),
+                ),
+        );
+        let replace_allowed = self.find_replace_allowed();
+        // 替换 / 全部替换灰态统一：均可 = 非只读 ∧ 非空查询 ∧ 有匹配（0 匹配时两按钮
+        // 一起置灰，避免「替换」灰而「全部替换」亮的观感不一致；点击仍走 no-op 兜底）。
+        let replace_enabled = replace_allowed && !self.find.matches.is_empty();
+        row2 = row2.child(self.find_replace_button(
+            "find-replace-btn",
+            "替换",
+            replace_enabled,
+            false,
+            fg,
+            fg_disabled,
+            hover_fill,
+            cx,
+        ));
+        row2 = row2.child(self.find_replace_button(
+            "find-replace-all-btn",
+            "全部替换",
+            replace_enabled,
+            true,
+            fg,
+            fg_disabled,
+            hover_fill,
+            cx,
+        ));
+        card = card.child(row2);
+
+        // 悬停提示小浮层：导航按钮 hover 延迟后显示中文提示，锚在卡片下方右缘（两行
+        // 卡片之下），无 id → 无 hitbox → 不拦鼠标、不抢焦点。
         if let Some(btn) = self.find_tip.shown_btn() {
             card = card.child(
                 div()
                     .debug_selector(|| "find-tip".into())
                     .absolute()
-                    .top(px(32.))
+                    .top(px(58.))
                     .right(px(0.))
                     .bg(card_bg)
                     .border_1()
@@ -960,6 +1008,71 @@ impl CodeEditor {
             );
         }
         card
+    }
+
+    /// find 卡片开关钮（正则 / 大小写）：有状态 toggle——开 = 命中标记底（selected_bg）
+    /// + 前景色；关 = 透明底 + 淡化文字。点击翻转 + 立即重扫（开关变即失效重算）。
+    fn find_toggle_chip(
+        &self,
+        toggle: FindToggle,
+        fg: Hsla,
+        fg_muted: Hsla,
+        selected_bg: Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let id = toggle.id();
+        let on = toggle.is_on(&self.find);
+        div()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .flex()
+            .flex_none()
+            .px(px(6.))
+            .h(px(20.))
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .bg(if on { selected_bg } else { gpui::transparent_black() })
+            .text_color(if on { fg } else { fg_muted })
+            .child(toggle.label().to_string())
+            .on_click(cx.listener(move |this, _e, window, cx| {
+                this.find_toggle_clicked(window, cx, toggle);
+            }))
+    }
+
+    /// find 卡片「替换 / 全部替换」按钮：文本钮——可用 = 前景色 + 命中标记底（动作感）；
+    /// 禁用（只读/空查询）置灰。点击走 `find_replace_clicked`（单处 / 全部）。
+    fn find_replace_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        enabled: bool,
+        all: bool,
+        fg: Hsla,
+        fg_disabled: Hsla,
+        selected_bg: Hsla,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .flex()
+            .flex_none()
+            .px(px(6.))
+            .h(px(20.))
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .bg(if enabled { selected_bg } else { gpui::transparent_black() })
+            .text_color(if enabled { fg } else { fg_disabled })
+            .child(label.to_string())
+            .on_click(cx.listener(move |this, _e, window, cx| {
+                this.find_replace_clicked(window, cx, all);
+            }))
     }
 
     /// find 卡片图标按钮：glyph + 悬停底色 + 悬停提示 + 点击导航。禁态（无匹配/无查询）

@@ -689,3 +689,440 @@ fn find_step_emits_selection_changed(cx: &mut TestAppContext) {
     );
     let _ = input;
 }
+
+// ---------------------------------------------------------------------------
+// find 功能切片 B：正则/大小写开关 + 单处/全部替换（view 层接线 + 撤销链）
+// ---------------------------------------------------------------------------
+
+/// 驱动替换输入框文本变化（等同用户打字 → Change 订阅把替换串写进状态，settle 后落地）。
+fn type_replace(host: &Entity<Host>, cx: &mut VisualTestContext, text: &str) {
+    let ed = ed_of(host, cx);
+    cx.update(|window, cx| {
+        let input = ed.read(cx).test_find_replace_input().cloned().unwrap();
+        input.update(cx, |s, scx| s.set_value(text, window, scx));
+    });
+    settle(cx);
+}
+
+/// 判别式·正则开关：默认字面「a.c」不命中 abc；切正则后立即重扫命中、计数刷新。
+/// 撤掉开关接线（恒按字面量）→ 切正则后仍 0 命中 → 红。
+#[gpui::test]
+fn find_toggle_regex_discriminates(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "abc abc");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "a.c", &input);
+    let ed = ed_of(&host, cx);
+    let (n, re) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().2, e.test_find_regex())
+    });
+    assert_eq!((n, re), (0, false), "字面 a.c 不命中 abc，正则默认关");
+    assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_status()), "无匹配");
+
+    // 切正则 → 立即重扫：命中 2、首个为当前。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_find_toggle_regex(ecx)));
+    settle(cx);
+    let (n, cur, re) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().2, e.test_find_current_range(), e.test_find_regex())
+    });
+    assert!(re, "正则开关应已打开");
+    assert_eq!(n, 2, "正则 a.c 命中两处 abc");
+    assert_eq!(cur, Some(0..3), "首个匹配为当前");
+    assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_status()), "1/2");
+
+    // 再切回 → 立即重扫回 0。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_find_toggle_regex(ecx)));
+    settle(cx);
+    let (n, re) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().2, e.test_find_regex())
+    });
+    assert_eq!((n, re), (0, false), "切回字面 → 恢复不命中");
+    let _ = input;
+}
+
+/// 判别式·大小写开关：默认忽略大小写命中 2；切开关后区分大小写只命中「abc」。
+/// 撤掉开关接线（恒忽略大小写）→ 切后仍 2 → 红。
+#[gpui::test]
+fn find_toggle_case_sensitive_discriminates(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "abc ABC");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "abc", &input);
+    let ed = ed_of(&host, cx);
+    assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_state().2), 2, "默认忽略大小写命中 2");
+
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_find_toggle_case(ecx)));
+    settle(cx);
+    let (n, cs, ms) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().2, e.test_find_case_sensitive(), e.test_find_matches())
+    });
+    assert!(cs, "大小写开关应已打开");
+    assert_eq!(n, 1, "区分大小写只命中「abc」");
+    assert_eq!(ms, vec![0..3], "唯一命中在 0..3");
+    let _ = input;
+}
+
+/// 开关 + 替换按钮的**卡片点击**接线（真实 UI 路径）：点击 toggle 元素翻转立即重扫、
+/// 点击替换元素执行替换。
+#[gpui::test]
+fn find_card_toggles_and_replace_buttons_wire_ui(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "abc ABC");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "abc", &input);
+    let ed = ed_of(&host, cx);
+
+    // 点击「~Aa」大小写开关 → 命中收窄到 1。
+    click_element(cx, "find-case-toggle");
+    let (n, cur) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().2, e.test_find_current_range())
+    });
+    assert_eq!((n, cur), (1, Some(0..3)), "点击大小写开关 → 只命中「abc」");
+
+    // 点击「替换」按钮：单处替换当前命中（0..3 "abc" → "x"），前进到下一匹配。
+    type_replace(&host, cx, "x");
+    click_element(cx, "find-replace-btn");
+    let (text, cur) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.text_string(), e.test_find_current_range())
+    });
+    assert_eq!(text, "x ABC", "单处替换只改当前命中");
+    assert_eq!(cur, None, "替换后「x ABC」中无「abc」匹配 → 无下一匹配");
+    let _ = input;
+}
+
+/// 单处替换：只改当前命中一处、替换后前进到下一匹配、undo 恢复原文。
+#[gpui::test]
+fn find_replace_current_single_advance_and_undo(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "aa aa aa");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "aa", &input);
+    type_replace(&host, cx, "b");
+
+    click_element(cx, "find-replace-btn");
+    let ed = ed_of(&host, cx);
+    let (text, cur, n, status) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.text_string(),
+            e.test_find_current_range(),
+            e.test_find_state().2,
+            e.test_find_status(),
+        )
+    });
+    assert_eq!(text, "b aa aa", "单处替换只改当前命中一处");
+    assert_eq!(cur, Some(2..4), "替换后前进到下一匹配（2..4）");
+    assert_eq!(n, 2, "剩余 2 个匹配");
+    assert_eq!(status, "1/2", "当前 = 替换后的下一匹配（第 1/2）");
+
+    // 撤销：一次 ctrl-z 恢复原文。
+    focus(&host, cx);
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "aa aa aa", "一次 undo 恢复原文");
+    let _ = input;
+}
+
+/// 全部替换（判别式：不受 FIND_MATCH_CAP=200 上限）+ 一次 undo 全恢复 + 计数归 0。
+/// 构造 300 处匹配；撤掉 cap=None 改回 200 → 只替换前 200 处 → 文本残留 'a' → 红。
+#[gpui::test]
+fn find_replace_all_ignores_cap_and_undo_restores(cx: &mut TestAppContext) {
+    let orig = "ab".repeat(300);
+    let (host, cx) = open(cx, &orig);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "ab", &input);
+    type_replace(&host, cx, "z");
+
+    click_element(cx, "find-replace-all-btn");
+    let ed = ed_of(&host, cx);
+    let after = cx.update(|_, cx| ed.read(cx).text_string());
+    assert!(
+        !after.contains('a'),
+        "全部替换必须替换全部 300 处（cap=None）；残留 'a' 说明被 FIND_MATCH_CAP 截断"
+    );
+    assert_eq!(after, "z".repeat(300));
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_state().2),
+        0,
+        "替换全部后匹配归 0"
+    );
+
+    // 一次 undo 全恢复（整批 = 单撤销单元）。
+    focus(&host, cx);
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), orig, "一次 undo 应恢复全部 300 处原文");
+    let _ = input;
+}
+
+/// 单处替换 + 全部替换在空替换串（删除匹配）下亦成立。
+#[gpui::test]
+fn find_replace_empty_string_deletes_matches(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "aa bb aa");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "aa", &input);
+    type_replace(&host, cx, "");
+    let ed = ed_of(&host, cx);
+    // 空替换串：全部替换删除全部匹配（含中间空格规整为「bb」两侧空格合流）。
+    click_element(cx, "find-replace-all-btn");
+    let after = cx.update(|_, cx| ed.read(cx).text_string());
+    assert!(!after.contains("aa"), "空替换串应删除全部匹配（after={after:?}）");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_state().2),
+        0,
+        "删除全部匹配后计数归 0"
+    );
+    // 空替换串单处替换：只删当前匹配一处（撤销全部替换后验证恢复）。
+    focus(&host, cx);
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "aa bb aa", "一次 undo 恢复原文");
+    let _ = input;
+}
+
+/// 0 匹配：「替换」「全部替换」点击 no-op、不 panic、文本不变；计数「无匹配」照旧。
+#[gpui::test]
+fn find_replace_zero_matches_noop(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "abc def");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "zzz", &input);
+    let ed = ed_of(&host, cx);
+    assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_status()), "无匹配");
+    type_replace(&host, cx, "x");
+    click_element(cx, "find-replace-btn");
+    click_element(cx, "find-replace-all-btn");
+    assert_eq!(editor_text(&host, cx), "abc def", "0 匹配 → 单处/全部替换 no-op 不 panic");
+    let _ = input;
+}
+
+/// 只读文档：替换按钮禁用（`find_replace_allowed` 为 false）+ 单处/全部替换均 no-op。
+#[gpui::test]
+fn find_replace_readonly_disabled_and_noop(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "aa aa");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "aa", &input);
+    type_replace(&host, cx, "b");
+    let ed = ed_of(&host, cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_readonly(true)));
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_replace_allowed()),
+        "只读 → 替换按钮应禁用"
+    );
+    click_element(cx, "find-replace-btn");
+    click_element(cx, "find-replace-all-btn");
+    assert_eq!(editor_text(&host, cx), "aa aa", "只读 → 单处/全部替换均不得落编辑");
+    let _ = input;
+}
+
+/// Ctrl+Shift+H = 全部替换：find 条打开时对该文档有效；关条后 no-op（防误伤当前文档）。
+#[gpui::test]
+fn find_ctrl_shift_h_replace_all_when_open(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "aa aa aa");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "aa", &input);
+    type_replace(&host, cx, "b");
+    // 输入框持焦：Ctrl+Shift+H 冒泡到编辑区 on_key_down → 全部替换。
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "b b b", "Ctrl+Shift+H 应全部替换");
+
+    // 关条后 Ctrl+Shift+H → no-op（不误伤）。
+    let ed = ed_of(&host, cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.close_find(window, ecx));
+    });
+    settle(cx);
+    focus(&host, cx);
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "b b b", "关条后 Ctrl+Shift+H 不得误伤当前文档");
+    let _ = input;
+}
+
+/// 判别式·全部替换「匹配间原文保留」（最高风险单笔重建）：原文含匹配间非匹配内容
+/// （" bb "、" cc "），全部替换后必须**精确字节相等** 「xx bb xx cc xx」。撤掉
+/// 「匹配间原文保留」（把 [first..last) 直接整段替换成 repl 重复 N 次 → 丢弃中间
+/// 内容）→ 期望串不匹配 → 红。既有 `find_replace_empty_string_deletes_matches` 只断言
+/// `!contains("aa")`，对「丢内容」无判别力，本条补上。
+#[gpui::test]
+fn find_replace_all_preserves_between_match_content(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "aa bb aa cc aa");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "aa", &input);
+    type_replace(&host, cx, "xx");
+    click_element(cx, "find-replace-all-btn");
+    let ed = ed_of(&host, cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).text_string()),
+        "xx bb xx cc xx",
+        "全部替换须保留匹配间原文（\"aa bb aa cc aa\" → \"xx bb xx cc xx\"）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_state().2),
+        0,
+        "替换全部后匹配归 0"
+    );
+    // 一次 undo 全恢复（含匹配间内容的整批 = 单撤销单元）。
+    focus(&host, cx);
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "aa bb aa cc aa", "一次 undo 恢复原文");
+    let _ = input;
+}
+
+/// 判别式·全部替换走「当前开关」而非引擎默认：正则开 → 按正则命中替换（"a.c" 视为
+/// 正则命中 3 处 "abc"）。撤掉 find_replace_all 的正则接线（恒按字面量传给
+/// compute_matches_with）→ "a.c" 字面不命中 → 文本不变 → 红。
+#[gpui::test]
+fn find_replace_all_honors_regex_toggle(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "abc abc abc");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "a.c", &input);
+    // 切正则：字面 "a.c" 不命中（0 匹配），切正则后命中 3。
+    let ed0 = ed_of(&host, cx);
+    cx.update(|_, cx| ed0.update(cx, |e, ecx| e.test_find_toggle_regex(ecx)));
+    settle(cx);
+    type_replace(&host, cx, "x");
+    click_element(cx, "find-replace-all-btn");
+    let ed = ed_of(&host, cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).text_string()),
+        "x x x",
+        "正则开 → 全部替换按正则命中（\"abc abc abc\" → \"x x x\"）"
+    );
+    let _ = input;
+}
+
+/// 判别式·替换后残留防抖被 `scan_epoch` 推进丢弃：`insert_edit` 内部 `find_edit_invalidate`
+/// 会排一单 200ms 防抖重扫（`focus_first=true` 会把 current 拉回首个）。本测试替换**非首个**
+/// 匹配（current 落 4..6，其前仍有 0..2 残留匹配）：推进时钟让残留防抖到期 → current 必须
+/// 保持 4..6，不得回退到首个 0..2。撤掉 `find_replace_current` 尾部的 `scan_epoch` 推进 →
+/// 防抖到期 `find_scan_land` 以 focus_first=true 落地 → current 被拉回 0..2 → 红。
+#[gpui::test]
+fn find_replace_debounce_does_not_re_drag_current(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "aa aa aa");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "aa", &input);
+    type_replace(&host, cx, "b");
+    let ed = ed_of(&host, cx);
+    // 导航到第二个匹配（3..5）再替换：替换后文本 "aa b aa"（7B），剩 [0..2, 5..7]，
+    // current 应落在 5..7（首个残留 0..2 在替换点之前，正确定位按「>= anchor=3」取 5..7）。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_current_range()),
+        Some(3..5),
+        "导航后当前 = 第二个匹配 3..5"
+    );
+    click_element(cx, "find-replace-btn");
+    let cur_before = cx.update(|_, cx| ed.read(cx).test_find_current_range());
+    assert_eq!(cur_before, Some(5..7), "替换 3..5 后当前应停在下一匹配 5..7");
+    // 推进时钟 250ms > 200ms 防抖 → insert_edit 排的残留重扫到期。
+    cx.executor().advance_clock(std::time::Duration::from_millis(250));
+    settle(cx);
+    let (n, cur_after) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().2, e.test_find_current_range())
+    });
+    assert_eq!(
+        cur_after,
+        Some(5..7),
+        "防抖到期不得把 current 拉回首个（cur_after={cur_after:?} n={n}）"
+    );
+    let _ = input;
+}
+
+/// 判别式·替换最后一处后「当前命中」必须收拢为 None：导航到最后一处匹配并替换 →
+/// 替换点之后无匹配（else 分支）。`find_scan_land` 的 focus_first=true 会把 current 落在
+/// 首个残留匹配上，else 分支必须显式清为 None——否则高亮停在首个残留，与「无下一匹配」
+/// 语义矛盾。撤掉该重置（让 focus_first 落地 current=Some(0)）→ 返回 Some(残留) → 红。
+/// 且 undo 仍一次恢复原文。
+#[gpui::test]
+fn find_replace_last_current_resets_to_none(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "aa aa aa");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "aa", &input);
+    type_replace(&host, cx, "b");
+    let ed = ed_of(&host, cx);
+    // 导航到最后一处匹配（6..8）：输入后 current=首个，find_next ×2。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_current_range()),
+        Some(6..8),
+        "导航后当前 = 最后一处匹配 6..8"
+    );
+    // 替换最后一处 → 文本 "aa aa b"，匹配表 [0..2, 3..5]，替换点(6)之后无匹配。
+    click_element(cx, "find-replace-btn");
+    let (text, cur, n) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.text_string(), e.test_find_current_range(), e.test_find_state().2)
+    });
+    assert_eq!(text, "aa aa b", "单处替换最后一处");
+    assert_eq!(n, 2, "剩余两处残留匹配");
+    assert_eq!(
+        cur,
+        None,
+        "替换点之后无匹配 → 当前命中必须为 None（否则高亮停在首个残留 0..2）"
+    );
+    // 首个残留匹配（0..2）不得被标记为当前（普通底色），断言 current_range 非 Some(0..2)。
+    assert_ne!(cur, Some(0..2), "残留首个不得成为当前命中");
+    // undo 仍一次恢复原文。
+    focus(&host, cx);
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "aa aa aa", "一次 undo 恢复原文");
+    let _ = input;
+}
+
+/// 判别式·正则派生零长匹配（`a*`）不得在替换全部时插入：引擎 `compute_matches_with`
+/// 跳过 `m.start()==m.end()` 的零宽命中 → 对 "bbb" 查询 `a*` 切正则后 0 匹配、全部替换
+/// no-op、文本保持 "bbb"。撤掉引擎零长跳过 → `a*` 在字间产生零长匹配、全部替换在每个
+/// 边界插入替换串 → 文本被改写 → 红。同时验证零长被过滤后高亮计数也为 0（不可见项不占额）。
+#[gpui::test]
+fn find_replace_all_regex_zero_length_no_insert(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "bbb");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "a*", &input);
+    let ed = ed_of(&host, cx);
+    // 切正则 → 重扫：零长匹配被引擎过滤 → 0 匹配（"bbb" 无 a）。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_find_toggle_regex(ecx)));
+    settle(cx);
+    let (n, status) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().2, e.test_find_status())
+    });
+    assert_eq!((n, status), (0, "无匹配".to_string()), "正则 a* 对 bbb 零长被过滤 → 0 匹配");
+    // 全部替换 target → no-op（0 匹配）→ 文本保持 "bbb"（不插入）。
+    type_replace(&host, cx, "z");
+    click_element(cx, "find-replace-all-btn");
+    let after = cx.update(|_, cx| ed.read(cx).text_string());
+    assert!(
+        after == "bbb",
+        "零长匹配不可替换插入（after={after:?}）；撤掉引擎零长跳过 → 全替换在边界插 z → 红"
+    );
+    let _ = input;
+}

@@ -148,6 +148,10 @@ impl CodeEditor {
                 .into(),
             find_input: None,
             find_tip: FindTipState::default(),
+            find_replace: None,
+            _find_replace_sub: None,
+            find_replace_text: String::new(),
+            readonly: false,
             goto: crate::editor::goto::GoToOverlay::default(),
             _goto_sub: None,
             goto_input: None,
@@ -156,6 +160,17 @@ impl CodeEditor {
 
     pub fn focus_handle(&self) -> FocusHandle {
         self.focus_handle.clone()
+    }
+
+    /// 文档是否只读（替换/编辑被禁止的宿主标志）。只读时替换按钮置灰、替换动作 no-op。
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    /// 设置文档只读：宿主（shell）对只读预览（EPUB/PDF 等）调用，替换/编辑入口据此
+    /// 禁用，禁止在只读缓冲上落编辑。
+    pub fn set_readonly(&mut self, readonly: bool) {
+        self.readonly = readonly;
     }
 
     /// 设置语法高亮语言（`Some("rust")` / `None` 关闭）。

@@ -14,6 +14,8 @@ use gpui::{
     Window,
 };
 
+use crate::editor::undo::EditIntent;
+
 use super::{
     CodeEditor,
 };
@@ -64,6 +66,42 @@ impl FindBtn {
             FindBtn::Prev => "上一项",
             FindBtn::Next => "下一项",
             FindBtn::Close => "关闭",
+        }
+    }
+}
+
+/// find 卡片开关（正则 / 大小写）：渲染层入口 + 元素 id。开关是**有状态** toggle
+/// （开 = 命中标记亮），与图标按钮（`FindBtn`）形态不同，各自独立渲染。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FindToggle {
+    /// 正则模式开关（`"正则"`；on = 命中）。
+    Regex,
+    /// 大小写敏感开关（`"Aa"`；on = 区分大小写）。
+    Case,
+}
+
+impl FindToggle {
+    /// 元素 id（find-* 命名稳定性约束内新增）。
+    pub(crate) fn id(&self) -> &'static str {
+        match self {
+            FindToggle::Regex => "find-regex-toggle",
+            FindToggle::Case => "find-case-toggle",
+        }
+    }
+
+    /// 开关标签文字。
+    pub(crate) fn label(&self) -> &'static str {
+        match self {
+            FindToggle::Regex => "正则",
+            FindToggle::Case => "Aa",
+        }
+    }
+
+    /// 当前开关开态（均默认关）。
+    pub(crate) fn is_on(&self, find: &crate::editor::find::FindOverlay) -> bool {
+        match self {
+            FindToggle::Regex => find.regex,
+            FindToggle::Case => find.case_sensitive,
         }
     }
 }
@@ -122,6 +160,31 @@ impl CodeEditor {
             }));
             self.find_input = Some(input);
         }
+        // 替换输入框（懒创建一次）：文本变化 → 同步替换串（不重扫，仅影响替换动作）；
+        // 替换框内 Enter/Shift+Enter → 单处替换；Esc → 关条（同 find 输入框）。
+        if self._find_replace_sub.is_none() {
+            let input = cx.new(|cx| {
+                ui::input::InputState::new(window, cx)
+                    .placeholder("替换为…")
+                    .paste_mode(ui::input::PasteMode::StripNewlines)
+            });
+            let input_entity = input.clone();
+            let weak_ed = cx.weak_entity();
+            self._find_replace_sub = Some(window.subscribe(&input, cx, move |_, ev, window, cx| {
+                let Some(ed) = weak_ed.upgrade() else {
+                    return;
+                };
+                ed.update(cx, |ed, cx| match ev {
+                    ui::input::InputEvent::Change => {
+                        ed.find_replace_text = input_entity.read(cx).value().to_string();
+                        cx.notify();
+                    }
+                    ui::input::InputEvent::Submit { .. } => ed.find_replace_current(cx),
+                    ui::input::InputEvent::Cancel => ed.close_find(window, cx),
+                });
+            }));
+            self.find_replace = Some(input);
+        }
         let was_open = self.find.open;
         self.find.open_bar();
         self.find_tip = FindTipState::default();
@@ -131,6 +194,15 @@ impl CodeEditor {
         {
             let q = self.find.query.clone();
             input.update(cx, |s, scx| s.replace(q, window, scx));
+        }
+        // 替换串同样回显（持久化，同 `find_replace_text`）。
+        if !was_open
+            && let Some(input) = self.find_replace.clone()
+        {
+            let v = self.find_replace_text.clone();
+            if !v.is_empty() {
+                input.update(cx, |s, scx| s.replace(v, window, scx));
+            }
         }
         // 输入框自动聚焦（已打开时重复 Ctrl+F 也聚焦回输入框）。
         if let Some(input) = self.find_input.clone() {
@@ -197,14 +269,19 @@ impl CodeEditor {
         .detach();
     }
 
-    /// 用**当前查询词**重扫并落地（同步；防抖到期 / Enter / F3 导航共用）。
+    /// 用**当前查询词 + 当前开关**重扫并落地（同步；防抖到期 / Enter / F3 导航共用）。
+    /// 高亮路径维持 [`FIND_MATCH_CAP`] 上限（与「全部替换」的 cap=None 区分）。
     fn find_scan_land(&mut self, cx: &mut Context<Self>) {
         let query = self.find.query.clone();
         let ver = self.buffer.version();
-        let (matches, capped) = crate::editor::find::compute_matches(
+        let (matches, capped) = crate::editor::find::compute_matches_with(
             &self.buffer,
             &query,
-            crate::editor::find::FIND_MATCH_CAP,
+            crate::editor::find::FindOptions {
+                regex: self.find.regex,
+                case_sensitive: self.find.case_sensitive,
+                cap: Some(crate::editor::find::FIND_MATCH_CAP),
+            },
         );
         self.find.dirty = false; // 本次落地即消费脏标记（否则每次导航都误判「待重算」重定位回首个）
         self.find.land(ver, query, matches, capped, true);
@@ -277,6 +354,166 @@ impl CodeEditor {
             let fh = input.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
         }
+    }
+
+    // -----------------------------------------------------------------
+    // 开关 + 替换（slice B）
+    // -----------------------------------------------------------------
+
+    /// 正则开关：翻转 + 立即重扫（开关变 → `fresh_for` 判失效重算，高亮/计数即刻刷新，
+    /// 不必等防抖）。默认关（字面量匹配，与历史一致）。
+    pub(super) fn find_apply_regex_toggle(&mut self, cx: &mut Context<Self>) {
+        self.find.regex = !self.find.regex;
+        self.find.invalidate();
+        self.find_scan_land(cx);
+        cx.notify();
+    }
+
+    /// 大小写开关：翻转 + 立即重扫（同上）。默认关 = 忽略大小写（与历史一致）。
+    pub(super) fn find_apply_case_toggle(&mut self, cx: &mut Context<Self>) {
+        self.find.case_sensitive = !self.find.case_sensitive;
+        self.find.invalidate();
+        self.find_scan_land(cx);
+        cx.notify();
+    }
+
+    /// find 卡片开关点击：正则/大小写翻转 + 立即重扫；点击后回焦查询输入框（连续查找
+    /// 不丢输入）。禁态（条未开）不会渲染，无守卫必要。
+    pub(super) fn find_toggle_clicked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        btn: FindToggle,
+    ) {
+        match btn {
+            FindToggle::Regex => self.find_apply_regex_toggle(cx),
+            FindToggle::Case => self.find_apply_case_toggle(cx),
+        }
+        if self.find.open
+            && let Some(input) = self.find_input.clone()
+        {
+            let fh = input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+    }
+
+    /// 替换相关按钮是否可用（渲染置灰 + 点击守卫共用）：**只读或空查询 → 禁用**；
+    /// 0 匹配时仍可用、点击走 no-op（见 `find_replace_current` 的 0 匹配早退）。高亮
+    /// 路径维持 `FIND_MATCH_CAP` 上限，与「全部替换 cap=None」互不影响。
+    pub(super) fn find_replace_allowed(&self) -> bool {
+        !self.readonly && !self.find.query.is_empty()
+    }
+
+    /// find 卡片「替换 / 全部替换」按钮点击：单处 = 替换当前命中并前进；全部 = 全量
+    /// 替换（一个撤销单元）。禁态（只读/空查询）不动作；0 匹配 no-op。点击后回焦查询
+    /// 输入框（连续替换不丢输入）。
+    pub(super) fn find_replace_clicked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        all: bool,
+    ) {
+        if !self.find_replace_allowed() {
+            return;
+        }
+        if all {
+            self.find_replace_all(cx);
+        } else {
+            self.find_replace_current(cx);
+        }
+        if self.find.open
+            && let Some(input) = self.find_input.clone()
+        {
+            let fh = input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        }
+    }
+
+    /// Ctrl+Shift+H：全部替换（仅 find 条打开时有效；条未开 = no-op，防误伤当前文档）。
+    /// 键位选择：Enter/Shift+Enter 已被输入框收敛为导航（Submit），Ctrl+Enter/Alt+Enter
+    /// 亦被输入框当普通 Enter 吞掉（ui/input.rs on_key_down 按 key 匹配不分修饰键）——
+    /// 为避免动共享输入组件，全部替换走「条未开也冒泡可达」的 Ctrl+Shift+H 非冲突和弦。
+    pub(super) fn find_replace_all_shortcut(&mut self, cx: &mut Context<Self>) {
+        if !self.find.open {
+            return;
+        }
+        self.find_replace_all(cx);
+    }
+
+    /// 单处替换：把**当前命中区间**替换为替换串（一笔原子编辑主链 → 单撤销单元），
+    /// 随后立即重扫并把「当前命中」前进到替换起点之后的首个匹配（滚动可见 + 光标落位）。
+    /// 只读 / 空查询 / 0 匹配 → no-op（不 panic）。
+    pub(super) fn find_replace_current(&mut self, cx: &mut Context<Self>) {
+        if self.readonly || self.find.query.is_empty() {
+            return;
+        }
+        self.ensure_find_fresh(cx);
+        let Some(range) = self.find.current.and_then(|i| self.find.matches.get(i)).cloned() else {
+            return; // 0 匹配 → no-op
+        };
+        let anchor = range.start;
+        let repl = self.find_replace_text.clone();
+        // 编辑主链（undo/高亮/折叠/预览 dirty/防抖失效一条龙）；Atomic = 单撤销单元。
+        self.insert_edit(range, &repl, EditIntent::Atomic, cx);
+        // 版本已变：立即重扫；重扫后把当前命中定位到「替换起点（新坐标锚点）之后」的
+        // 首个匹配（替换串自身若含查询词新造命中，也自此为准）。
+        self.find_scan_land(cx);
+        if let Some(idx) = self.find.matches.iter().position(|m| m.start >= anchor) {
+            self.find.current = Some(idx);
+            let off = self.find.matches[idx].start;
+            self.set_selection_range(off..off, cx);
+            self.reveal_current_find();
+        } else {
+            // 替换点之后无匹配：显式收拢当前命中——`find_scan_land` 的 focus_first 已把
+            // current 置为首个残留匹配，此处必须清掉，否则替换最后一处后高亮会停在首个
+            // 残留上，与「无下一匹配」语义矛盾（判别式测试 `find_replace_last_current_resets_to_none`）。
+            self.find.current = None;
+        }
+        // 消费掉 `insert_edit` 排的防抖（200ms 后带 focus_first 重扫会把 current 拉回首）
+        // ：推进扫描代号，让残留防抖任务到期判定 epoch 失配而丢弃。
+        self.find.scan_epoch = self.find.scan_epoch.wrapping_add(1);
+        cx.notify();
+    }
+
+    /// 全部替换：以 **cap=None** 取全文升序非重叠匹配，整批替换为替换串。
+    /// 整批 = 首匹配起点 → 末匹配终点的**单笔**编辑（单撤销单元，一次 undo 全恢复），
+    /// 完成后重扫（版本已变，`fresh_for` 自失效）。只读 / 空查询 / 0 匹配 → no-op。
+    pub(super) fn find_replace_all(&mut self, cx: &mut Context<Self>) {
+        if self.readonly || self.find.query.is_empty() {
+            return;
+        }
+        let query = self.find.query.clone();
+        let repl = self.find_replace_text.clone();
+        let (matches, _capped) = crate::editor::find::compute_matches_with(
+            &self.buffer,
+            &query,
+            crate::editor::find::FindOptions {
+                regex: self.find.regex,
+                case_sensitive: self.find.case_sensitive,
+                cap: None, // 全部替换不受 FIND_MATCH_CAP 上限约束
+            },
+        );
+        if matches.is_empty() {
+            return; // 0 匹配 → no-op
+        }
+        // 拼接首匹配起点 → 末匹配终点的「替换后文本」：匹配间原文保留（非重叠升序，
+        // 与 `apply_replaces` 的后→前逐 hunk 等价，但单笔编辑 = 单撤销单元）。
+        let first = matches[0].start;
+        let last = matches[matches.len() - 1].end;
+        let mut new_span = String::new();
+        let mut prev = first;
+        for m in &matches {
+            new_span.push_str(&self.buffer.text_in_range(prev..m.start));
+            new_span.push_str(&repl);
+            prev = m.end;
+        }
+        new_span.push_str(&self.buffer.text_in_range(prev..last));
+        // 编辑主链（单撤销单元）；完成后重扫（版本已变自失效）。
+        self.insert_edit(first..last, &new_span, EditIntent::Atomic, cx);
+        self.find_scan_land(cx);
+        // 丢弃残留防抖（同单处替换，防把 current 拉回首）。
+        self.find.scan_epoch = self.find.scan_epoch.wrapping_add(1);
+        cx.notify();
     }
 
     /// find 卡片按钮悬停：进入登记悬停钮 + 排一单「延迟显示提示」（到点仍悬停该钮
@@ -377,6 +614,51 @@ impl CodeEditor {
     pub fn test_find_scan_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _ = window;
         self.find_scan_land(cx);
+    }
+
+    /// 正则开关快照（测试探针：判别式断言）。
+    pub(crate) fn test_find_regex(&self) -> bool {
+        self.find.regex
+    }
+
+    /// 大小写开关快照（测试探针：判别式断言）。
+    pub(crate) fn test_find_case_sensitive(&self) -> bool {
+        self.find.case_sensitive
+    }
+
+    /// 同步翻转正则开关（测试探针：确定性驱动开关路径，等价开关点击）。
+    pub(crate) fn test_find_toggle_regex(&mut self, cx: &mut Context<Self>) {
+        self.find_apply_regex_toggle(cx);
+    }
+
+    /// 同步翻转大小写开关（测试探针：等价开关点击）。
+    pub(crate) fn test_find_toggle_case(&mut self, cx: &mut Context<Self>) {
+        self.find_apply_case_toggle(cx);
+    }
+
+    /// 替换输入框实体（测试探针：驱动输入）。
+    pub(crate) fn test_find_replace_input(&self) -> Option<&gpui::Entity<ui::input::InputState>> {
+        self.find_replace.as_ref()
+    }
+
+    /// 替换串快照（测试探针：输入框文本经订阅落地后断言）。
+    pub(crate) fn test_find_replace_text(&self) -> String {
+        self.find_replace_text.clone()
+    }
+
+    /// 替换按钮可用态（测试探针：只读/空查询 → 禁用断言）。
+    pub(crate) fn test_find_replace_allowed(&self) -> bool {
+        self.find_replace_allowed()
+    }
+
+    /// 同步执行单处替换（测试探针：等价「替换」按钮点击）。
+    pub(crate) fn test_find_replace_current(&mut self, cx: &mut Context<Self>) {
+        self.find_replace_current(cx);
+    }
+
+    /// 同步执行全部替换（测试探针：等价「全部替换」按钮点击）。
+    pub(crate) fn test_find_replace_all(&mut self, cx: &mut Context<Self>) {
+        self.find_replace_all(cx);
     }
 
     // -----------------------------------------------------------------

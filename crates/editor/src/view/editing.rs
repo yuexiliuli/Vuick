@@ -107,6 +107,7 @@ impl CodeEditor {
             }
         }
         // 代码折叠：Ctrl+Shift+[ 折叠光标所在块；Ctrl+Shift+] 展开光标处折叠。
+        // 全部替换：Ctrl+Shift+H（find 条打开时有效；条未开 no-op）。
         if m.control && m.shift && !m.alt && !m.platform {
             match k.key.to_ascii_lowercase().as_str() {
                 "[" => {
@@ -114,6 +115,10 @@ impl CodeEditor {
                 }
                 "]" => {
                     self.unfold_under_caret(cx);
+                }
+                "h" => {
+                    self.find_replace_all_shortcut(cx);
+                    return;
                 }
                 _ => {}
             }
