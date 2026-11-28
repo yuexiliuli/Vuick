@@ -965,15 +965,27 @@ pub struct PdfViewer {
     /// 网格**本帧实际派发页序**（本批方向预取的可观测性，供测试断言派发序；仅风暴分支按
     /// 方向超前序填充、idle 分支填中心优先序，每帧 `schedule_grid_thumbs` 覆盖写、非累积）。
     pub(crate) grid_dispatch_order: Vec<usize>,
+    /// 批S2：网格风暴期**上次步进世代时的可见中心页**——风暴中每帧计算当前中心页，
+    /// 与上一次值不同（滚动把中心推向新行/新页）→ [`Self::grid_step_gen`]（worker 出队时把
+    /// 已滚走的旧风暴网格请求世代 drop，不再 FIFO 逐条渲成「已滚走整带」浪费、也不再延迟
+    /// 静止后落底带的供给）。`None` = 非风暴/尚未取样。
+    pub(crate) grid_storm_last_center: Option<usize>,
+    /// 批S2：**网格导航世代**（网格风暴专用，独立于读侧 `nav_gen`）——风暴期滚动把可视
+    /// 中心推向新行时 `+1` 并经 [`PdfWorker::set_grid_gen`] 推 worker 镜像；`request_grid`
+    /// 打当前 `grid_gen` 戳，worker 出队 Grid 时 `n_gen < grid_gen_mirror[doc]` 直接 drop
+    /// （不渲「已滚走旧带」）。与读侧 `nav_gen` 解耦：网格风暴步进不污染阅读在途、阅读
+    /// 大跳 nav 步进也不误杀网格在途。
+    pub(crate) grid_gen: u64,
     /// 网格缩略图**字节账**（`grid_thumbs` 全部卡位图字节和，本批「字节账+预算」杠杆）：
     /// 入槽计加、替换/逐出/清空计减；`evict_grid_thumbs` 超
     /// [`config::pdf::GRID_VIEW_BUDGET_BYTES`] 时按「距可视中心最远」逐出（可视带永不逐）。
     pub(crate) grid_bytes: u64,
-    /// 网格**带宽预熟最近推送**（本线）：上次经 `set_grid_prewarm` 下发给 worker 的
-    /// `(中心页, 中带外沿区间, 近带区间, 全清桶)` 打包——`push_grid_prewarm` 以此为节流基准：
-    /// 几何或跨桶变化才重推（滚动在**同行内**中心页不变 → 不每帧刷 worker；跨行/跨桶才推），
-    /// 幂等跳过同一窗口的重复推送。`None` = 尚未推。
-    pub(crate) grid_prewarm_pushed: Option<(usize, (usize, usize), (usize, usize), u32)>,
+    /// 网格**带宽预熟最近推送**（本线；批S2 加风暴位）：上次经 `set_grid_prewarm` 下发给
+    /// worker 的 `(中心页, 中带外沿区间, 近带区间, 全清桶, 风暴)` 打包——`push_grid_prewarm`
+    /// 以此为节流基准：几何或跨桶或**风暴翻转**变化才重推（滚动在**同行内**中心页不变 → 不每帧
+    /// 刷 worker；跨行/跨桶/起手·停滚风暴翻转才推），幂等跳过同一窗口的重复推送。`None` = 尚未推。
+    pub(crate) grid_prewarm_pushed:
+        Option<(usize, (usize, usize), (usize, usize), u32, bool)>,
     // ---- 网格多选（wave5）：选中集模型 + Shift 范围锚点 ----
     /// 当前网格**选中页下标集**（`HashSet` 提供 O(1) 存在查询；页数为千级时全选集内存
     /// ~几十 KB，量级可接受）。**一次网格会话语义**：进入网格、退出网格（含点卡跳页、

@@ -246,6 +246,8 @@ impl PdfViewer {
             grid_storm_idle_frames: 0,
             grid_scroll_dir: 0,
             grid_dispatch_order: Vec::new(),
+            grid_storm_last_center: None,
+            grid_gen: 0,
             grid_bytes: 0,
             grid_prewarm_pushed: None,
             // wave5 网格多选：进入/退出网格时清空，见 `set_grid_mode`
@@ -1018,15 +1020,18 @@ impl PdfViewer {
             center_page,
             window: window_interval,
             near,
+            storm: self.grid_storm,
         })
     }
 
     /// **带宽预熟推送（节流）**（本线）：进入网格 / 卡宽变化 / 每帧滚动重定中心共用——
     /// 计算当前几何并 `set_grid_prewarm` 下发给 worker；**节流** = `(中心页, 窗口, 近带, 全清
-    /// 桶)` 全部未变（同一窗口内微移/静止）→ 幂等跳过（不每帧刷 worker、不打断推进中的
-    /// 预熟）。几何或跨桶变化才推。`window`：`Some` = 有真实 Window（每帧 `ensure_window_grid`），
-    /// `None` = 进入网格/缩放无 Window 路径（用 `grid_scroll` 自身 bounds 口径；首帧未布局
-    /// 几何不可得 → 本帧不推，下帧 `ensure_window_grid` 补推）。
+    /// 桶, 风暴)` 全部未变（同一窗口内微移/静止）→ 幂等跳过（不每帧刷 worker、不打断推进中
+    /// 的预熟）。几何或跨桶或**风暴翻转**才推——风暴位进节流 key 保证「起手/停滚」边界必重推
+    /// （worker 据此暂停/恢复带宽预熟，见 [`GridPrewarmGeom::storm`]）。`window`：`Some` = 有
+    /// 真实 Window（每帧 `ensure_window_grid`），`None` = 进入网格/缩放无 Window 路径（用
+    /// `grid_scroll` 自身 bounds 口径；首帧未布局几何不可得 → 本帧不推，下帧 `ensure_window_grid`
+    /// 补推）。
     pub(crate) fn push_grid_prewarm(&mut self, window: Option<&Window>) {
         let Some(worker) = self.worker.clone() else {
             return;
@@ -1040,6 +1045,7 @@ impl PdfViewer {
                 g.window,
                 g.near,
                 grid_bucket_width(full_card),
+                g.storm,
             )
         };
         let Some(geom) = self.grid_prewarm_geom(window) else {
@@ -1047,7 +1053,7 @@ impl PdfViewer {
         };
         let key = pack_key(&geom);
         if self.grid_prewarm_pushed == Some(key) {
-            return; // 同窗口同桶幂等：不重推（不打断推进中的带宽预熟）。
+            return; // 同窗口同桶同风暴幂等：不重推（不打断推进中的带宽预熟）。
         }
         worker.set_grid_prewarm(self.doc_id, full_card, quick_card, self.scale_factor, geom);
         self.grid_prewarm_pushed = Some(key);

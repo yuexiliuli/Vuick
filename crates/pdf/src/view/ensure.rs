@@ -252,6 +252,9 @@ impl PdfViewer {
         };
         let dy = jump.abs();
         self.scroll_velocity = self.scroll_velocity * 0.7 + dy * 0.3;
+        // 批S1：落出快速带（Fast/VeryFast → Slow/Idle）的**停滚即回账**检测基线——`prev_fast`
+        // 此刻仍是**上一帧**的快速态（`update_fast_flag` 末尾才覆写为当前态），取样作下降沿判定。
+        let was_fast = self.prev_fast;
         self.update_fast_flag();
         // L1.3 停稳快进：连续 K=3 帧 |Δy|<2px → 速度直落 Slow（绕过 0.7ⁿ EMA 衰减），
         // 令落点封面立刻可被 Slow/Idle 调度消费（拖拽停稳不再等 150-250ms 的指数衰减）。
@@ -494,6 +497,20 @@ impl PdfViewer {
                 self.settle_tile_burst = true;
             }
         }
+        // 批S1 **快速带边界世代步进**（`was_fast` 采样于本帧 `update_fast_flag` 前 = 上一帧快速态）：
+        // 进入与落出快速带各步进一次 `nav_gen`——不是逐 horizon 步进（实测那会让每步回补
+        // 整个当前窗在途 → disp 24→224 churn），只在两个边界做「dequeue 兜底」：
+        // ① 上升沿（`!was_fast && is_fast()`，拖拽起手）：清掉**预拖尘封**的在途——开文档/停稳时
+        //    idle 走廊派发的 0.5 密度 preview（页 1..40 量级）还堆在 worker FIFO 里，起手就拖会让
+        //    它们先渲完（纯浪费）再轮到当前可见页。起手即步进 → worker 出队把它们世代 drop。
+        // ② 下降沿（`was_fast && !is_fast()`，**停滚即回账**）：持续快速拖期间已派发的封面/瓦片/
+        //    占位可能压在 worker FIFO 里等渲（世代未步进时已滚走页封面不会自己消失）——停滚转常态
+        //    调度的当帧步进，清掉旧世代在途，下文 `schedule_tiles` 以新世代立即重派当前可见页封面
+        //    → worker 队列不再有已滚走页积压，可见页封面直达（settle 从“等 ~10 张滚走页封面清账
+        //    ~350ms”压到“只等当前可见 1-2 张”）。
+        if was_fast != self.speed_state.is_fast() {
+            self.step_nav_gen();
+        }
         match self.speed_state {
             SpeedState::Idle | SpeedState::Slow => {
                 if self.zoom_armed {
@@ -638,6 +655,29 @@ impl PdfViewer {
         // 带页，且 gate 后的 5.5 步本就在 view 派发排空后跑）。`push_grid_prewarm` 内部按
         // `grid_prewarm_pushed` 比较节流，故每帧调用零赘余。
         self.push_grid_prewarm(Some(window));
+        // 批S2 **风暴期网格世代步进**：风暴中每帧计算当前可视带中心页，与上次步进时不同
+        // （滚动把中心推向新行/新页）→ [`PdfViewer::grid_step_gen`] 推进**网格专用世代**
+        // （与读侧 `nav_gen` 独立、不污染阅读在途）——worker 出队时把「已滚走旧中心/旧带」
+        // 的网格请求 `n_gen < grid_gen_mirror[doc]` 直接 drop（不渲），消除「风暴 FIFO 逐条渲
+        // 0→150 页已滚走带」的浪费 + 「落底带被旧积压延迟整结算窗」的双重负资产（探针
+        // `pdf_scroll_storm_waste` GRID 场景基线 started≈152、落底带 consumed 0/22）。只在
+        // 风暴态步进；停滚（`grid_storm=false`）后中心静止 → 不再步进，最终带的请求以当前
+        // 世代稳定渲染（settle ≤1s）。步进本身在调度前，本帧风暴派发用新世代打戳 → 正在滚的
+        // 当前带也可能被下一帧步进 drop（快滚期看不到卡是预期，代价是零 pdfium 浪费；停滚
+        // 10 帧 drain 期中心未变不步进 → 落底带立即渲）。
+        if self.grid_storm {
+            let center = self
+                .grid_prewarm_geom(Some(window))
+                .map(|g| g.center_page);
+            if center.is_some() && center != self.grid_storm_last_center {
+                self.grid_step_gen();
+                self.grid_storm_last_center = center;
+            } else if center.is_none() {
+                self.grid_storm_last_center = None;
+            }
+        } else {
+            self.grid_storm_last_center = None;
+        }
         // 泵保真：风暴期低清请求排空后渲染不再变化、无事件触发下一次重绘 → 强制 notify
         // 保泵，防「低清排空后缺帧升级全清」的停滞（对齐瓦片自刷新泵的静态帧驱动姿势）。
         if self.grid_storm {

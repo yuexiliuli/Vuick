@@ -21,8 +21,11 @@ use super::{DocId, GridPrewarmGeom, RawKind, RenderRequest, RenderResult, render
 
 /// 网格缩略图渲染计数探针（测试用）：每次「未命中缓存 → 真调 pdfium 栅格」自增，
 /// 供「同页同分桶二次请求不重栅」的红测断言（命中路径不触碰本计数）。
+/// 非 test 构建也编译：批S2 网格风暴判别式经 [`super::grid_render_started`] 从 `pdf` crate
+/// 测试引用同一原子（pdf_core 作依赖构建不启用 `#[cfg(test)]`，故不能留在 test-only）。
 static GRID_RENDERS: AtomicU64 = AtomicU64::new(0);
-#[cfg(test)]
+/// 见 [`GRID_RENDERS`]（批S2 起非 test 可读，供 [`super::grid_render_started`] 与 pdf_core 自身
+/// 测试共用）。
 pub(crate) fn grid_render_count() -> u64 {
     GRID_RENDERS.load(Ordering::Relaxed)
 }

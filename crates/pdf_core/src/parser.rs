@@ -43,12 +43,32 @@ pub use writeback::*;
 use std::collections::{HashMap, VecDeque};
 use std::os::raw::c_int;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, mpsc};
 
 use anyhow::{Context as _, Result, anyhow};
 use pdfium_render::prelude::*;
 
 use crate::recolor::RecolorParams;
+
+/// 批S1：worker **实际启动**的整页封面渲染计数（`WorkerMsg::Render` 出队即要调 pdfium 时
+/// `+1`，世代/缩放 drop **不计**）。给风暴回归测试与探针一个「真启动数」通道（对齐网格侧
+/// `grid_render_count` 的既有姿势；VUICK_PDF_TIMING 只打 stderr、无法在测试内断言）。
+/// 只计整页 `Render`（封面/首屏），不含 `RenderPreview`（半密度瞬态底）与 `RenderTile`。
+static COVER_RENDER_STARTS: AtomicU64 = AtomicU64::new(0);
+
+/// 见 [`COVER_RENDER_STARTS`]：当前 worker 累计启动的整页封面渲染数（回归断言用差值）。
+pub fn cover_render_started() -> u64 {
+    COVER_RENDER_STARTS.load(Ordering::Relaxed)
+}
+
+/// 批S2：worker **实际启动**的网格缩略图渲染计数（同 [`grid_render_count`] 的同一原子——
+/// `render_grid` 未命中缓存真调 pdfium 时 +1，**缓存命中/世代 drop 不计**）。给网格风暴回归
+/// 判别式与探针一个「真启动数」通道（`grid_render_count` 在 `parser::grid` 内是 `pub(crate)`，
+/// 无法从 `pdf` crate 测试引用——本层包装成 `pub` 重导出，对齐 [`cover_render_started`] 姿势）。
+pub fn grid_render_started() -> u64 {
+    crate::parser::grid::grid_render_count()
+}
 
 enum WorkerMsg {
     Open(
@@ -224,6 +244,14 @@ enum WorkerMsg {
     /// 静默失败）→ 丢弃。与 SetRecolor 同路径：sweep 应用、经单通道 FIFO 保证先行于同批渲染出队。
     /// 按文档键控（进程级单 worker 多阅读器共享，绝不能退化成单槽全局值）。
     Navigate(DocId, u64),
+    /// **网格导航世代跳变（按文档，批S2）**：view 在网格**风暴**期滚动把可视中心推向新行时
+    /// `grid_gen++` 并推送本消息——worker 只**采纳**（`max(当前, 消息)`）为文档级
+    /// `grid_gen_mirror` 镜像（view 是唯一真源）。worker 出队 **Grid** 消息时，若携带的
+    /// enqueue-n_gen < `grid_gen_mirror[doc]` → **直接 drop 不渲**（读侧 `navigate_gen` 仅用于
+    /// Render 类家系，网格请求只对 grid 世代比对——网格风暴期把「已滚走旧带」请求的旧世代
+    /// drop 掉，不再 FIFO 逐条渲成浪费 + 延迟落底带）。与 Navigate 同路径：sweep 应用、单通道
+    /// FIFO 保证先行于同批 Grid 出队。按文档键控（同 Navigate）。
+    SetGridGen(DocId, u64),
     /// **缩放世代步进（按文档，Z2）**：view 每次缩放（`adjust_zoom` 新档）`zoom_epoch++` 并推送
     /// 本消息告知 worker——worker 侧只**采纳**（`max(当前, 消息)`）为文档级 `zoom_epoch_mirror`
     /// 镜像（view 是唯一真源）。worker 出队 render 类消息时，该消息发送时携带的 enqueue-zoom
@@ -451,6 +479,16 @@ impl PdfWorker {
     /// 采纳（`max`）为 `navigate_gen` 镜像，出队时据此 drop 旧世代 render 类请求。
     pub fn navigate(&self, doc_id: DocId, nav_gen: u64) {
         let _ = self.tx.send((0, 0, WorkerMsg::Navigate(doc_id, nav_gen)));
+    }
+
+    /// **网格导航世代跳变（批S2）**：view 在网格**风暴**期滚动把可视中心推向新行时
+    /// `grid_gen++` 后推送本消息。worker 侧按文档采纳（`max`）为 `grid_gen_mirror` 镜像，
+    /// 出队 **Grid** 消息时据此 drop 旧世代网格卡请求（风暴期刷掉「已滚走旧带」积压；
+    /// 与读侧 `Navigate` 相互独立，见 [`WorkerMsg::SetGridGen`]）。
+    pub fn set_grid_gen(&self, doc_id: DocId, grid_gen: u64) {
+        let _ = self
+            .tx
+            .send((0, 0, WorkerMsg::SetGridGen(doc_id, grid_gen)));
     }
 
     /// **缩放世代步进（Z2）**：view 每次缩放（新档）`zoom_epoch++` 后推送本消息。worker 侧按
@@ -857,6 +895,13 @@ impl PdfWorker {
         // （只渲染最新落点；快速连续跳的中间页不再烧 pdfium 带宽）；在飞项渲完由 view 侧
         // 清 pending（rx drop）丢弃。缺省=0 → 常规非大跳滚动零影响。
         let mut navigate_gen: HashMap<DocId, u64> = HashMap::new();
+        // **网格导航世代**（按文档，批S2）：view 是**唯一真源**（网格风暴期滚动把中心推向新行时
+        // `grid_gen++` 经 [`WorkerMsg::SetGridGen`] 推送），worker 只**采纳**（`max`）为镜像，绝不
+        // 自行递增。出队 Grid 消息时若 `enqueue-n_gen < grid_gen_mirror[doc]` → 直接 drop 不渲
+        // （风暴期刷掉「已滚走旧带」积压请求，防止 worker FIFO 把整条已滚走带逐页渲成浪费、并
+        // 延迟静止后落底带的供给）。与 navigate_gen 相互独立：阅读侧 `Navigate` 只影响 Render 类
+        // 家系，网格只对 grid 世代比对（读侧 nav_gen 跳高不误杀网格在途、反之亦然）。
+        let mut grid_gen_mirror: HashMap<DocId, u64> = HashMap::new();
         // **缩放世代**（按文档，Z2）：view 是**唯一真源**（每次缩放新档 `zoom_epoch++` 时经
         // [`WorkerMsg::SetZoomEpoch`] 推送），worker 只**采纳**（`max(当前, 消息)`）为镜像、绝不
         // 自行递增。出队 render 类消息时若 `enqueue-zoom < zoom_epoch_mirror[doc]` → 直接 drop
@@ -937,10 +982,15 @@ impl PdfWorker {
                     ) => {
                         // 预熟开启/目标/几何更新（「网格在用」显式信号）：进入网格 / 卡宽变化 /
                         // 滚动重定中心时 view 推送全清 + 低清两档目标宽 + 带宽几何（center/window/
-                        // near）。分三种：
+                        // near）+ 风暴标志。分三种：
+                        //  - **风暴（`geom.storm=true`，批S2）**：风暴位并入几何比较
+                        //    （`p.geom != geom` 含风暴翻转）→ 停滚/起手边界重推时**从新中心重扫**
+                        //    最终带；worker 侧不对风暴做特殊暂停（风暴真正不烧 pdfium 由 view 侧
+                        //    `grid_step_gen` 把已滚走旧带请求世代 drop 承担——这里只保持预熟跟随
+                        //    中心，短跳风暴仍能预热落点带）。
                         //  - 跨桶（full 档目标分桶变了）→ 目标作废，从新中心重扫新桶；
-                        //  - 同桶但几何变了（滚动/重定中心）→ 更新几何、扫描从新中心重起（旧窗口
-                        //    已缓存页快速跳过，代价只限新入带页）；
+                        //  - 同桶但几何变了（滚动/重定中心，非风暴）→ 更新几何、扫描从新中心重起（旧
+                        //    窗口已缓存页快速跳过，代价只限新入带页）；
                         //  - 同桶同几何重复推送 → 幂等：**不重置扫描进度**（推进中的预熟不打断，
                         //    视口在同窗口内微移时不重扫白耗 idle 片）。
                         let same_doc = grid_prewarm.as_ref().is_some_and(|p| p.doc_id == doc_id);
@@ -992,6 +1042,12 @@ impl PdfWorker {
                         let cur = navigate_gen.get(&doc_id).copied().unwrap_or(0);
                         navigate_gen.insert(doc_id, cur.max(nav));
                     }
+                    WorkerMsg::SetGridGen(doc_id, g) => {
+                        // 批S2：worker 采纳 view 消息携带的网格导航世代（view 唯一真源），
+                        // 不自行递增；`max` 兜底消息乱序（单通道 FIFO 下本不会发生）。
+                        let cur = grid_gen_mirror.get(&doc_id).copied().unwrap_or(0);
+                        grid_gen_mirror.insert(doc_id, cur.max(g));
+                    }
                     WorkerMsg::SetZoomEpoch(doc_id, zoom) => {
                         // Z2：worker 采纳 view 消息携带的缩放世代（view 唯一真源），
                         // 不自行递增；`max` 兜底消息乱序（单通道 FIFO 下本不会发生）。
@@ -1034,6 +1090,8 @@ impl PdfWorker {
                 }
                 match msg {
                     WorkerMsg::Render(doc_id, req, tx) => {
+                        // 批S1：真正「开始渲封面」计数（已过世代/缩放守卫，即将调 pdfium）。
+                        COVER_RENDER_STARTS.fetch_add(1, Ordering::Relaxed);
                         let p = recolor.get(&doc_id).copied().flatten();
                         let epoch = recolor_epoch.get(&doc_id).copied().unwrap_or(0); // W1
                         let gpu = crate::recolor::gpu_recolor_gate();
@@ -1238,6 +1296,9 @@ impl PdfWorker {
                         navigate_gen.remove(&doc_id);
                         // Z2：缩放世代 map 随文档清理（同 navigate_gen 防残留键增长）。
                         zoom_epoch_mirror.remove(&doc_id);
+                        // 批S2：网格导航世代 map 随文档清理（同 navigate_gen 防残留键增长、
+                        // 防 doc_id 复用读到旧世代把新 Grid 请求全部误 drop）。
+                        grid_gen_mirror.remove(&doc_id);
                         last_refreshed.remove(&doc_id);
                         // 未着色原图缓存随文档一起清理（释放 CPU 内存，防跨文档残留）。
                         raw_cache.remove(&doc_id);
@@ -1609,10 +1670,13 @@ impl PdfWorker {
                     WorkerMsg::Grid(d, ..) => Some(*d),
                     _ => unreachable!("grid_q 只入 Grid"),
                 };
-                // L2.3 + Z2：同 Thumb 的世代/缩放 drop（旧世代网格卡不渲）。
+                // 桶内 FIFO + 批S2 grid 世代 + Z2 缩放 drop（旧世代网格卡不渲）。
+                // 批S2：网格请求只对 **grid 世代**（`grid_gen_mirror`）比对——读侧 `navigate_gen`
+                // （Render 类家系）与网格解耦：阅读 nav_gen 跳高不误杀网格在途、网格风暴
+                // `grid_gen` 步进也不污染阅读在途（双向独立）。
                 if let Some(d) = doc {
-                    let cur = navigate_gen.get(&d).copied().unwrap_or(0);
-                    if n_gen < cur {
+                    let gcur = grid_gen_mirror.get(&d).copied().unwrap_or(0);
+                    if n_gen < gcur {
                         continue;
                     }
                     let zcur = zoom_epoch_mirror.get(&d).copied().unwrap_or(0);
@@ -1877,8 +1941,12 @@ impl PdfWorker {
                     WorkerMsg::SetGridPrewarm(doc_id, full_card, quick_card, scale_factor, geom),
                 )) => {
                     // 与上方 sweep 同一「预熟开启/目标/几何更新」语义（view 唯一真源）：
-                    // 跨桶或几何变 → 更新目标 + 从新中心重扫；同桶同几何重复推送幂等不打断。
-                    let same_doc = grid_prewarm.as_ref().is_some_and(|p| p.doc_id == doc_id);
+                    // 跨桶或几何变（含 `geom.storm` 翻转）→ 更新目标 + 从新中心重扫；同桶同
+                    // 几何重复推送幂等不打断（风暴自身的「不烧 pdfium」由 view 侧 `grid_step_gen`
+                    // 世代 drop 承担，见上方 sweep 注释）。
+                    let same_doc = grid_prewarm
+                        .as_ref()
+                        .is_some_and(|p| p.doc_id == doc_id);
                     let cur_bucket = grid_prewarm
                         .as_ref()
                         .map(|p| grid_bucket_width(p.full_card * p.scale_factor.max(1.0)));
@@ -1924,6 +1992,11 @@ impl PdfWorker {
                     // L1/L2：与上方 sweep 同一「采纳 view 导航世代」语义（view 唯一真源）。
                     let cur = navigate_gen.get(&doc_id).copied().unwrap_or(0);
                     navigate_gen.insert(doc_id, cur.max(nav));
+                }
+                Ok((_gen, _z, WorkerMsg::SetGridGen(doc_id, g))) => {
+                    // 批S2：与上方 sweep 同一「采纳 view 网格导航世代」语义（view 唯一真源）。
+                    let cur = grid_gen_mirror.get(&doc_id).copied().unwrap_or(0);
+                    grid_gen_mirror.insert(doc_id, cur.max(g));
                 }
                 Ok((_gen, _z, WorkerMsg::SetZoomEpoch(doc_id, zoom))) => {
                     // Z2：与上方 sweep 同一「采纳 view 缩放世代」语义（view 唯一真源）。

@@ -290,3 +290,17 @@ pub const PREFETCH_COVER_MARGIN_MAX: usize = 8;
 /// 只影响**同距离内的竞争顺序**，不改变任何预算/驻留计数（回退侧同距离页比远侧多驻留 2 名
 /// 的量级），既有内存护栏恒成立。
 pub const PREFETCH_RETURN_SIDE_BONUS: usize = 2;
+// ---- 批S1 阅读模式 Fast 带滚动风暴 never-start（滚走页封面不派发/不渲）----
+/// Fast 带封面派发/在途驻留的**视野 horizon**（页，相对当前可见中心）：持续快速拖动（Fast 带，
+/// 每帧 ~0.2-0.5 页）时，只允许「距当前可见中心 ≤ 本值」的页派封面/留在在途队列——更远的已
+/// 滚走页**不进队**（never-start，`schedule_fast_covers` 的窗收窄 + 在途驻留剪枝），而不是进队后
+/// 被 worker 渲染成浪费（对照 Folio：work for scrolled-away simply never started）。
+///
+/// 取值依据（241 页 image 长档、视口 ≈ 1 页高）：视口可见带 ≈ 1 页，封面窗本就只覆盖
+/// 「可见页 + 滚动方向前瞻 1 页」，故本值须 ≥ 2 才不割断 Fast 带正常封面流（`schedule_fast_covers`
+/// 的封面窗内最大离中心距离 ≈ 1.5-2 页）；再留 1 页余量给「在途渲染未完、中心已前移」的页
+/// （剪枝不误伤正在渲的可见页封面）。取 3：完整覆盖正常封面窗（≥2）+ 1 页余量。
+/// 世代 drop 的 dequeue 兜底不在逐 horizon 步进（实测逐 horizon 步进每步回补全窗在途 →
+/// disp 24→224 churn），而由 [`crate::pdf::view::tiles::step_nav_gen`] 在「进入/落出快速带」
+/// 两个边界各步进一次承担（见 `ensure.rs`）。
+pub const FAST_COVER_HORIZON_PAGES: usize = 3;

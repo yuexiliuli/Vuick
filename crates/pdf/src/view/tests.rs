@@ -131,6 +131,8 @@
                     grid_storm_idle_frames: 0,
                     grid_scroll_dir: 0,
                     grid_dispatch_order: Vec::new(),
+                    grid_storm_last_center: None,
+                    grid_gen: 0,
                     grid_bytes: 0,
                     grid_prewarm_pushed: None,
                     grid_selected: HashSet::new(),
@@ -401,6 +403,8 @@
                     grid_storm_idle_frames: 0,
                     grid_scroll_dir: 0,
                     grid_dispatch_order: Vec::new(),
+                    grid_storm_last_center: None,
+                    grid_gen: 0,
                     grid_bytes: 0,
                     grid_prewarm_pushed: None,
                     grid_selected: HashSet::new(),
@@ -576,6 +580,8 @@
                     grid_storm_idle_frames: 0,
                     grid_scroll_dir: 0,
                     grid_dispatch_order: Vec::new(),
+                    grid_storm_last_center: None,
+                    grid_gen: 0,
                     grid_bytes: 0,
                     grid_prewarm_pushed: None,
                     grid_selected: HashSet::new(),
@@ -750,6 +756,8 @@
             grid_storm_idle_frames: 0,
             grid_scroll_dir: 0,
             grid_dispatch_order: Vec::new(),
+            grid_storm_last_center: None,
+            grid_gen: 0,
             grid_bytes: 0,
             grid_prewarm_pushed: None,
             grid_selected: HashSet::new(),
@@ -5144,7 +5152,7 @@
         });
         let (near, window, full_bucket, quick_bucket) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            let (_, window, near, _) = v.grid_prewarm_pushed.expect("进入网格后应已推送带宽几何");
+            let (_, window, near, _, _) = v.grid_prewarm_pushed.expect("进入网格后应已推送带宽几何");
             let scale = v.scale_factor.max(1.0);
             let full_card = v.grid_card_width();
             (
@@ -5535,7 +5543,7 @@
         let (worker, doc_id, page_count, center, near, window, full_bucket, quick_bucket) =
             cx.update(|_w, cx| {
                 let v = holder.borrow().as_ref().unwrap().read(cx);
-                let (center, window, near, _logical_bucket) = v
+                let (center, window, near, _logical_bucket, _storm) = v
                     .grid_prewarm_pushed
                     .expect("进入网格后应已推送带宽几何");
                 let scale = v.scale_factor.max(1.0);
@@ -7666,3 +7674,1582 @@
             "插入后单列滚动应保持原位（grid 下 anchor 被抑制、不跳新页），{scroll_y0} → {scroll_y}"
         );
     }
+
+/// 性能战役（Folio-Flow vs 本仓 PDF 引擎）同口径分阶段基线（K96/K102/K218）。
+/// 纯引擎计时：持 pdfium 锁、真夹具、`Instant` 墙钟；`--ignored` 手动跑：
+///
+/// ```text
+/// cargo test -p pdf pdf_open_stage_timings --release -- --ignored --exact --nocapture
+/// ```
+///
+/// `--exact` 保证本测试是进程内唯一用例 → `open` 段含首次 pdfium 绑定（与 Folio
+/// `--bench` 首开同口径）；多次运行取中位。只打桩输出、无硬断言（纯口径计时）。
+#[test]
+#[ignore]
+fn pdf_open_stage_timings() {
+    if test_util::missing_pdf_fixture() {
+        eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+        return;
+    }
+    let _guard = test_util::lock().lock().unwrap();
+    use std::time::Instant;
+
+    // 对齐 Folio bench：SCALE=2.0、PAGES=24（folo 无窗口纯引擎）。
+    const PAGES: usize = 24;
+    // 默认网格卡宽（config::pdf GRID_CARD_WIDTH=280 逻辑 px）；首屏卡数为窗口估计值。
+    const GRID_CARD_WIDTH: f32 = 280.0;
+    const GRID_CARDS: usize = 8;
+
+    let path = test_util::test_pdf_paths()[0].clone(); // pdf测试.pdf（~87 页，主夹具）
+
+    // ① open wall：读盘 + worker Open（load→dims+outlines→返回）。
+    let t_file = Instant::now();
+    let bytes = std::fs::read(&path).expect("读取 PDF 应成功");
+    let file_ms = t_file.elapsed().as_secs_f64() * 1e3;
+    let t_open = Instant::now();
+    let (worker, doc_id, dims) = PdfWorker::open_and_dims(bytes).expect("打开应成功");
+    let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+    let pages = dims.len();
+
+    // ② first-frame wall：open 后 → 首屏封面（第 0 页全尺寸 @2.0x）栅格完成。
+    let t_ff = Instant::now();
+    let rx = worker.request_render(
+        doc_id,
+        crate::pdf::parser::RenderRequest {
+            page: 0,
+            scale: 2.0,
+        },
+        0,
+        0,
+    );
+    let res0 = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("首封渲染应成功")
+        .expect("渲染结果应为 Some");
+    let first_frame_ms = t_ff.elapsed().as_secs_f64() * 1e3;
+    let (fw0, fh0) = (res0.width as u64, res0.height as u64);
+
+    // ③ n-page full-res render wall：连续渲染前 PAGES 页 @2.0x（对齐 Folio 逐页全量 tile）。
+    let n = pages.min(PAGES);
+    let t_n = Instant::now();
+    let rxs: Vec<_> = (0..n)
+        .map(|p| {
+            worker.request_render(
+                doc_id,
+                crate::pdf::parser::RenderRequest {
+                    page: p,
+                    scale: 2.0,
+                },
+                0,
+                0,
+            )
+        })
+        .collect();
+    let mut pixels = 0u64;
+    for r in rxs {
+        let res = r
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("渲染应成功")
+            .expect("渲染结果应为 Some");
+        pixels += res.width as u64 * res.height as u64;
+    }
+    let n_ms = t_n.elapsed().as_secs_f64() * 1e3;
+    let n_mpxs = pixels as f64 / 1e6 / (n_ms / 1000.0);
+
+    // ④ grid first-screen wall：默认首屏卡数 @ GRID_CARD_WIDTH×1.0（Folio 无网格对拍项）。
+    let t_g = Instant::now();
+    let grxs: Vec<_> = (0..GRID_CARDS)
+        .map(|p| worker.request_grid(doc_id, p, GRID_CARD_WIDTH, 1.0, 0, 0))
+        .collect();
+    let mut gpix = 0u64;
+    for r in grxs {
+        let res = r
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("网格卡渲染应成功")
+            .expect("网格卡结果应为 Some");
+        gpix += res.width as u64 * res.height as u64;
+    }
+    let g_ms = t_g.elapsed().as_secs_f64() * 1e3;
+    let g_mpxs = gpix as f64 / 1e6 / (g_ms / 1000.0);
+
+    // ③b 瓦片路径 24 页 @2x 同口径（本 delta 关键项）：生产连续渲染入口 `request_tile`
+    // （TILE_SIZE=512，页按 `tile_grid` 切成网格，本夹具每页 12 片 = Folio 的 288/24=12）。
+    // Mpx 口径 = 各 TileResult.w×h 之和（含出血/裁剪的实际栅格面积），与 Folio 逐片
+    // `bitmap.width×height` 面积和同口径；下方一并打印两路径像素和证分母等价。
+    const TILE_SIZE: u32 = 512;
+    let tile_grid = crate::pdf::layout::tile_grid;
+    let bitmap2x = |p: usize| {
+        let (pw, ph) = dims[p];
+        (((pw * 2.0).ceil()) as u32, ((ph * 2.0).ceil()) as u32)
+    };
+    let page_tile_keys = |p: usize| -> Vec<(u32, u32)> {
+        let (rows, cols) = tile_grid(bitmap2x(p), TILE_SIZE);
+        (0..rows)
+            .flat_map(|r| (0..cols).map(move |c| (r, c)))
+            .collect()
+    };
+    let drain_tiles = |worker: &PdfWorker, doc_id: DocId, p: usize| -> u64 {
+        let rxs: Vec<_> = page_tile_keys(p)
+            .iter()
+            .map(|&(r, c)| {
+                worker.request_tile(
+                    doc_id,
+                    crate::pdf::parser::TileRequest {
+                        page: p,
+                        scale: 2.0,
+                        tile_size: TILE_SIZE,
+                        row: r,
+                        col: c,
+                    },
+                    0,
+                    0,
+                )
+            })
+            .collect();
+        let mut px = 0u64;
+        for rx in rxs {
+            let res = rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("瓦片渲染应成功")
+                .expect("瓦片结果应为 Some");
+            px += res.w as u64 * res.h as u64;
+        }
+        px
+    };
+    let t_tile = Instant::now();
+    let mut tile_px = 0u64;
+    for p in 0..n {
+        tile_px += drain_tiles(&worker, doc_id, p);
+    }
+    let tile_ms = t_tile.elapsed().as_secs_f64() * 1e3;
+    let tile_mpxs = tile_px as f64 / 1e6 / (tile_ms / 1000.0);
+
+    // ⑤ 每页中位：整页路径 vs 瓦片路径，同一 24 页，同窗交错 2 次。
+    let mut full_per = Vec::new();
+    let mut tile_per = Vec::new();
+    for _round in 0..2 {
+        for p in 0..n {
+            let t = Instant::now();
+            let rx = worker.request_render(
+                doc_id,
+                crate::pdf::parser::RenderRequest {
+                    page: p,
+                    scale: 2.0,
+                },
+                0,
+                0,
+            );
+            let _ = rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("渲染应成功")
+                .expect("渲染结果应为 Some");
+            full_per.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+        for p in 0..n {
+            let t = Instant::now();
+            let _ = drain_tiles(&worker, doc_id, p);
+            tile_per.push(t.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    let mut sorted = full_per.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let full_med = sorted[sorted.len() / 2];
+    sorted = tile_per.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let tile_med = sorted[sorted.len() / 2];
+
+    // ⑥ 缓冲分配微测（指示性）：整页 8MB 一次清零 vs 12×~1MB 多次清零。
+    let t = Instant::now();
+    let mut buf_full: Vec<u8> = Vec::with_capacity(1191 * 1684 * 4);
+    buf_full.resize(1191 * 1684 * 4, 0);
+    let full_alloc_ms = t.elapsed().as_secs_f64() * 1e3;
+    std::hint::black_box(&buf_full);
+    let t = Instant::now();
+    let mut bufs: Vec<Vec<u8>> = Vec::new();
+    for _ in 0..12 {
+        let mut v = vec![0u8; 512 * 512 * 4];
+        std::hint::black_box(&mut v);
+        bufs.push(v);
+    }
+    let tile_alloc_ms = t.elapsed().as_secs_f64() * 1e3;
+    std::hint::black_box(&bufs);
+
+    eprintln!(
+        "STAGE-TIMINGS file_ms={file_ms:.1} open_ms={open_ms:.1} pages={pages} \
+             first_frame_ms={first_frame_ms:.1} first_frame_px={fw0}x{fh0} \
+             n{PAGES}p_ms={n_ms:.1} n{PAGES}p_mpxs={n_mpxs:.2} full_px_sum={pixels} \
+             tile{PAGES}p_ms={tile_ms:.1} tile_mpxs={tile_mpxs:.2} tile_px_sum={tile_px} \
+             per_page_med_full_ms={full_med:.1} per_page_med_tile_ms={tile_med:.1} \
+             alloc_full_8mb_ms={full_alloc_ms:.2} alloc_tiles_12mb_ms={tile_alloc_ms:.2} \
+             grid{GRID_CARDS}_ms={g_ms:.1} grid_mpxs={g_mpxs:.2}"
+    );
+}
+
+/// 长档（`target/pdf测试长.pdf`，242 页、image 型：0 glyph/0 link）重锚分阶段基线。
+/// 与 87 页档同口径（open / first-frame / tile24p / grid 首屏带），再补长档特有项：
+/// 首段 vs 中段 tile24p（首 24 页是否代表全档）、布局 O(N) wall（`compute_layout` 主线程）、
+/// `grid_layout` 单帧成本、网格首屏带卡数如实打桩、尾段→回首段粗测 cache 驱逐重栅。
+/// `--ignored` 手动跑（同 `pdf_open_stage_timings`）；只打桩、无硬断言。
+#[test]
+#[ignore]
+fn pdf_long_stage_timings() {
+    if test_util::missing_pdf_fixture() {
+        eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+        return;
+    }
+    let _guard = test_util::lock().lock().unwrap();
+    use std::time::Instant;
+
+    let long = test_util::test_pdf_paths()[0]
+        .parent()
+        .expect("夹具父目录")
+        .join("pdf测试长.pdf");
+    if !long.exists() {
+        eprintln!("SKIP-LONG: missing {}", long.display());
+        return;
+    }
+
+    const TILE_SIZE: u32 = 512;
+    const GRID_CARD_WIDTH: f32 = 280.0;
+    const GRID_GAP: f32 = 12.0;
+    const GRID_PADDING: f32 = 16.0;
+    const VIEW_W: f32 = 1500.0;
+    const VIEW_H: f32 = 900.0;
+    const BAND: usize = 24;
+
+    let t_file = Instant::now();
+    let bytes = std::fs::read(&long).expect("读取长档应成功");
+    let file_ms = t_file.elapsed().as_secs_f64() * 1e3;
+    let t_open = Instant::now();
+    let (worker, doc_id, dims) = PdfWorker::open_and_dims(bytes).expect("打开长档应成功");
+    let open_ms = t_open.elapsed().as_secs_f64() * 1e3;
+    let pages = dims.len();
+
+    // first-frame：第 0 页整页 @2x。
+    let t_ff = Instant::now();
+    let rx = worker.request_render(
+        doc_id,
+        crate::pdf::parser::RenderRequest {
+            page: 0,
+            scale: 2.0,
+        },
+        0,
+        0,
+    );
+    let res0 = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("首封渲染应成功")
+        .expect("渲染结果应为 Some");
+    let first_frame_ms = t_ff.elapsed().as_secs_f64() * 1e3;
+    let (fw0, fh0) = (res0.width, res0.height);
+
+    let tile_grid = crate::pdf::layout::tile_grid;
+    let bitmap2x = |p: usize| {
+        let (pw, ph) = dims[p];
+        (((pw * 2.0).ceil()) as u32, ((ph * 2.0).ceil()) as u32)
+    };
+    let page_tile_keys = |p: usize| -> Vec<(u32, u32)> {
+        let (rows, cols) = tile_grid(bitmap2x(p), TILE_SIZE);
+        (0..rows)
+            .flat_map(|r| (0..cols).map(move |c| (r, c)))
+            .collect()
+    };
+    let drain_tiles = |worker: &PdfWorker, doc_id: DocId, p: usize| -> u64 {
+        let rxs: Vec<_> = page_tile_keys(p)
+            .iter()
+            .map(|&(r, c)| {
+                worker.request_tile(
+                    doc_id,
+                    crate::pdf::parser::TileRequest {
+                        page: p,
+                        scale: 2.0,
+                        tile_size: TILE_SIZE,
+                        row: r,
+                        col: c,
+                    },
+                    0,
+                    0,
+                )
+            })
+            .collect();
+        let mut px = 0u64;
+        for rx in rxs {
+            let res = rx
+                .recv_timeout(std::time::Duration::from_secs(60))
+                .expect("瓦片渲染应成功")
+                .expect("瓦片结果应为 Some");
+            px += res.w as u64 * res.h as u64;
+        }
+        px
+    };
+    let tile_band =
+        |worker: &PdfWorker, doc_id: DocId, start: usize, count: usize| -> (f64, f64, u64) {
+            let t = Instant::now();
+            let mut px = 0u64;
+            for p in start..start + count {
+                px += drain_tiles(worker, doc_id, p);
+            }
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            (ms, px as f64 / 1e6 / (ms / 1000.0), px)
+        };
+
+    // tile24p：首段 0..24 vs 中段（页数/2 起）——首 24 页是否代表全档。
+    let (tile0_ms, tile0_mpxs, tile0_px) = tile_band(&worker, doc_id, 0, BAND);
+    let mid_start = (pages / 2).min(pages.saturating_sub(BAND));
+    let (tile_mid_ms, tile_mid_mpxs, _mid_px) = tile_band(&worker, doc_id, mid_start, BAND);
+
+    // 布局 O(N) wall（主线程）与 grid_layout 单帧成本。
+    let t = Instant::now();
+    let _layout = compute_layout(&dims, PAGE_WIDTH);
+    let layout_ms = t.elapsed().as_secs_f64() * 1e3;
+    let t = Instant::now();
+    let gl = grid_layout(&dims, GRID_CARD_WIDTH, GRID_GAP, GRID_PADDING, VIEW_W);
+    let grid_layout_ms = t.elapsed().as_secs_f64() * 1e3;
+
+    // 网格首屏可视带：如实打桩 列数 × 可见行 卡数，实际渲染该带。
+    let cols = gl.cols;
+    let grid_rows = gl.rows;
+    let mut band_cards = 0usize;
+    for r in 0..gl.rows {
+        if gl.row_top[r] >= VIEW_H {
+            break;
+        }
+        let s = gl.row_page_start[r];
+        let e = gl.row_page_start[r + 1];
+        band_cards += (e - s).min(cols);
+    }
+    let t_g = Instant::now();
+    let grxs: Vec<_> = (0..band_cards)
+        .map(|p| worker.request_grid(doc_id, p, GRID_CARD_WIDTH, 1.0, 0, 0))
+        .collect();
+    let mut gpix = 0u64;
+    for rx in grxs {
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("网格卡渲染应成功")
+            .expect("网格卡结果应为 Some");
+        gpix += res.width as u64 * res.height as u64;
+    }
+    let grid_band_ms = t_g.elapsed().as_secs_f64() * 1e3;
+
+    // 滚动重栅粗测：尾段 → 回首段（cache 被远页驱逐后首屏重栅是否变慢）。
+    let tail_start = pages.saturating_sub(BAND);
+    let _tail = tile_band(&worker, doc_id, tail_start, BAND);
+    let (tile_back_ms, tile_back_mpxs, _back_px) = tile_band(&worker, doc_id, 0, BAND);
+
+    eprintln!(
+        "LONG-TIMINGS file_ms={file_ms:.1} open_ms={open_ms:.1} pages={pages} \
+             first_frame_ms={first_frame_ms:.1} first_frame_px={fw0}x{fh0} \
+             tile_band24_ms={tile0_ms:.1} tile_band24_mpxs={tile0_mpxs:.2} tile0_px={tile0_px} \
+             tile_mid24_ms={tile_mid_ms:.1} tile_mid24_mpxs={tile_mid_mpxs:.2} \
+             layout_N_ms={layout_ms:.3} grid_layout_single_ms={grid_layout_ms:.3} \
+             grid_cols={cols} grid_rows={grid_rows} grid_band_cards={band_cards} \
+             grid_band_ms={grid_band_ms:.1} grid_band_mpxs={:.2} \
+             tail_then_back_ms={tile_back_ms:.1} tail_then_back_mpxs={tile_back_mpxs:.2}",
+        gpix as f64 / 1e6 / (grid_band_ms / 1000.0),
+    );
+}
+
+/// 连续视图可见页（与 `tests.rs::pdf_visible_pages` 同口径：卡片与视口相交即真正可见页，
+/// K138 锁真实对位量；探针专用副本，不打主模块）。
+fn storm_visible_pages(v: &PdfViewer, page_width: f32, off_y: f32, viewport_h: f32) -> Vec<usize> {
+    v.dims
+        .iter()
+        .enumerate()
+        .filter(|(i, (w, h))| {
+            let dh = display_height((*w, *h), page_width);
+            let top = v.page_tops[*i];
+            top + dh > off_y && top < off_y + viewport_h
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// 风暴探针一排帧（复用泵网格姿势）：`advance_clock(16ms)+refresh+park+2ms sleep`。
+fn storm_pump_frame(vcx: &mut VisualTestContext) {
+    vcx.executor()
+        .advance_clock(std::time::Duration::from_millis(16));
+    let _ = vcx.refresh();
+    vcx.run_until_parked();
+    std::thread::sleep(std::time::Duration::from_millis(2));
+}
+
+/// 当前 view 调度计数 + 世代 + 速度 + 在途（风暴通过采样）。
+fn storm_view_snapshot(
+    holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>,
+    vcx: &mut VisualTestContext,
+) -> (u64, u64, u64, SpeedState, usize) {
+    vcx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        (
+            v.raster_reqs,
+            v.prefetch_reqs,
+            v.nav_gen,
+            v.speed_state,
+            v.pending_tiles.len()
+                + v.pending_cover.len()
+                + v.pending_mid.len()
+                + v.pending_thumb.len()
+                + v.pending_prefetch_cover.len(),
+        )
+    })
+}
+
+/// 单次风暴通过量测（同步）：`frames` 帧由 `step_px`（>0 = 每帧固定增量，≤0 = 均匀把视口
+/// 从当前位推到 `max_off`）推进，期间采样「派发/走廊预取/世代步进/在途」，停滚后结算到
+/// 「最终可见页全有内容」。打印 `DIAG_STORM_WASTE|PASS_<label>|{BEGIN,END,END_SETTLE}`。
+/// 返回 `(settle_wall_ms, final_vis, consumed, holds_cover, holds_pref, nav_now, zoom_now,
+/// r_disp, corridor_disp, nav_bumps, vf_frames)`。
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::type_complexity)]
+fn run_storm_pass(
+    label: &str,
+    holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>,
+    vcx: &mut VisualTestContext,
+    frames: usize,
+    step_px: f32,
+    max_off: f32,
+) -> (
+    f64,
+    Vec<usize>,
+    usize,
+    usize,
+    usize,
+    u64,
+    u64,
+    u64,
+    u64,
+    u64,
+    u32,
+) {
+    eprintln!(
+        "DIAG_STORM_WASTE|PASS_{label}|BEGIN frames={frames} step_px={step_px:.0} max_off={max_off:.0}"
+    );
+    let mut r_disp = 0u64;
+    let mut p_disp = 0u64;
+    let mut nav_bumps = 0u64;
+    let mut max_pending = 0usize;
+    let mut n_vf = 0u32;
+    let mut n_fast = 0u32;
+    let (mut last_r, mut last_p, mut last_nav, _, _) = storm_view_snapshot(holder, vcx);
+    for k in 0..frames {
+        let off = if step_px > 0.0 {
+            ((k + 1) as f32 * step_px).min(max_off)
+        } else {
+            max_off * (k + 1) as f32 / frames as f32
+        };
+        vcx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                v.scroll.set_offset(gpui::point(px(0.), px(-off)));
+            });
+        });
+        storm_pump_frame(vcx);
+        let (r, p, nav, sp, pend) = storm_view_snapshot(holder, vcx);
+        r_disp += r - last_r;
+        p_disp += p - last_p;
+        nav_bumps += nav - last_nav;
+        max_pending = max_pending.max(pend);
+        match sp {
+            SpeedState::VeryFast => n_vf += 1,
+            SpeedState::Fast => n_fast += 1,
+            _ => {}
+        }
+        (last_r, last_p, last_nav) = (r, p, nav);
+    }
+    eprintln!(
+        "DIAG_STORM_WASTE|PASS_{label}|END r_disp={r_disp} corridor={p_disp} nav_bumps={nav_bumps} max_pending={max_pending} vf={n_vf} fast={n_fast}/{}",
+        frames
+    );
+    // 停滚结算。
+    let t_settle = std::time::Instant::now();
+    let mut settle_frames = 0usize;
+    let mut settled = false;
+    let mut final_vis: Vec<usize> = Vec::new();
+    for fi in 0..400usize {
+        storm_pump_frame(vcx);
+        settle_frames = fi + 1;
+        let (ok, vis) = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let off_y = f32::from(-v.scroll.offset().y);
+            let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
+            let vis = storm_visible_pages(v, v.page_width(), off_y, vh);
+            let ok = !vis.is_empty()
+                && vis.iter().all(|&p| {
+                    v.slots
+                        .get(p)
+                        .is_some_and(|s| s.cover.is_some() || !s.tiles.is_empty())
+                });
+            (ok, vis)
+        });
+        final_vis = vis;
+        if ok {
+            settled = true;
+            break;
+        }
+    }
+    let settle_wall_ms = t_settle.elapsed().as_secs_f64() * 1e3;
+    let (consumed, holds_cover, holds_pref, nav_now, zoom_now) = vcx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let consumed = final_vis
+            .iter()
+            .filter(|&&p| {
+                v.slots
+                    .get(p)
+                    .is_some_and(|s| s.cover.is_some() || !s.tiles.is_empty())
+            })
+            .count();
+        let holds_cover = v.slots.iter().filter(|s| s.cover.is_some()).count();
+        let holds_pref = v
+            .slots
+            .iter()
+            .filter(|s| s.prefetch_cover.is_some())
+            .count();
+        (consumed, holds_cover, holds_pref, v.nav_gen, v.zoom_epoch)
+    });
+    eprintln!(
+        "DIAG_STORM_WASTE|PASS_{label}|END_SETTLE frames={settle_frames} wall_ms={settle_wall_ms:.0} settled={settled} final_vis={final_vis:?} consumed={}/{} holds_cover={holds_cover} holds_pref={holds_pref}",
+        consumed,
+        final_vis.len()
+    );
+    (
+        settle_wall_ms,
+        final_vis,
+        consumed,
+        holds_cover,
+        holds_pref,
+        nav_now,
+        zoom_now,
+        r_disp,
+        p_disp,
+        nav_bumps,
+        n_vf,
+    )
+}
+
+/// 排空在途（含走廊四队列）+ 滚回顶部：风暴通过之间的隔离，保证下一趟从顶、worker 队列干净。
+fn storm_drain_and_to_top(
+    holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>,
+    vcx: &mut VisualTestContext,
+) {
+    vcx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            v.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        });
+    });
+    for _ in 0..400 {
+        storm_pump_frame(vcx);
+        let s = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (
+                v.pending_tiles.is_empty(),
+                v.pending_cover.is_empty(),
+                v.pending_mid.is_empty(),
+                v.pending_thumb.is_empty(),
+                v.pending_prefetch_cover.is_empty(),
+                !v.tile_pump_running,
+                !v.prev_fast,
+            )
+        });
+        if s == (true, true, true, true, true, true, true) {
+            break;
+        }
+    }
+}
+
+/// 网格风暴通过（探针）：网格滚动每帧大步进（→ `grid_storm` 置位 + 风暴低清 0.5× 8/帧
+/// + worker 带宽预熟随中心重定），停滚结算到「可视带卡全部在场」。几何全部自取：
+/// `grid_scroll.bounds()`（进入网格已布局；未布局则按窗口宿主 1500×900 演算兜底，打印诊断）。
+/// 网格 started 走 `VUICK_PDF_TIMING` 的 `[PAGE-RENDER]`（`render_grid` 复用
+/// `render_page`/RawKind::Thumb，scale≈0.15 小尺度 = 网格卡；缓存命中不打印）。返回
+/// `(settle_wall_ms, visible_needed, consumed, storm_frames, frames)`。
+fn run_grid_storm_pass(
+    holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>,
+    vcx: &mut VisualTestContext,
+) -> (f64, usize, usize, usize, usize) {
+    let (vw, vh) = vcx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let b = v.grid_scroll.bounds();
+        (b.size.width.as_f32(), b.size.height.as_f32())
+    });
+    let (rows, total_h) = vcx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let l = grid_layout(
+            &v.dims,
+            GRID_CARD_WIDTH,
+            GRID_GAP,
+            GRID_PADDING,
+            vw.max(1.0),
+        );
+        (l.rows, l.total_height)
+    });
+    let max_off = (total_h - vh.max(1.0)).max(0.0);
+    let frames = rows.max(12).min(40);
+    eprintln!(
+        "DIAG_STORM_WASTE|PASS_GRID|BEGIN frames={frames} vw={vw:.0} vh={vh:.0} rows={rows} total_h={total_h:.0} max_off={max_off:.0}"
+    );
+    let mut grid_storm_frames = 0usize;
+    let mut max_pgrid = 0usize;
+    for k in 0..frames {
+        let off = max_off * (k + 1) as f32 / frames as f32;
+        vcx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                v.grid_scroll.set_offset(gpui::point(px(0.), px(-off)));
+            });
+        });
+        storm_pump_frame(vcx);
+        let (st, pg) = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (v.grid_storm, v.pending_grid.len())
+        });
+        if st {
+            grid_storm_frames += 1;
+        }
+        max_pgrid = max_pgrid.max(pg);
+    }
+    eprintln!(
+        "DIAG_STORM_WASTE|PASS_GRID|END storm_frames={grid_storm_frames}/{frames} max_pending_grid={max_pgrid}"
+    );
+    // 停滚结算：可视带卡全部在场（`grid_thumbs` 含当前可见行页区间；视口用进入时快照 vh）。
+    let t_settle = std::time::Instant::now();
+    let mut settle_frames = 0usize;
+    let mut done = false;
+    let mut band: (usize, usize) = (0, 0);
+    for fi in 0..1500usize {
+        storm_pump_frame(vcx);
+        settle_frames = fi + 1;
+        let (ok, bnd) = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let l = grid_layout(
+                &v.dims,
+                GRID_CARD_WIDTH,
+                GRID_GAP,
+                GRID_PADDING,
+                vw.max(1.0),
+            );
+            let off = f32::from(-v.grid_scroll.offset().y);
+            let Some((p0, p1)) = grid_visible_range(&l, off, vh.max(1.0)) else {
+                return (false, (0, 0));
+            };
+            let ok = (p0..=p1).all(|p| v.grid_thumbs.contains_key(&p));
+            (ok, (p0, p1))
+        });
+        band = bnd;
+        if ok {
+            done = true;
+            break;
+        }
+    }
+    let wall_ms = t_settle.elapsed().as_secs_f64() * 1e3;
+    let (needed, consumed) = vcx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let l = grid_layout(
+            &v.dims,
+            GRID_CARD_WIDTH,
+            GRID_GAP,
+            GRID_PADDING,
+            vw.max(1.0),
+        );
+        let off = f32::from(-v.grid_scroll.offset().y);
+        let Some((p0, p1)) = grid_visible_range(&l, off, vh.max(1.0)) else {
+            return (0, 0);
+        };
+        let needed = p1.saturating_sub(p0) + 1;
+        let consumed = (p0..=p1).filter(|p| v.grid_thumbs.contains_key(p)).count();
+        (needed, consumed)
+    });
+    eprintln!(
+        "DIAG_STORM_WASTE|PASS_GRID|END_SETTLE frames={settle_frames} wall_ms={wall_ms:.0} done={done} band={band:?} visible_needed={needed} consumed={consumed}"
+    );
+    (wall_ms, needed, consumed, grid_storm_frames, frames)
+}
+
+/// 风暴滚动浪费取证探针（探针，非回归）：模拟「拖动滚动条快速浏览全部页」——长档（242p
+/// image）连续视图四趟通过 + 停滚结算：
+/// ① FAST_0_5ppf（缓存最冷）：每帧 ~0.5 页 → Fast 带（无世代步进，满密封面每帧派发全渲）；
+/// ② FLICK_8ppf：每帧 ~8 页（> 大跳门 7 页 → nav_gen 每帧步进，worker 队前 drop 旧世代）；
+/// ③ DRAG_2_4ppf：每帧 ~2.4 页（< 7 页 → 无世代步进 → 已派走廊封面不被队前 drop，warm cache）；
+/// ④ GRID：网格视图风暴（风暴低清 0.5× 8/帧 + worker 带宽预熟随中心重定）。
+/// 产出 worker **实际启动**的 pdfium 渲染（`VUICK_PDF_TIMING=1` 既有 env 门控的
+/// `[PAGE-RENDER]`/`[TILE-RENDER]`；队列出队世代 drop 不打印 = started 是真启动数）+ view
+/// 侧派发/世代丢弃/结算 + 最小需求 floor，供 Folio-Flow vs 本仓滚动风暴的浪费归因。
+/// 只打桩、无硬断言。
+///
+/// ```text
+/// cargo test -p pdf pdf_scroll_storm_waste --release -- --ignored --nocapture
+/// （前置：VUICK_PDFIUM=<dist\bin\pdf\pdfium-154.0.8035.0.dll> 指向本机 pdfium 动态库）
+/// ```
+struct StormHost {
+    pdf: Entity<PdfViewer>,
+}
+impl gpui::Render for StormHost {
+    fn render(
+        &mut self,
+        _w: &mut gpui::Window,
+        _cx: &mut gpui::Context<Self>,
+    ) -> impl gpui::IntoElement {
+        gpui::div().size_full().child(self.pdf.clone())
+    }
+}
+
+#[gpui::test]
+#[ignore]
+async fn pdf_scroll_storm_waste(cx: &mut TestAppContext) {
+    if test_util::missing_pdf_fixture() {
+        eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库）");
+        return;
+    }
+    // 既有 worker 计时通道（env 门控，OnceLock 惰性初始化 → 任何渲染前 set 即生效）；
+    // edition 2024 下 set_var 走 unsafe 块。
+    unsafe { std::env::set_var("VUICK_PDF_TIMING", "1") }
+    let _guard = test_util::lock().lock().unwrap();
+    use std::time::Instant;
+
+    let long = test_util::test_pdf_paths()[0]
+        .parent()
+        .expect("夹具父目录")
+        .join("pdf测试长.pdf");
+    if !long.exists() {
+        eprintln!("SKIP-LONG: missing {}", long.display());
+        return;
+    }
+
+    let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+    let (_root, vcx) = cx.add_window_view(|_window, cx| {
+        let pdf = cx.new(|cx| PdfViewer::new(long.clone(), cx));
+        holder.borrow_mut().replace(pdf.clone());
+        StormHost { pdf }
+    });
+    vcx.simulate_resize(gpui::size(px(1500.), px(900.)));
+    for _ in 0..3 {
+        vcx.run_until_parked();
+    }
+    let mut loaded = false;
+    let mut last_err: Option<String> = None;
+    for _ in 0..800 {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let (ok, err) = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (
+                v.is_loaded(),
+                v.state.load_error.as_ref().map(|e| e.to_string()),
+            )
+        });
+        last_err = err;
+        if ok {
+            loaded = true;
+            break;
+        }
+    }
+    if !loaded {
+        eprintln!("DIAG_STORM_WASTE|NOT_LOADED（长档加载超时） load_error={last_err:?}");
+        return;
+    }
+    // 打开后清尾到停稳（首屏落图、无在途），排除首开阶段噪声。
+    for _ in 0..240 {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let s = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (
+                v.pending_tiles.is_empty(),
+                v.pending_cover.is_empty(),
+                !v.tile_pump_running,
+            )
+        });
+        if s == (true, true, true) {
+            break;
+        }
+    }
+
+    let (pages, max_off, view_h, pw, dims) = vcx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let vh = f32::from(v.scroll.bounds().size.height);
+        (
+            v.dims.len(),
+            (v.total_height - vh).max(0.0),
+            vh,
+            v.page_width(),
+            v.dims.clone(),
+        )
+    });
+
+    // ---- 阶段 F（第一趟，缓存最冷）：中速拖（每帧 ~0.5 页 → Fast 带，无世代步进，满密
+    // 封面每帧派发且全部渲染——suspect「已滚走页封面全量渲 + 结算滞后」的恶劣区）----
+    const FAST_PPF: f32 = 0.5;
+    let page_h_est = if pages > 0 {
+        (max_off + view_h) / pages as f32
+    } else {
+        900.0
+    };
+    let frames_f = 160; // ~80 页冷扫，观滞后/回账
+    let step_f = FAST_PPF * page_h_est;
+    let out_f = run_storm_pass("FAST_0_5ppf", &holder, vcx, frames_f, step_f, max_off);
+    // 排回顶部（冷扫只到部分；下一趟从头）。
+    storm_drain_and_to_top(&holder, vcx);
+
+    // ---- 阶段 A：极快 flick（每帧 ~8 页 >> 7 页大跳门 → nav_gen 每帧步进 → 队前 drop）----
+    const FLICK_PPF: f32 = 8.0;
+    const DRAG_PPF: f32 = 2.4;
+    let frames_a = ((max_off / (FLICK_PPF * page_h_est)).ceil() as usize + 1)
+        .max(20)
+        .min(40);
+    let out_a = run_storm_pass("FLICK_8ppf", &holder, vcx, frames_a, 0.0, max_off);
+    // 阶段 A 后：滚回顶部 + 排空（含走廊），为阶段 B 清干净 worker 队列。
+    storm_drain_and_to_top(&holder, vcx);
+    // ---- 阶段 B：中快拖（每帧 ~2.4 页 < 7 页 → 无世代步进 → 已派走廊封面不被队前 drop；
+    // 此趟 warm cache：显示重拖被 worker raw 缓存抹平）----
+    let frames_b = ((max_off / (DRAG_PPF * page_h_est)).ceil() as usize + 1)
+        .max(60)
+        .min(150);
+    let out_b = run_storm_pass("DRAG_2_4ppf", &holder, vcx, frames_b, 0.0, max_off);
+
+    // ---- 阶段 G：网格风暴（「浏览全部页」= 网格视图；task 所述风暴低清 8/帧 + 带宽预熟 +
+    // worker 侧 SetGridPrewarm 随中心重定，started 走 VUICK_PDF_TIMING 小尺度 PAGE-RENDER）----
+    enter_grid(&holder, vcx);
+    for _ in 0..30 {
+        storm_pump_frame(vcx);
+    }
+    let out_g = run_grid_storm_pass(&holder, vcx);
+
+    // ---- 最小需求 floor：直接渲最后 pass 的最终可见页 @ cover scale（理想系统只渲这组）----
+    let (worker, doc_id, sf) = vcx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        (
+            v.worker.clone().expect("应已连 worker"),
+            v.doc_id,
+            v.scale_factor,
+        )
+    });
+    let final_vis = out_b.1.clone();
+    let (nav_now, zoom_now) = (out_b.5, out_b.6);
+    eprintln!("DIAG_STORM_WASTE|BEGIN_MINIMAL");
+    let t_min = Instant::now();
+    let rxs: Vec<_> = final_vis
+        .iter()
+        .map(|&p| {
+            let s = cover_scale(dims[p], pw, sf);
+            worker.request_render(
+                doc_id,
+                RenderRequest { page: p, scale: s },
+                nav_now,
+                zoom_now,
+            )
+        })
+        .collect();
+    for rx in rxs {
+        let _ = rx
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("floor 渲染应成功")
+            .expect("floor 渲染结果应为 Some");
+    }
+    let min_ms = t_min.elapsed().as_secs_f64() * 1e3;
+
+    // ---- 汇总（各 pass + floor）----
+    eprintln!(
+        "DIAG_STORM_WASTE|SUMMARY_F frames={frames_f} ppf={FAST_PPF:.1} disp={} corridor={} nav_bumps={} vf={} settle_ms={:.0} final_needed={} consumed={} holds_cover={} holds_pref={}",
+        out_f.7,
+        out_f.8,
+        out_f.9,
+        out_f.10,
+        out_f.0,
+        out_f.1.len(),
+        out_f.2,
+        out_f.3,
+        out_f.4
+    );
+    eprintln!(
+        "DIAG_STORM_WASTE|SUMMARY_A frames={frames_a} ppf={FLICK_PPF:.1} disp={} corridor={} nav_bumps={} vf={} settle_ms={:.0} final_needed={} consumed={} holds_cover={} holds_pref={}",
+        out_a.7,
+        out_a.8,
+        out_a.9,
+        out_a.10,
+        out_a.0,
+        out_a.1.len(),
+        out_a.2,
+        out_a.3,
+        out_a.4
+    );
+    eprintln!(
+        "DIAG_STORM_WASTE|SUMMARY_B frames={frames_b} ppf={DRAG_PPF:.1} disp={} corridor={} nav_bumps={} vf={} settle_ms={:.0} final_needed={} consumed={} holds_cover={} holds_pref={}",
+        out_b.7,
+        out_b.8,
+        out_b.9,
+        out_b.10,
+        out_b.0,
+        out_b.1.len(),
+        out_b.2,
+        out_b.3,
+        out_b.4
+    );
+    eprintln!(
+        "DIAG_STORM_WASTE|SUMMARY_FLOOR final_needed={} floor_final_ms={min_ms:.0}",
+        final_vis.len()
+    );
+    eprintln!(
+        "DIAG_STORM_WASTE|SUMMARY_G grid_settle_ms={:.0} visible_needed={} consumed={} storm_frames={}/{}",
+        out_g.0, out_g.1, out_g.2, out_g.3, out_g.4
+    );
+}
+
+/// 批S1 **判别式回归**：阅读模式 Fast 带滚动风暴「never-start」——已滚走页封面不派发/
+/// 不被 worker 渲成浪费、停滚即回账。与 [`Self::pdf_scroll_storm_waste`] 探针同驱动
+/// （长档 242p image、连续视图、0.5 页/帧 160 帧冷扫 = Fast 带常量速度），但改为**硬断言**
+/// 而非纯打印；计时项（settle ≤60ms 等）仍留在探针（防 flaky，K53）。
+///
+/// 判别（K173/K201，撤掉批S1 必红，禁测「请求数」假绿——②用的是 worker **实际启动**的
+/// 封面渲染数 `cover_render_started()`，非 view 派发计数）：
+/// ① **结构断言（主判别，撤批S1 必红）**：风暴期任何时刻 `pending_cover` 都不含「距当前
+///    可见中心 > [`config::pdf::FAST_COVER_HORIZON_PAGES`]」的页——批S1 的
+///    「封面窗 horizon 收窄 + 在途驻留剪枝」把已滚走页封面挡在队外/尽快逐出队列；
+///    撤掉任一本就红包（残余在途封面会象基线那样滞后中心 >3 页，见
+///    `DIAG_STORM_DISC|horizon_violation`）。纯几何、与 worker 快慢无关，debug/release 都稳；
+/// ② **松回归上限（非判别，仅防严重回潮）**：风暴窗口内 started covers ≤ 24——调试构建
+///    单 worker ~10× 慢使计数升到 ~15、release ~7-8，跨环境不可用紧界（紧界会 flaky，故
+///    不按 brief 建议的 ≤4 硬锁；权威计数/口径看 #[ignore] 探针的
+///    `[PASS_FAST_0_5ppf storm] started=` 行）；
+/// ③ **回账**：停滚后 ≤150 帧泵内最终可见页封面/瓦片必达（不能因世代放宽把当前可见页也误 drop）。
+///
+/// ```text
+/// cargo test -p pdf fast_storm_never_start_discriminative --release -- --nocapture
+/// （前置 VUICK_PDFIUM=<dist\bin\pdf\pdfium-154.0.8035.0.dll>）
+/// ```
+#[gpui::test]
+async fn fast_storm_never_start_discriminative(cx: &mut TestAppContext) {
+    if test_util::missing_pdf_fixture() {
+        eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库）");
+        return;
+    }
+    let _guard = test_util::lock().lock().unwrap();
+    let long = test_util::test_pdf_paths()[0]
+        .parent()
+        .expect("夹具父目录")
+        .join("pdf测试长.pdf");
+    if !long.exists() {
+        eprintln!("SKIP-LONG: missing {}", long.display());
+        return;
+    }
+
+    let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+    let (_root, mut vcx) = cx.add_window_view(|_window, cx| {
+        let pdf = cx.new(|cx| PdfViewer::new(long.clone(), cx));
+        holder.borrow_mut().replace(pdf.clone());
+        StormHost { pdf }
+    });
+    vcx.simulate_resize(gpui::size(px(1500.), px(900.)));
+    for _ in 0..3 {
+        vcx.run_until_parked();
+    }
+    // 等长档加载完成（与探针同网格姿势）。
+    let mut loaded = false;
+    for _ in 0..800 {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let ok = vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        if ok {
+            loaded = true;
+            break;
+        }
+    }
+    assert!(loaded, "长档加载应在 800 帧内完成");
+    // 打开后清尾停稳（首屏落图、无在途），排除首开阶段噪声。
+    for _ in 0..240 {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let s = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (
+                v.pending_tiles.is_empty(),
+                v.pending_cover.is_empty(),
+                !v.tile_pump_running,
+            )
+        });
+        if s == (true, true, true) {
+            break;
+        }
+    }
+    let (pages, max_off, view_h) = vcx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let vh = f32::from(v.scroll.bounds().size.height);
+        (v.dims.len(), (v.total_height - vh).max(0.0), vh)
+    });
+
+    // ---- Fast 风暴：每帧 ~0.5 页（Fast 带常量速度、无大跳、无世代步进），冷扫 160 帧 ----
+    let page_h_est = if pages > 0 {
+        (max_off + view_h) / pages as f32
+    } else {
+        900.0
+    };
+    let step_f = 0.5 * page_h_est;
+    let started0 = crate::pdf::parser::cover_render_started();
+    let mut horizon_violation: Option<(usize, usize, usize)> = None; // (page, center, dist)
+    let mut max_pending = 0usize;
+    for k in 0..160usize {
+        let off = ((k + 1) as f32 * step_f).min(max_off);
+        vcx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                v.scroll.set_offset(gpui::point(px(0.), px(-off)));
+            });
+        });
+        storm_pump_frame(&mut vcx);
+        // ① 结构断言：pending_cover 每页距「当前可见中心」≤ horizon（滚走页封面不进队）。
+        let (center, pend) = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let off_y = f32::from(-v.scroll.offset().y);
+            let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
+            let vis = storm_visible_pages(v, v.page_width(), off_y, vh);
+            let center = if vis.is_empty() {
+                0
+            } else {
+                (vis[0] + vis[vis.len() - 1]) / 2
+            };
+            let pend: Vec<usize> = v.pending_cover.keys().copied().collect();
+            (center, pend)
+        });
+        max_pending = max_pending.max(pend.len());
+        for p in pend {
+            let d = p.abs_diff(center);
+            if d > config::pdf::FAST_COVER_HORIZON_PAGES {
+                horizon_violation.get_or_insert((p, center, d));
+            }
+        }
+    }
+    assert!(
+        horizon_violation.is_none(),
+        "风暴期 pending_cover 含超出 horizon 的页（已滚走页封面不应留在队内）: {horizon_violation:?}"
+    );
+    // ② 松回归上限：worker 实际启动的封面渲染数（工人出队世代 drop 不计）。紧界跨 env 会 flaky
+    // （debug ≈15 / release ≈7-8），这里只挡「撤批S1 后回潮」这种数量级回退；权威口径见探针。
+    let started = crate::pdf::parser::cover_render_started() - started0;
+    assert!(
+        started <= 24,
+        "风暴窗口 started covers={started}（>24 = 数量级回潮，已滚走页封面被 worker 大面渲染）",
+    );
+    // ③ 回账：停滚后 ≤150 帧泵内最终可见页封面/瓦片必达（不得因世代放宽误 drop 当前可见页）。
+    let mut reached = false;
+    let mut final_vis: Vec<usize> = Vec::new();
+    for _ in 0..150usize {
+        storm_pump_frame(&mut vcx);
+        let (ok, vis) = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let off_y = f32::from(-v.scroll.offset().y);
+            let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
+            let vis = storm_visible_pages(v, v.page_width(), off_y, vh);
+            let ok = !vis.is_empty()
+                && vis.iter().all(|&p| {
+                    v.slots
+                        .get(p)
+                        .is_some_and(|s| s.cover.is_some() || !s.tiles.is_empty())
+                });
+            (ok, vis)
+        });
+        final_vis = vis;
+        if ok {
+            reached = true;
+            break;
+        }
+    }
+    assert!(
+        reached,
+        "停滚 150 帧内最终可见页 {final_vis:?} 仍无封面/瓦片（回账失败）"
+    );
+    eprintln!(
+        "DIAG_STORM_DISC|started={started} max_pending={max_pending} final_vis={final_vis:?}"
+    );
+}
+
+/// 批S2 **判别式回归**：网格风暴预熟/风暴派发不把 pdfium 时间花在「已滚走旧中心的整带」上，
+/// 落底带（停滚最终可见带）及时供给。与 [`Self::pdf_scroll_storm_waste`] 探针同驱动（长档
+/// 242p、进入网格、40 帧扫顶→底），但改**硬断言**。判别（K201/K173，撤批S2 必红）：
+/// ① **风暴+结算 worker 实际启动的网格渲染数有界**（`grid_render_started()` 差值，**非请求
+///    数**——缓存命中/世代 drop 不计）：快滚期唯一必须渲 = **最终落底带**（停滚时可见的
+///    页面集）；中间扫过的带全已滚走、pdfium 渲它们 = 纯浪费。物理上界 = 落底带页数
+///    `needed + GRID_STORM_AHEAD_ROWS × 列数`（方向超前余量）+ 起滚首带少量 slip。基线
+///    （撤批S2）把中间 ~150 页逐条渲完（started≈152）远超此界 → 判别成立。
+/// ② **回账**：停滚后 ≤[`GRID_SETTLE_FRAMES_BOUND`] 帧泵内最终可见带每页「有图」
+///    （`grid_thumbs` 含当前桶或低清桥）——批S2 消除旧积压延迟后落底带及时供给（基线
+///    consumed 0/22 整结算窗 6s 不可达）。
+/// ③ **结构（行口径）**：风暴期 `pending_grid` 每页**所属行**距当前可视中心行 ≤
+///    `GRID_ROW_BUFFER + GRID_STORM_AHEAD_ROWS`（网格是行/列距不是页号距——用行到位移断言，
+///    防「派发窗越界到已滚走整带」的 horizon 耦合回潮）。
+#[gpui::test]
+async fn grid_storm_prewarm_no_scrolled_away_render(cx: &mut TestAppContext) {
+    if test_util::missing_pdf_fixture() {
+        eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库）");
+        return;
+    }
+    let _guard = test_util::lock().lock().unwrap();
+    let long = test_util::test_pdf_paths()[0]
+        .parent()
+        .expect("夹具父目录")
+        .join("pdf测试长.pdf");
+    if !long.exists() {
+        eprintln!("SKIP-LONG: missing {}", long.display());
+        return;
+    }
+
+    let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+    let (_root, mut vcx) = cx.add_window_view(|_window, cx| {
+        let pdf = cx.new(|cx| PdfViewer::new(long.clone(), cx));
+        holder.borrow_mut().replace(pdf.clone());
+        StormHost { pdf }
+    });
+    vcx.simulate_resize(gpui::size(px(1500.), px(900.)));
+    for _ in 0..3 {
+        vcx.run_until_parked();
+    }
+    let mut loaded = false;
+    for _ in 0..800 {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let ok = vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        if ok {
+            loaded = true;
+            break;
+        }
+    }
+    assert!(loaded, "长档网格判别式应加载完成");
+    // 进入网格 + 首屏清尾（预熟把起滚首带填进 worker 缓存 → 首带卡不重复渲）。
+    let (_vw, vh, rows, total_h) = vcx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let b = v.grid_scroll.bounds();
+        let l = grid_layout(
+            &v.dims,
+            GRID_CARD_WIDTH,
+            GRID_GAP,
+            GRID_PADDING,
+            b.size.width.as_f32().max(1.0),
+        );
+        (
+            b.size.width.as_f32(),
+            b.size.height.as_f32(),
+            l.rows,
+            l.total_height,
+        )
+    });
+    enter_grid(&holder, &mut vcx);
+    for _ in 0..60 {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(rows > 12, "长档网格需 ≥13 行，实际 {rows}");
+    let max_off = (total_h - vh.max(1.0)).max(0.0);
+    let frames = rows.max(12).min(40);
+
+    // 风暴扫顶→底（每帧大步进 → 必入风暴态）。
+    let gr0 = crate::pdf::parser::grid_render_started();
+    let mut row_violation: Option<(usize, i64, i64)> = None; // (page, row_dist, bound)
+    for k in 0..frames {
+        let off = max_off * (k + 1) as f32 / frames as f32;
+        vcx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                v.grid_scroll.set_offset(gpui::point(px(0.), px(-off)));
+            });
+        });
+        storm_pump_frame(&mut vcx);
+        // ③ 结构断言：pending_grid 每页所属**行**（按真实 `row_page_start` 行界映射，不是页号
+        // 距——网格是行/列距）到当前可视中心行的距离 ≤ `GRID_ROW_BUFFER + GRID_STORM_AHEAD_ROWS`。
+        // 防「派发/驻留窗越界到已滚走整带」的 horizon 耦合回潮（批S1 horizon 教训的行口径版）。
+        let (pending, center_row, row_starts) = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let off_y = f32::from(-v.grid_scroll.offset().y);
+            let b = v.grid_scroll.bounds();
+            let l = grid_layout(
+                &v.dims,
+                GRID_CARD_WIDTH,
+                GRID_GAP,
+                GRID_PADDING,
+                b.size.width.as_f32().max(1.0),
+            );
+            let center_row = l
+                .first_visible_grid_row(off_y, b.size.height.as_f32())
+                .map(|(r0, r1)| (r0 + r1) / 2)
+                .unwrap_or(0);
+            (
+                v.pending_grid.keys().copied().collect::<Vec<_>>(),
+                center_row,
+                l.row_page_start.clone(),
+            )
+        });
+        let row_of = |p: usize| -> i64 {
+            let mut r = 0usize;
+            for (i, &s) in row_starts.iter().enumerate() {
+                if s <= p {
+                    r = i;
+                } else {
+                    break;
+                }
+            }
+            r as i64
+        };
+        for p in pending {
+            let dist = row_of(p) - (center_row as i64);
+            let bound = (GRID_ROW_BUFFER + GRID_STORM_AHEAD_ROWS) as i64;
+            if dist.unsigned_abs() > bound as u64 {
+                row_violation.get_or_insert((p, dist, bound));
+            }
+        }
+    }
+    assert!(
+        row_violation.is_none(),
+        "风暴期 pending_grid 含越出行界（已滚走带不应在途）: {row_violation:?}"
+    );
+
+    // ② 回账：停滚后 ≤GRID_SETTLE_FRAMES_BOUND 帧内最终可见带（落底带）每页「有图」。
+    const GRID_SETTLE_FRAMES_BOUND: usize = 900;
+    let mut settle_frames = 0usize;
+    let mut done = false;
+    let mut final_band: (usize, usize) = (0, 0);
+    for fi in 0..GRID_SETTLE_FRAMES_BOUND {
+        storm_pump_frame(&mut vcx);
+        settle_frames = fi + 1;
+        let (ok, band) = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let off_y = f32::from(-v.grid_scroll.offset().y);
+            let b = v.grid_scroll.bounds();
+            let l = grid_layout(
+                &v.dims,
+                GRID_CARD_WIDTH,
+                GRID_GAP,
+                GRID_PADDING,
+                b.size.width.as_f32().max(1.0),
+            );
+            let Some((p0, p1)) = grid_visible_range(&l, off_y, b.size.height.as_f32().max(1.0))
+            else {
+                return (false, (0, 0));
+            };
+            let need = p1.saturating_sub(p0) + 1;
+            let consumed = (p0..=p1).filter(|p| v.grid_thumbs.contains_key(p)).count();
+            (consumed == need, (p0, p1))
+        });
+        final_band = band;
+        if ok {
+            done = true;
+            break;
+        }
+        // ① 提前：若风暴后仍把已滚走整带渲染成浪费（撤批S2），结算窗将远超上界 —— 每 60 帧
+        // 复核一次硬上界，早红早止损（不必等到超时帧耗尽）。
+        if settle_frames % 60 == 0 {
+            let started_now = crate::pdf::parser::grid_render_started() - gr0;
+            let (need, ahead_pages) = vcx.update(|_w, cx| {
+                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let off_y = f32::from(-v.grid_scroll.offset().y);
+                let b = v.grid_scroll.bounds();
+                let l = grid_layout(
+                    &v.dims,
+                    GRID_CARD_WIDTH,
+                    GRID_GAP,
+                    GRID_PADDING,
+                    b.size.width.as_f32().max(1.0),
+                );
+                let p = grid_visible_range(&l, off_y, b.size.height.as_f32().max(1.0));
+                let needed = p.map(|(a, b)| b - a + 1).unwrap_or(0);
+                let ahead_pages = l.cols.saturating_mul(GRID_STORM_AHEAD_ROWS);
+                (needed, ahead_pages)
+            });
+            let bound = need + ahead_pages;
+            assert!(
+                started_now <= bound as u64,
+                "批S2 回账期 started 越界（{started_now} > {bound}，已经渲到已滚走带）"
+            );
+        }
+    }
+    // ① 终局断言：风暴+结算 worker 实际启动网格渲染 ≤ 物理上界（落底带 + 超前余量）。
+    let (need, consumed, ahead_pages) = vcx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let b = v.grid_scroll.bounds();
+        let l = grid_layout(
+            &v.dims,
+            GRID_CARD_WIDTH,
+            GRID_GAP,
+            GRID_PADDING,
+            b.size.width.as_f32().max(1.0),
+        );
+        (
+            final_band.1 - final_band.0 + 1,
+            {
+                let (p0, p1) = final_band;
+                (p0..=p1).filter(|p| v.grid_thumbs.contains_key(p)).count()
+            },
+            l.cols.saturating_mul(GRID_STORM_AHEAD_ROWS),
+        )
+    });
+    let started = crate::pdf::parser::grid_render_started() - gr0;
+    // NIT-2：started≤bound 余量仅 5（40≤45）——依赖 settle 提前 break 时落底带预熟尚未推进完；改断言数值须重核该依赖。
+    let bound = need + ahead_pages;
+    assert!(
+        done && consumed == need,
+        "停滚 {GRID_SETTLE_FRAMES_BOUND} 帧内落底带 {final_band:?} 应全有图（consumed {consumed}/{need}，基线 0/22 整结算窗不可达）"
+    );
+    assert!(
+        settle_frames > 0 && settle_frames <= GRID_SETTLE_FRAMES_BOUND,
+        "停滚应在 {GRID_SETTLE_FRAMES_BOUND} 帧内结算（实测 {settle_frames}）"
+    );
+    assert!(
+        started <= bound as u64,
+        "风暴+结算 started 网格渲染 = {started} > 物理上界 {bound}（落底带 {need} 页 + 超前余量；基线≈152 已滚走带被整带渲染）"
+    );
+    eprintln!(
+        "DIAG_STORM_GRID_DISC|started={started} bound={bound} settle_frames={settle_frames} final_band={final_band:?} consumed={consumed}/{need}"
+    );
+}
+
+/// 批S1 P1 配套回归：**多页可见 + Fast 带**下 never-start 的 horizon 必须与可见跨页宽耦合
+/// （动态 horizon = `[`config::pdf::FAST_COVER_HORIZON_PAGES`].max(可见页数.div_ceil(2) + 1)`，
+/// 见 [`PdfViewer::fast_cover_horizon_pages`] 与契约测试 `fast_cover_horizon_contract_*`）。
+/// 背景（评审 P1 反例）：连续模式缩放到单屏 ≥8 页可见（900px 视口、页显示高 ≈110px、
+/// zoom≈0.12，vis=0..8、center_vis=4 时边缘可见页 8 距 4）时，**固定 3 页** horizon 会把真可见页
+/// 排除在派发窗外、且 `pending_cover.retain`/`evict_covers` 摘除其在途封面 → 风暴期边缘可见页
+/// 降级为糊占位。
+///
+/// 判别（撤动态 horizon 回固定 3 必红，两条互补）：
+/// ① **impl 内 `debug_assert` 契约门**：`schedule_fast_covers` 算出 `fast_horizon` 后
+///    `debug_assert!(horizon ≥ 可见页数/2 + 1)`——本测试强制 Fast 带 + 9 页可见驱动该路径，
+///    回退固定 3（horizon=3 < 5）即在 debug 构建断言红（测试即 debug 运行）；release 场景由
+///    `fast_cover_horizon_contract_*` 纯函数契约测试兜底；
+/// ② 结构断言：风暴期 `pending_cover` 每页距可见中心 ≤ 动态 horizon（prune 半套不越界）。
+/// ③ 回账：停滚 ≤150 帧内全部最终可见页封面/瓦片必达（不回退持久糊占位）。
+/// 复用探针/判别式同款驱动（长档 242p image、连续 1500×900），zoom 直接收缩至单屏 ≥8 页；
+/// 速度态与位移解耦（强制 `scroll_velocity=400` 走 Fast 分支、位移 ~0.02 页/帧）——实测速度
+/// EMA 被每帧多次 `ensure_window` 的零位移子调用稀释，物理位移到不了 Fast、而 9 页可见的封面
+/// 在真实 Fast 速度下又必然追不上（背压淹没 horizon 差异），故解耦后确定性驱动评审路径。
+#[gpui::test]
+async fn fast_storm_multi_page_visible_never_start_keeps_all_visible(cx: &mut TestAppContext) {
+    if test_util::missing_pdf_fixture() {
+        eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库）");
+        return;
+    }
+    let _guard2 = test_util::lock().lock().unwrap();
+    let long = test_util::test_pdf_paths()[0]
+        .parent()
+        .expect("夹具父目录")
+        .join("pdf测试长.pdf");
+    if !long.exists() {
+        eprintln!("SKIP-LONG: missing {}", long.display());
+        return;
+    }
+
+    let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+    let (_root, mut vcx) = cx.add_window_view(|_window, cx| {
+        let pdf = cx.new(|cx| PdfViewer::new(long.clone(), cx));
+        holder.borrow_mut().replace(pdf.clone());
+        StormHost { pdf }
+    });
+    vcx.simulate_resize(gpui::size(px(1500.), px(900.)));
+    for _ in 0..3 {
+        vcx.run_until_parked();
+    }
+    let mut loaded = false;
+    for _ in 0..800 {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let ok = vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        if ok {
+            loaded = true;
+            break;
+        }
+    }
+    assert!(loaded, "长档加载应在 800 帧内完成");
+    for _ in 0..240 {
+        vcx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let s = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (
+                v.pending_tiles.is_empty(),
+                v.pending_cover.is_empty(),
+                !v.tile_pump_running,
+            )
+        });
+        if s == (true, true, true) {
+            break;
+        }
+    }
+
+    // 多页可见：直接收缩阅读缩放（绕过 ZOOM_MIN，构造「单屏 ≥8 页可见」的几何，评审 P1
+    // 场景）——`page_width = base_w × zoom`，A4 页在 900px 视口下 zoom≈0.115 → 显示高 ≈104px
+    // → ~8-9 页可见。① 设小 zoom；② 按新 `page_width` 重算 layout（`compute_layout`，同
+    // `set_zoom` 姿势——`base_w` 与 zoom 正交，后续 `ensure_window` 不覆写）；③ 复核可见页数。
+    vcx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            v.zoom = 0.115;
+            let pw = v.page_width();
+            let (tops, total) = compute_layout(&v.dims, pw);
+            v.page_tops = tops;
+            v.total_height = total;
+            v.scroll.set_offset(gpui::point(px(0.), px(0.)));
+            v.last_scroll_y = 0.0;
+        });
+    });
+    storm_pump_frame(&mut vcx);
+    let (pages, total_height, _view_h, vis0) = vcx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
+        let off_y = f32::from(-v.scroll.offset().y);
+        let vis = storm_visible_pages(v, v.page_width(), off_y, vh);
+        (v.dims.len(), v.total_height, vh, vis)
+    });
+    // 前提：单屏须 ≥8 页可见（否则「边缘可见页距中心 >3」的判别几何不成立）。
+    assert!(
+        vis0.len() >= 8,
+        "前提：单屏应 ≥8 页可见（zoom 收缩后），实况 {} 页（vis0={vis0:?}）",
+        vis0.len()
+    );
+    let page_h_est = (total_height / pages.max(1) as f32).max(1.0);
+
+    // —— Fast 带风暴（评审 P1 场景：≥8 页可见 + Fast 带）。**速度态与位移解耦**：每帧把
+    // `scroll_velocity` 强制到 400（[160,480) → Fast 带、非 VeryFast；实测速度 EMA 被每帧多次
+    // ensure_window 的零位移子调用稀释，物理位移到不了 Fast），位移仅 2.1px/帧
+    // （> STOP_DETECT_PX=2 防停稳直落 Slow、又小到可见页集合几乎不动）。每帧都走
+    // `schedule_fast_covers`（评审对象）——其内含批S1 P1 的 `debug_assert` 契约门
+    // （horizon ≥ 可见页数/2 + 1），9 页可见下若回退固定 3 即在其红（debug 构建，
+    // 正测试运行覆盖该路径）。
+    let mut max_pend_over_horizon: Option<(usize, usize, usize)> = None; // (page, center, dist)
+    let mut max_vis_unsup = 0usize;
+    for k in 0..30usize {
+        let off = (k + 1) as f32 * 2.1;
+        vcx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                v.scroll.set_offset(gpui::point(px(0.), px(-off)));
+                v.scroll_velocity = 400.0; // 强制 Fast 带（EMA 会被零位移子调用稀释）
+            });
+        });
+        storm_pump_frame(&mut vcx);
+        let (vis, pend, cover_has, tile_has) = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
+            let off_y = f32::from(-v.scroll.offset().y);
+            let vis = storm_visible_pages(v, v.page_width(), off_y, vh);
+            let pend: Vec<usize> = v.pending_cover.keys().copied().collect();
+            let cover_has: std::collections::HashSet<usize> = v
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.cover.is_some())
+                .map(|(i, _)| i)
+                .collect();
+            let tile_has: std::collections::HashSet<usize> = v
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| !s.tiles.is_empty())
+                .map(|(i, _)| i)
+                .collect();
+            (vis, pend, cover_has, tile_has)
+        });
+        assert!(!vis.is_empty(), "k={k}：可见页不应为空");
+        // ① prune 半套结构：pending_cover 每页距可见中心 ≤ 动态 horizon（滚动已走页封面
+        // 不进队/尽快被逐；可见页全部在 horizon 内不受影响）。结构与时序无关。
+        let center_vis = (vis[0] + vis[vis.len() - 1]) / 2;
+        let dyn_h = PdfViewer::fast_cover_horizon_pages(vis.len());
+        for p in &pend {
+            let d = p.abs_diff(center_vis);
+            if d > dyn_h && max_pend_over_horizon.is_none() {
+                max_pend_over_horizon = Some((*p, center_vis, d));
+            }
+        }
+        max_vis_unsup = max_vis_unsup.max(
+            vis.iter()
+                .filter(|&&p| {
+                    !(cover_has.contains(&p) || tile_has.contains(&p) || pend.contains(&p))
+                })
+                .count(),
+        );
+    }
+    assert!(
+        max_pend_over_horizon.is_none(),
+        "pending_cover 含超出动态 horizon 的页（滚走页封面不应留队）: {max_pend_over_horizon:?}",
+    );
+    eprintln!(
+        "DIAG_STORM_P1|vis0={} page_h={page_h_est:.0} max_pend_over_horizon={max_pend_over_horizon:?} \
+             max_vis_unsup={max_vis_unsup}",
+        vis0.len()
+    );
+    // ③ 回账：停滚 ≤150 帧内全部最终可见页封面/瓦片必达（不回退持久糊占位）。
+    let mut reached = false;
+    let mut final_vis: Vec<usize> = Vec::new();
+    for _ in 0..150usize {
+        storm_pump_frame(&mut vcx);
+        let (ok, vis) = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let off_y = f32::from(-v.scroll.offset().y);
+            let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
+            let vis = storm_visible_pages(v, v.page_width(), off_y, vh);
+            let ok = !vis.is_empty()
+                && vis.iter().all(|&p| {
+                    v.slots
+                        .get(p)
+                        .is_some_and(|s| s.cover.is_some() || !s.tiles.is_empty())
+                });
+            (ok, vis)
+        });
+        final_vis = vis;
+        if ok {
+            reached = true;
+            break;
+        }
+    }
+    assert!(
+        reached,
+        "停滚 150 帧内最终可见页 {final_vis:?} 仍无封面/瓦片（多页可见回账失败）"
+    );
+    eprintln!("DIAG_STORM_P1|reached=true final_vis={final_vis:?}");
+}
+
+/// 批S1 P1 纯函数契约测试（无 pdfium、确定性）：
+/// [`PdfViewer::fast_cover_horizon_pages`] 对任意可见页数必须同时满足
+/// ① 不低于固定基线 `config::pdf::FAST_COVER_HORIZON_PAGES`（保守下限不变）；
+/// ② 覆盖「可见跨页宽的一半 + 1」（可见跨页 len，每端分到 (len−1) ≈ ≤(len-1)/2 页，中心页 +1 页
+///    余量）——即任意连续全屏跨页宽都完整落在派发窗/剪枝窗内，杜绝评审 P1 的
+///    「≥8 页可见时固定 3 页 horizon 把边缘真可见页排除/摘除在途封面」。
+/// 判别：撤动态 horizon（恒返固定 3）→ `h(8) >= 4` 断言红；本测试是 release/任何构建共用的
+/// 契约门（impl 内 `debug_assert` 只在 debug 触发，两者互补见 `fast_storm_multi_page_visible_*`）。
+#[test]
+fn fast_cover_horizon_contract_covers_full_visible_span() {
+    for len in 1..=24usize {
+        let h = PdfViewer::fast_cover_horizon_pages(len);
+        assert!(
+            h >= config::pdf::FAST_COVER_HORIZON_PAGES,
+            "动态 horizon {h} 低于固定基线 {}（可见页数 {len}）",
+            config::pdf::FAST_COVER_HORIZON_PAGES
+        );
+        assert!(
+            h >= (len.saturating_sub(1)).div_ceil(2),
+            "动态 horizon {h} 未覆盖可见跨页 {len} 的远端边缘：应 ≥ (len-1)/2 = {}",
+            (len.saturating_sub(1)).div_ceil(2)
+        );
+    }
+    assert!(
+        PdfViewer::fast_cover_horizon_pages(8) >= 4,
+        "8 页可见必须 horizon ≥ 4（评审 P1 反例回退固定 3 即红）"
+    );
+    assert_eq!(PdfViewer::fast_cover_horizon_pages(1), 3);
+    assert_eq!(PdfViewer::fast_cover_horizon_pages(2), 3);
+    assert_eq!(PdfViewer::fast_cover_horizon_pages(3), 3);
+    assert_eq!(PdfViewer::fast_cover_horizon_pages(4), 3);
+    assert_eq!(PdfViewer::fast_cover_horizon_pages(5), 4);
+}

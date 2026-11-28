@@ -376,6 +376,12 @@ pub struct AnnotationInfo {
 ///
 /// `center_page` = 当前视口中心行首页（外向扫描的对称中心）。窗口尺寸恒与文档总页数
 /// **无关**（固定行数）→ 长文档预熟有界常驻几十 MB、无整本 LRU 滑动窗抖动/永不完成。
+///
+/// `storm` = **滚动风暴标志**（批S2）：view 每帧按当前 `grid_storm` 随几何下发。**worker 侧
+/// 据此在风暴翻转边界重扫**（`storm` 位并入 `PartialEq` 比较 → 停滚/起手时 `geom_changed=true`、
+/// 预熟从新中心重扫最终带）；风暴期真正「不把 pdfium 时间花在已滚走旧带的整带」由 view 侧
+/// [`PdfViewer::grid_step_gen`]（`WorkerMsg::SetGridGen` → worker 出队 Grid 世代 drop）承担——
+/// 本字段主要供 view 的节流 key 包含风暴（翻转必重推）+ 若干测试可观测，不是 worker 暂停开关。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GridPrewarmGeom {
     /// 视口中心行首页下标（外向扫描对称中心；0 基）。
@@ -384,4 +390,6 @@ pub struct GridPrewarmGeom {
     pub window: (usize, usize),
     /// 近带闭区间 `[lo, hi]`（⊆ `window`；近带页预熟全清+低清）。其余 `window` 内页仅低清。
     pub near: (usize, usize),
+    /// 滚动风暴标志：参与几何变化判定（风暴翻转 → 预熟重扫），见类型头。
+    pub storm: bool,
 }

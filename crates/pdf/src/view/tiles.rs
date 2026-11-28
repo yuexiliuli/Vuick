@@ -210,7 +210,11 @@ impl PdfViewer {
         // 与瓦片规划解耦成独立一遍：失效只写（账随槽位走，见 `Slot::tile_bytes`）、
         // 规划只读（[`super::PdfViewer::plan_tiles_in_window`]），互不串扰。
         for page in first..=last {
-            let scale = render_scale(self.page_card_display_w(page), scale_factor, self.dims[page].0);
+            let scale = render_scale(
+                self.page_card_display_w(page),
+                scale_factor,
+                self.dims[page].0,
+            );
             let slot = &mut self.slots[page];
             if (slot.tile_scale - scale).abs() > 1e-4 {
                 let old_bytes = slot.tile_bytes;
@@ -272,8 +276,11 @@ impl PdfViewer {
                 self.settle_tile_burst_dispatch += burst as u64;
             }
             for (page, row, col, _) in need.into_iter().take(budget) {
-                let scale =
-                    render_scale(self.page_card_display_w(page), scale_factor, self.dims[page].0);
+                let scale = render_scale(
+                    self.page_card_display_w(page),
+                    scale_factor,
+                    self.dims[page].0,
+                );
                 let rx = worker.request_tile(
                     self.doc_id,
                     TileRequest {
@@ -421,7 +428,7 @@ impl PdfViewer {
             PAGE_WIDTH // 兜底：未知布局时用页宽近似
         };
         let v = self.scroll_velocity;
-        
+
         ((v / avg_page_h).round() as isize + 1)
             .max(config::pdf::PREFETCH_COVER_MARGIN as isize)
             .min(config::pdf::PREFETCH_COVER_MARGIN_MAX as isize) as usize
@@ -484,7 +491,7 @@ impl PdfViewer {
             if !slot.tiles.is_empty()
                 && (slot.tile_scale
                     - render_scale(self.page_card_display_w(page), scale_factor, dim.0))
-                    .abs()
+                .abs()
                     <= 1e-4
             {
                 continue;
@@ -626,7 +633,11 @@ impl PdfViewer {
             // stale cover（`cover_scale ≠ 当前 cscale`，正持旧档的可见页原地连续缩放）在位时
             // preview 应保留入槽，屏显底图从「旧封面 1.12^k 复利拉伸」降为「当前档 0.5 密度」
             // （与 S4 最新档桥同一目标；配合 armed 首帧的 stale cover 迁移 ② 后该场景激活）。
-            let cscale = cover_scale(self.dims[page], self.page_card_display_w(page), scale_factor);
+            let cscale = cover_scale(
+                self.dims[page],
+                self.page_card_display_w(page),
+                scale_factor,
+            );
             let s = &self.slots[page];
             // **手势期 preview 不换底（第 4 轮同根因的 low-dens 侧）**：`zoom_armed` 期间
             // 已有任何底（cover/prev_cover/prefetch_cover）的页**不**用新档 preview 替换——
@@ -749,8 +760,7 @@ impl PdfViewer {
                 && self.slots[page].cover.is_none()
                 && !self.pending_cover.contains_key(&page)
                 && self.pending_cover.len() < COVER_INFLIGHT
-                && (self.slots[page].cover_scale.abs() > 1e-4
-                    || self.slots[page].tiles.is_empty())
+                && (self.slots[page].cover_scale.abs() > 1e-4 || self.slots[page].tiles.is_empty())
             {
                 if timing_view() {
                     eprintln!(
@@ -968,6 +978,17 @@ impl PdfViewer {
 
     // ---- 快速拖动占位（F3：中速带满密度封面优先）----
 
+    /// 批S1 P1：Fast 带封面派发/驻留的**动态 horizon**（页，相对当前可见中心）。评审反例——
+    /// 连续模式缩放到单屏 ≥8 页可见时（如 zoom≈0.12、vis=0..7、center=3），固定 3 页 horizon 会把
+    /// **真可见页**（页 7 距中心 4）排除在派发窗外、且 `pending_cover.retain`/`evict_covers` 摘除其
+    /// 在途封面 → 风暴期边缘可见页降级糊占位。有效 horizon 须与「Fast 带可见跨页宽」耦合：
+    /// `max(固定基线 [`config::pdf::FAST_COVER_HORIZON_PAGES`], 可见页数.div_ceil(2) + 1)`——
+    /// 覆盖全部可见页 + 边缘前瞟 1 页，同时仍以视口为界（不随缩放无限扩），不派已滚走页
+    /// （never-start 主旨不损）。**纯函数**（`view::tests` 的契约测试直接断言其不变量）。
+    pub(super) fn fast_cover_horizon_pages(visible_pages: usize) -> usize {
+        config::pdf::FAST_COVER_HORIZON_PAGES.max(visible_pages.div_ceil(2) + 1)
+    }
+
     /// 中速带（[`SpeedState::Fast`]）调度：**满密度封面优先**——为可见页 + 滚动方向前瞻 1 页
     /// 按 `schedule_covers` 派发整页锐化封面（复用停稳帧同一封面循环：cover_affordable + 在途
     /// 守卫 + [`COVER_INFLIGHT`] 预算 + F2 的 cover_first/cover_last 窗与退位桥），新进视口页
@@ -1001,13 +1022,55 @@ impl PdfViewer {
             -1 => (vis_first.saturating_sub(1), vis_last),
             _ => (first, last),
         };
+        // 批S1 never-start 的「当前可见中心」：在封面前瞻 1 页派发人眼最关心的点（`schedule_covers`
+        // 内封面按距它远近排序）。
+        let center_vis = (vis_first + vis_last) / 2;
+        // **批S1 动态 horizon（评审 P1）**：有效 horizon 与「Fast 带可见跨页宽」耦合，而不是固定
+        // 3 页——连续模式缩放到单屏 ≥8 页可见（如 900px 视口、页显示高 ≈110px、zoom≈0.15，
+        // vis=0..7 时 center_vis=3，边缘可见页 7 距 4）时，固定 3 会把**真可见页**排除在派发窗外、
+        // 且驻留剪枝把**在途可见页封面**摘除 → 风暴期边缘可见页降级为糊占位。
+        // 状态恒等式：horizon = `FAST_COVER_HORIZON_PAGES.max(可见页数.div_ceil(2) + 1)`——
+        // 可见页数 = vis_last - vis_first + 1；一半(上取整)+ 1 恰好覆盖「全部可见页 + 边缘前瞟
+        // 1 页」，同时仍以视口为界（不随缩放无限扩），不派已滚走页（never-start 主旨不损）。
+        // 可见页数 = vis_last - vis_first + 1 —— 有效 horizon = `max(固定基线 3, 可见页数.div_ceil(2)+1)`
+        //（见 [`Self::fast_cover_horizon_pages`]，配套纯函数 + 契约测试）。
+        let visible_len = vis_last - vis_first + 1;
+        let fast_horizon = Self::fast_cover_horizon_pages(visible_len);
+        // 【评审 P1 契约门（debug_assertions 生效）】：horizon 必须盖满全部可见页 + 前瞟 1——
+        // 任何 ≥8 页可见的 Fast 带场景（本批多页可见判别式测试即跑此路径）回退到固定 3 即在此红。
+        debug_assert!(
+            fast_horizon >= visible_len.div_ceil(2) + 1,
+            "批S1 P1：动态 horizon {fast_horizon} 未含可见页数 {visible_len} 的一半+1（回退固定 3 了？）"
+        );
+        // **批S1 never-start（Req 1，dispatch 侧）**：快速持续拖动期，把封面派发窗收窄到
+        // 「当前可见中心 ± `fast_horizon`」——更远的已滚走页封面**不进队**（不是进队后再被 drop）。
+        // 常态 Fast 带封面窗（可见页 + 前瞻 1）本就落在此 horizon 内（≥ 可见页数一半+1 的推导），
+        // 本收窄只对**退化宽窗**（可见 span 为空退 `(start, end)`、方向未知退对称 ±MARGIN 等）
+        // 起结构性拦截：风暴期间绝不因宽窗把已滚走页封面派进 worker FIFO 挤占渲染（可见页饿死
+        // 根源）。收窄同步约束 `schedule_covers` 末尾的 `evict_covers` 驻留窗 → 超出 horizon 的
+        // 旧封面照常回收（不因此扩驻留）。
+        let cover_first = cover_first.max(center_vis.saturating_sub(fast_horizon));
+        let cover_last =
+            cover_last.min((center_vis + fast_horizon).min(self.dims.len().saturating_sub(1)));
         let retire = match self.scroll_dir {
             1 => cover_first.checked_sub(1),
             -1 => cover_last.checked_add(1).filter(|&p| p < self.dims.len()),
             _ => None,
         };
-        let center_vis = (vis_first + vis_last) / 2;
-        // ① 满密度封面（封面不可负担的页本循环自然跳过，不派）。
+        // **批S1 never-start（view 侧驻留，第 2 道结构门）**：风暴期把**在途封面**里「页已距当前
+        // 可见中心 > `fast_horizon`」的条目摘除（rx drop → worker 若已渲完回传 send 静默失败；未渲
+        // 的由边界世代步进在 dequeue 侧 drop）。作用：① `pending_cover` 恒 ≤ 当前中心 ±horizon
+        // （已滚走页封面不占队/不占 `COVER_INFLIGHT` 预算）；② 预算立即让给当前可见页的新封面
+        // → 当前页封面派得更快、停滚回账更快。只在 Fast 带本函数里做（Slow/Idle 的 `schedule_tiles`
+        // 封面窗本就是可见 ±1，无此问题，语义不变——Req 4）。摘除的页若在 `retire` 桥窗口内由旧
+        // 封面槽位/prev_cover 兜底，显示不闪白。
+        // ⚠️ 与 dispatch 窗**共用同一 `fast_horizon`**（评审要求只改一处会留半套：窗放行边缘可见页
+        // 而剪枝又摘除其封面 = 派了即逐）。
+        self.pending_cover
+            .retain(|page, _| center_vis.abs_diff(*page) <= fast_horizon);
+        // ① 满密度封面（封面不可负担的页本循环自然跳过，不派）。封面窗已在上方收窄到
+        // 「当前可见中心 ± 动态 horizon」（批S1 never-start 结构门），此处照常派发；占位（中清/缩略）
+        // 在 ② 由 `schedule_placeholders` 独立派发（拖动期低清底链恒非空）。
         self.schedule_covers(
             cover_first,
             cover_last,
@@ -1108,7 +1171,7 @@ impl PdfViewer {
     ///   （含旧桶桥）的页快滚期不碰；
     /// - **idle 期**：升级派全清——带内「bucket != 全清桶」的页（含低清图与跨缩放旧桶桥，
     ///   以及完全无图的页）补派全清，预算 [`config::pdf::GRID_PREFETCH_INFLIGHT`]/帧。
-///
+    ///
     /// 升级期间低清/旧桶图保留作桥，Full 到达由 `collect_grid_results` 替换 + `pending_drops`
     /// 释放（桥语义既有无需改）。卡宽 = `grid_card_width()`（derived from `grid_zoom`）；
     /// worker 按 [`config::pdf::GRID_BUCKET_PX`] 分桶缓存（
@@ -1187,10 +1250,10 @@ impl PdfViewer {
                         i,
                         full_card,
                         self.scale_factor,
-                        self.nav_gen,
+                        self.grid_gen,
                         self.zoom_epoch,
                     );
-                    self.pending_grid.insert(i, (self.nav_gen, full_card, rx));
+                    self.pending_grid.insert(i, (self.grid_gen, full_card, rx));
                     self.grid_dispatch_order.push(i);
                     budget -= 1;
                 }
@@ -1207,10 +1270,10 @@ impl PdfViewer {
                         i,
                         quick_card,
                         self.scale_factor,
-                        self.nav_gen,
+                        self.grid_gen,
                         self.zoom_epoch,
                     );
-                    self.pending_grid.insert(i, (self.nav_gen, quick_card, rx));
+                    self.pending_grid.insert(i, (self.grid_gen, quick_card, rx));
                     self.grid_dispatch_order.push(i);
                     budget -= 1;
                 }
@@ -1231,18 +1294,19 @@ impl PdfViewer {
             // 「当前全清桶」就绪图存在 → 复用跳过（同桶不重取，R-D 之外的事）；低清/旧桶
             // 图只作桥回退（渲染照画），**仍要重派**全清替换桥（R-D：不因桥存在而跳过）。
             if let Some(t) = self.grid_thumbs.get(&i)
-                && t.bucket == full_bucket {
-                    continue;
-                }
+                && t.bucket == full_bucket
+            {
+                continue;
+            }
             let rx = worker.request_grid(
                 self.doc_id,
                 i,
                 full_card,
                 self.scale_factor,
-                self.nav_gen,
+                self.grid_gen,
                 self.zoom_epoch,
             );
-            self.pending_grid.insert(i, (self.nav_gen, full_card, rx));
+            self.pending_grid.insert(i, (self.grid_gen, full_card, rx));
             self.grid_dispatch_order.push(i);
             budget -= 1;
         }
@@ -1280,7 +1344,8 @@ impl PdfViewer {
             let bytes = (res.width as u64)
                 .saturating_mul(res.height as u64)
                 .saturating_mul(if res.luma { 1 } else { 4 });
-            if let Ok(img) = crate::pdf::wrap_render_image(res.bgra, res.width, res.height, res.luma)
+            if let Ok(img) =
+                crate::pdf::wrap_render_image(res.bgra, res.width, res.height, res.luma)
             {
                 let bucket = grid_bucket_width(req_card);
                 let thumb = GridThumb {
@@ -1433,7 +1498,11 @@ impl PdfViewer {
             if !self.gpu_recolor && res.recolor_epoch != self.recolor_epoch {
                 continue;
             }
-            let scale = render_scale(self.page_card_display_w(page), scale_factor, self.dims[page].0);
+            let scale = render_scale(
+                self.page_card_display_w(page),
+                scale_factor,
+                self.dims[page].0,
+            );
             // 结果一致性守卫：回传格号/页号必须与请求一致、页位图尺寸必须与当前密度
             // 同宗（否则丢弃，防错位拼片）。
             if res.page != page || res.row != row || res.col != col {
@@ -1892,7 +1961,11 @@ impl PdfViewer {
             if self.degraded.contains(&page) {
                 continue;
             }
-            let cscale = cover_scale(self.dims[page], self.page_card_display_w(page), scale_factor);
+            let cscale = cover_scale(
+                self.dims[page],
+                self.page_card_display_w(page),
+                scale_factor,
+            );
             // **P1 ③（邻居降密可采）**：封面可接受密度 = 满密度 **或** 邻居降档密度
             // （`COVER_SCALE_CAP_NEIGHBOR`）。可见页请求满密度、邻居页请求降档——收集侧无
             // 需区分「当前是否可见」即可接受两者（真正过期档 = 两者都不匹配 → 走 S4 桥）。
@@ -1928,10 +2001,11 @@ impl PdfViewer {
                 if self.slots[page].cover.is_none()
                     && let Ok(img) =
                         crate::pdf::wrap_render_image(res.bgra, res.width, res.height, res.luma)
-                        && let Some(s) = self.slots.get_mut(page)
-                            && let Some(prev) = s.prev_cover.replace(img) {
-                                self.pending_drops.push(prev);
-                            }
+                    && let Some(s) = self.slots.get_mut(page)
+                    && let Some(prev) = s.prev_cover.replace(img)
+                {
+                    self.pending_drops.push(prev);
+                }
                 continue; // 移除 pending（非封面失败，不计数）
             }
             let (w, h) = (res.width, res.height);
@@ -2016,7 +2090,7 @@ impl PdfViewer {
     /// - 瓦片：槽内**已有**同格瓦片才替换（view 侧槽位即「正在显示」的真值；已被淘汰/
     ///   密度失效的格不入新图，避免把过期密度的原图重新塞回），并按新尺寸更新字节账；
     /// - 中清/缩略：槽内已有相应占位才替换。
-///
+    ///
     /// 通道 drain 到 `Disconnected`（worker 发完）即清 `pending_recolor`（泵随之自停）。
     /// 返回是否有位图被替换（调用方决定重绘）。
     pub(super) fn collect_recolor_results(&mut self, scale_factor: f32) -> bool {
@@ -2047,8 +2121,11 @@ impl PdfViewer {
             let page = entry.page;
             match entry.kind {
                 RawKind::Cover => {
-                    let cscale =
-                        cover_scale(self.dims[page], self.page_card_display_w(page), scale_factor);
+                    let cscale = cover_scale(
+                        self.dims[page],
+                        self.page_card_display_w(page),
+                        scale_factor,
+                    );
                     if (entry.scale - cscale).abs() > 1e-4 {
                         self.pending_drops.push(img);
                         continue;
@@ -2164,9 +2241,10 @@ impl PdfViewer {
                 // 刚退位的反向邻居：封面转存为有界过渡底图（prev_cover），不立即下线。
                 if slot.cover.is_some()
                     && let Some(old) = slot.cover.take()
-                    && let Some(prev) = slot.prev_cover.replace(old) {
-                        drops.push(prev); // 旧过渡图（如缩放陈旧封面）逐出，保持有界 1 张
-                    }
+                    && let Some(prev) = slot.prev_cover.replace(old)
+                {
+                    drops.push(prev); // 旧过渡图（如缩放陈旧封面）逐出，保持有界 1 张
+                }
             } else {
                 if slot.cover.is_some()
                     && let Some(old) = slot.cover.take()
@@ -2339,6 +2417,36 @@ impl PdfViewer {
         }
     }
 
+    /// 批S1：**世代步进**（`nav_gen++` + worker 镜像 + 清旧世代在途）——让「已滚走页」的封面/
+    /// 瓦片/占位在 worker 出队侧世代 drop，是「never-start」的 dequeue 兜底。被大跳
+    /// （[`Self::update_nav_jump`]）与拖动边界（[`super::ensure_window`] 的进入/落出快速带）
+    /// 调用。
+    pub(super) fn step_nav_gen(&mut self) {
+        // L2.4：nav_gen++ 当帧清掉世代 < 新 n_gen 的在途条目（预算立即释放）+ 通知 worker
+        // 镜像（控制消息，sweep 当下应用；FIFO 保证早于本帧新渲染请求出队生效）。
+        self.nav_gen = self.nav_gen.saturating_add(1);
+        if let Some(w) = self.worker.as_ref() {
+            w.navigate(self.doc_id, self.nav_gen);
+        }
+        self.clear_stale_pending();
+    }
+
+    /// 批S2：**网格世代步进**（`grid_gen++` + worker 镜像 + 清旧世代网格在途）——网格风暴
+    /// 专用、与读侧 [`Self::step_nav_gen`] 相互独立（风暴期滚动把中心推向新行时由
+    /// `ensure_window_grid` 调用）。worker 出队 Grid 时 `n_gen < grid_gen_mirror[doc]` 直接
+    /// drop（不渲「已滚走旧带」的积压请求——探针基线里 0→150 页全滚走却逐条被渲染成浪费、
+    /// 且 FIFO 延迟落底带整结算窗）。只清 `pending_grid`（按新 grid 世代 retain），**不碰**
+    /// 读侧 pending/预算（网格风暴与阅读互不污染，grid 生命周期由退出网格
+    /// `clear_grid_resources` 收口）。
+    pub(super) fn grid_step_gen(&mut self) {
+        self.grid_gen = self.grid_gen.saturating_add(1);
+        if let Some(w) = self.worker.as_ref() {
+            w.set_grid_gen(self.doc_id, self.grid_gen);
+        }
+        // 清掉世代 < 新 grid_gen 的在途网格请求（rx drop → worker 已渲结果 send 静默失败）。
+        self.pending_grid.retain(|_, e| e.0 >= self.grid_gen);
+    }
+
     /// L1.1 **大跳检测**（每帧在 `update_fast_flag` 后、调度前调用；需已算 `start..=end`）：
     /// 比较当前可见中心页与上帧可见中心页，位移超过 [`config::pdf::JUMP_PAGES_THRESHOLD`]
     /// （MARGIN 与走廊覆盖够不到的 ~6-8 页）→ 判定「大跳」：置 `jump_armed=true`、
@@ -2347,6 +2455,10 @@ impl PdfViewer {
     /// 快速连续跳/变向时每帧以当前中心重算（后到覆盖先到，无积压队列）。速度离开快速带
     /// （VeryFast/Fast）后 `jump_armed` 由调用方随 `dispatch_jump_covers` 落点全到位清空；
     /// 本方法只负责「检测 + 武装 + 世代推进」，不动调度分派。
+    /// **批S1**：快速带（Fast/VeryFast）的**持续拖**世代步进不在此做（每帧漂移只 0.2-0.5 页、
+    /// 到不了大跳阈值）——改由 [`super::ensure_window`] 在「进入/落出快速带」两个边界各步进一次
+    /// （进入清预拖尘封的走廊/旧在途、落出清本次拖动积压的滚走页封面 => 停滚即回账），避免
+    /// 逐 horizon 步进反复清当前窗在途造成派发 churn（实测 disp 24→224 = 每步回补全窗）。
     pub(super) fn update_nav_jump(
         &mut self,
         start: usize,
@@ -2376,13 +2488,7 @@ impl PdfViewer {
         if jumped {
             self.jump_armed = true;
             self.jump_target = Some(center);
-            // L2.4：nav_gen++ 当帧清掉世代 < 新 n_gen 的在途条目（预算立即释放）+ 通知 worker
-            // 镜像（控制消息，sweep 当下应用；FIFO 保证早于本帧新渲染请求出队生效）。
-            self.nav_gen = self.nav_gen.saturating_add(1);
-            if let Some(w) = self.worker.as_ref() {
-                w.navigate(self.doc_id, self.nav_gen);
-            }
-            self.clear_stale_pending();
+            self.step_nav_gen();
         }
         self.last_center_page = Some(center);
     }
@@ -2414,14 +2520,6 @@ impl PdfViewer {
         self.pending_mid.retain(|_, e| e.0 >= n_gen);
         self.pending_thumb.retain(|_, e| e.0 >= n_gen);
         self.pending_prefetch_cover.retain(|_, e| e.1 >= n_gen);
-        // 网格在途缩略图按世代一并清理（评审抓出的潜在 bug）：网格请求在 worker 侧对
-        // 旧世代 `continue` 直接跳过不回传（`pdf_core/parser.rs` Grid 分支 `n_gen < cur`）
-        // ⇒ 不清的话旧世代 pending 永远不解析，该页占位链永久失能（永远停「加载中」，
-        // 大跳后无法再派发）。网格的"在途"语义 = pending map 成员本身（无槽级 loading
-        // 标志，对齐上方封面/瓦片/走廊注释），故只须 retain 过滤、无需复位任何标志；
-        // 调度端 `schedule_grid_thumbs` 已打当前 `nav_gen` 戳（L2.3 同姿势），清后下一帧
-        // 自会以新世代重派。
-        self.pending_grid.retain(|_, e| e.0 >= n_gen);
         // 被清条目对应的槽 loading 标志一并复位（对齐 `invalidate_page_bitmaps_for_r8_flip`）
         // ——否则结果永不回（rx 随条目丢弃、worker send 静默失败）、标志永不复位，
         // 该页占位链永久失能（永远停「加载中」，大跳后无法再派发）。
@@ -2542,8 +2640,12 @@ impl PdfViewer {
             // **P1 ④（同页去重）**：当前密度 1:1 瓦片在位的页已有 ≥0.5 供给，跳过 preview。
             if !slot.tiles.is_empty()
                 && (slot.tile_scale
-                    - render_scale(self.page_card_display_w(page), scale_factor, self.dims[page].0))
-                    .abs()
+                    - render_scale(
+                        self.page_card_display_w(page),
+                        scale_factor,
+                        self.dims[page].0,
+                    ))
+                .abs()
                     <= 1e-4
             {
                 continue;
@@ -2654,7 +2756,7 @@ impl PdfViewer {
             if !slot.tiles.is_empty()
                 && (slot.tile_scale
                     - render_scale(self.page_card_display_w(page), scale_factor, dim.0))
-                    .abs()
+                .abs()
                     <= 1e-4
             {
                 continue;
@@ -2846,8 +2948,8 @@ impl PdfViewer {
         let prev_ok = |p: usize, ps: f32| -> bool {
             let cw = card_w.get(&p).copied().unwrap_or(dims[p].0);
             let cscale = cover_scale(dims[p], cw, scale_factor);
-            let want = (cscale * config::pdf::PREFETCH_COVER_DENSITY)
-                .min(config::pdf::COVER_SCALE_CAP);
+            let want =
+                (cscale * config::pdf::PREFETCH_COVER_DENSITY).min(config::pdf::COVER_SCALE_CAP);
             (ps - want).abs() <= 1e-3
         };
         self.pending_cover.retain(|page, v| {
