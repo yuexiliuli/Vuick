@@ -15,6 +15,7 @@ use pdf::{PdfViewer, is_writeback_busy_error};
 use shell_core::AppModel;
 
 use crate::bookmarks::add_bookmark;
+use crate::print;
 
 /// PDF 右键 toast 的自托管 key 标记类型（同 goto_line / find 的 GotoLineToast 姿势；
 /// 宿主 `PdfHost::pdf_host_toast` 以它作通知去重键——先移除同 key 再推送，不堆积）。
@@ -86,13 +87,19 @@ pub fn delete_annot_action(pdf: &Entity<PdfViewer>, id: u64, cx: &mut App) {
 /// 同文案错误不吞 B 文档的首次失败（单槽跨文档共享污染；实体消亡后槽位随文档数缓慢
 /// 增长、entry 极小且对其他文档无害，EntityId 带代际号不复用）。
 /// 返回要 toast 的失败文案（`None` = 无新变化，不加提示）。
-pub fn notify_last_error(m: &mut AppModel, pdf: &Entity<PdfViewer>, cx: &mut App) -> Option<String> {
+pub fn notify_last_error(
+    m: &mut AppModel,
+    pdf: &Entity<PdfViewer>,
+    cx: &mut App,
+) -> Option<String> {
     let err = pdf.read(cx).last_modify_error().map(|s| s.to_string());
     let key = pdf.entity_id();
     // 先提纯 owned 再 match（match 分支守卫里的 borrow 临时 Ref 存活整个
     // 分支体 → 块内 borrow_mut 运行期双借 panic）。
     let seen = m.pdf_last_error_seen.get(&key).cloned();
-    let changed = err.as_ref().is_some_and(|e| seen.as_deref() != Some(e.as_str()));
+    let changed = err
+        .as_ref()
+        .is_some_and(|e| seen.as_deref() != Some(e.as_str()));
     match err {
         Some(e) if changed => {
             m.pdf_last_error_seen.insert(key, e.clone());
@@ -127,7 +134,9 @@ pub fn insert_page_action<H: PdfHost>(
     let answer = window.prompt(
         PromptLevel::Warning,
         "插入页面",
-        Some(&format!("将在第 {page1} 页后插入一页空白页（尚未保存，保存时方写回原文件）。继续？")),
+        Some(&format!(
+            "将在第 {page1} 页后插入一页空白页（尚未保存，保存时方写回原文件）。继续？"
+        )),
         &["插入", "取消"],
         cx,
     );
@@ -143,6 +152,65 @@ pub fn insert_page_action<H: PdfHost>(
                     this.pdf_host_toast("插入页面失败", pdf_modify_error_msg(err));
                 }
             });
+        })
+        .detach();
+}
+
+/// 「打印」动作：在**后台线程**弹出 Win32 打印对话框（K167：模态对话框移出事件帧，防 gpui
+/// `App` RefCell 同线程重入 panic），用户点「打印」后把 DC + 页范围 `spec` 交
+/// [`PdfViewer::print_pages`] 异步后台打印。
+///
+/// 取消（`None`）静默返回；`owner = 0` 时对话框无主（顶层独立对话框）。跨线程回传用
+/// `std::sync::mpsc`（本 crate 无 `futures` 依赖），接收放在后台执行器上阻塞等待、不占 UI 线程。
+pub fn print_action<H: PdfHost>(
+    window: &mut Window,
+    pdf: &Entity<PdfViewer>,
+    owner: isize,
+    cx: &mut Context<H>,
+) {
+    let Some((cur, total)) = pdf.read(cx).current_page() else {
+        return;
+    };
+    if total == 0 {
+        return;
+    }
+    let cur = cur as u32;
+    let total = total as u32;
+    let diag = std::env::var("VUICK_DIAG").is_ok();
+    if diag {
+        eprintln!("VUICK_DIAG print_action enter cur={cur} total={total}");
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<Option<(isize, print::RangeSel)>>();
+    let _ = std::thread::Builder::new()
+        .name("pdf-print-dialog".into())
+        .spawn(move || {
+            let _ = tx.send(print::print_dialog(owner, total));
+        });
+    if diag {
+        eprintln!("VUICK_DIAG print_dialog thread spawned");
+    }
+    let pdf = pdf.clone();
+    window
+        .spawn(cx, async move |cx| {
+            // 阻塞接收放到后台执行器，避免卡住 UI 线程；对话框关闭后唤醒本续体。
+            let res = cx
+                .background_executor()
+                .spawn(async move { rx.recv().ok().flatten() })
+                .await;
+            if diag {
+                eprintln!("VUICK_DIAG print_action recv some={}", res.is_some());
+            }
+            if let Some((dc, sel)) = res {
+                let spec = sel.to_spec(cur, total);
+                if diag {
+                    eprintln!("VUICK_DIAG print_action call print_pages spec={spec}");
+                }
+                let _ = cx.update(|_window, cx| {
+                    pdf.update(cx, |v, cx| {
+                        v.print_pages(pdf::print::PrintTarget { dc }, spec, cx)
+                    });
+                });
+            }
         })
         .detach();
 }
@@ -167,7 +235,9 @@ pub fn delete_page_action<H: PdfHost>(
     let answer = window.prompt(
         PromptLevel::Warning,
         "删除页面",
-        Some(&format!("确定删除第 {page1} 页？（尚未保存，保存时方写回原文件）")),
+        Some(&format!(
+            "确定删除第 {page1} 页？（尚未保存，保存时方写回原文件）"
+        )),
         &["删除", "取消"],
         cx,
     );

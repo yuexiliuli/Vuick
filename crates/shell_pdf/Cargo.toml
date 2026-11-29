@@ -26,6 +26,15 @@ serde_json = { workspace = true }
 # 「提取页面为 PDF」另存为对话框（原 shell pdf_menu 同款）。
 rfd = { workspace = true }
 
+# 打印对话框（slice 2b）：PrintDlgExW/PRINTDLGEXW 走 windows crate（0.57，与 pdf_core 同版，
+# 非新外部 crate），避免手写结构体布局错位致 E_INVALIDARG。仅 windows 目标启用。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.57", features = [
+    "Win32_UI_Controls_Dialogs",
+    "Win32_Graphics_Gdi",
+    "Win32_Foundation",
+] }
+
 [dev-dependencies]
 # zed 同款：dev 下给同一 gpui 叠加 test-support feature（仅测试构建，不新增外部包），
 # 供 `#[gpui::test]` 无头驱动 AppModel + PdfViewer 实体（与 pdf crate 同款姿势）。

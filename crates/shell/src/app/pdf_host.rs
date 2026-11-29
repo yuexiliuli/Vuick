@@ -330,6 +330,9 @@ impl EditorApp {
                 let app_ext = app.clone();
                 let pdf_ext = pdf.clone();
                 let dis_ext = page_count == 0;
+                // 打印项闭包捕获（与提取项同 `page_count` 禁用口径：无页禁用）。
+                let app_pr = app.clone();
+                let pdf_pr = pdf.clone();
                 menu.item(
                     PopupMenuItem::element(move |_w, _cx| {
                         div()
@@ -341,6 +344,22 @@ impl EditorApp {
                     .on_click(move |_, window, cx| {
                         app_ext.update(cx, |this, cx| {
                             this.pdf_extract_page_action(window, &pdf_ext, cx);
+                        });
+                    }),
+                )
+                // 打印：后台线程弹 Win32 打印对话框（K167 模态移出事件帧），选中后异步
+                // 打印当前页范围；无页（page_count==0）禁用。
+                .item(
+                    PopupMenuItem::element(move |_w, _cx| {
+                        div()
+                            .debug_selector(|| "pdf-menu-print".into())
+                            .child("打印")
+                            .into_any_element()
+                    })
+                    .disabled(page_count == 0)
+                    .on_click(move |_, window, cx| {
+                        app_pr.update(cx, |this, cx| {
+                            this.pdf_print_action(window, &pdf_pr, cx);
                         });
                     }),
                 )
@@ -443,6 +462,34 @@ impl EditorApp {
         shell_pdf::menu::extract_page_action(window, pdf, cx);
     }
 
+    /// 「打印」动作：提取当前窗口 HWND 作所有者（取不到 → 零所有者仍可弹），转交域逻辑
+    /// [`shell_pdf::menu::print_action`]（后台线程弹 Win32 打印对话框，K167 模态移出事件帧）。
+    /// 仅 Windows 真机路径可用；非 Windows / 测试下空实现（打印对话框为平台专属）。
+    pub(crate) fn pdf_print_action(
+        &mut self,
+        window: &mut Window,
+        pdf: &gpui::Entity<pdf::PdfViewer>,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(all(windows, not(test)))]
+        {
+            use raw_window_handle::HasWindowHandle as _;
+            // 所有者句柄：当前窗口 HWND（`pick_custom_theme_accent` 同款提取姿势）——让打印
+            // 对话框模态挂在本窗口上；取不到 → 零所有者仍可弹（顶层独立对话框）。
+            let mut owner: isize = 0;
+            if let Ok(handle) = window.window_handle()
+                && let raw_window_handle::RawWindowHandle::Win32(win32) = From::from(handle)
+            {
+                owner = win32.hwnd.get();
+            }
+            shell_pdf::menu::print_action(window, pdf, owner, cx);
+        }
+        #[cfg(any(not(windows), test))]
+        {
+            let _ = (window, pdf, cx);
+        }
+    }
+
     /// PDF 页操作失败 toast（供 `_pdf_sub` observe 变化时调用；`last_modify_error`
     /// 由 None → Some 才算「变化」，同一错误不重复提示）。域逻辑
     /// [`shell_pdf::menu::notify_last_error`]（模型去重 + 文案），toast 宿主落地。
@@ -463,7 +510,10 @@ impl EditorApp {
     pub(crate) fn pdf_notify_last_extract_success(&mut self, pdf: &gpui::Entity<pdf::PdfViewer>, cx: &mut Context<Self>) {
         let msg = pdf.update(cx, |v, _| v.take_last_extract_success());
         if let Some(msg) = msg {
-            self.pdf_toast("已提取页面", msg);
+            // 打印成功复用本通道（消息以「已打印」开头）→ 标题按前缀区分，避免
+            // 「已提取页面 / 已打印 N 页」矛盾文案。
+            let title = if msg.starts_with("已打印") { "打印完成" } else { "已提取页面" };
+            self.pdf_toast(title, msg);
         }
     }
 

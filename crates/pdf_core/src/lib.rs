@@ -16,6 +16,7 @@
 
 pub mod layout;
 pub mod parser;
+pub mod print;
 pub mod recolor;
 
 // `PageText`/`PdfTextChar` 为模块公开 API：非测试构建的消费方在 view 层（PageText）与
@@ -62,12 +63,7 @@ pub fn render_image_from_luma(luma: Vec<u8>, w: u32, h: u32) -> Result<Arc<Rende
 /// 按位图数据布局（BGRA 4BPP / R8 luma 1BPP，由 worker 侧 `luma` 标志标定）选择包装路径
 ///（view 侧回收结果统一入口）。`luma == true` → 1BPP 亮度包装；否则既有 BGRA 包装。
 /// 跨 crate 可见性：`pdf` 视图层（`view/tiles.rs` 等）直接消费，故由原 `pub(crate)` 升 `pub`。
-pub fn wrap_render_image(
-    bytes: Vec<u8>,
-    w: u32,
-    h: u32,
-    luma: bool,
-) -> Result<Arc<RenderImage>> {
+pub fn wrap_render_image(bytes: Vec<u8>, w: u32, h: u32, luma: bool) -> Result<Arc<RenderImage>> {
     if luma {
         render_image_from_luma(bytes, w, h)
     } else {
@@ -111,10 +107,7 @@ pub mod test_util {
     /// 上溯两级回工作区根 `target/`（夹具仍在仓库根 target/ 下手动装配）。
     pub fn test_pdf_paths() -> Vec<std::path::PathBuf> {
         let manifest = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
-        vec![
-            manifest.join("pdf测试.pdf"),
-            manifest.join("pdf测试2.pdf"),
-        ]
+        vec![manifest.join("pdf测试.pdf"), manifest.join("pdf测试2.pdf")]
     }
 
     /// 缺夹具判定：`target/pdf测试*.pdf` 任一缺失即 true。CI/装好夹具的机器返回 false，
@@ -127,7 +120,10 @@ pub mod test_util {
     /// 拷贝夹具为**可写**独立工作副本（写回类测试用）：源夹具可能带 ReadOnly 属性
     /// （如下载/标记只读的 PDF——`fs::copy` 会继承该属性），导致注释/页操作写回落盘
     /// 失败（「文件只读」）。用 `read`+`write` 重建副本（新建即可写），而非 `fs::copy`。
-    pub fn copy_fixture_writable(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    pub fn copy_fixture_writable(
+        src: &std::path::Path,
+        dst: &std::path::Path,
+    ) -> std::io::Result<()> {
         let _ = std::fs::remove_file(dst);
         std::fs::write(dst, std::fs::read(src)?)?;
         Ok(())

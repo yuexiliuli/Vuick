@@ -4631,6 +4631,7 @@ dependencies = [
  "kimg",
  "pdfium-render",
  "sha2 0.10.9",
+ "windows 0.57.0",
  "zstd",
 ]
 
@@ -4657,6 +4658,7 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
+ "windows 0.57.0",
 ]
 
 [[package]]
@@ -6025,6 +6027,7 @@ dependencies = [
  "session_store",
  "shell_core",
  "ui",
+ "windows 0.57.0",
 ]
 
 [[package]]

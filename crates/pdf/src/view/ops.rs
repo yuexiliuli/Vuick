@@ -4,10 +4,10 @@
 // 页操作回调状态类型较长 → 放行
 #![allow(clippy::type_complexity)]
 
-use super::*;
 use super::open::enforce_undo_mem_budget;
 use super::open::extract_target_precheck;
 use super::open::read_merge_source_bounded;
+use super::*;
 use crate::pdf::parser::rotate_box_quarters;
 
 /// 待保存页面操作的种类（[`PdfViewer::submit_mem_op`]）：只改 worker 内存工作副本。
@@ -281,17 +281,15 @@ impl PdfViewer {
                     let q = quarter.rem_euclid(4);
                     for &page in &transform_targets {
                         let (old_w, old_h) = old_dims[page];
-                        let (new_w, new_h) = if q % 2 == 1 { (old_h, old_w) } else { (old_w, old_h) };
+                        let (new_w, new_h) = if q % 2 == 1 {
+                            (old_h, old_w)
+                        } else {
+                            (old_w, old_h)
+                        };
                         for annot in v.pending_annots.iter_mut().filter(|a| a.page == page) {
                             for quad in annot.quads_pt.iter_mut() {
                                 let (x0, y0, x1, y1) = rotate_box_quarters(
-                                    quad.x0,
-                                    quad.y0,
-                                    quad.x1,
-                                    quad.y1,
-                                    q as u8,
-                                    new_w,
-                                    new_h,
+                                    quad.x0, quad.y0, quad.x1, quad.y1, q as u8, new_w, new_h,
                                 );
                                 quad.x0 = x0;
                                 quad.y0 = y0;
@@ -461,6 +459,76 @@ impl PdfViewer {
     /// 成功 toast；`None` = 无待提示成功）。
     pub fn take_last_extract_success(&mut self) -> Option<String> {
         self.last_extract_success.take()
+    }
+
+    /// **打印指定页**（slice 2a；打印机选择对话框 / 右键菜单 / 壳层入口在 slice 2b 接入）。
+    /// `spec` 为页码范围表达式（**1 基**，语法见 [`pdf_core::print::parse_page_range_spec`]，
+    /// 如 `"1-3,5"`）；`target` 为打印机 DC 句柄（所有权移入本方法）。
+    ///
+    /// 解析失败 / 无有效页 / 文档未加载 → 记 [`Self::last_modify_error`] + `notify`，并
+    /// `drop(target)`（`DeleteDC` 兜底，防句柄泄漏）。解析成功 → 1 基转 0 基后交后台执行
+    /// 线程 `print_doc`（其内部 `rx.recv` 同步阻塞的是后台线程、不阻塞 UI），完成回传实际
+    /// 打印页数：成功经 [`Self::last_extract_success`] 供壳层 observe 弹成功 toast，失败记
+    /// [`Self::last_modify_error`]（成败都收敛到异步完成的确定性结果，镜像
+    /// [`Self::extract_page_to`]）。
+    pub fn print_pages(
+        &mut self,
+        target: pdf_core::print::PrintTarget,
+        spec: String,
+        cx: &mut Context<Self>,
+    ) {
+        let page_count = self.page_count();
+        let pages = match pdf_core::print::parse_page_range_spec(&spec, page_count) {
+            Ok(pages) => pages,
+            Err(e) => {
+                self.last_modify_error = Some(e);
+                drop(target); // DeleteDC 兜底（所有权未转移给 worker）
+                cx.notify();
+                return;
+            }
+        };
+        if pages.is_empty() {
+            self.last_modify_error = Some("无有效页".into());
+            drop(target);
+            cx.notify();
+            return;
+        }
+        let Some(worker) = self.worker.clone() else {
+            self.last_modify_error = Some("文档尚未加载".into());
+            drop(target);
+            cx.notify();
+            return;
+        };
+        if self.doc_id == 0 {
+            self.last_modify_error = Some("文档尚未加载".into());
+            drop(target);
+            cx.notify();
+            return;
+        }
+        let doc_id = self.doc_id;
+        self.last_modify_error = None;
+        // parse 返回 1 基页数组 → 减 1 转 0 基喂 worker（parse 已保证 p>=1，p-1 安全）。
+        let pages: Vec<usize> = pages.into_iter().map(|p| p - 1).collect();
+        // ⚠️ 必须 `.detach()`（K37）：不 detach 句柄在 drop 即取消，打印静默不执行。
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { worker.print_doc(doc_id, target, pages) })
+                .await;
+            let _ = this.update(cx, move |v, cx| match res {
+                Ok(c) => {
+                    v.last_modify_error = None;
+                    // 成功结果信号：置位 + notify → 壳层 observe 消费一次弹成功 toast。
+                    v.last_extract_success = Some(format!("已打印 {c} 页"));
+                    cx.notify();
+                }
+                Err(e) => {
+                    v.last_modify_error = Some(format!("打印失败: {e:#}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// **提取多页到新文件**（wave7b；副本语义）：`pages` 为 0 基待提取页数组（**可任意
@@ -1237,8 +1305,7 @@ impl PdfViewer {
                 .spawn(async move {
                     // 批G2-B：内存打开同样只回 dims（不再同步 outline），目录随
                     // `spawn_outline_fetch` 后台异步送达——页操作重载首帧不被 TOC 拖后。
-                    PdfWorker::open_and_dims(bytes)
-                        .map_err(|e| format!("无法启动 pdfium：{e}"))
+                    PdfWorker::open_and_dims(bytes).map_err(|e| format!("无法启动 pdfium：{e}"))
                 })
                 .await;
             // 与 `start_load` 同款 H1 防泄漏：打开成功即已登记 worker 文档，实体若在加载中

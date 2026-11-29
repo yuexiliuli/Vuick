@@ -24,6 +24,7 @@ mod cache;
 mod extract;
 mod grid;
 mod pdfium;
+mod print;
 mod render;
 mod search;
 mod text_cache;
@@ -88,11 +89,7 @@ pub fn outline_extract_started() -> u64 {
 }
 
 enum WorkerMsg {
-    Open(
-        DocId,
-        Vec<u8>,
-        mpsc::Sender<Result<OpenPayload>>,
-    ),
+    Open(DocId, Vec<u8>, mpsc::Sender<Result<OpenPayload>>),
     /// **路径直开（批G2-P1a）**：用 `load_pdf_from_file`（Rust `File::open` + 经
     /// `FPDF_LoadCustomDocument` 的惰性按需读块）打开磁盘 PDF，**不整档读入内存**——超大
     /// 扫描书不再 `fs::read` 整份 + pdfium 各持一份 ≈ 2× 源字节驻留。中文路径安全：
@@ -127,13 +124,7 @@ enum WorkerMsg {
     /// 调度（**最低优先级**：render > mid > thumb > rest > grid，只在 render/mid/thumb/
     /// rest 均空时才出队，见 run 循环 3.5）——网格模式下绝不阻塞/饿死阅读器任何既有
     /// 请求（含 Open/Close/Text/Search 等 rest 类）。worker 内实现见 [`render_grid`]。
-    Grid(
-        DocId,
-        usize,
-        f32,
-        f32,
-        mpsc::Sender<Option<RenderResult>>,
-    ),
+    Grid(DocId, usize, f32, f32, mpsc::Sender<Option<RenderResult>>),
     /// **网格带宽预熟（本线）**：view 进入网格 / 网格卡宽变化 / 滚动重定中心时推送，携带
     /// **全清档**与**低清快速档**两档目标卡宽（逻辑 px）× DPI 的目标像素宽口径（`card_width ×
     /// scale_factor`，与 `Grid` 消息同构）+ **带宽几何**（[`GridPrewarmGeom`]：中心页 + 近/中带
@@ -217,6 +208,17 @@ enum WorkerMsg {
     /// `save_raw_doc_to_bytes` 重编码镜像（`count` = 旋转后页数，不变）。只改 stores、
     /// 不碰磁盘。成功回传 [`MemOpResult`]。
     MemOpRotate(DocId, Vec<usize>, i32, mpsc::Sender<Result<MemOpResult>>),
+    /// **打印文档**（slice 1/2 地基）：把 `pages`（0 基页数组，调用方已校验/去重）逐页渲染到
+    /// `target` 的打印机 DC。worker 用 stores 镜像（无则回退 live doc）载入临时 raw doc，
+    /// 逐页 `FPDF_LoadPage` → 查 `PrintCaps` → contain-fit 居中几何 → 渲染 → `EndPageW`；
+    /// 成功回传实际打印页数。`PrintTarget` 持有 DC 句柄并在 drop 时 `DeleteDC`。
+    /// 非 windows 编译期返回 `Err("printing unsupported")` 桩。
+    Print(
+        DocId,
+        crate::print::PrintTarget,
+        Vec<usize>,
+        mpsc::Sender<Result<usize>>,
+    ),
     /// **提取多页到新文件**（wave7b）：`pages` 为 0 基待提取页数组，**可为任意顺序/非连续**、
     /// 允许少于全页（副本语义：按给定序逐段 `FPDF_ImportPages` 追加成新文档并落盘
     /// `out_path`，**不改变当前文档 / 不更新 stores**）。严格校验（K122/K124）：每页
@@ -405,8 +407,8 @@ impl PdfWorker {
         match Self::open_from_path(path) {
             Ok(v) => Ok(v),
             Err(path_err) => {
-                let bytes = std::fs::read(path)
-                    .map_err(|e| anyhow!("无法读取 {}：{e}", path.display()))?;
+                let bytes =
+                    std::fs::read(path).map_err(|e| anyhow!("无法读取 {}：{e}", path.display()))?;
                 Self::open_and_dims(bytes).map_err(|byte_err| {
                     anyhow!("路径直开失败（{path_err}）且字节回退也失败：{byte_err}")
                 })
@@ -767,12 +769,7 @@ impl PdfWorker {
     }
 
     /// 把第 `index` 页提取成独立 PDF 文件（`out_path` 原子替换）。
-    pub fn extract_page_to(
-        &self,
-        doc_id: DocId,
-        index: usize,
-        out_path: PathBuf,
-    ) -> Result<()> {
+    pub fn extract_page_to(&self, doc_id: DocId, index: usize, out_path: PathBuf) -> Result<()> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send((0, 0, WorkerMsg::ExtractPage(doc_id, index, out_path, tx)))
@@ -857,6 +854,25 @@ impl PdfWorker {
         rx.recv().context("pdfium 工作线程已退出")?
     }
 
+    /// **打印文档**（slice 1/2 地基）：把 `pages`（0 基页数组，调用方已校验/去重）逐页渲染到
+    /// `target` 的打印机 DC。成功回传实际打印页数。非 windows 编译期返回
+    /// `Err("printing unsupported")`。
+    ///
+    /// `target` 被**移入** worker 消息：worker 打印完成后 drop 它（`DeleteDC` 释放 DC），
+    /// 调用方在本调用返回后**不得再使用该 DC**（所有权已转移）。
+    pub fn print_doc(
+        &self,
+        doc_id: DocId,
+        target: crate::print::PrintTarget,
+        pages: Vec<usize>,
+    ) -> Result<usize> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send((0, 0, WorkerMsg::Print(doc_id, target, pages, tx)))
+            .context("pdfium 工作线程已退出")?;
+        rx.recv().context("pdfium 工作线程已退出")?
+    }
+
     /// **提取多页到新文件**（`pages` 为 0 基待提取页数组，可任意顺序/非连续；非法 →
     /// Err 零副作用）。**不改变当前文档**（副本语义）。成功回传写入文件的页数。
     pub fn export_pages_to(
@@ -889,11 +905,7 @@ impl PdfWorker {
 
     /// **合并另一 PDF 到当前（追加）**（`src_bytes` 为已走读端大小上界的合并源字节，
     /// 非法/失败 → Err 且当前文档不变）。成功回传 [`MemOpResult`]（`count` = 新总页数）。
-    pub fn merge_from_bytes(
-        &self,
-        doc_id: DocId,
-        src_bytes: Vec<u8>,
-    ) -> Result<MemOpResult> {
+    pub fn merge_from_bytes(&self, doc_id: DocId, src_bytes: Vec<u8>) -> Result<MemOpResult> {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send((0, 0, WorkerMsg::MergeFromBytes(doc_id, src_bytes, tx)))
@@ -1201,8 +1213,7 @@ impl PdfWorker {
                             // 内层作用域：doc_cache 的 raw_cache 借用在 result 算完后即结束，
                             // 好让下方批G3-P1b 的全局预算收敛能再 &mut raw_cache。
                             let doc_cache = raw_cache.entry(doc_id).or_default();
-                            docs
-                                .get(&doc_id)
+                            docs.get(&doc_id)
                                 .and_then(|doc| {
                                     active_page.get(doc, doc_id, req.page).and_then(|page| {
                                         render_page(page, req, p, doc_cache, RawKind::Cover, gpu)
@@ -1248,12 +1259,11 @@ impl PdfWorker {
                         let gpu = crate::recolor::gpu_recolor_gate();
                         let result = {
                             let doc_cache = raw_cache.entry(doc_id).or_default();
-                            docs
-                                .get(&doc_id)
+                            docs.get(&doc_id)
                                 .and_then(|doc| {
-                                    active_page.get(doc, doc_id, req.page).and_then(|page| {
-                                        render_tile(page, req, p, doc_cache, gpu)
-                                    })
+                                    active_page
+                                        .get(doc, doc_id, req.page)
+                                        .and_then(|page| render_tile(page, req, p, doc_cache, gpu))
                                 })
                                 .map(|mut r| {
                                     r.recolor_epoch = epoch;
@@ -1666,6 +1676,11 @@ impl PdfWorker {
                     WorkerMsg::MemOpRotate(doc_id, pages, quarter, tx) => {
                         let result =
                             rotate_edit_mem(&mut stores, &docs, fpdf, doc_id, &pages, quarter);
+                        let _ = tx.send(result);
+                    }
+                    WorkerMsg::Print(doc_id, target, pages, tx) => {
+                        let result =
+                            print::print_doc(&docs, &mut stores, fpdf, doc_id, &target, &pages);
                         let _ = tx.send(result);
                     }
                     WorkerMsg::ExportPages(doc_id, pages, out, tx) => {
@@ -2100,9 +2115,7 @@ impl PdfWorker {
                     // 跨桶或几何变（含 `geom.storm` 翻转）→ 更新目标 + 从新中心重扫；同桶同
                     // 几何重复推送幂等不打断（风暴自身的「不烧 pdfium」由 view 侧 `grid_step_gen`
                     // 世代 drop 承担，见上方 sweep 注释）。
-                    let same_doc = grid_prewarm
-                        .as_ref()
-                        .is_some_and(|p| p.doc_id == doc_id);
+                    let same_doc = grid_prewarm.as_ref().is_some_and(|p| p.doc_id == doc_id);
                     let cur_bucket = grid_prewarm
                         .as_ref()
                         .map(|p| grid_bucket_width(p.full_card * p.scale_factor.max(1.0)));

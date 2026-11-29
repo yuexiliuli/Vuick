@@ -25,5 +25,6 @@
 pub mod bg;
 pub mod bookmarks;
 pub mod menu;
+pub mod print;
 
 pub use menu::{PdfHost, PdfToast};

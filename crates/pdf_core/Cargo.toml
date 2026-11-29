@@ -12,12 +12,19 @@ build = "build.rs"
 # anyhow 为错误面；config::pdf 是布局/密度/预算常量的单一来源。
 # sha2：内嵌 pdfium 临时 dll 复用的 sha256 校验（防 DLL 种植，同长不同内容 → 重解压覆盖）。
 gpui = { workspace = true }
-pdfium-render = { workspace = true }
+pdfium-render = { workspace = true, features = ["pdfium_use_win32"] }
 kimg = { workspace = true }
 anyhow = { workspace = true }
 zstd = { workspace = true }
 sha2 = { workspace = true }
 config = { path = "../config" }
+
+# 打印（slice 1/2）：FPDF_RenderPage 直绘到打印机 DC 需 windows::Win32::Graphics::Gdi::HDC。
+# pdfium-render 0.9.3 的 `windows = "0"` 在本仓锁到 0.57.0（sysinfo 亦钉 `>=0.54,<=0.57`），
+# 故此处用同版 0.57 以保证 HDC 类型与 pdfium-render 一致（0.57 已在依赖树，非新外部 crate）。
+# 仅 windows 目标启用。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.57", features = ["Win32_Graphics_Gdi", "Win32_Foundation"] }
 
 [build-dependencies]
 zstd = { workspace = true }
