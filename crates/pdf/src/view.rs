@@ -57,9 +57,9 @@ use std::sync::{Arc, mpsc};
 use gpui::{
     App, AppContext, ClipboardItem, Context, DragMoveEvent, FocusHandle, Hsla, ImageSource,
     InteractiveElement, IntoElement, KeyDownEvent, Modifiers, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, PromptLevel, Render, RenderImage,
-    ScrollHandle, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled, Window, div,
-    img, px, rgb, rgba,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, PromptLevel, Render,
+    RenderImage, ScrollHandle, ScrollWheelEvent, SharedString, StatefulInteractiveElement, Styled,
+    Window, div, img, px, rgb, rgba,
 };
 use ui::scrollbar::{Scrollbar, ScrollbarMode};
 
@@ -175,10 +175,11 @@ pub(crate) enum UndoEntry {
 
 use crate::pdf::layout::{
     GridLayout, PagedFingerprint, PagedLayout, Slot, TileSlot, advance_match_index,
-    bitmap_display_scales, column_left, compute_layout, content_to_local, cover_affordable,
-    cover_scale, display_height, first_visible_page, grid_layout, grid_zoom_limits_for_cols,
-    hit_char, keep_window, local_to_pt, min_ar, page_bitmap_size, page_segment_text, paged_layout,
-    paged_layout_scaled, paged_render_window, pt_to_local, render_scale, selection_spans_pt,
+    bitmap_display_scales, column_left, compute_layout, contain_rect, content_to_local,
+    cover_affordable, cover_scale, display_height, downsample_max, first_visible_page,
+    grid_layout, grid_zoom_limits_for_cols, hit_char, keep_window, local_to_pt, min_ar,
+    page_bitmap_size, page_segment_text, paged_layout, paged_layout_scaled, paged_render_window,
+    pt_to_local, render_scale, rotate_bgra_angle, selection_spans_pt, transpose_quarter,
     visible_tile_range_axis, zoom_rescroll_anchor, zoom_rescroll_anchor_paged,
 };
 use crate::pdf::parser::PDF_MERGE_MAX_SRC_BYTES;
@@ -211,6 +212,47 @@ fn timing_view() -> bool {
 fn diag_enabled() -> bool {
     static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *EN.get_or_init(|| std::env::var_os("VUICK_DIAG").is_some())
+}
+
+/// S2 旋转动画**弧度量化作数**（`VUICK_GRID_ROT_STEPS=N`，进程内缓存一次）：
+/// N≥2 → 把连续弧度量化为 N 步（每步角度 = `quarter·90·round(N·t)/N`，配合同档缓存避免
+/// 每帧重建纹理 = 低端机降级姿态）；0 / 未设 / 1 → 连续弧变（每帧新纹理；`pump` 的
+/// `steps > 1` 门只认 N≥2，1 视为未设）。黄备降级。
+fn grid_rot_steps() -> u32 {
+    #[cfg(test)]
+    {
+        // 测试注入口优先（OnceLock 首调后禁中途改 env，判别测试需确定性切量化档）。
+        let o = GRID_ROT_STEPS_TEST_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+        if o > 0 {
+            return o;
+        }
+    }
+    static STEPS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *STEPS.get_or_init(|| {
+        std::env::var_os("VUICK_GRID_ROT_STEPS")
+            .and_then(|v| v.into_string().ok())
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// S2 测试注入口：钉死量化档作数（>0 有效）后复位为 0。只读测试构建——IM1 判别式（K201）
+/// 需切到量化路径（steps>1），而 `VUICK_GRID_ROT_STEPS` 被 [`grid_rot_steps`] 的 OnceLock
+/// 首调缓存、测试内改 env 无效且测试间并行竞态不可控。
+#[cfg(test)]
+pub(crate) fn set_grid_rot_steps_for_test(v: u32) {
+    GRID_ROT_STEPS_TEST_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// [`grid_rot_steps`] 的测试覆写槽（见 [`set_grid_rot_steps_for_test`]）。
+#[cfg(test)]
+static GRID_ROT_STEPS_TEST_OVERRIDE: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0);
+
+/// ease-out-cubic 缓动（旋转动画进度 t∈[0,1] → 0..1，末段减速）。
+fn ease_out_cubic(t: f32) -> f32 {
+    let u = 1.0 - t;
+    1.0 - u * u * u
 }
 
 /// T2：分页态深跳落点封面窗（**行界收窄**，`buf_rows=0`）。以**当前滚动位置**的可见行页
@@ -383,6 +425,14 @@ pub(crate) const GRID_STORM_IDLE_FRAMES: u32 = 10;
 /// 取 2：与渲染/调度行带缓冲 [`GRID_ROW_BUFFER`] 同量级——风暴滚动一秒能滚 12-20 行，
 /// 前向多预备 2 行即将入屏的页，新入带卡在滚动到达前已落图，直击「新入带卡暴露」。
 pub(crate) const GRID_STORM_AHEAD_ROWS: usize = 2;
+/// S2 旋转动画源**内部分辨率封顶**（宽 px）：动画期间每帧在 ≤96px 低位副本上旋转（每帧
+/// 重建 ≤96px 纹理开销可控，K199 探针 `grid_rot_anim_frame_cost` 量级见 ensure.rs；>6ms/卡
+/// 时默认置 STEPS 兜底）。取 96：网格全清档卡宽 280px 缩小 ~3×，旋转观感仍可辨、每帧清
+/// 耗 sub-ms 级。
+pub(crate) const GRID_ROT_MAX_SRC_W: u32 = 96;
+/// S2 旋转动画时长（ms）：ease-out 从 0° 到 `90°·quarter`。取 260ms：>1 帧可视、
+/// <0.5s 不拖沓（用户明确要「旋转的动画提升体验」）。
+pub(crate) const GRID_ROT_ANIM_MS: f32 = 260.0;
 
 /// 网格低清快速档目标渲染宽（纯函数）：`target_px × [`GRID_QUICK_SCALE`]`、下限
 /// [`GRID_QUICK_MIN_PX`]。`target_px` = 全清档目标宽（`grid_card_width() × scale_factor`，
@@ -549,6 +599,48 @@ pub(crate) struct GridThumb {
     pub(crate) bytes: u64,
 }
 
+// ---- S2 网格旋转动画（本线）：CPU 逐帧旋转旧缩略图的动画会话状态 ----
+
+/// 网格旋转动画源：**动画起点就地下采样 ≤96px** 的旧缩略图字节（`grid_thumbs` 旧桥图在
+/// `rotate_pages` 重载应用后取字节、面积平均降到 [`GRID_ROT_MAX_SRC_W`] 宽，见
+/// `prepare_grid_rotate`）。内部只存低位副本 → 每帧重建 ≤96px 纹理开销可控。
+pub(crate) struct GridRotateSrc {
+    /// 降采样后宽（px）。
+    pub(crate) w: u32,
+    /// 降采样后高（px）。
+    pub(crate) h: u32,
+    /// 源位图布局（true = R8 单通道 1BPP luma；false = BGRA 4BPP）。
+    pub(crate) luma: bool,
+    /// 像素字节（`w*h*bpp`，行优先）。
+    pub(crate) px: Vec<u8>,
+}
+
+/// 网格旋转动画：单页目标。`anim` 为当前帧上屏纹理（每帧重建，封顶 ≤96px）；`applied`
+/// = 已到终态（t≥1 → 零采样转置精确落定，单向不再回退未旋旧图 → 之后每帧不再重算）；
+/// `last_step` = 量化档（`VUICK_GRID_ROT_STEPS=N>0`）当前步号（同档不重建纹理）。
+pub(crate) struct GridRotateTarget {
+    /// 被转页（原页序下标）。
+    pub(crate) page: usize,
+    /// 动画源（旧缩略图低位副本）。
+    pub(crate) src: GridRotateSrc,
+    /// 当前帧上屏纹理（`Some` = 渲染用 anim 图覆盖 S1 桥/占位；完成后转 pending_drops）。
+    pub(crate) anim: Option<Arc<RenderImage>>,
+    /// 已到终态（t≥1 后置位；置位后只保留展示、不再逐帧旋转）。
+    pub(crate) applied: bool,
+    /// 量化档（STEPS>0）当前步号。
+    pub(crate) last_step: Option<u32>,
+}
+
+/// 网格旋转动画会话：一次 `rotate_pages`（旋转 reload 应用后）触发的全部被转页动画。
+pub(crate) struct GridRotateAnim {
+    /// 本次动画的全部目标页（按进入顺序；每一帧收缩，空 → 整体摘下）。
+    pub(crate) targets: Vec<GridRotateTarget>,
+    /// 顺时针 90° 步数（`rotate_pages` 的 quarter：+1=CW、−1=CCW；动画弧 = quarter·90·t）。
+    pub(crate) quarter: i32,
+    /// 动画起点时刻（fake 时钟可控，`cx.background_executor().now()`）。
+    pub(crate) started: std::time::Instant,
+}
+
 /// 阅读页排模式（状态层打桩：本切片**只存状态**，渲染三路分派/滚动锚点恢复由后续切片接）：
 /// - [`Continuous`]：连续滚动（单列全文，默认）
 /// - [`Facing`]：双页对开（一次两页）
@@ -590,6 +682,16 @@ pub struct PdfViewer {
     pub(crate) doc_id: DocId,
     /// 每页 (宽,高)（PDF 点）。
     pub(crate) dims: Vec<(f32, f32)>,
+    /// S1 网格**稳定纵横比锚**：逐页「旋转前原始宽高」的映射，供 [`Self::grid_layout_dims`]
+    /// 使用。旋转 reload 使 `dims` 变为旋转后显示尺寸（阅读/文件流/尺寸消费方语义不变），
+    /// 但网格格纵横比锚定旋转前尺寸 → 旋转**不改** cell_h/行高/total_height（旋转只换
+    /// 缩略图内容、格不跳）。初值空；磁盘新开（[`start_load`]）/ 结构性重载刷新为 dims；
+    /// 旋转 reload（`pending_rotation` 置位且页数不变）保留。
+    pub(crate) page_layout_dims: Vec<(f32, f32)>,
+    /// S1 **旋转待确认标记**：`rotate_pages` Ok 分支置 `(被转页, quarter)`，[`apply_loaded`]
+    /// 消费（`take`）后用于判别「旋转 reload」（保留稳定锚 + 不清网格缩略图作桥）；
+    /// Err 分支 / 磁盘新开（[`start_load`]）清 `None`。初值 `None`。
+    pub(crate) pending_rotation: Option<(Vec<usize>, i32)>,
     /// 每页 top 偏移（`compute_layout` 结果，渲染定位 + 可见区推算共用）。
     pub(crate) page_tops: Vec<f32>,
     /// 整列总高（含上下内边距）。
@@ -986,6 +1088,17 @@ pub struct PdfViewer {
     /// 刷 worker；跨行/跨桶/起手·停滚风暴翻转才推），幂等跳过同一窗口的重复推送。`None` = 尚未推。
     pub(crate) grid_prewarm_pushed:
         Option<(usize, (usize, usize), (usize, usize), u32, bool)>,
+    // ---- S2 网格旋转动画（本线）：旋转 reload 动画 ----
+    /// 旋转 reload（`apply_loaded` 旋转分支）登记的**待启动标记**：`(被转页, quarter)`——
+    /// `apply_loaded` 无 window 句柄，实际起动画（旧缩略图取字节/降采样/可视带筛选）延迟到
+    /// 首个 `ensure_window_grid` 帧（窗口在手）经 [`Self::prepare_grid_rotate`] 落地后清空。
+    /// \u{200b}进入网格（`set_grid_mode`）、磁盘新开（`start_load`）与 `clear_grid_resources`
+    /// 一律清（网格会话外不残留陈旧旋转动画）。
+    pub(crate) grid_rotate_pending: Option<(Vec<usize>, i32)>,
+    /// 网格旋转动画会话（`Some` = 有被转页正在动画/等待新栅格替换；空 targets = `None`）。
+    /// 仅**有旧图的可视带内被转页**进入（无旧图页走 S1 占位从一开始）；新栅格替换逐页
+    /// 摘除，全摘除后整会话移除。见 [`Self::prepare_grid_rotate`]/[`Self::pump_grid_rotate_anim`]。
+    pub(crate) grid_rotate_anim: Option<GridRotateAnim>,
     // ---- 网格多选（wave5）：选中集模型 + Shift 范围锚点 ----
     /// 当前网格**选中页下标集**（`HashSet` 提供 O(1) 存在查询；页数为千级时全选集内存
     /// ~几十 KB，量级可接受）。**一次网格会话语义**：进入网格、退出网格（含点卡跳页、
@@ -1029,6 +1142,43 @@ impl PdfViewer {
     /// shell 状态栏页排钮选中态读取；渲染三路分派由后续切片接。
     pub fn page_mode(&self) -> PageMode {
         self.page_mode
+    }
+
+    /// S1 网格布局**稳定纵横比锚**取款器：`page_layout_dims` 与 `dims` 等长（已装锚）→
+    /// 用锚；否则（加载中/未装锚）回退 `dims`。网格 `grid_layout` 全部调用点据此取页
+    /// 尺寸——旋转 reload 前后网格格/行高/总高不变（锚 = 旋转前原始纵横比；`dims` 显示
+    /// 尺寸仅供阅读/文件流，不进网格几何）。
+    pub(crate) fn grid_layout_dims(&self) -> &[(f32, f32)] {
+        if self.page_layout_dims.len() == self.dims.len() {
+            &self.page_layout_dims
+        } else {
+            &self.dims
+        }
+    }
+
+    /// S2 旋转动画**渲染取图**（`render::build_grid_cards` 调用）：页 `page` 当前是否有动画
+    /// 上屏纹理（`grid_rotate_anim` 命中且 `anim` 非 None）→ `Some`。渲染据此用动画图
+    /// contain 覆盖 S1 桥/新图/占位；动画结束（targets 空 / 该页摘除）→ `None` → 100% 回退
+    /// S1 路径（不留半态）。
+    pub(crate) fn grid_rotate_anim_image(&self, page: usize) -> Option<Arc<RenderImage>> {
+        self.grid_rotate_anim
+            .as_ref()
+            .and_then(|a| a.targets.iter().find(|t| t.page == page))
+            .and_then(|t| t.anim.clone())
+    }
+
+    /// S2 旋转动画清理（退出网格/结构性重载/磁盘新开/释放共用入口）：`grid_rotate_anim`
+    /// 全部上屏纹理转 `pending_drops` 下帧 `drop_image` 下线，`grid_rotate_pending` 一并清。
+    /// 旋转 reload（`apply_loaded` 旋转分支）**不**调本函数——动画会话跨重载保留（作桥）。
+    pub(crate) fn clear_grid_rotate_anim(&mut self) {
+        self.grid_rotate_pending = None;
+        if let Some(anim) = self.grid_rotate_anim.take() {
+            for t in anim.targets {
+                if let Some(img) = t.anim {
+                    self.pending_drops.push(img);
+                }
+            }
+        }
     }
 
     /// A1 收敛十字门辅助（仅测试）：逐可见页返回 `(page, missing, total)`……

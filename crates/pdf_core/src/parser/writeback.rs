@@ -351,6 +351,66 @@ pub(crate) fn reorder_edit_mem(
     }
 }
 
+/// worker 内「旋转页面」专用骨架（[`WorkerMsg::MemOpRotate`]）：逐目标页改写 /Rotate
+/// 字典项（`FPDFPage_SetRotation`）→ 交由 [`writeback_edit_mem`] 重编码镜像。
+///
+/// 严格校验（K122/K124）：`pages` 逐页 < 当前页数、去重（重复页只转一次，不视作错误）；
+/// 非法 → 立即 Err 零副作用。`quarter` = 顺时针 90° 步数（+1=CW、−1=CCW，与 pdfium
+/// `FPDFPage_SetRotation` 的「90° 顺时针增量」语义及 `PdfPageRenderRotation::Degrees90`
+/// 一致）；每页新 /Rotate = `(GetRotation + quarter).rem_euclid(4)`，恒在 0..=3。旋转不改
+/// 页数。`quarter ≡ 0 (mod 4)` = 无操作快道：/Rotate 恒不变 → 不重编码、原镜像直返。
+pub(crate) fn rotate_edit_mem(
+    stores: &mut HashMap<DocId, Arc<Vec<u8>>>,
+    docs: &HashMap<DocId, PdfDocument<'_>>,
+    bindings: &dyn PdfiumLibraryBindings,
+    doc_id: DocId,
+    pages: &[usize],
+    quarter: i32,
+) -> Result<MemOpResult> {
+    let rot_step = quarter.rem_euclid(4) as c_int;
+    // quarter ≡ 0（mod 4）= 无操作：任何页新 /Rotate = 原值，直接原镜像直返（after == before，
+    // 不触发 SaveAsCopy 重编码）。文档不存在等错误仍经 materialize_stores 上抛。
+    if rot_step == 0 {
+        let before = materialize_stores(stores, docs, doc_id)?;
+        let count = unsafe {
+            let raw = load_raw_doc(bindings, &before)?;
+            let n = bindings.FPDF_GetPageCount(raw) as usize;
+            bindings.FPDF_CloseDocument(raw);
+            n
+        };
+        return Ok(MemOpResult {
+            before: before.to_vec(),
+            after: before.to_vec(),
+            count,
+        });
+    }
+    writeback_edit_mem(stores, docs, bindings, doc_id, |b, raw| {
+        let count = unsafe { b.FPDF_GetPageCount(raw) } as usize;
+        // 逐页校验 + 去重（先完整校验再动手：任一非法 → 整个操作 Err、零副作用）。
+        let mut target: Vec<usize> = Vec::with_capacity(pages.len());
+        for &p in pages.iter() {
+            if p >= count {
+                return Err(anyhow!("页码越界：旋转第 {p} 页（共 {count} 页）"));
+            }
+            if !target.contains(&p) {
+                target.push(p);
+            }
+        }
+        // 逐页 FPDF_LoadPage → GetRotation → SetRotation((cur+rot_step)%4) → ClosePage。
+        // rot_step 已归一 1..=3（0 已快道返回）、cur ∈ 0..=3，和 ≤6，%4 恒 0..=3（无负数）。
+        for &p in target.iter() {
+            let page = unsafe { b.FPDF_LoadPage(raw, p as c_int) };
+            if page.is_null() {
+                return Err(anyhow!("旋转：无法加载第 {p} 页"));
+            }
+            let cur = unsafe { b.FPDFPage_GetRotation(page) };
+            unsafe { b.FPDFPage_SetRotation(page, (cur + rot_step) % 4) };
+            unsafe { b.FPDF_ClosePage(page) };
+        }
+        Ok(count)
+    })
+}
+
 /// 合并源文件的**大小硬上界**（wave7b 输入护栏，K42/K124）：`pub` 供 view 侧
 /// `merge_pdf_file` 读端做「元数据预检 + `Read::take` 真边界」的有界读盘（超限在**读端**
 /// 拦截，绝不把超限字节送进 pdfium worker）；本文件不再在 worker 侧按路径读盘防 `fs::read`

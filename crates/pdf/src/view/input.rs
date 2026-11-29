@@ -13,6 +13,7 @@
 
 use super::*;
 use crate::pdf::parser::grid_bucket_width;
+use crate::pdf::PdfTextChar;
 
 /// Windows 实时硬件态 Ctrl 探测：gpui 事件/window 修饰键在真机恒 false（GetKeyState
 /// 线程消息队列态带不出），以 `GetAsyncKeyState(VK_CONTROL)` 读实时硬件态兜底——
@@ -43,6 +44,78 @@ const ANNOT_HIT_TOL_PT: f32 = 4.0;
 /// 图片命中点击容差（PDF 点，~1pt ≈ 0.7px@100%）：点图片描框线边缘也算命中；
 /// 比注释容差更紧——图片是大块命中体，容差过大会把图旁紧邻的文字误判成图。
 const IMAGE_HIT_TOL_PT: f32 = 1.0;
+
+/// C9：旋转感知「行」的分桶轴值（PDF 点）。与绘图侧 `selection_spans_pt` 按行合并高亮
+/// 矩形**同口径**（crates/pdf_core/src/layout/text.rs 的 `row_key_pt` + `ROW_BUCKET_PT`）：
+/// rot 偶（0/180）用 `origin_y`（横向行内基线一致）；rot 奇（90/270）用 `origin_x`
+/// （旋转后原行在显示空间共享 `origin_x`）。命中字符分桶 = `round(key / 2pt) × 2pt`，
+/// 双击选词 / 三击选行按同桶判「同行」。
+fn row_bucket_pt(rotation_quarters: u8, c: &PdfTextChar) -> f32 {
+    const ROW_BUCKET_PT: f32 = 2.0;
+    let key = if rotation_quarters % 2 == 1 {
+        c.origin_x
+    } else {
+        c.origin_y
+    };
+    (key / ROW_BUCKET_PT).round() * ROW_BUCKET_PT
+}
+
+/// C9：词界分隔字符——空白 / U+0000（pdfium 页尾填充）都视为词界，即「词 = 同行内左右
+/// 连续非空白字符」。synthetic（盒退化零宽）字符不参与词体（`hit_char` 同样跳过它）。
+fn is_word_sep(c: &PdfTextChar) -> bool {
+    c.synthetic || c.ch.is_whitespace() || c.ch == '\0'
+}
+
+/// C9：命中字符所在**词**的闭区间 `[lo, hi]`：同行（同 [`row_bucket_pt`] 分桶）内左右
+/// 扩展到第一个连续非空白字符边界。`hit_char` 保证命中字符非 synthetic；词界归一于
+/// [`is_word_sep`]。文本空 / 异常不 panic，退化回落 `[ci, ci]`。
+fn word_char_bounds(text: &PageText, ci: usize) -> (usize, usize) {
+    let n = text.chars.len();
+    if n == 0 {
+        return (ci, ci);
+    }
+    let ci = ci.min(n - 1);
+    let bucket = row_bucket_pt(text.rotation_quarters, &text.chars[ci]);
+    let mut lo = ci;
+    while lo > 0 {
+        let p = &text.chars[lo - 1];
+        if !is_word_sep(p) && (row_bucket_pt(text.rotation_quarters, p) - bucket).abs() < 1e-3 {
+            lo -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut hi = ci;
+    while hi + 1 < n {
+        let q = &text.chars[hi + 1];
+        if !is_word_sep(q) && (row_bucket_pt(text.rotation_quarters, q) - bucket).abs() < 1e-3 {
+            hi += 1;
+        } else {
+            break;
+        }
+    }
+    (lo, hi)
+}
+
+/// C9：命中字符所在**行**（同一 [`row_bucket_pt`] 分桶的整条可视行）的闭区间 `[lo, hi]`。
+/// 与词界不同：行覆盖桶内**全部**字符（含空白/填充），即整行可见字符。
+fn line_char_bounds(text: &PageText, ci: usize) -> (usize, usize) {
+    let n = text.chars.len();
+    if n == 0 {
+        return (ci, ci);
+    }
+    let ci = ci.min(n - 1);
+    let bucket = row_bucket_pt(text.rotation_quarters, &text.chars[ci]);
+    let mut lo = ci;
+    while lo > 0 && (row_bucket_pt(text.rotation_quarters, &text.chars[lo - 1]) - bucket).abs() < 1e-3 {
+        lo -= 1;
+    }
+    let mut hi = ci;
+    while hi + 1 < n && (row_bucket_pt(text.rotation_quarters, &text.chars[hi + 1]) - bucket).abs() < 1e-3 {
+        hi += 1;
+    }
+    (lo, hi)
+}
 
 impl PdfViewer {
     // ---- 滚轮缩放 ----
@@ -440,8 +513,27 @@ impl PdfViewer {
         }
         match self.hit_test(window, event.position) {
             Some(pos) => {
-                self.sel_anchor = Some(pos);
-                self.sel_active = Some(pos);
+                // C9：双击 / 三击按点击计数扩展选区（词 / 行），单击 = 点位选中（既有语义
+                // 完整保留）。gpui 双击序列：第一击 `click_count=1` 先点位选中、第二击
+                // `=2` 才扩为词、第三击 `=3` 扩为整行——与网格双击「先单击选中、再双击处理」
+                // 同套点击计数语义（见 open.rs `grid_click_commit`）。文本页未缓存 / 词界
+                // 退化 → 回落点位选中。行 / 词界算法与选区高亮矩形同口径（旋转感知分桶，
+                // 见 [`row_bucket_pt`] / [`word_char_bounds`] / [`line_char_bounds`]）。
+                let (anchor, active) = if let Some(text) = self.text_pages.get(&pos.0) {
+                    if event.click_count >= 3 {
+                        let (lo, hi) = line_char_bounds(text, pos.1);
+                        (Some((pos.0, lo)), Some((pos.0, hi)))
+                    } else if event.click_count >= 2 {
+                        let (lo, hi) = word_char_bounds(text, pos.1);
+                        (Some((pos.0, lo)), Some((pos.0, hi)))
+                    } else {
+                        (Some(pos), Some(pos))
+                    }
+                } else {
+                    (Some(pos), Some(pos))
+                };
+                self.sel_anchor = anchor;
+                self.sel_active = active;
                 self.selecting = true;
             }
             None => {
@@ -543,6 +635,20 @@ impl PdfViewer {
         let m = event.keystroke.modifiers;
         if (m.control || m.platform) && !m.alt && !m.shift && event.keystroke.key == "c" {
             self.copy_selection(window, cx);
+        }
+        // 旋转（切3）：Ctrl+R 顺旋 90°（quarter=+1）、Ctrl+Shift+R 逆旋 90°（quarter=−1），
+        // 仅阅读态（非网格）对「旋转前当前页」（索引同页）生效；命中 → stop_propagation 不
+        // 冒泡给全局（切3 已核实全仓 ctrl-r 无占用：base/actions.rs 的 ctrl-right 是方向键）。
+        if (m.control || m.platform)
+            && !m.alt
+            && event.keystroke.key == "r"
+            && !self.grid_mode
+        {
+            let q = if m.shift { -1 } else { 1 };
+            if let Some((pg, _)) = self.current_page() {
+                self.rotate_pages(vec![pg.saturating_sub(1)], q, cx);
+                cx.stop_propagation();
+            }
         }
         if (m.control || m.platform)
             && !m.alt

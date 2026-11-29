@@ -135,6 +135,7 @@ mod tests {
                 n_chars
             ],
             synthetic_count: 0,
+            rotation_quarters: 0,
         }
     }
 

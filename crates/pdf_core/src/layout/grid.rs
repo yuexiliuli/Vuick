@@ -139,6 +139,25 @@ pub fn grid_layout(
     }
 }
 
+/// 网格缩略图 **contain 居中** 放置矩形（纯函数）：把纵横比 `img_w × img_h` 的位图等比
+/// 缩放进格盒 `cell = (x, y, w, h)`（**完整可见、不裁切**），并按两轴居中（letterbox——
+/// 不顶对齐 / 不拉伸 / 不 Cover 裁边）。`k = min(cell_w/img_w, cell_h/img_h)`；
+/// `placed = (k·img_w, k·img_h)`；origin = 格盒中心 − placed/2（两轴居中）。返回放置
+/// 矩形 `(x, y, w, h)`（内容坐标系，与 [`GridLayout::cell_rect`] 同原点）。仅显示层
+/// 使用（命中/拖拽仍走格盒）；与 gpui `ObjectFit::Contain` 语义等价但显式算出 rect
+/// 供 headless `debug_bounds` 断言（K138 对位量）。病态输入（img_w/img_h ≤ 0）→ 退化
+/// 零宽高矩形（不 panic、不 NaN）。
+pub fn contain_rect(cell: (f32, f32, f32, f32), img_w: f32, img_h: f32) -> (f32, f32, f32, f32) {
+    let (x, y, cw, ch) = cell;
+    if img_w <= 0.0 || img_h <= 0.0 {
+        return (x, y, 0.0, 0.0);
+    }
+    let k = (cw / img_w).min(ch / img_h).max(0.0);
+    let pw = k * img_w;
+    let ph = k * img_h;
+    (x + (cw - pw) / 2.0, y + (ch - ph) / 2.0, pw, ph)
+}
+
 /// 网格缩放**列数钳制**：返回使列数恒在 `[least_cols, most_cols]` 内的缩放区间
 /// `(z_min, z_max)`（`z_min` = 缩小端下限、`z_max` = 放大端上限；任意
 /// `zoom ∈ [z_min, z_max]` ⇒ `least_cols ≤ cols(zoom) ≤ most_cols`）。

@@ -8,6 +8,7 @@ use super::*;
 use super::open::enforce_undo_mem_budget;
 use super::open::extract_target_precheck;
 use super::open::read_merge_source_bounded;
+use crate::pdf::parser::rotate_box_quarters;
 
 /// 待保存页面操作的种类（[`PdfViewer::submit_mem_op`]）：只改 worker 内存工作副本。
 enum MemOpKind {
@@ -209,6 +210,112 @@ impl PdfViewer {
                     v.last_modify_error = Some(format!("{e:#}"));
                     // wave6：重排失败不会有 reload → 显式复位「保持网格」位，防残留波及
                     // 后续无关重载意外回网格。
+                    v.grid_hold_on_reload = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// **内存级旋转页面**（wave8 切3 页操作原语；不写盘）：`pages` 为 0 基目标页数组
+    /// （空 → no-op 早退；逐页 < 当前页数、重复去重排序；越界 → 中文文案并 return，
+    /// worker 仍做权威校验）。`quarter` = 顺时针 90° 步数（+1=CW 顺旋 90°、−1=CCW
+    /// 逆旋 90°、0/±4 无操作），每页新 /Rotate = `(cur+quarter).rem_euclid(4)`（切1 写回）。
+    /// 旋转不改页数/页序 → 待存注释页号**无需平移**（写回/文本烘焙由切1/切2 落地；
+    /// 注释 quads 相对旋转后内容的对位属写回层后续，本原语只保证页级模型/撤销链路正确）。
+    /// 成功按既有 mem op 链路重载并 notify；待存注释快照入撤销栈（整批可撤）。失败记
+    /// [`Self::last_modify_error`]（不吞）。
+    pub fn rotate_pages(&mut self, pages: Vec<usize>, quarter: i32, cx: &mut Context<Self>) {
+        let Some(worker) = self.worker.clone() else {
+            self.last_modify_error = Some("文档尚未加载".into());
+            return;
+        };
+        if self.doc_id == 0 {
+            self.last_modify_error = Some("文档尚未加载".into());
+            return;
+        }
+        let n = self.dims.len();
+        self.last_modify_error = None;
+        if pages.is_empty() {
+            // 空清单 = no-op：不发消息、不重载（避免无谓的重新编码）。
+            return;
+        }
+        // 去重排序（worker 亦去重；view 侧先归序便于预检且语义稳定）。
+        let mut targets: Vec<usize> = pages;
+        targets.sort_unstable();
+        targets.dedup();
+        if targets.iter().any(|&p| p >= n) {
+            self.last_modify_error = Some("旋转页码越界（应逐页 < 当前页数）".into());
+            return;
+        }
+        // anchor：旋转不改页数/顺序 → 「旋转前当前页」≡「索引同页」（正是被旋转页）；
+        // 网格态传 None（grid_scroll 自持 + grid_hold_on_reload 保持网格）。
+        let anchor = if self.grid_mode {
+            None
+        } else {
+            self.current_page().map(|(pg, _)| pg.saturating_sub(1))
+        };
+        let doc_id = self.doc_id;
+        // 旋转后待存注释 quads 同步变换用：`old_dims` 在派生前定格（重载后 `self.dims` 会被
+        // 替换成新显示尺寸）；`transform_targets` 供 Ok 回调变换（`targets` 被后台闭包移走）。
+        let old_dims = self.dims.clone();
+        let transform_targets = targets.clone();
+        // ⚠️ 必须 `.detach()`（K37）：不 detach 句柄在 drop 即取消，旋转静默不执行。
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { worker.mem_rotate_pages(doc_id, targets, quarter) })
+                .await;
+            let _ = this.update(cx, move |v, cx| match res {
+                Ok(mem) => {
+                    v.last_modify_error = None;
+                    // 撤销条目：恢复操作前的内存镜像 + 操作前待存注释快照（**快照含旋转前旧
+                    // quads**，撤销时与旧 /Rotate 字节配对恢复自洽——旧快照不改动）。
+                    v.push_undo_restore(mem.before, v.pending_annots.clone());
+                    v.pending_page_ops += 1;
+                    // 旋转后待存注释 quads 同步变换（仅 in-flight live pending）。每页新显示
+                    // 尺寸 = 旧 dims 宽高互换（quarter 奇）或不变（偶），与重载后 dims 一致；
+                    // quads 经 rotate_box_quarters 按增量 quarter 烘焙到新显示空间（与文本
+                    // re-bake 逐点吻合；非 0 前置旋转复用同一切换表核验亦然，K190 参数化）。
+                    let q = quarter.rem_euclid(4);
+                    for &page in &transform_targets {
+                        let (old_w, old_h) = old_dims[page];
+                        let (new_w, new_h) = if q % 2 == 1 { (old_h, old_w) } else { (old_w, old_h) };
+                        for annot in v.pending_annots.iter_mut().filter(|a| a.page == page) {
+                            for quad in annot.quads_pt.iter_mut() {
+                                let (x0, y0, x1, y1) = rotate_box_quarters(
+                                    quad.x0,
+                                    quad.y0,
+                                    quad.x1,
+                                    quad.y1,
+                                    q as u8,
+                                    new_w,
+                                    new_h,
+                                );
+                                quad.x0 = x0;
+                                quad.y0 = y0;
+                                quad.x1 = x1;
+                                quad.y1 = y1;
+                            }
+                        }
+                    }
+                    // 旋转不改页号/顺序 → 待存注释页号不平移；灰框几何随页面尺寸互换
+                    // 可能漂移，清空最稳（同 reorder 姿势）。
+                    v.focused_annot = None;
+                    // S1：登记旋转待确认标记（`apply_loaded` 消费）：grid 与 reading 共用、
+                    // 任何旋转都保留网格稳定纵横比锚 + 不清网格缩略图（作桥防闪烁）。
+                    // 必须在 `open_from_bytes` 之前置——`open_from_bytes` 入口不清本标记
+                    // （旋转正靠它传递到 `apply_loaded`）。
+                    v.pending_rotation = Some((transform_targets.clone(), quarter));
+                    v.open_from_bytes(mem.after, anchor, cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    v.last_modify_error = Some(format!("{e:#}"));
+                    // S1：失败无 reload → 清旋转待确认标记，防陈旧标记误导后续 assemble。
+                    v.pending_rotation = None;
+                    // 失败无 reload → 显式复位「保持网格」待办位，防残留波及后续无关重载。
                     v.grid_hold_on_reload = false;
                     cx.notify();
                 }
@@ -570,6 +677,27 @@ impl PdfViewer {
             self.grid_hold_on_reload = true;
         }
         self.batch_delete_pages(pages, cx);
+    }
+
+    /// 网格工具栏「左转/右转」的执行 seam：整批旋转 `pages`（按钮 handler 从选中集快照
+    /// 传入；空选中早退）。旋转不改页数 → 重载前置 `grid_hold_on_reload` 保持网格模式；
+    /// 成功经重载自动清空选中集。**非破坏性不弹确认框**（不同于删除/拆分：旋转可
+    /// Ctrl+Z 撤销、无数据丢失——按钮直接到此 seamless）。失败走 `rotate_pages` 既有错误面
+    /// （`last_modify_error` 中文报错），不清选、不吞错。
+    /// `quarter` = 顺时针 90° 步数（+1 = 右转 CW、−1 = 左转 CCW）。
+    pub(crate) fn grid_apply_rotate(
+        &mut self,
+        pages: Vec<usize>,
+        quarter: i32,
+        cx: &mut Context<Self>,
+    ) {
+        if pages.is_empty() {
+            return;
+        }
+        if self.grid_mode {
+            self.grid_hold_on_reload = true;
+        }
+        self.rotate_pages(pages, quarter, cx);
     }
 
     /// 网格工具栏「拆分(n)」确认后的执行 seam：按 `[min,max]` 闭区间把区间页拆分到
@@ -1130,6 +1258,11 @@ impl PdfViewer {
                 Err(e) => {
                     let _ = weak.update(cx, |this, cx| {
                         this.state.set_error(e);
+                        // IM3：打开失败分支清 `pending_rotation`（`rotate_pages` Ok 置位后
+                        // 本链不经过 `apply_loaded` 的 `take` 消费）——极端「旋转→重开字节
+                        // 失败→后续同页数成功重载」会被残留标记误判为旋转（stale 哨兵 + 动画
+                        // 误启动）。
+                        this.pending_rotation = None;
                         cx.refresh_windows();
                         cx.notify();
                     });

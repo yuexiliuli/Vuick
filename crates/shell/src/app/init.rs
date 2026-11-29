@@ -208,6 +208,11 @@ impl EditorApp {
             // 音乐播放器视图（惰性创建；退出音乐模式不销毁 MusicView——播放继续）。
             music: None,
             _music_sub: None,
+            // 状态栏 PDF 页码输入框（A3）：懒建（首个 PDF 阅读帧 render 期）+ 订阅，
+            // 此处 None 起手。
+            pdf_page_input: None,
+            _pdf_page_input_focused: false,
+            _pdf_page_input_sub: None,
             own_weak,
             own_entity_id,
         };

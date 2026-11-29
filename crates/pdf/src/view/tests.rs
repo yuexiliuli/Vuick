@@ -23,6 +23,10 @@
                     worker: None,
                     doc_id: 0,
                     dims: dims.clone(),
+                    page_layout_dims: Vec::new(),
+                    pending_rotation: None,
+                    grid_rotate_pending: None,
+                    grid_rotate_anim: None,
                     page_tops: tops,
                     total_height: total,
                     slots: Vec::new(),
@@ -295,6 +299,10 @@
                     worker: None,
                     doc_id: 0,
                     dims,
+                    page_layout_dims: Vec::new(),
+                    pending_rotation: None,
+                    grid_rotate_pending: None,
+                    grid_rotate_anim: None,
                     page_tops: tops,
                     total_height: total,
                     slots: Vec::new(),
@@ -472,6 +480,10 @@
                     worker: None,
                     doc_id: 0,
                     dims: dims.clone(),
+                    page_layout_dims: Vec::new(),
+                    pending_rotation: None,
+                    grid_rotate_pending: None,
+                    grid_rotate_anim: None,
                     page_tops: tops,
                     total_height: total,
                     slots: Vec::new(),
@@ -648,6 +660,10 @@
             worker: None,
             doc_id: 0,
             dims: dims.clone(),
+            page_layout_dims: Vec::new(),
+            pending_rotation: None,
+            grid_rotate_pending: None,
+            grid_rotate_anim: None,
             page_tops: tops,
             total_height: total,
             slots: vec![Slot::default()],
@@ -2511,6 +2527,87 @@
         assert!(
             (t - want).abs() < 0.5,
             "scroll_to_page(2)（Facing）应把行 1 顶对齐视口顶，got {t:.1} want {want:.1}"
+        );
+    }
+
+    /// A3：`scroll_to_page_centered` 几何（**垂直居中**跳页，非顶对齐）——连续 + Facing
+    /// 各一臂。
+    /// 判别式：居中偏移 = `页上缘 −（视口高 − 页显示高)/2`，**≠** 顶对齐的「页上缘/行顶」；
+    /// 若去掉居中偏移（改回 `scroll_to_page` 顶对齐）→ `content_top == 页上缘` → 本断言红。
+    /// 页显示高恰等于视口高时居中 ≡ 顶对齐（几何恒等退化，本夹具不退化：A4 页显示高
+    /// ≈1189 > 视口高 700，居中偏移 = +(1189−700)/2 ≈ 244 ≠ 0）。
+    #[gpui::test]
+    async fn scroll_to_page_centered_geometry(cx: &mut TestAppContext) {
+        // 5 页 A4（793×1123 pt），默认连续；目标 0 基第 3 页（中段，clamp 不生效）。
+        let (holder, cx) = open_paged_host_pages(cx, vec![(793.0, 1123.0); 5]);
+        let target = 2usize;
+        let (top, disp_h, vh, total) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let top = v.page_tops[target];
+            let disp_h = display_height(v.dims[target], v.page_width());
+            let vh = f32::from(v.scroll.bounds().size.height);
+            (top, disp_h, vh, v.total_height)
+        });
+        // 演算（K177）：居中 scroll_y = 页上缘 −（视口高 − 页显示高)/2，clamp [0, total]。
+        let want = (top - (vh - disp_h) / 2.0).clamp(0.0, total);
+        assert!(
+            (want - top).abs() > 10.0,
+            "前置：页显示高 ≠ 视口高（居中 ≠ 顶对齐），want={want:.2} top={top:.2}"
+        );
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                v.scroll_to_page_centered(target);
+            });
+        });
+        let got = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            f32::from(-v.scroll.offset().y)
+        });
+        assert!(
+            (got - want).abs() < 0.5,
+            "连续居中跳页：content_top={got:.2} 应 = {want:.2}（≠ 顶对齐 {top:.2}）"
+        );
+
+        // Facing（双列）：期望 = row_top[r]×zoom −（vh − cell_h[page]×zoom)/2，clamp 分页量程。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_page_mode(PageMode::Facing, cx);
+            });
+        });
+        for _ in 0..6 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        let (row_top, cell_h, vh2, max2) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let guard = v.paged_layout_cell.borrow();
+            let l = guard.as_ref().expect("Facing 快照应在场");
+            let r = (target / l.cols).min(l.rows.saturating_sub(1));
+            let zoom = v.zoom.max(0.01);
+            (
+                l.row_top[r] * zoom,
+                l.cell_h.get(target).copied().unwrap_or(0.0) * zoom,
+                f32::from(v.scroll.bounds().size.height),
+                v.paged_max_scroll(),
+            )
+        });
+        let want2 = (row_top - (vh2 - cell_h) / 2.0).clamp(0.0, max2);
+        assert!(
+            (want2 - row_top).abs() > 5.0,
+            "前置：Facing 页显示高 < 视口高（居中 ≠ 行顶对齐），want2={want2:.2} row_top={row_top:.2}"
+        );
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                v.scroll_to_page_centered(target);
+            });
+        });
+        let got2 = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            f32::from(-v.scroll.offset().y)
+        });
+        assert!(
+            (got2 - want2).abs() < 0.5,
+            "Facing 居中跳页：content_top={got2:.2} 应 = {want2:.2}（≠ 行顶 {row_top:.2}）"
         );
     }
 
@@ -7243,6 +7340,40 @@
         (root, vcx)
     }
 
+    /// 阅读态（非网格）真实夹具开窗 + 等加载（`open_grid_host_fixture` 进网格；本 helper
+    /// 停在阅读连续态，供旋转/命中类单列测试用；`scroll.bounds()` 需真实渲染帧落位，故
+    /// 与 `enter_grid` 同款 refresh 驱动静态帧）。
+    fn open_reading_fixture<'a>(
+        holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>,
+        cx: &'a mut TestAppContext,
+        fixture_idx: usize,
+    ) -> (gpui::Entity<GridHost>, &'a mut VisualTestContext) {
+        let pdf_path = test_util::test_pdf_paths()[fixture_idx].clone();
+        let (root, vcx) = cx.add_window_view(|_window, cx| {
+            let pdf = cx.new(|cx| PdfViewer::new(pdf_path.clone(), cx));
+            holder.borrow_mut().replace(pdf.clone());
+            GridHost { pdf }
+        });
+        vcx.simulate_resize(gpui::size(px(1500.), px(900.)));
+        for _ in 0..3 {
+            vcx.run_until_parked();
+        }
+        let mut loaded = false;
+        for _ in 0..600 {
+            vcx.run_until_parked();
+            loaded = vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+            if loaded {
+                break;
+            }
+        }
+        assert!(loaded, "PDF 应加载完成");
+        for _ in 0..5 {
+            let _ = vcx.refresh();
+            vcx.run_until_parked();
+        }
+        (root, vcx)
+    }
+
     /// wave6：拖已选卡（Ctrl 预选）→ 位移超阈值进入拖拽 → drop 到行 1 卡 5 前 →
     /// 调 `reorder_pages`（模型尺寸序列 = `apply_reorder` 预期、页数不变）；整链**不退出**
     /// 网格（拖拽与点卡跳页互斥）；重排成功后 ghost/指示线撤下、选中清空。
@@ -7888,6 +8019,1160 @@
         let tail1 = live_page_probe(&holder, &mut cx, n + 1);
         assert_eq!(tail0, src0, "合并后尾部第 1 页渲染 = 源首页");
         assert_eq!(tail1, src1, "合并后尾部第 2 页渲染 = 源第 2 页");
+    }
+
+    /// 切3：阅读态旋转 + 撤销接线 —— 对当前页 `rotate_pages([p], +1)`：dims[p] 宽高互换、
+    /// 页数不变、`pending_page_ops==1`；`undo_last` 恢复操作前镜像 → dims[p] 还原且
+    /// `pending_page_ops==0`。判别式（K201/K177）：dims 互换断言源自真实几何（旋转后显示
+    /// 宽高 = 原高/原宽）；旋转/撤销链任一环断开（worker 未收到消息、`open_from_bytes` 未
+    /// 重载、撤销恢复错误）→ 互换/还原断言红。
+    #[gpui::test]
+    async fn rotate_page_then_undo_restores(cx: &mut TestAppContext) {
+        if test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _pdf_guard = test_util::lock().lock().unwrap();
+        let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+        let (_root, mut cx) = open_reading_fixture(&holder, cx, 0);
+        let (n, p, orig_dims) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let pg = v.current_page().map(|(a, _)| a.saturating_sub(1)).unwrap_or(0);
+            (v.dims.len(), pg, v.dims.clone())
+        });
+        assert!(n >= 1, "夹具页数需 ≥1，实际 {n}");
+        let (w0, h0) = orig_dims[p];
+        assert!(
+            w0 != h0,
+            "当前页应为非正方形（dims 互换才可判别），({w0}×{h0})"
+        );
+        // 旋转当前页顺旋 90°（quarter=+1）→ dims[p] 宽高互换、页数不变。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.rotate_pages(vec![p], 1, cx);
+            });
+        });
+        wait_seam_until(&holder, &mut cx, move |v| {
+            v.is_loaded() && v.dims.len() == n && v.dims[p] == (h0, w0)
+        });
+        let (ops, rotated) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (v.pending_page_ops, v.dims[p])
+        });
+        assert_eq!(ops, 1, "旋转应记 1 次待保存页操作");
+        assert_eq!(rotated, (h0, w0), "旋转后 dims[p] 应宽高互换");
+        // 撤销：恢复操作前镜像 → dims[p] 还原、待存页操作计数回退。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.undo_last(cx);
+            });
+        });
+        wait_seam_until(&holder, &mut cx, |v| {
+            v.is_loaded() && v.dims.len() == n && v.dims[p] == orig_dims[p]
+        });
+        let (ops, restored) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (v.pending_page_ops, v.dims[p])
+        });
+        assert_eq!(ops, 0, "撤销后待保存页操作应回退为 0");
+        assert_eq!(restored, orig_dims[p], "撤销后 dims[p] 应还原");
+    }
+
+    /// 切3：网格旋转 seam `grid_apply_rotate` —— 勾选 {0,1} 后左转（quarter=−1）：两页 dims
+    /// 宽高互换、页数不变、成功重载后仍网格模式（`grid_hold_on_reload` 姿势）且选中清空；
+    /// `undo_last` 一并还原两页 dims（整批可撤）。判别式：互换/还原/保持网格三断言任一
+    /// 失配即红（如 seam 未置 hold 位 → 重载退出网格）。
+    #[gpui::test]
+    async fn grid_rotate_left_then_undo(cx: &mut TestAppContext) {
+        if test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _pdf_guard = test_util::lock().lock().unwrap();
+        let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+        let (_root, mut cx) = open_grid_host_fixture(&holder, cx, 0);
+        let (n, d0, d1, mode) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (v.dims.len(), v.dims[0], v.dims[1], v.grid_mode())
+        });
+        assert!(n >= 2, "夹具页数需 ≥2，实际 {n}");
+        assert!(mode, "前置：应处于网格模式");
+        assert!(
+            d0.0 != d0.1 && d1.0 != d1.1,
+            "页 0/1 应为非正方形（互换才可判别）"
+        );
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.grid_selected.extend([0usize, 1]);
+                v.grid_apply_rotate(vec![0, 1], -1, cx);
+            });
+        });
+        wait_seam_until(&holder, &mut cx, move |v| {
+            v.is_loaded() && v.dims.len() == n && v.dims[0] == (d0.1, d0.0) && v.dims[1] == (d1.1, d1.0)
+        });
+        let (count, mode, sel) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (v.dims.len(), v.grid_mode(), v.grid_selected_count())
+        });
+        assert_eq!(count, n, "旋转后页数不变");
+        assert!(mode, "旋转重载后应保持网格模式（grid_hold_on_reload 姿势）");
+        assert_eq!(sel, 0, "旋转成功经重载清选中");
+        // 撤销：整批还原两页 dims（restore-memory 撤销走重载；hold 位已随旋转重载消费 →
+        // 回阅读态是既有撤销语义，此处只锁 dims 还原）。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.undo_last(cx);
+            });
+        });
+        wait_seam_until(&holder, &mut cx, move |v| {
+            v.is_loaded() && v.dims.len() == n && v.dims[0] == d0 && v.dims[1] == d1
+        });
+        let restored = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (v.dims[0], v.dims[1])
+        });
+        assert_eq!(restored, (d0, d1), "撤销后两页 dims 应还原");
+    }
+
+    // ---- S1：网格旋转稳定纵横比锚 + contain 居中 + 桥（旋转不闪烁）----
+
+    /// S1（访问器）：`grid_layout_dims()` —— 锚未装（空）/ 长度不等（加载中/结构性切换）→
+    /// 回退 `dims`；锚与 dims 等长（旋转保留）→ 用锚（旋转前原始纵横比）。
+    #[gpui::test]
+    async fn grid_layout_dims_falls_back_to_dims_when_anchor_unset(cx: &mut TestAppContext) {
+        let v: gpui::Entity<PdfViewer> = cx.update(|cx| {
+            cx.new(|cx| paged_viewer(cx, vec![(612.0, 792.0), (400.0, 500.0)]))
+        });
+        cx.update(|cx| {
+            let v = v.read(cx);
+            assert!(v.page_layout_dims.is_empty(), "新建 viewer 锚应为空");
+            assert_eq!(v.grid_layout_dims(), v.dims.as_slice(), "锚空 → 回退 dims");
+        });
+        // 模拟旋转 reload 后状态：dims 显示互换、锚保留旋转前原始尺寸（等长）。
+        cx.update(|cx| {
+            v.update(cx, |v, _cx| {
+                v.dims = vec![(792.0, 612.0), (400.0, 500.0)];
+                v.page_layout_dims = vec![(612.0, 792.0), (400.0, 500.0)];
+            });
+        });
+        cx.update(|cx| {
+            let v = v.read(cx);
+            assert_eq!(v.grid_layout_dims(), v.page_layout_dims.as_slice(), "锚等长 → 用锚");
+            assert_ne!(v.grid_layout_dims(), v.dims.as_slice(), "锚 ≠ 旋转后显示 dims");
+        });
+    }
+
+    /// S1 T1：**稳定纵横比锚** —— 网格旋转 reload 前后 `grid_layout`（经 `grid_layout_dims`
+    /// 稳定锚）的 cols / cell_w / gap / col_gap / left_pad / row_top / total_height / cell_h
+    /// 逐字段相等（旋转只换缩略图内容、格不跳）；`page_layout_dims` 保留为旋转前原始 dims。
+    /// 判别式（K201）：改用「旋转后 `dims`」算 `grid_layout` → 被转页 cell_h 互换（旧病根，
+    /// 撤锚 = 红）。非正方形夹具（K190 参数化）。
+    #[gpui::test]
+    async fn grid_rotation_keeps_stable_anchor_layout(cx: &mut TestAppContext) {
+        if test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _pdf_guard = test_util::lock().lock().unwrap();
+        let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+        let (_root, mut cx) = open_grid_host_fixture(&holder, cx, 0);
+        // 网格视口宽（真实渲染帧已落位 → grid_scroll.bounds 有效，与 expected_grid_band 同源）。
+        let (n, d0, vw) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (
+                v.dims.len(),
+                v.dims[0],
+                f32::from(v.grid_scroll.bounds().size.width),
+            )
+        });
+        assert!(n >= 2, "夹具页数需 >=2，实际 {n}");
+        assert!(d0.0 != d0.1, "页 0 应为非正方形（互换才可判别）");
+        // 旋转前布局：磁盘新开 `apply_loaded` 已把锚刷新 = dims。
+        let l_before = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            assert_eq!(v.grid_layout_dims(), v.dims.as_slice(), "磁盘新开后锚 == dims");
+            grid_layout(
+                v.grid_layout_dims(),
+                v.grid_card_width(),
+                GRID_GAP,
+                GRID_PADDING,
+                vw,
+            )
+        });
+        // 旋转页 0 +90°（顺旋）→ dims[0] 宽高互换、页数不变、保持网格模式。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.rotate_pages(vec![0], 1, cx);
+            });
+        });
+        wait_seam_until(&holder, &mut cx, move |v| {
+            v.is_loaded() && v.dims.len() == n && v.dims[0] == (d0.1, d0.0)
+        });
+        let (l_after, anchor0) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (
+                grid_layout(
+                    v.grid_layout_dims(),
+                    v.grid_card_width(),
+                    GRID_GAP,
+                    GRID_PADDING,
+                    vw,
+                ),
+                v.page_layout_dims.get(0).copied(),
+            )
+        });
+        assert_eq!(anchor0, Some(d0), "旋转后稳定锚保留页 0 旋转前 dims");
+        assert_eq!(l_before.cols, l_after.cols, "列数不变");
+        assert_eq!(l_before.cell_w, l_after.cell_w, "卡宽不变");
+        assert_eq!(l_before.gap, l_after.gap, "gap 不变");
+        assert_eq!(l_before.col_gap, l_after.col_gap, "列间距不变");
+        assert_eq!(l_before.left_pad, l_after.left_pad, "left_pad 不变");
+        assert_eq!(l_before.row_top, l_after.row_top, "行顶逐行不变（旋转不改格高）");
+        assert_eq!(l_before.total_height, l_after.total_height, "网格总高不变");
+        for (a, b) in l_before.cell_h.iter().zip(l_after.cell_h.iter()) {
+            assert!((a - b).abs() < 1e-6, "cell_h 逐页不变（锚稳定）: {a} vs {b}");
+        }
+        // 判别（红）：改用旋转后 dims 算 grid_layout → 被转页 cell_h 互换（旧病根）。
+        let ch_before = l_before.cell_h[0];
+        let ch_rot = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let lr = grid_layout(
+                &v.dims,
+                v.grid_card_width(),
+                GRID_GAP,
+                GRID_PADDING,
+                vw,
+            );
+            lr.cell_h[0]
+        });
+        assert!(
+            (ch_before - ch_rot).abs() > 1e-3,
+            "判别：旋转后 dims 的 cell_h[0] 应互换（{ch_before} vs {ch_rot}）——锚恒等才正确"
+        );
+    }
+
+    /// S1 T2（headless）：网格缩略图 **contain 居中** —— 竖格（窄格）+ 横躺位图（宽图）：
+    /// `pdf-grid-thumb-{i}` bound 中心 == `pdf-grid-item-{i}`（格盒）中心（两轴居中）、尺寸
+    /// 满足「宽贴格 && 高 ≤ 格高」（letterbox），且不拉伸（w/h 比例 == 原图纵横比）。
+    /// K138 锁真实对位量（中心/尺寸，非相对趋势）。
+    #[gpui::test]
+    async fn grid_thumb_contain_centered_in_cell(cx: &mut TestAppContext) {
+        // 竖格 6 页 A4（612×792 —— 格高 > 格宽）；页 0 注入横躺位图 320×180（竖格内横图 → 宽贴格、高 letterbox）。
+        let (holder, cx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 6]);
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_grid_mode(true, cx);
+                let img =
+                    render_image_from_bgra(vec![0x7f; 4 * 320 * 180], 320, 180).expect("测试位图");
+                v.grid_thumbs.insert(
+                    0,
+                    GridThumb {
+                        bucket: config::pdf::GRID_BUCKET_PX,
+                        image: img,
+                        bytes: 320 * 180 * 4,
+                    },
+                );
+            });
+        });
+        for _ in 0..5 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        let cell = cx.debug_bounds("pdf-grid-item-0").expect("卡 0 应在场");
+        let thumb = cx.debug_bounds("pdf-grid-thumb-0").expect("缩略图 contain 应在场");
+        let (cw, ch) = (cell.size.width.as_f32(), cell.size.height.as_f32());
+        let (tw, th) = (thumb.size.width.as_f32(), thumb.size.height.as_f32());
+        // 中心容差 = 卡 1px 边框（`.border_1` 使绝对定位子元素从内容盒（边框内）原点起算，
+        // 对称边框不改中心，但全局 bounds 相对格盒偏 1px）——中心对齐意图：弃相对趋势、
+        // 锁真实对位量（K138），1px 边框偏差属已知可忽略。宽/高/纵横比断言为精确对位量。
+        assert!(
+            (thumb.center().x.as_f32() - cell.center().x.as_f32()).abs() <= 1.5,
+            "contain x 中心 == 格中心（居中，1px 边框内）"
+        );
+        assert!(
+            (thumb.center().y.as_f32() - cell.center().y.as_f32()).abs() <= 1.5,
+            "contain y 中心 == 格中心（居中，1px 边框内）"
+        );
+        assert!((tw - cw).abs() < 0.5, "横图在竖格 → 宽贴格 {tw} == {cw}");
+        assert!(th <= ch + 0.5, "高 ≤ 格高（letterbox，不裁切）{th} ≤ {ch}");
+        assert!(
+            (tw / th - 320.0 / 180.0).abs() < 0.05,
+            "keep 原图纵横比（不拉伸）{}",
+            tw / th
+        );
+    }
+
+    /// S1 T3：**占位从一开始 + 稳定格** —— 旋转 reload 后无旧图的页立即显示占位（`grid_thumbs`
+    /// 无条目、`grid_placeholder_hits` 增长），且格盒（`pdf-grid-item-{i}`）尺寸与稳定锚
+    /// cell_rect **一致**（格走稳定锚，旋转不改变格高）。判别式：若锚失效（格随旋转后 dims
+    /// 变），cell 高互换 → 格盒高变化 = 红。headless 合成 viewer（无 worker → 网格永不派发
+    /// 缩略图、纯占位），模拟旋转后状态 = `dims[0]` 互换 + `page_layout_dims` 保留（`apply_loaded`
+    /// 旋转路径的真实结果）；占位计数增长 = 渲染路径真实机制（K173）。
+    #[gpui::test]
+    async fn grid_rotated_placeholder_keeps_stable_cell(cx: &mut TestAppContext) {
+        // 竖格 6 页（A4 竖）；无 worker → 纯占位路径。
+        let (holder, cx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 6]);
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_grid_mode(true, cx);
+                // 模拟旋转后状态（apply_loaded 旋转分支的真实结果）：显示 dims 互换、稳定锚保留。
+                let orig = v.dims.clone();
+                v.page_layout_dims = orig.clone();
+                let (w0, h0) = v.dims[0];
+                v.dims[0] = (h0, w0);
+            });
+        });
+        for _ in 0..5 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        // 真实渲染路径：无图页从第一帧就落占位。
+        let (hits, has_thumb) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (v.grid_placeholder_hits.get(), v.grid_thumbs.contains_key(&0))
+        });
+        assert!(hits > 0, "无图页应落占位（从一开始显示），hits={hits}");
+        assert!(!has_thumb, "合成 viewer 无 worker → 页 0 无缩略图");
+        let vw = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            f32::from(v.grid_scroll.bounds().size.width)
+        });
+        let expected = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let l = grid_layout(
+                v.grid_layout_dims(),
+                v.grid_card_width(),
+                GRID_GAP,
+                GRID_PADDING,
+                vw,
+            );
+            l.cell_rect(0).expect("卡 0 rect")
+        });
+        let b0 = cx.debug_bounds("pdf-grid-item-0").expect("卡 0 应在场");
+        assert!(
+            (b0.size.width.as_f32() - expected.2).abs() < 0.5
+                && (b0.size.height.as_f32() - expected.3).abs() < 0.5,
+            "格盒尺寸 = 稳定锚 cell_rect（旋转不改格高）"
+        );
+        // 判别前提：若锚失效（格随旋转后 dims）→ cell_h 互换 → 格盒高变化。
+        let rot_cell_h = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            grid_layout(
+                &v.dims,
+                v.grid_card_width(),
+                GRID_GAP,
+                GRID_PADDING,
+                vw,
+            )
+            .cell_h[0]
+        });
+        assert!(
+            (rot_cell_h - expected.3).abs() > 1.0,
+            "判别前提：旋转后 dims 的格高应互换（{rot_cell_h} vs {}）——锚恒等才正确",
+            expected.3
+        );
+    }
+
+    /// S1 T4：**旋转不闪烁（桥）** —— 把可视带全页缩略图打满且页 0/1 升到全清桶 → 旋转
+    /// {0,1} → 重载应用瞬间 `grid_thumbs` 保留旧条目（作桥）、占位计数**不增长**（桥图顶上、
+    /// 不闪占位）；stale 哨兵（bucket=0 ≠ 当前全清桶）驱动 idle 段 B **重派**被转页 → 新图
+    /// （新 RenderImage id）替换旧内容 → 桶恢复 full_bucket。
+    /// 判别式（K173/K201）：① 若旋转路径误清网格资源（撤「跳过 clear_grid_resources」）→
+    /// 重载落定时 `grid_thumbs` 空 / 占位增长 = 红；② 若未标 stale（撤「bucket=0 哨兵」）→
+    /// idle 段 B 视旧桶 == 当前全清桶而**跳过重派** → 旧（旋转前内容）图 id 永不变 = 红
+    /// （断言「真重派」而非桶表象——首 after 桥桶与末态桶同为 full_bucket，只有 id 变可判别）。
+    #[gpui::test]
+    async fn grid_rotation_keeps_bridge_no_placeholder_growth(cx: &mut TestAppContext) {
+        if test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _pdf_guard = test_util::lock().lock().unwrap();
+        let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+        let (_root, cx) = open_grid_host_fixture(&holder, cx, 0);
+        let (n, d0, d1, full_bucket) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (
+                v.dims.len(),
+                v.dims[0],
+                v.dims[1],
+                grid_bucket_width(v.grid_card_width()),
+            )
+        });
+        assert!(n >= 2, "夹具页数需 >=2，实际 {n}");
+        assert!(d0.0 != d0.1 && d1.0 != d1.1, "页 0/1 应为非正方形");
+        // 前置：把当前可视带全部页缩略图打满（含页 0/1），且 0/1 **升级到 full_bucket**
+        // （非低清快档）——只有全清桶桥才让「撤 stale 哨兵」可判别：桶 == 当前全清桶 →
+        // idle 段 B 跳过重派 → 旧内容图永不替换（K173 撤项必红的生效前提）。
+        let (band, _, _) = expected_grid_band(&holder, cx, 0.0);
+        let (band_start, band_end) = band;
+        let mut primed = false;
+        for _ in 0..900 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            primed = cx.update(|_w, cx| {
+                let v = holder.borrow().as_ref().unwrap().read(cx);
+                (band_start..=band_end).all(|p| v.grid_thumbs.contains_key(&p))
+                    && v.grid_thumbs.get(&0).is_some_and(|t| t.bucket == full_bucket)
+                    && v.grid_thumbs.get(&1).is_some_and(|t| t.bucket == full_bucket)
+            });
+            if primed {
+                break;
+            }
+        }
+        assert!(
+            primed,
+            "前置：可视带全部页缩略图应打满且页 0/1 升到全清桶（{band_start}..={band_end}）"
+        );
+        let (baseline, id0_pre, id1_pre) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (
+                v.grid_placeholder_hits.get(),
+                v.grid_thumbs.get(&0).map(|t| t.image.id.0).unwrap_or(0),
+                v.grid_thumbs.get(&1).map(|t| t.image.id.0).unwrap_or(0),
+            )
+        });
+        // 旋转 {0,1}（网格 seam：保持网格模式）。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.grid_selected.extend([0usize, 1]);
+                v.grid_apply_rotate(vec![0, 1], 1, cx);
+            });
+        });
+        // 逐帧观测重载应用瞬间 + 升级全程：桥保留 / 占位不增长 / stale 重派（图 id 变）/
+        // 桶恢复真实 full_bucket。
+        let mut snapped = false;
+        let mut probed = 0;
+        let mut swapped = (false, false); // 0/1 均完成 stale → 重派 → 新图替换（id 变）
+        for _ in 0..900 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let (applied, has0, has1, hits, b0, b1, id0, id1) = cx.update(|_w, cx| {
+                let v = holder.borrow().as_ref().unwrap().read(cx);
+                (
+                    v.is_loaded()
+                        && v.dims.len() == n
+                        && v.dims[0] == (d0.1, d0.0)
+                        && v.dims[1] == (d1.1, d1.0),
+                    v.grid_thumbs.contains_key(&0),
+                    v.grid_thumbs.contains_key(&1),
+                    v.grid_placeholder_hits.get(),
+                    v.grid_thumbs.get(&0).map(|t| t.bucket).unwrap_or(0),
+                    v.grid_thumbs.get(&1).map(|t| t.bucket).unwrap_or(0),
+                    v.grid_thumbs.get(&0).map(|t| t.image.id.0).unwrap_or(0),
+                    v.grid_thumbs.get(&1).map(|t| t.image.id.0).unwrap_or(0),
+                )
+            });
+            if !applied {
+                continue;
+            }
+            probed += 1;
+            if !snapped {
+                // 重载落定瞬间（首帧）：桥必须保留（不清 grid 资源）；占位不增长（桥顶住）。
+                assert!(has0 && has1, "旋转重载落定 `grid_thumbs` 应保留页 0/1 作桥（撤清资源 = 红，当前 has0={has0} has1={has1}）");
+                assert!(
+                    hits <= baseline,
+                    "旋转重载落定占位不应增长（桥顶住）：baseline={baseline} got={hits}"
+                );
+                snapped = true;
+            }
+            assert!(
+                hits <= baseline,
+                "重载应用窗口占位不应增长（桥顶住）：baseline={baseline} got={hits}"
+            );
+            // stale 哨兵（bucket=0 ≠ 当前全清桶）→ idle 段 B 重派 → 新图（新 RenderImage id）
+            // 抵达 → 桶恢复 full_bucket。若撤哨兵（桶仍 full_bucket）→ 段 B 跳过 → 旧图 id
+            // 永不变（旧旋转前内容停留）= 红（K173：断言的是「真重派」而非桶表象）。
+            if b0 == full_bucket && b1 == full_bucket {
+                swapped = (swapped.0 || id0 != id0_pre, swapped.1 || id1 != id1_pre);
+            }
+            if swapped.0 && swapped.1 {
+                break;
+            }
+        }
+        assert!(snapped, "应在重载应用后完成升级观测（probed={probed}）");
+        assert!(
+            swapped.0 && swapped.1,
+            "stale 哨兵应驱动被转页 0/1 重派并替换旧图（id 变）——撤 stale = 红"
+        );
+    }
+
+    /// S2 T5b（headless，**合成 viewer 确定性**——无 worker 竞态）：**旋转动画状态机**。
+    /// 手工置 `grid_rotate_pending`（旋转 reload 后 `apply_loaded` 登记字段的真实状态）+ 可视
+    /// 带内注入 stale（bucket=0）旧缩略图 → ① 首帧 `prepare_grid_rotate` 启动动画：targets
+    /// 含 0/1、各有 anim、未 applied，且 pending 被消费（**撤启动 = 红**）；② 推进 ~128ms 后
+    /// 两次取样纹理**不同**且仍在动画中（连续弧变；**撤泵/不重建 = 红**）；③ 推过 260ms 后
+    /// 目标 **applied** 且终帧纹理 == `transpose_quarter(src, +1)` **逐字节**（K215 锁终态
+    /// 源头）；④ 模拟新全清栅格替换（bucket 恢复全清）→ pump 把动画**摘下**（targets 空 →
+    /// `grid_rotate_anim` None），渲染回退 S1 路径不留半态。
+    #[gpui::test]
+    async fn grid_rotation_anim_state_machine(cx: &mut TestAppContext) {
+        // 6 页 A4 竖（合成 viewer，无 pdfium）；页 0/1 注入非对称 40×60 图案 stale 旧缩略图。
+        let (holder, mut cx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 6]);
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_grid_mode(true, cx);
+                for p in [0usize, 1] {
+                    // stale 哨兵 bucket=0 = 旋转 reload 后 apply_loaded 的真实状态。
+                    let px: Vec<u8> = (0..(40u32 * 60 * 4) as usize)
+                        .map(|i| ((i * 13 + p * 37) % 251) as u8)
+                        .collect();
+                    let img = render_image_from_bgra(px, 40, 60).expect("测试位图");
+                    v.grid_thumbs.insert(
+                        p,
+                        GridThumb {
+                            bucket: 0,
+                            image: img,
+                            bytes: (40 * 60 * 4) as u64,
+                        },
+                    );
+                }
+            });
+        });
+        // ① 直接驱动 `prepare_grid_rotate`（`ensure_window_grid` 被 worker 守卫——合成 viewer
+        //    无 worker 不经 ensure 管线；状态机方法直接驱动以确定性断言，判别式对方法生效）。
+        cx.update(|w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+                v.prepare_grid_rotate(&[0usize, 1], 1, w, vcx);
+            });
+        });
+        // prepare 只落动画源；同帧 pump 才产出首帧上屏纹理（对应 ensure 管线「prepare→pump
+        // 同帧」顺序）。拨 0ms 泵一次取 t≈0 首帧。
+        let mut pump = |cx: &mut VisualTestContext| {
+            cx.update(|_w, cx| {
+                holder
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |v, vcx| v.pump_grid_rotate_anim(vcx));
+            });
+        };
+        pump(&mut cx);
+        let (id0, bytes0, tl, has1, f_applied) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let a = v
+                .grid_rotate_anim
+                .as_ref()
+                .expect("prepare 后动画应启动（目标 0 有 anim）——撤启动 = 红");
+            let t = a.targets.iter().find(|t| t.page == 0).expect("targets 应含页 0");
+            (
+                t.anim.as_ref().map(|i| i.id.0).expect("页 0 首帧应有 anim 纹理"),
+                t.anim
+                    .as_ref()
+                    .and_then(|i| i.as_bytes(0).map(|b| b.to_vec()))
+                    .expect("首帧应有字节"),
+                a.targets.len(),
+                a.targets.iter().any(|t| t.page == 1 && t.anim.is_some()),
+                t.applied,
+            )
+        });
+        assert_eq!(tl, 2, "targets 应恰含被转页 0/1（旧图在可视带）：len={tl}");
+        assert!(has1, "页 1 也应有 anim 纹理");
+        assert!(!f_applied, "首帧应未 applied（t≈0 刚启动）");
+        // ② 推进 ~128ms（每步先拨 fake 时钟再 pump）：仍在动画中、纹理重建（id 变）、弧变不同。
+        for _ in 0..8 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(16));
+            pump(&mut cx);
+        }
+        let (id1, bytes1, applied_mid) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let t = v
+                .grid_rotate_anim
+                .as_ref()
+                .and_then(|a| a.targets.iter().find(|t| t.page == 0))
+                .expect("动画中目标 0 应仍存在");
+            (
+                t.anim.as_ref().map(|i| i.id.0).unwrap_or(0),
+                t.anim
+                    .as_ref()
+                    .and_then(|i| i.as_bytes(0).map(|b| b.to_vec()))
+                    .expect("动画纹理应有字节"),
+                t.applied,
+            )
+        });
+        assert!(!applied_mid, "~128ms 处应仍动画中（260ms 时长），applied={applied_mid}");
+        assert!(id1 != id0, "动画帧应重建新纹理（id 变；撤每帧重建 = 红）");
+        assert!(
+            bytes1 != bytes0,
+            "动画两次取样（t≈0 vs ~128ms）内容应不同（连续弧变；撤泵/时钟不推进 = 红）"
+        );
+        // ③ 推过 260ms → 目标 0 applied 且终帧 == transpose_quarter(src, +1) 逐字节（K215）。
+        for _ in 0..30 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(16));
+            pump(&mut cx);
+        }
+        let (b_end, applied_end, sw, sh, sl, spx) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let a = v
+                .grid_rotate_anim
+                .as_ref()
+                .expect("动画会话应仍在（等新栅格替换）");
+            let t = a.targets.iter().find(|t| t.page == 0).expect("目标 0 应仍在");
+            (
+                t.anim
+                    .as_ref()
+                    .and_then(|i| i.as_bytes(0).map(|b| b.to_vec()))
+                    .expect("终帧纹理应有字节"),
+                t.applied,
+                t.src.w,
+                t.src.h,
+                t.src.luma,
+                t.src.px.clone(),
+            )
+        });
+        assert!(applied_end, "推过 260ms 后目标 0 应 applied（撤泵/时钟不推进 = 红）");
+        let exp = transpose_quarter(&spx, sw, sh, sl, 1);
+        assert_eq!(
+            b_end, exp.2,
+            "终态纹理应 == 零采样精确转置（90°CW，K215 锁终态源头）"
+        );
+        // ④ 模拟新全清栅格替换（stale→全清桶）→ pump 摘下动画（targets 空 → grid_rotate_anim None）。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _vcx| {
+                let full = grid_bucket_width(v.grid_card_width());
+                for p in [0usize, 1] {
+                    if let Some(t) = v.grid_thumbs.get_mut(&p) {
+                        t.bucket = full;
+                    }
+                }
+            });
+        });
+        let mut cleared = false;
+        for _ in 0..5 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(16));
+            pump(&mut cx);
+            cleared = cx.update(|_w, cx| {
+                let v = holder.borrow().as_ref().unwrap().read(cx);
+                v.grid_rotate_anim.is_none()
+            });
+            if cleared {
+                break;
+            }
+        }
+        assert!(cleared, "新全清栅格替换后动画应摘下（grid_rotate_anim → None）——撤摘除 = 红");
+        // 摘下后渲染 100% 回退 S1 桥路径：目标页动画取图应为 None（不留半态）。
+        let anim_img = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            v.grid_rotate_anim_image(0)
+        });
+        assert!(anim_img.is_none(), "摘下后 grid_rotate_anim_image(0) 应为 None（不留半态）");
+    }
+
+    /// S2 IM1 判别测试（K201：撤 IM1 修复 = 红）：**量化档**（`VUICK_GRID_ROT_STEPS=8`
+    /// 语义，经 [`set_grid_rot_steps_for_test`] 钉死——OnceLock 首调后测试内改 env 无效）
+    /// 把动画推过 t≥1（>260ms）→ 目标必须 `applied`（终态零采样转置落定 + 单向停泵）且终帧
+    /// == `transpose_quarter(src,+1)` 逐字节。修前：末档 step 提前圆整 ==steps 后，t≥1 帧
+    /// `if steps>1 && tgt.last_step==step { continue }` 把终态转置吞掉 → `applied` 永不置位
+    /// （终帧停在量化末帧非精确角、永久 60fps 泵）= 红。
+    #[gpui::test]
+    async fn grid_rotate_quantized_applied_terminal(cx: &mut TestAppContext) {
+        let (holder, mut cx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 6]);
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_grid_mode(true, cx);
+                let px: Vec<u8> = (0..(40u32 * 60 * 4) as usize)
+                    .map(|i| ((i * 13 + 37) % 251) as u8)
+                    .collect();
+                let img = render_image_from_bgra(px, 40, 60).expect("测试位图");
+                v.grid_thumbs.insert(
+                    0,
+                    GridThumb {
+                        bucket: 0,
+                        image: img,
+                        bytes: (40 * 60 * 4) as u64,
+                    },
+                );
+            });
+        });
+        set_grid_rot_steps_for_test(8); // 量化档（8 步）
+        cx.update(|w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+                v.prepare_grid_rotate(&[0usize], 1, w, vcx);
+            });
+        });
+        let mut pump = |cx: &mut VisualTestContext| {
+            cx.update(|_w, cx| {
+                holder
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |v, vcx| v.pump_grid_rotate_anim(vcx));
+            });
+        };
+        pump(&mut cx); // t≈0 首帧
+        // 推过 260ms（t 钳 1.0）→ IM1 修复后终态转置落定 + applied（单向）。
+        for _ in 0..40 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(16));
+            pump(&mut cx);
+        }
+        let (applied, b_end, sw, sh, sl, spx) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let a = v
+                .grid_rotate_anim
+                .as_ref()
+                .expect("动画会话应仍在（等新栅格替换）");
+            let t = a.targets.iter().find(|t| t.page == 0).expect("目标 0 应仍在");
+            (
+                t.applied,
+                t.anim
+                    .as_ref()
+                    .and_then(|i| i.as_bytes(0).map(|b| b.to_vec()))
+                    .expect("终帧纹理应有字节"),
+                t.src.w,
+                t.src.h,
+                t.src.luma,
+                t.src.px.clone(),
+            )
+        });
+        assert!(
+            applied,
+            "量化档推过 t≥1 后目标 0 应 applied（撤 IM1 = 红：last_step==末档 continue 吞终态）"
+        );
+        let exp = transpose_quarter(&spx, sw, sh, sl, 1);
+        assert_eq!(
+            b_end, exp.2,
+            "量化档终帧应逐字节 == 零采样精确转置 90°CW（K215 锁终态源头）"
+        );
+        set_grid_rot_steps_for_test(0); // 复位测试注入口（防污染后续测试）
+    }
+
+    /// S2 IM2 判别测试（K201：撤 IM2 修复 = 红）：quarter=−1（逆时针）**中间帧弧必须有符号**
+    /// ——拨到动画中途（100ms，t≈0.77）后中间帧纹理应 == `rotate_bgra_angle(src, −90·t)`
+    /// （逆时针短弧，≈−69°）；修前用 `anim.quarter.rem_euclid(4)=3` → 0→+270°CW **长弧**
+    /// （同 t 为 ≈+207°，逐字节不同）= 红。期望值由「同一 fake 时钟的 `anim.started` +
+    /// `now()`」复算 pump 的实际 `t`（K177：断言期望源自真实时钟/几何而非拍脑袋），与 pump
+    /// 计算逐字节同位。
+    #[gpui::test]
+    async fn grid_rotate_ccw_signed_arc_mid(cx: &mut TestAppContext) {
+        let (holder, mut cx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 6]);
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_grid_mode(true, cx);
+                let px: Vec<u8> = (0..(40u32 * 60 * 4) as usize)
+                    .map(|i| ((i * 13 + 5) % 251) as u8)
+                    .collect();
+                let img = render_image_from_bgra(px, 40, 60).expect("测试位图");
+                v.grid_thumbs.insert(
+                    0,
+                    GridThumb {
+                        bucket: 0,
+                        image: img,
+                        bytes: (40 * 60 * 4) as u64,
+                    },
+                );
+            });
+        });
+        cx.update(|w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+                v.prepare_grid_rotate(&[0usize], -1, w, vcx);
+            });
+        });
+        let mut pump = |cx: &mut VisualTestContext| {
+            cx.update(|_w, cx| {
+                holder
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |v, vcx| v.pump_grid_rotate_anim(vcx));
+            });
+        };
+        pump(&mut cx); // t=0 首帧
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        pump(&mut cx); // 中间帧
+        let (q, started, bytes, sw, sh, sl, spx, now) = cx.update(|_w, app| {
+            let v = holder.borrow().as_ref().unwrap().read(app);
+            let a = v
+                .grid_rotate_anim
+                .as_ref()
+                .expect("动画应仍在途中");
+            let t = a.targets.iter().find(|t| t.page == 0).expect("目标 0");
+            (
+                a.quarter,
+                a.started,
+                t.anim
+                    .as_ref()
+                    .and_then(|i| i.as_bytes(0).map(|b| b.to_vec()))
+                    .expect("中间帧应有字节"),
+                t.src.w,
+                t.src.h,
+                t.src.luma,
+                t.src.px.clone(),
+                app.background_executor().now(),
+            )
+        });
+        assert_eq!(q, -1, "本测试钉 quarter=−1（CCW）");
+        let dt_ms = now.duration_since(started).as_secs_f32() * 1000.0;
+        let t = ease_out_cubic((dt_ms / GRID_ROT_ANIM_MS).clamp(0.0, 1.0));
+        assert!(
+            t > 0.3 && t < 1.0,
+            "期望值采样应在动画中途（t={t:.2}，不应已到终态）"
+        );
+        // 期望必须与 pump 实际命令同位复算（有符号短弧 vs 修前 rem_euclid 长弧）。
+        let exp_short = rotate_bgra_angle(&spx, sw, sh, sl, q as f32 * 90.0 * t);
+        let exp_long = rotate_bgra_angle(&spx, sw, sh, sl, q.rem_euclid(4) as f32 * 90.0 * t);
+        assert_eq!(
+            bytes, exp_short.2,
+            "CCW 中间帧应走有符号短弧 −90·t（≈−{:.0}°）；撤 IM2 = 红（rem_euclid 长弧 ≈+{:.0}°）",
+            90.0 * t,
+            270.0 * t
+        );
+        assert_ne!(
+            bytes,
+            exp_long.2,
+            "CCW 中间帧不得等于 +270°CW 长弧同 t 结果（判别成立的前提）"
+        );
+    }
+
+    /// S2 T5c（真实夹具端到端，补 T5b 合成直驱的接线盲区）：「rotate → `apply_loaded`
+    /// 登记 `grid_rotate_pending` → 真实 `ensure_window_grid` 帧消费 → `prepare_grid_rotate`
+    /// → `pump_grid_rotate_anim`（render 借 anim 上屏）→ 新全清栅格替换 → anim 摘下」。
+    /// 只能在真实 worker 管线证（合成 viewer 无 worker → `ensure_window_grid` 被守卫早退，
+    /// 见 T5b 注释——故不锁合成姿势的 e2e）。
+    /// 断言（全 wiring 级、时序无关判据）：
+    /// ① 旋转重载后动画**经 ensure 管线启动**（`grid_rotate_anim` Some 且被转页 0 目标带
+    ///    非空 anim 纹理）——撤启动接线 = 红；
+    /// ② 最终新全清栅格替换后动画**摘下**（`grid_rotate_anim` None 且 `grid_rotate_anim_image`
+    ///    None，渲染回退 S1 路径）——撤摘下接线 = 红。
+    /// 不锁「applied 先于替换」的竞争序（260ms 虚拟时长 vs 真 pdfium 重渲到达的真实时序
+    /// 不确定）——applied/终帧字节语义由 T5b + 上方 IM1/IM2 泵级判别测试确定性覆盖。
+    #[gpui::test]
+    async fn grid_rotation_e2e_ensure_consumes_pending_and_clears(cx: &mut TestAppContext) {
+        if test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _pdf_guard = test_util::lock().lock().unwrap();
+        let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+        let (_root, mut cx) = open_grid_host_fixture(&holder, cx, 0);
+        let (n, d0) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (v.dims.len(), v.dims[0])
+        });
+        assert!(n >= 2 && d0.0 != d0.1, "夹具页 0 应为非正方形且页数 >=2");
+        // 前置：页 0 缩略图就位（旋转才有动画源；真图非占位）。
+        let mut primed = false;
+        for _ in 0..900 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            primed = cx.update(|_w, cx| {
+                let v = holder.borrow().as_ref().unwrap().read(cx);
+                v.grid_thumbs.contains_key(&0)
+            });
+            if primed {
+                break;
+            }
+        }
+        assert!(primed, "前置：页 0 应有网格缩略图（动画源）");
+        // 旋转页 0（+90°，网格 seam 保持网格模式）。锁重载落定（dims 互换）作为启动观察起点。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.grid_apply_rotate(vec![0], 1, cx);
+            });
+        });
+        wait_seam_until(&holder, &mut cx, move |v| {
+            v.is_loaded() && v.dims.len() == n && v.dims[0] == (d0.1, d0.0)
+        });
+        // ① + ② 轮询：应见动画经 ensure 启动（含页 0 目标 + 纹理），随后被新栅格替换摘下。
+        let mut saw_start = false;
+        let mut saw_clear = false;
+        for _ in 0..1500 {
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let (start, cleared) = cx.update(|_w, cx| {
+                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let started = v.grid_rotate_anim.as_ref().is_some_and(|a| {
+                    a.targets.iter().any(|t| t.page == 0 && t.anim.is_some())
+                });
+                (started, v.grid_rotate_anim.is_none())
+            });
+            saw_start = saw_start || start;
+            if cleared {
+                saw_clear = true;
+                break;
+            }
+        }
+        assert!(
+            saw_start,
+            "旋转重载后动画应经真实 ensure 管线启动（grid_rotate_anim 含页 0 目标 + 纹理）——撤启动接线 = 红"
+        );
+        assert!(
+            saw_clear,
+            "新全清栅格替换后动画应摘下（grid_rotate_anim → None）——撤摘下接线 = 红"
+        );
+        let anim_img = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            v.grid_rotate_anim_image(0)
+        });
+        assert!(
+            anim_img.is_none(),
+            "摘下后 grid_rotate_anim_image(0) 应为 None（渲染回退 S1 路径，不留半态）"
+        );
+    }
+
+    /// 切3：旋转后 view 命中链与切2 烘焙坐标一致 —— 旋转某页 +90° → 重载文本层 → 取该页
+    /// 某非 synthetic 字符盒中心 (px,py)（**旋转后显示空间**，切2 `rotation_quarters=1` 烘焙）
+    /// → `pt_to_window` 逆映射到窗口点 → `hit_test`（window_to_pt + hit_char）应重回同一字符
+    /// 下标（K138 对位量；判别式：烘焙坐标与命中链任一侧失配即红）。
+    #[gpui::test]
+    async fn rotated_hit_char_aligned(cx: &mut TestAppContext) {
+        if test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _pdf_guard = test_util::lock().lock().unwrap();
+        let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+        let (_root, mut cx) = open_reading_fixture(&holder, cx, 0);
+        let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.len());
+        // 预载前若干页找一页有非 synthetic 字符盒的（命中断言需要真实文本层；夹具文本页）。
+        let mut page = None;
+        for cand in 0..n.min(12) {
+            let ok = cx.update(|_w, cx| {
+                holder
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |v, _| v.load_text_for_test(cand))
+            });
+            if !ok {
+                continue;
+            }
+            let has = cx.update(|_w, cx| {
+                let v = holder.borrow().as_ref().unwrap().read(cx);
+                v.text_pages
+                    .get(&cand)
+                    .map(|t| t.chars.iter().any(|c| !c.synthetic))
+                    .unwrap_or(false)
+            });
+            if has {
+                page = Some(cand);
+                break;
+            }
+        }
+        let Some(page) = page else {
+            eprintln!("SKIP: 夹具前 {n} 页无文本层（无字符盒可命中）");
+            return;
+        };
+        let (w0, h0) = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims[page]);
+        assert!(w0 != h0, "命中页应为非正方形（互换才可判别）");
+        // 旋转该页顺旋 90°（quarter=+1）→ dims[page] 宽高互换。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.rotate_pages(vec![page], 1, cx);
+            });
+        });
+        wait_seam_until(&holder, &mut cx, move |v| {
+            v.is_loaded() && v.dims[page] == (h0, w0)
+        });
+        // 重载后文本层已清（open_from_bytes 失效渲染派生缓存）→ 重载文本 + 取旋转后
+        // 显示空间字符盒中心。
+        let loaded = cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |v, _| v.load_text_for_test(page))
+        });
+        assert!(loaded, "旋转页文本应可重载");
+        let (ci, cxp, cyp) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let t = v.text_pages.get(&page).expect("重载后文本应已缓存");
+            let (i, c) = t
+                .chars
+                .iter()
+                .enumerate()
+                .find(|(_, c)| !c.synthetic)
+                .expect("旋转页应有非 synthetic 字符盒");
+            (
+                i,
+                (c.left + c.right) / 2.0,
+                (c.bottom + c.top) / 2.0,
+            )
+        });
+        // 逆映射：PDF 点 → 窗口坐标（pt_to_window 与 window_to_pt 同源互逆）→ 正映射命中。
+        let wpos = cx.update(|w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .pt_to_window(w, page, cxp, cyp)
+        });
+        let hit = cx.update(|w, cx| {
+            holder.borrow().as_ref().unwrap().read(cx).hit_test(w, wpos)
+        });
+        assert_eq!(hit, Some((page, ci)), "旋转后 view 命中链应命中同一字符下标");
+    }
+
+    /// 切3 评审 ISSUE 返工：rotate_pages 后待存注释 quads 必须随 /Rotate 同步烘焙到新显示
+    /// 空间（否则叠加层错位 + 命中失效 + 写回错坐标）。判别式（K201/K173）：
+    /// rot=0 下按选区 R 造一条 pending 高亮（quads=selection_spans_pt(text,R)，与
+    /// `annotate_selection` 同源）→ `rotate_pages([p],+1)` 重载 → 新文本 `selection_spans_pt`
+    /// 应**逐点吻合**旋转后的 pending quads（±0.5pt，K138 对位量）；且命中链路
+    /// `pt_to_window`+`focus_annot_at_window_pos`（走 window_to_pt→pending_annot_at_pt）在
+    /// 新位置应命中同一条注释。撤销（RestoreMemory = 旧字节+旧快照配对）应把 quads 还原到
+    /// 旋转前坐标（自洽不破坏）。**撤掉 ops.rs 变换=旧 quads 漂移=红**。
+    #[gpui::test]
+    async fn rotate_pending_annot_quads_follow_content(cx: &mut TestAppContext) {
+        if test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _pdf_guard = test_util::lock().lock().unwrap();
+        let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+        let (_root, mut cx) = open_reading_fixture(&holder, cx, 0);
+        let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.len());
+        // 预载前若干页找「非正方形 + 有连续非 synthetic 字符盒」的页（命中/烘焙需真实文本层）。
+        let mut target = None;
+        for cand in 0..n.min(12) {
+            let ok = cx.update(|_w, cx| {
+                holder
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |v, _| v.load_text_for_test(cand))
+            });
+            if !ok {
+                continue;
+            }
+            let (w0, h0, run) = cx.update(|_w, cx| {
+                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let (w0, h0) = v.dims[cand];
+                let mut run = None;
+                if let Some(t) = v.text_pages.get(&cand) {
+                    for i in 0..t.chars.len().saturating_sub(1) {
+                        if !t.chars[i].synthetic && !t.chars[i + 1].synthetic {
+                            run = Some((i, i + 1));
+                            break;
+                        }
+                    }
+                }
+                (w0, h0, run)
+            });
+            if w0 != h0 && run.is_some() {
+                target = Some((cand, w0, h0, run.unwrap()));
+                break;
+            }
+        }
+        let Some((page, w0, h0, (lo, hi))) = target else {
+            eprintln!("SKIP: 夹具前 {n} 页无「非正方形 + 连续非 synthetic 字符盒」可用");
+            return;
+        };
+        // 选区 R 的旋转前显示空间 quads（rot=0：显示空间≡内容空间，selection_spans_pt 输出
+        // 即 annotate_selection 落盘用几何）。
+        let old_spans = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let text = v.text_pages.get(&page).expect("扫描页文本应已缓存");
+            selection_spans_pt(text, lo, hi)
+        });
+        assert!(!old_spans.is_empty(), "选区 R 应产出至少一个 quad");
+        // 造一条 pending 高亮（quads 与 annotate_selection 同源：selection_spans_pt 逐行矩形）。
+        let id = cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                let quads = old_spans.iter().map(|&(l, b, r, t)| [l, b, r, t]).collect();
+                v.add_annotation(page, AnnotKind::Highlight, quads, cx);
+                v.pending_annots.last().map(|a| a.id).expect("应已加入一条")
+            })
+        });
+        // 旋转该页顺旋 90°（quarter=+1）→ dims[page] 宽高互换。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.rotate_pages(vec![page], 1, cx);
+            });
+        });
+        wait_seam_until(&holder, &mut cx, move |v| {
+            v.is_loaded() && v.dims[page] == (h0, w0)
+        });
+        // 重载后文本层已清 → 重载旋转后文本，取同一选区 R 的新显示空间 spans 作期望值。
+        let loaded = cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |v, _| v.load_text_for_test(page))
+        });
+        assert!(loaded, "旋转页文本应可重载");
+        let new_spans = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let text = v.text_pages.get(&page).expect("旋转后文本应已缓存");
+            selection_spans_pt(text, lo, hi)
+        });
+        assert_eq!(new_spans.len(), old_spans.len(), "旋转前后选区应同构（同字符集同行组）");
+        // 判别式断言：旋转后 pending quads 应逐点吻合新显示空间 spans（±0.5pt）。
+        let within = |a: f32, b: f32| (a - b).abs() <= 0.5;
+        let got = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            v.pending_annots
+                .iter()
+                .find(|a| a.page == page)
+                .map(|a| a.quads_pt.clone())
+                .expect("旋转后该页应仍有待存注释")
+        });
+        assert_eq!(got.len(), new_spans.len(), "pending quads 数 = 新 spans 数");
+        for ((l, b, r, t), q) in new_spans.iter().zip(got.iter()) {
+            assert!(
+                within(q.x0, *l) && within(q.y0, *b) && within(q.x1, *r) && within(q.y1, *t),
+                "pending quad 应吻合旋转后新空间 spans：quad=({},{},{},{}) vs span=({l},{b},{r},{t})",
+                q.x0,
+                q.y0,
+                q.x1,
+                q.y1
+            );
+        }
+        // 命中在旋转后新 quads 内应命中同一条注释（pt_to_window 逆映射回窗口 → 正向往返）。
+        let (pcx, pcy) = ((new_spans[0].0 + new_spans[0].2) * 0.5, (new_spans[0].1 + new_spans[0].3) * 0.5);
+        let wpos = cx.update(|w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .pt_to_window(w, page, pcx, pcy)
+        });
+        let hit = cx.update(|w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |v, cx| v.focus_annot_at_window_pos(w, wpos, cx))
+        });
+        assert_eq!(hit, Some(id), "旋转后命中应落在该注释新 quads 内");
+        // 撤销：RestoreMemory 恢复旧字节 + 旋转前快照 → quads 还原（不间断旋转后的变换改造）。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.undo_last(cx);
+            });
+        });
+        wait_seam_until(&holder, &mut cx, move |v| {
+            v.is_loaded() && v.dims[page] == (w0, h0)
+        });
+        let restored = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            v.pending_annots
+                .iter()
+                .find(|a| a.page == page)
+                .map(|a| a.quads_pt.clone())
+                .expect("撤销后该注释应仍在 pending")
+        });
+        assert_eq!(restored.len(), old_spans.len(), "撤销后 quads 数 = 旋转前");
+        for ((l, b, r, t), q) in old_spans.iter().zip(restored.iter()) {
+            assert!(
+                within(q.x0, *l) && within(q.y0, *b) && within(q.x1, *r) && within(q.y1, *t),
+                "撤销应还原旋转前 quads：quad=({},{},{},{}) vs span=({l},{b},{r},{t})",
+                q.x0,
+                q.y0,
+                q.x1,
+                q.y1
+            );
+        }
     }
 
     /// item 5：网格模式下插入空白页 → 插入后**保持网格模式**（`grid_hold_on_reload` 姿势）
@@ -9516,4 +10801,254 @@ fn fast_cover_horizon_contract_covers_full_visible_span() {
     assert_eq!(PdfViewer::fast_cover_horizon_pages(3), 3);
     assert_eq!(PdfViewer::fast_cover_horizon_pages(4), 3);
     assert_eq!(PdfViewer::fast_cover_horizon_pages(5), 4);
+}
+
+// ---- C9：双击选词 / 三击选行（文本选择增强）----
+//
+// 语义：`on_mouse_down` 在「左键拖选/复制」既有路径上按 `MouseDownEvent.click_count` 分派——
+// 单击（=1）= 点位选中（既有）；双击（=2）= 词界；三击及以上（≥3）= 整行。行/词界按
+// 「旋转感知行分桶」（rot 偶 origin_y / 奇 origin_x，round(key/2)×2，与选区高亮按行合并
+// 矩形同口径，见 input.rs `row_bucket_pt`）。
+//
+// 测试不硬编内容字符串（夹具文本可漂移），期望全部从真实字符数据推导（K177）：
+// 词 = 同行内左右连续非分隔符段（干净框）；行 = 同一行分桶的整条可视行。判别（K201）：
+// ① 撤点击计数分支 → 双击/三击退回点位选中（1 字符）→ 红；② 三击误用双击语义（词）→
+// 词串 ≠ 行串且选区 span 不盖整行 → 红。
+
+/// C9 测试助手：向窗口派发一次**多点连击**序列（第 n 击 = `MouseDown click_count=n + MouseUp`），
+/// 走 `simulate_event` 完整分发路径（还原 gpui 双击/三击 1→2→3，让文本层 `on_mouse_down`
+/// 拿到真实 click_count）——`simulate_click` 恒为 1，无法覆盖双击/三击（同网格
+/// `simulate_grid_double_click` 姿势）。
+fn simulate_multi_click(
+    cx: &mut VisualTestContext,
+    at: gpui::Point<gpui::Pixels>,
+    counts: &[usize],
+) {
+    for &count in counts {
+        cx.simulate_event(gpui::MouseDownEvent {
+            button: gpui::MouseButton::Left,
+            position: at,
+            modifiers: gpui::Modifiers::default(),
+            click_count: count,
+            first_mouse: false,
+        });
+        cx.simulate_event(gpui::MouseUpEvent {
+            button: gpui::MouseButton::Left,
+            position: at,
+            modifiers: gpui::Modifiers::default(),
+            click_count: count,
+        });
+        cx.run_until_parked();
+    }
+}
+
+/// C9 测试侧「行分桶」（镜像 input.rs `row_bucket_pt`，rot 偶 origin_y / 奇 origin_x，
+/// round(key/2)×2，与选区高亮按行合并矩形同口径；K177：期望值源自真实几何公式）。
+fn c9_row_bucket(text: &PageText, c: &crate::pdf::PdfTextChar) -> f32 {
+    const ROW_BUCKET_PT: f32 = 2.0;
+    let key = if text.rotation_quarters % 2 == 1 {
+        c.origin_x
+    } else {
+        c.origin_y
+    };
+    (key / ROW_BUCKET_PT).round() * ROW_BUCKET_PT
+}
+
+/// C9 测试侧「词界分隔符」：synthetic / 空白 / U+0000（pdfium 页尾填充）。
+fn c9_is_sep(c: &crate::pdf::PdfTextChar) -> bool {
+    c.synthetic || c.ch.is_whitespace() || c.ch == '\0'
+}
+
+/// 扫描一页文本，返回全部「干净词」闭区间 `(lo, hi)`：同行（同分桶）内连续非分隔符、
+/// ≥3 可见字、左右被分隔符 / 异行 / 页界夹住（防「贴邻多词被误并入」歧义）。
+/// 期望词文本 = `page_segment_text(text, lo, hi)`（与 `selected_text` 同装配函数，
+/// 本测试只测**词界判定**本身）。
+fn clean_words(text: &PageText) -> Vec<(usize, usize)> {
+    let n = text.chars.len();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let c = &text.chars[i];
+        if c9_is_sep(c) {
+            i += 1;
+            continue;
+        }
+        let bucket = c9_row_bucket(text, c);
+        let lo = i;
+        let mut visible = 0usize;
+        while i < n {
+            let q = &text.chars[i];
+            if c9_is_sep(q) || (c9_row_bucket(text, q) - bucket).abs() >= 1e-3 {
+                break;
+            }
+            if q.ch != '\0' {
+                visible += 1;
+            }
+            i += 1;
+        }
+        // 越界保护：命中字符必非 synthetic（hit_char 跳 synthetic），此处仍防御。
+        if i == lo {
+            i += 1;
+            continue;
+        }
+        let hi = i - 1;
+        if visible >= 3 {
+            let left_clean = lo == 0
+                || {
+                    let p = &text.chars[lo - 1];
+                    c9_is_sep(p) || (c9_row_bucket(text, p) - bucket).abs() >= 1e-3
+                };
+            let right_clean = hi + 1 >= n
+                || {
+                    let q = &text.chars[hi + 1];
+                    c9_is_sep(q) || (c9_row_bucket(text, q) - bucket).abs() >= 1e-3
+                };
+            if left_clean && right_clean {
+                out.push((lo, hi));
+            }
+        }
+    }
+    out
+}
+
+/// 命中字符所在行闭区间（行 = 与命中字符同一 [`c9_row_bucket`] 分桶的全部字符，含分隔符）。
+fn row_of(text: &PageText, ci: usize) -> (usize, usize) {
+    let n = text.chars.len();
+    let bucket = c9_row_bucket(text, &text.chars[ci]);
+    let mut lo = ci;
+    while lo > 0 && (c9_row_bucket(text, &text.chars[lo - 1]) - bucket).abs() < 1e-3 {
+        lo -= 1;
+    }
+    let mut hi = ci;
+    while hi + 1 < n && (c9_row_bucket(text, &text.chars[hi + 1]) - bucket).abs() < 1e-3 {
+        hi += 1;
+    }
+    (lo, hi)
+}
+
+/// C9 公共：读入 `page` 文本（同步）并返回该页 `ci` 字符盒中心的窗口坐标（真实命中定位）。
+fn c9_char_window(
+    holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>,
+    cx: &mut VisualTestContext,
+    page: usize,
+    ci: usize,
+) -> gpui::Point<gpui::Pixels> {
+    let _ = holder
+        .borrow()
+        .as_ref()
+        .unwrap()
+        .update(cx, |v, _| v.load_text_for_test(page));
+    cx.update(|w, cx| holder.borrow().as_ref().unwrap().read(cx).char_window_pos(w, page, ci))
+        .expect("命中字符应可定位窗口坐标")
+}
+
+/// C9：双击选词 —— 单击点位选中（1 字符）→ 同点双击（count=2）→ 选中整词（同行内左右
+/// 连续非空白；期望 = `page_segment_text(词区间)`，与 `selected_text` 同一装配）。
+/// 判别（撤点击计数分支即红）：双击退回点位选中 → 1 字符 ≠ 整词。
+#[gpui::test]
+async fn double_click_selects_word(cx: &mut TestAppContext) {
+    if test_util::missing_pdf_fixture() {
+        eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+        return;
+    }
+    let _pdf_guard = test_util::lock().lock().unwrap();
+    let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+    let (_root, mut cx) = open_reading_fixture(&holder, cx, 0);
+
+    // 页 0（标题页）取第一个干净词（≥3 字），期望词文本从真实字符数据推导（K177）。
+    let (word_lo, word_hi, expected) = cx.update(|_w, cx| {
+        let _ = holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, _| v.load_text_for_test(0));
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let t = v.text_pages.get(&0).expect("页 0 文本应已缓存");
+        let words = clean_words(t);
+        assert!(!words.is_empty(), "页 0 应含干净词（>3 字连续非空白段）");
+        let (lo, hi) = words[0];
+        let expected = page_segment_text(t, lo, hi);
+        assert!(
+            expected.chars().count() >= 3,
+            "词应 ≥3 字（判别力），实际 {expected:?}"
+        );
+        (lo, hi, expected)
+    });
+    let ci = (word_lo + word_hi) / 2;
+    let at = c9_char_window(&holder, &mut cx, 0, ci);
+
+    // ① 单击 = 点位选中（既有语义不回归）：selected_text 仅 1 字符，非整词。
+    simulate_multi_click(&mut cx, at, &[1]);
+    let single = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).selected_text());
+    assert_eq!(
+        single.as_ref().map(|s| s.chars().count()),
+        Some(1),
+        "单击应为点位选中（1 字符），实际 {single:?}"
+    );
+
+    // ② 同点双击 → 选中整词（判别：撤计数分支退回点位 = 1 字符 ≠ 词 → 红）。
+    simulate_multi_click(&mut cx, at, &[1, 2]);
+    let got = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).selected_text());
+    assert_eq!(got.as_deref(), Some(expected.as_str()), "双击应选中整词");
+}
+
+/// C9：三击选行 —— 找一行含 ≥2 个干净词（词 span < 行 span，如标题页标签/值对行
+/// 「研  究  方  向   农业信息技术」）的词 → 三击（count=1,2,3）→ 选中整行（同一行分桶
+/// 全部字符；期望 = `page_segment_text(行区间)` 含行内首尾字符、无内部换行时单行）。
+/// 判别：①撤计数分支 → 三击退回点位（1 字符 ≠ 行）红；②三击误用双击（词）语义 → 词串 ≠
+/// 行串且选区 span 不盖整行 = 红。
+#[gpui::test]
+async fn triple_click_selects_full_line(cx: &mut TestAppContext) {
+    if test_util::missing_pdf_fixture() {
+        eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+        return;
+    }
+    let _pdf_guard = test_util::lock().lock().unwrap();
+    let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+    let (_root, mut cx) = open_reading_fixture(&holder, cx, 0);
+
+    // 页 0 找一个「行 span 严格大于词 span」的干净词（标签/值对行才有）。
+    let (word_lo, word_hi, rlo, rhi, expected_line) = cx.update(|_w, cx| {
+        let _ = holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, _| v.load_text_for_test(0));
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let t = v.text_pages.get(&0).expect("页 0 文本应已缓存");
+        let (lo, hi) = clean_words(t)
+            .iter()
+            .copied()
+            .find(|&(lo, hi)| {
+                let (rl, rh) = row_of(t, lo);
+                rh - rl > hi - lo
+            })
+            .expect("页 0 应含「行 span > 词 span」的干净词（标签/值行）");
+        let (rl, rh) = row_of(t, lo);
+        let expected = page_segment_text(t, rl, rh);
+        (lo, hi, rl, rh, expected)
+    });
+    assert!(
+        rhi - rlo > word_hi - word_lo,
+        "行 span 应严格大于词 span（三击 ≠ 双击语义的判别前提）"
+    );
+    let ci = (word_lo + word_hi) / 2;
+    let at = c9_char_window(&holder, &mut cx, 0, ci);
+
+    // 三击 → 选中整行。
+    simulate_multi_click(&mut cx, at, &[1, 2, 3]);
+    let (got, range) = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        (v.selected_text(), v.selection())
+    });
+    assert_eq!(
+        range,
+        Some(((0, rlo), (0, rhi))),
+        "三击选区应精确覆盖整行（K138 对位量）"
+    );
+    assert_eq!(
+        got.as_deref(),
+        Some(expected_line.as_str()),
+        "三击应选中整行文本"
+    );
 }

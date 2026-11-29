@@ -1212,7 +1212,7 @@ impl PdfViewer {
             self.set_grid_zoom(self.grid_zoom.clamp(z_min, z_max), cx);
         }
         let layout = grid_layout(
-            &self.dims,
+            self.grid_layout_dims(),
             self.grid_card_width(),
             GRID_GAP,
             GRID_PADDING,
@@ -1424,12 +1424,33 @@ impl PdfViewer {
             let selected = self.grid_selected(i);
             let inner: gpui::AnyElement = match self.grid_thumbs.get(&i).cloned() {
                 Some(thumb) => {
-                    // 有缩略图就画（当前桶 = 就绪图；旧桶 = 跨桶缩小/放大时的**桥**）：
-                    // CSS 拉伸铺满卡盒。新桶图异步到达前由旧桶桥顶上，杜绝跨桶缩放整屏
-                    // 占位白闪；桥与就绪图渲染同构（卡盒几何不变，命中/拖拽不依赖此分支）。
-                    img(ImageSource::Render(thumb.image))
-                        .w(px(w))
-                        .h(px(h))
+                    // S2：旋转动画帧优先——动画在途（`grid_rotate_anim` 命中该页且有上屏
+                    // 纹理）时用动画图（旋转中/终态转置的旧缩略图）contain 覆盖；动画结束
+                    // （targets 摘除）→ 100% 回退下方 S1 桥/新图路径（不留半态）。
+                    let anim_img = self.grid_rotate_anim_image(i);
+                    let thumb_img = anim_img.as_ref().unwrap_or(&thumb.image);
+                    // S1：缩略图 **contain 居中**——旋转后位图（新纵横比）等比缩放进稳定格盒
+                    // （格盒 = 稳定纵横比锚，旋转不改），两轴居中 letterbox（不拉伸 / 不
+                    // Cover 裁切）。显示层包装；命中 / 拖拽 / 卡盒几何仍用格盒 `(x,y,w,h)`
+                    // 不变。`contain_rect` 以格盒原点 `(0,0,w,h)` 传入 → 返回**卡内相对**
+                    // 居中矩形（中心 = 格中心；与 content 坐标版本同构，仅减格盒原点）。
+                    let (iw, ih) = {
+                        let s = thumb_img.size(0);
+                        (s.width.0 as f32, s.height.0 as f32)
+                    };
+                    let rc = contain_rect((0.0, 0.0, w, h), iw, ih);
+                    div()
+                        .debug_selector(move || format!("pdf-grid-thumb-{i}"))
+                        .absolute()
+                        .left(px(rc.0))
+                        .top(px(rc.1))
+                        .w(px(rc.2))
+                        .h(px(rc.3))
+                        .child(
+                            img(ImageSource::Render(thumb_img.clone()))
+                                .object_fit(ObjectFit::Fill)
+                                .size_full(),
+                        )
                         .into_any_element()
                 }
                 None => {
@@ -1666,6 +1687,33 @@ impl PdfViewer {
             // 右推第二组：页操作（wave8 已接线：确认框/文件选择 → grid_apply_* seam；
             // 无选中禁用，handler 内再兜底空选中早退）。
             .child(div().flex_1())
+            // 旋转（切3）：非破坏性不弹确认框 → 直接快照选中集调 seam（可 Ctrl+Z 撤销）。
+            .child(Self::grid_tool_button(
+                "pdf-grid-tool-rotate-left",
+                "⟲ 左转".into(),
+                has_sel,
+                fg,
+                fg_disabled,
+                hover_bg,
+                cx,
+                Some(Box::new(|this: &mut PdfViewer, _w: &mut Window, cx| {
+                    let pages: Vec<usize> = this.grid_selected.iter().copied().collect();
+                    this.grid_apply_rotate(pages, -1, cx);
+                })),
+            ))
+            .child(Self::grid_tool_button(
+                "pdf-grid-tool-rotate-right",
+                "⟳ 右转".into(),
+                has_sel,
+                fg,
+                fg_disabled,
+                hover_bg,
+                cx,
+                Some(Box::new(|this: &mut PdfViewer, _w: &mut Window, cx| {
+                    let pages: Vec<usize> = this.grid_selected.iter().copied().collect();
+                    this.grid_apply_rotate(pages, 1, cx);
+                })),
+            ))
             .child(Self::grid_tool_button(
                 "pdf-grid-tool-delete",
                 format!("删除({count})"),

@@ -1,5 +1,16 @@
-use crate::pdf::PageText;
+use crate::pdf::{PageText, PdfTextChar};
 pub(crate) use config::pdf::CACHE_MAX_PAGES;
+
+/// 行的分桶轴值（按页 /Rotate quarter 换轴）：0/180（含 0°，[`PageText::rotation_quarters`]
+/// 偶）→ `origin_y`（横向行内基线一致）；90/270（奇）→ `origin_x`——旋转后同一原行在
+/// 显示空间共享 `origin_x'`（= 原 `oy` 常量，`origin_y'=W−ox` 逐字变），故按 x 分桶。
+fn row_key_pt(rotation_quarters: u8, c: &PdfTextChar) -> f32 {
+    if rotation_quarters % 2 == 1 {
+        c.origin_x
+    } else {
+        c.origin_y
+    }
+}
 
 /// 命中测试（纯函数）：页内 PDF 点 → 最近字符索引。
 ///
@@ -50,7 +61,7 @@ pub fn selection_spans_pt(text: &PageText, lo: usize, hi: usize) -> Vec<(f32, f3
         if c.synthetic || c.right <= c.left || c.top <= c.bottom {
             continue;
         }
-        let bucket = (c.origin_y / ROW_BUCKET_PT).round() * ROW_BUCKET_PT;
+        let bucket = (row_key_pt(text.rotation_quarters, c) / ROW_BUCKET_PT).round() * ROW_BUCKET_PT;
         match rows.iter_mut().find(|(b, _)| (*b - bucket).abs() < 1e-3) {
             Some((_, r)) => {
                 r.0 = r.0.min(c.left);
@@ -87,25 +98,29 @@ pub fn page_segment_text(text: &PageText, lo: usize, hi: usize) -> String {
         .sum::<f32>()
         / count.max(1.0);
     let mut out = String::new();
-    let mut prev: Option<(f32, f32)> = None; // (右缘, origin_y)
+    // (右缘, 行键)：行键 = 行轴值（0/180 = origin_y、90/270 = origin_x，见 [row_key_pt]）。
+    // 90/270 下换行/空格启发式按「旋转后显示空间」近似（垂直排版逐"列"接续），属次要
+    // 近似（非判别式）；0/180 路径与旧实现逐字节一致。
+    let mut prev: Option<(f32, f32)> = None;
     for i in lo..=hi {
         let c = &text.chars[i];
         if c.ch == '\0' {
             continue;
         }
-        if let Some((pr, py)) = prev {
-            if c.origin_y < py - LINE_EPS_PT {
+        let ck = row_key_pt(text.rotation_quarters, c);
+        if let Some((pr, pk)) = prev {
+            if ck < pk - LINE_EPS_PT {
                 out.push('\n');
             } else if avg_w > 0.0
                 && avg_w.is_finite()
-                && c.origin_y >= py - LINE_EPS_PT - 0.5
+                && ck >= pk - LINE_EPS_PT - 0.5
                 && c.left - pr > SPACE_GAP_RATIO * avg_w
             {
                 out.push(' ');
             }
         }
         out.push(c.ch);
-        prev = Some((c.right.max(c.left), c.origin_y));
+        prev = Some((c.right.max(c.left), ck));
     }
     out
 }

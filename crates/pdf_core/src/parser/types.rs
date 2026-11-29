@@ -143,9 +143,11 @@ pub struct RecolorKey {
 
 /// 页内单个字符的文本层数据：Unicode + 包围盒。
 ///
-/// 坐标语义：与 pdfium 一致（PDF 用户空间，原点在页**左下角**，Y 轴向上），单位
-/// 为 PDF 点；到屏幕坐标的 Y 翻转与缩放由 view 层的映射（layout.rs，P1）负责。
-/// 盒字段均已夹到页内 [0, width] × [0, height]。
+/// 坐标语义：**未旋转内容空间**（PDF 用户空间，原点在页**左下角**、Y 轴向上）坐标经
+/// [`extract::rotate_box_quarters`] 按页 /Rotate quarter 烘焙成**旋转后显示空间**（旋转 0°
+/// 时两者相同、坐标与旧版逐字节一致；旋转 90/270° 时盒/原点按烘焙表换算）。单位均为
+/// PDF 点；到屏幕坐标的 Y 翻转与缩放由 view 层的映射（layout.rs，P1）负责。盒字段均已
+/// 夹到旋转后显示页内 `[0, width] × [0, height]`（见 [`crate::pdf::PageText::rotation_quarters`]）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PdfTextChar {
     /// Unicode 码点（pdfium 无法解码时为 `U+FFFD`；可能为不可见字符）。
@@ -171,14 +173,19 @@ pub struct PdfTextChar {
 pub struct PageText {
     /// 所属页号（0 基）。
     pub page_index: usize,
-    /// 页面宽度（PDF 点）。
+    /// 页面宽度（PDF 点）——**旋转后显示尺寸**（`FPDF_GetPageWidthF`，按 /Rotate 折算，
+    /// 与 view dims 同源）。90/270° 下 = 未旋转内容高的值。
     pub width: f32,
-    /// 页面高度（PDF 点）。
+    /// 页面高度（PDF 点）——旋转后显示尺寸（同 [`PageText::width`]）。
     pub height: f32,
     /// 按 pdfium 文本索引顺序排列的字符（≈文档内定义顺序，选中复制按此拼接）。
     pub chars: Vec<PdfTextChar>,
     /// 盒退化字符数（诊断用；正常应为 0）。
     pub synthetic_count: usize,
+    /// 本页字符盒/原点烘焙时所采用的 /Rotate quarter（0/1/2/3，顺时针 90° 步数；
+    /// 与 [`extract::rotate_box_quarters`] 的 `rot` 同构）。下游据此判定行的轴：
+    /// 0/180 按 `origin_y` 分桶、90/270 按 `origin_x` 分桶（旋转后原行共享 origin_x）。
+    pub rotation_quarters: u8,
 }
 
 /// 页内单个光栅图片（raster Image 对象）的包围盒与自然分辨率。
@@ -284,6 +291,78 @@ pub(crate) fn resolve_char_box(tight: Option<CharBox>, loose: Option<CharBox>) -
             Some(l) if l.valid() => (l, false),
             l => (l.unwrap_or(CharBox::ZERO), true),
         },
+    }
+}
+
+/// 按页 /Rotate quarter 把「未旋转内容空间」的坐标变换到「旋转后显示空间」。
+///
+/// pdfium 文本/图片盒坐标位于**未旋转内容空间**（PDF 用户空间，原点左下、Y 上、尺寸为
+/// 内容实际宽高）；`page.width()/height()`（`FPDF_GetPageWidthF/HeightF`，已按 /Rotate
+/// 折算）返回**旋转后显示尺寸** `d_w × d_h`（= `PageText.width/height` = view dims 同源）。
+/// pdfium 显示 = 内容空间绕页原点顺时针旋转 `rot×90°` 再平移到第一象限。烘焙公式
+/// （"当次旋转前内容尺寸 W×H" = rot 奇 ? (d_h, d_w) : (d_w, d_h)）：
+///
+/// | rot | 显示 D | 盒 (l,b,r,t)→ | 原点 (ox,oy)→ |
+/// | 0 | (W,H) | 恒等 | 恒等 |
+/// | 1=90°CW | (H,W) | (b, W−r, t, W−l) | (oy, W−ox) |
+/// | 2=180° | (W,H) | (W−r, H−t, W−l, H−b) | (W−ox, H−oy) |
+/// | 3=270°CW | (H,W) | (H−t, l, H−b, r) | (H−oy, ox) |
+///
+/// rot==0 恒等（0° 路径与旧实现逐字节一致，不回归既有文本测试）；调用方负责先夹到
+/// 未旋转内容页界、再对结果防御夹到显示页界。
+///
+/// 2026-11-28 升 `pub`：供 pdf view 层 [`crate::pdf::view::ops::PdfViewer::rotate_pages`]
+/// 对待存注释 quads 作同一「显示空间 ← 内容空间 /Rotate 烘焙」变换复用（纯函数零行为
+/// 改动；旧显示空间 quads 经本函数按增量 quarter 变换到新显示空间，与文本 re-bake 逐点吻合）。
+pub fn rotate_box_quarters(
+    l: f32,
+    b: f32,
+    r: f32,
+    t: f32,
+    rot: u8,
+    d_w: f32,
+    d_h: f32,
+) -> (f32, f32, f32, f32) {
+    let rot = rot % 4;
+    let (usr_w, usr_h) = usr_dims_for_rotate(rot, d_w, d_h);
+    match rot {
+        0 => (l, b, r, t),
+        1 => (b, usr_w - r, t, usr_w - l),
+        2 => (usr_w - r, usr_h - t, usr_w - l, usr_h - b),
+        _ => (usr_h - t, l, usr_h - b, r),
+    }
+}
+
+/// 按页 /Rotate quarter 把字符/图片**原点**（未旋转内容空间）变换到旋转后显示空间。
+/// 与 [`rotate_box_quarters`] 同表（仅为点而非盒）。rot==0 恒等。
+///
+/// 2026-11-28 升 `pub`：与 [`rotate_box_quarters`] 同步暴露（纯函数零行为改动）。
+pub fn rotate_origin_quarters(
+    ox: f32,
+    oy: f32,
+    rot: u8,
+    d_w: f32,
+    d_h: f32,
+) -> (f32, f32) {
+    let rot = rot % 4;
+    let (usr_w, usr_h) = usr_dims_for_rotate(rot, d_w, d_h);
+    match rot {
+        0 => (ox, oy),
+        1 => (oy, usr_w - ox),
+        2 => (usr_w - ox, usr_h - oy),
+        _ => (usr_h - oy, ox),
+    }
+}
+
+/// rot 奇 → 旋转后显示尺寸宽高互换，未旋转内容尺寸 = (d_h, d_w)；偶 → 未旋转内容尺寸 =
+/// 显示尺寸本身（0/180° 不换轴）。
+///
+/// 2026-11-28 升 `pub`：[`rotate_box_quarters`]/[`rotate_origin_quarters`] 复用（纯函数零行为改动）。
+pub fn usr_dims_for_rotate(rot: u8, d_w: f32, d_h: f32) -> (f32, f32) {
+    if rot % 2 == 1 {
+        (d_h, d_w)
+    } else {
+        (d_w, d_h)
     }
 }
 

@@ -5,8 +5,10 @@
 //!   文件名与「悬停显示完整路径」提示在选项卡栏：每个有名文件选项卡
 //!   悬停 200ms 后在其下方浮出自身完整路径 tooltip（见 [`crate::app::tabs`]）；未打开文件时
 //!   徽标显示「纯文本」占位。
-//! - **中间区**：光标位置（编辑区 `Ln x, Col y`）或滚动位置（预览/PDF 页码与缩放百分比）；
-//!   PDF 模式下缩放滑条紧随「缩放百分比」右侧（用户 2026-11-20 放置）；无编辑内容时整段省略。
+//! - **中间区**：光标位置（编辑区 `Ln x, Col y`）或滚动位置（预览/EPUB 页码、PDF
+//!   页码与缩放百分比）；**PDF 模式**（A3）：页码为可编辑 `ui::Input` 输入框（Enter 居中
+//!   跳页、Esc 取消、未聚焦自动同步当前页）、总页数与缩放百分比只读，缩放滑条紧随
+//!   「缩放百分比」右侧（用户 2026-11-20 放置）；无编辑内容时整段省略。
 //! - **右侧区**：模式/状态（预览 / 网格 / 只读 / 跟随系统主题 / UTF-8）→ 统计（行/字）→ 阅读控制按钮。
 //!
 //! 全部数据来自既有状态派生（激活选项卡的 file_path/语言、光标、PDF/EPUB 页码、主题偏好），
@@ -161,6 +163,14 @@ impl EditorApp {
         // 左侧区：仅语言徽标；缩放滑条已移入中间区（紧随「第 N/M 页 100%」百分比右侧，
         // 见 `status_bar_middle`）。
         let left = self.status_bar_left(language);
+        // A3：PDF 页码输入框懒建（首个 PDF 阅读帧）+ 未聚焦时同步当前页（外部翻页 /
+        // 目录跳页跟随变化；聚焦编辑中不覆盖用户输入）。`pdf_page` 为当前可见页读数。
+        self.ensure_pdf_page_input(
+            pdf_active,
+            pdf_page.map(|(page, _, _)| page),
+            window,
+            cx,
+        );
         let middle = self.status_bar_middle(epub_page, pdf_page, cursor_pos, pdf_grid_on, pdf_zoom, cx);
 
         let mut root = div()
@@ -247,18 +257,30 @@ impl EditorApp {
         }
         // PDF：当前第一张可见页 / 总页数（滚动位置）+ 当前缩放百分比（真机取证 zoom%），
         // 缩放滑条紧随百分比右侧（2026-11-20 用户要求「滑条放到缩放百分比右边」）；
-        // 网格模式隐藏滑条（网格有独立 grid_zoom）。
+        // 网格模式隐藏滑条（网格有独立 grid_zoom）。A3：页码可编辑跳页——把原来的只读
+        // 「第 N / M 页」前段换成可编辑 `ui::Input` 页码输入框（Enter 跳页、Esc 取消、
+        // 未聚焦时自动同步当前页），总页数与缩放百分比保持只读。
         if let Some((page, total, _)) = pdf_page {
             let mut m = div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap_2()
-                .child(self.middle_text(
-                    "status-pdf-page",
-                    format!("第 {page} / {total} 页  {:.0}%", pdf_zoom * 100.0),
-                    cx,
-                ));
+                .gap_2();
+            // 页码输入框（懒建于 `ensure_pdf_page_input`；首个 PDF 帧尚未建 → 只读文本兜底）。
+            m = m.child(match self.pdf_page_input.clone() {
+                Some(input) => self.status_pdf_page_input(input, cx),
+                None => self.middle_text("status-pdf-page", format!("第 {page} / {total} 页"), cx),
+            });
+            m = m.child(self.middle_text(
+                "status-pdf-page-total",
+                format!("/ {total} 页"),
+                cx,
+            ));
+            m = m.child(self.middle_text(
+                "status-pdf-zoom-pct",
+                format!("{:.0}%", pdf_zoom * 100.0),
+                cx,
+            ));
             if !pdf_grid_on {
                 m = m.child(self.status_pdf_zoom_slider(pdf_zoom, cx));
             }
@@ -280,6 +302,174 @@ impl EditorApp {
             .text_size(px(12.))
             .text_color(self.chip_text(cx))
             .child(text)
+    }
+
+    // ---------------------------------------------------------------------
+    // A3：PDF 页码跳转输入框（状态栏中间区）
+    // ---------------------------------------------------------------------
+
+    /// 状态栏中间区「页码输入框」：`ui::InputState`（Compact 档）实体渲染，宽 ≈2-3 字符
+    /// （32px，占位符「页码」两 CJK ≈30px 恰好容下；超长页码聚焦后横向滚动兜底），
+    /// debug selector 沿用 `status-pdf-page`（`status_bar_pdf_zoom_slider_drag_updates_zoom`
+    /// 断言中间区页码/缩放在场）。输入实体懒建 + 订阅于 [`Self::ensure_pdf_page_input`]。
+    fn status_pdf_page_input(
+        &self,
+        input: gpui::Entity<ui::input::InputState>,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let owned = "status-pdf-page".to_string();
+        // 输入框芯片底：随主题的 pill/chip 底色（亮 #e8e8e8 / 暗 #3a3a3a，与状态栏 pill 同款），
+        // 让页码输入框在状态栏里可辨识为可编辑芯片。
+        let chip_bg: gpui::Hsla = ui::theme::Theme::global(cx).chrome.chip_bg.into();
+        div()
+            .debug_selector(move || owned.clone())
+            .flex_shrink_0()
+            .w(px(25.))
+            .rounded_sm()
+            .bg(chip_bg)
+            // h 由 InputSize::Compact 自定（20px），宽 `w_full` 填满本 20px 壳。
+            .child(ui::input::Input::new(&input))
+    }
+
+    /// PDF 页码输入框**懒建 + 未聚焦同步**（每帧 render 开头调用）：
+    /// - **懒建**：首个「PDF 阅读帧」（`pdf_active` 且文档已加载）建 `ui::InputState`
+    ///   （Compact 档，初值 = 当前页）+ `window.subscribe` 挂 `Submit`/`Cancel` 处理。
+    /// - **同步**：输入框**未聚焦**时把值镜像为当前页（外部翻页 / 目录跳页 /
+    ///   TOC 跳页跟着变）；聚焦编辑中不覆盖用户输入。值无变化不 replace——
+    ///   `replace` 发 `Change`+notify 会触发每帧替换风暴，先比对再写（收敛一次即停）。
+    ///   同步放 `window.defer`（当前帧更新末尾执行，规避 render 期修子实体）。
+    fn ensure_pdf_page_input(
+        &mut self,
+        pdf_active: bool,
+        current_page: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !pdf_active {
+            return;
+        }
+        if self.pdf_page_input.is_none() {
+            let input = cx.new(|cx| {
+                ui::input::InputState::new(window, cx)
+                    .size(ui::input::InputSize::Compact)
+                    // 字号覆盖到 12px，与总页数/缩放（middle_text px(12.)）对齐。
+                    .font_size_px(12.)
+                    // 真机基线校准：headless 基线差 ≈0，但 DirectWrite 墨面实际把输入框文本画得
+                    // 比相邻状态栏文本偏上（真机往返：0 偏上、2 偏下、1 略偏下 → 取 .5）。
+                    .text_vertical_offset_px(0.5)
+                    .placeholder("页码")
+                    .default_value(current_page.map(|p| p.to_string()).unwrap_or_default())
+            });
+            let input_ent = input.clone();
+            let weak = cx.weak_entity();
+            let sub = window.subscribe(&input, cx, move |_, ev, window, app| {
+                let _ = weak.update(app, |this, cx| match ev {
+                    ui::input::InputEvent::Submit { .. } => {
+                        this.pdf_page_input_submit(&input_ent, window, cx)
+                    }
+                    ui::input::InputEvent::Cancel => this.pdf_page_input_cancel(window, cx),
+                    ui::input::InputEvent::Change => {}
+                });
+            });
+            self._pdf_page_input_sub = Some(sub);
+            self.pdf_page_input = Some(input);
+            // 实体内已写初值，无需再同步。
+            return;
+        }
+        let Some(page) = current_page else {
+            return;
+        };
+        let Some(input) = self.pdf_page_input.clone() else {
+            return;
+        };
+        // 未聚焦 → 同步当前页（值相同不 replace，防每帧替换风暴）。
+        let focused = input.read(cx).focus_handle(cx).is_focused(window);
+        // 失焦边沿（点击其它处/焦点移走）：把已输入页码当作 Enter 提交跳页，避免「只认 Enter、
+        // 点别处跳不了且输入被还原」。Esc 取消已把值同步回当前页 → typed==当前页 → 此处自然
+        // no-op，取消语义不变。提交后 return 跳过本帧同步（`page` 是本帧起始读数，跳页后已过期）。
+        if self._pdf_page_input_focused && !focused {
+            self._pdf_page_input_focused = false;
+            let typed = input.read(cx).value().to_string();
+            if typed != page.to_string() {
+                self.pdf_page_input_submit(&input, window, cx);
+                return;
+            }
+        } else if focused {
+            self._pdf_page_input_focused = true;
+        }
+        if !focused {
+            let want = page.to_string();
+            let cur = input.read(cx).value().to_string();
+            if cur != want {
+                window.defer(cx, move |window, cx| {
+                    input.update(cx, |s, cx| s.replace(want, window, cx));
+                });
+            }
+        }
+    }
+
+    /// 页码输入框 **Enter 提交**：解析 1 基页码 → clamp [1, total] → 取激活选项卡
+    /// PdfViewer `scroll_to_page_centered`（垂直居中跳页）→ 输入框值同步为跳转页。
+    /// 非法（空/非数字）→ 不跳（未聚焦同步兜底恢复当前页显示）；选项卡已关闭 → 不跳。
+    fn pdf_page_input_submit(
+        &mut self,
+        input: &gpui::Entity<ui::input::InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = input.read(cx).value().to_string();
+        let Ok(n) = raw.trim().parse::<usize>() else {
+            return;
+        };
+        let Some(viewer) = (|| {
+            let model = self.model.borrow();
+            let tab = model.tabs.get(model.active_tab)?;
+            match &tab.payload.reader {
+                MediaReader::Pdf(pv) => Some(pv.clone()),
+                _ => None,
+            }
+        })() else {
+            return;
+        };
+        let total = viewer.read(cx).page_count();
+        if total == 0 {
+            return;
+        }
+        // clamp [1, total]（999 → 末页、0 → 第 1 页），跳页用 0 基下标。
+        let page1 = n.clamp(1, total);
+        viewer.update(cx, |v, _| v.scroll_to_page_centered(page1 - 1));
+        // 输入框值 = 跳转页（clamp 后；聚焦保持，用户可继续跳）。
+        let want = page1.to_string();
+        if input.read(cx).value().as_ref() != want.as_str() {
+            input.update(cx, |s, cx| s.replace(want, window, cx));
+        }
+        cx.notify();
+    }
+
+    /// 页码输入框 **Esc 取消**：焦点归还 PDF 阅读器 + 输入框内容同步当前页
+    /// （未聚焦每帧同步兜底，这里立即显式一次；不跳页）。
+    fn pdf_page_input_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let current = if let Some(viewer) = (|| {
+            let model = self.model.borrow();
+            let tab = model.tabs.get(model.active_tab)?;
+            match &tab.payload.reader {
+                MediaReader::Pdf(pv) => Some(pv.clone()),
+                _ => None,
+            }
+        })() {
+            let fh = viewer.read(cx).focus_handle_ref();
+            window.focus(&fh, cx);
+            viewer.read(cx).current_page().map(|(p, _)| p)
+        } else {
+            None
+        };
+        if let (Some(page), Some(input)) = (current, self.pdf_page_input.clone()) {
+            let want = page.to_string();
+            if input.read(cx).value().as_ref() != want.as_str() {
+                input.update(cx, |s, cx| s.replace(want, window, cx));
+            }
+        }
+        cx.notify();
     }
 
     /// 右侧区：模式/状态项（预览 / 网格 / 只读 / 主题 / UTF-8）→ 统计（行/字）→ 阅读控制按钮。

@@ -115,11 +115,6 @@ impl InputSize {
             InputSize::Large => 1.6,
         }
     }
-
-    /// 行高（px）。
-    fn line_height(&self) -> Pixels {
-        px(self.font_size_px() * self.line_height_factor())
-    }
 }
 
 /// 粘贴模式：对剪贴板文本换行的处理策略（默认 Passthrough = 现状）。
@@ -198,6 +193,12 @@ pub struct InputState {
     scroll_x: f32,
     /// 尺寸档（框高/字号/行高骨架）。
     size: InputSize,
+    /// 显式正文字号覆盖（px，`None` = 沿用尺寸档默认）。供消费方把输入框字号与邻近
+    /// 状态栏文本（如 `middle_text` 12px）对齐；追加该字段零影响既有 Compact/Regular 消费方。
+    font_size_px_override: Option<f32>,
+    /// 显式文本垂直偏移（px，正=下移，`0` = 现状居中排布）。供消费方对齐相邻普通文本的
+    /// 真机基线观感（headless 与 DirectWrite 实际墨面基线存在设备差异，只能真机校准）。
+    text_vertical_offset_px: f32,
     /// 粘贴模式（换行处理策略）。
     paste_mode: PasteMode,
     /// 提交校验器（Enter 提交前，配合 `confirm_required` 用）；`None` = 不校验。
@@ -241,6 +242,8 @@ impl InputState {
             element_bounds: Bounds::default(),
             scroll_x: 0.0,
             size: InputSize::default(),
+            font_size_px_override: None,
+            text_vertical_offset_px: 0.0,
             paste_mode: PasteMode::default(),
             validate: None,
             confirm_required: false,
@@ -273,6 +276,31 @@ impl InputState {
     pub fn size(mut self, size: InputSize) -> Self {
         self.size = size;
         self
+    }
+
+    /// 显式正文字号覆盖（px）；缺省沿用 [`InputSize`] 档默认字号。行高随覆盖字号
+    /// 等比缩放（文本垂直居中仍成立）。会话用法：状态栏页码输入框
+    /// `.font_size_px(12.)` 与 `middle_text`（12px）对齐。
+    pub fn font_size_px(mut self, font_size_px: f32) -> Self {
+        self.font_size_px_override = Some(font_size_px);
+        self
+    }
+
+    /// 显式文本垂直偏移（px，正=下移，`0` = 现状居中排布）。用于与相邻普通文本做
+    /// 真机基线对齐校准（headless 基线差 ≈0，真机 DirectWrite 墨面可差数 px，须真机调）。
+    pub fn text_vertical_offset_px(mut self, offset_px: f32) -> Self {
+        self.text_vertical_offset_px = offset_px;
+        self
+    }
+
+    /// 生效正文字号（px）：显式覆盖优先，否则尺寸档默认。
+    fn effective_font_size_px(&self) -> f32 {
+        self.font_size_px_override.unwrap_or_else(|| self.size.font_size_px())
+    }
+
+    /// 生效行高（px）：跟随生效字号 × 档线条数系数。
+    fn effective_line_height(&self) -> Pixels {
+        px(self.effective_font_size_px() * self.size.line_height_factor())
     }
 
     /// 粘贴模式（默认 Passthrough = 现状：`\r\n`→`\n` 原样插入）。
@@ -734,7 +762,7 @@ impl InputState {
             .text_system()
             .shape_line(
                 SharedString::from(self.text.clone()),
-                px(self.size.font_size_px()),
+                px(self.effective_font_size_px()),
                 &[run],
                 None,
             );
@@ -772,7 +800,7 @@ impl InputState {
             .text_system()
             .shape_line(
                 SharedString::from(s.to_string()),
-                px(self.size.font_size_px()),
+                px(self.effective_font_size_px()),
                 &[run],
                 None,
             )
@@ -1271,9 +1299,13 @@ impl EntityInputHandler for InputState {
     ) -> Option<Bounds<Pixels>> {
         let byte = ime::utf16_to_byte(self.text.as_str(), range_utf16.start.min(range_utf16.end));
         let x = self.caret_px(byte, element_bounds, window);
-        let line_h = self.size.line_height();
+        let line_h = self.effective_line_height();
         Some(Bounds::new(
-            point(x, element_bounds.origin.y + (element_bounds.size.height - line_h) / 2.),
+            point(
+                x,
+                element_bounds.origin.y + (element_bounds.size.height - line_h) / 2.
+                    + px(self.text_vertical_offset_px),
+            ),
             size(px(CARET_PX), line_h),
         ))
     }
@@ -1491,7 +1523,7 @@ impl Element for InputElement {
         } else {
             fg
         };
-        let fs = px(self.entity.read(cx).size.font_size_px());
+        let fs = px(self.entity.read(cx).effective_font_size_px());
         let run = TextRun {
             len: display.len(),
             font: gpui::font(SharedString::from(".SystemUIFont")),
@@ -1500,7 +1532,7 @@ impl Element for InputElement {
             underline: None,
             strikethrough: None,
         };
-        let line_h = self.entity.read(cx).size.line_height();
+        let line_h = self.entity.read(cx).effective_line_height();
         // 水平滚动：聚焦且显示真实文本时，按光标（selection_head 端）必须落在可见带内
         // 重算 scroll_x 并写回实体（放 paint 期，避免把 `&mut Window` 穿进每个移动光标
         // 的方法）；本帧绘制用本地算出的值（避免双读）。非聚焦/空文本/占位符 → 0。
@@ -1535,7 +1567,8 @@ impl Element for InputElement {
         // 与光标都基于同一 text_origin 继续加前缀宽，不重复减 scroll。
         let text_origin = point(
             bounds.origin.x + px(PAD_PX) - px(scroll_x),
-            bounds.origin.y + (bounds.size.height - line_h) / 2.,
+            bounds.origin.y + (bounds.size.height - line_h) / 2.
+                + px(self.entity.read(cx).text_vertical_offset_px),
         );
         window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
             if !display.is_empty() {

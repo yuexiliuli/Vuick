@@ -993,6 +993,177 @@
         assert_eq!(zoom_final, zoom_75, "松手后 zoom 应保持拖拽末值");
     }
 
+    /// A3 端到端：状态栏页码输入框（`status-pdf-page` 内的 `ui::Input`）跳页。
+    /// - 打开 PDF → 输入框懒建、初始显示当前页（第 1 页）；
+    /// - 聚焦 + 注入「10」+ Enter（Submit）→ `scroll_to_page_centered` **垂直居中**跳页：
+    ///   断言服务中心偏移 = `页上缘 −（视口高 − 页显示高)/2`（K138 锁真实对位量），
+    ///   且 ≠ 顶对齐（判别式：去掉居中偏移即红）；提交后输入框值 = 跳转页（聚焦保持）；
+    /// - Esc（Cancel）→ 焦点归还 PDF 阅读器、输入框同步为当前页。
+    #[gpui::test]
+    async fn status_bar_pdf_page_input_jumps_centered(cx: &mut TestAppContext) {
+        if pdf::test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _pdf_guard = pdf::test_util::lock().lock().unwrap();
+        init_test(cx);
+        let (app, mut cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let pv = open_pdf_loaded(&app, &mut cx);
+        for _ in 0..4 {
+            cx.run_until_parked();
+        }
+        let total = cx.update(|_w, cx| pv.read(cx).page_count());
+        assert!(total >= 10, "夹具应 ≥10 页以便居中跳页断言，实际 {total}");
+        // 页码输入框（懒建于首个 PDF 帧），初始回显当前页。
+        let input = cx.update(|_w, cx| {
+            app.read(cx)
+                .pdf_page_input
+                .clone()
+                .expect("PDF 帧应已懒建页码输入框")
+        });
+        assert_eq!(
+            cx.update(|_, cx| input.read(cx).value().to_string()),
+            "1",
+            "打开 PDF 后页码输入框应显示第 1 页"
+        );
+        let target = 10usize; // 1 基第 10 页（中段，clamp 不生效）
+        // 聚焦输入框（真实键盘路径起点）+ 注入目标页码 → Enter 提交。
+        let w = cx.windows().first().copied().expect("有测试窗口");
+        cx.update(|window, cx| {
+            let fh = input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            input.update(cx, |s, scx| s.set_value(target.to_string(), window, scx));
+        });
+        cx.run_until_parked();
+        cx.dispatch_keystroke(w, gpui::Keystroke::parse("enter").unwrap());
+        for _ in 0..6 {
+            cx.run_until_parked();
+        }
+        // 提交后输入框值 = 跳转页（聚焦保持，未被未聚焦同步覆写）。
+        assert_eq!(
+            cx.update(|_, cx| input.read(cx).value().to_string()),
+            target.to_string(),
+            "提交后输入框应回显跳转页"
+        );
+        // 居中几何判别式（K138 锁真实对位量）：当前读数独立推导期望居中偏移。
+        let (sy, vh, top, h) = cx
+            .update(|_w, cx| {
+                pv.read(cx)
+                    .page_reading_geometry(target - 1)
+                    .expect("目标页应有几何读数")
+            });
+        let want = (top - (vh - h) / 2.0).clamp(0.0, f32::MAX);
+        assert!(
+            (sy - want).abs() < 1.0,
+            "页码输入跳第 {target} 页应垂直居中：content_top={sy:.2} 应 = {want:.2} `= 页上缘 {top:.2} − (视口 {vh:.2} − 页高 {h:.2})/2`"
+        );
+        // 判别式二：居中 ≠ 顶对齐（页高恰等于视口时为几何恒等退化，跳过）。
+        if (vh - h).abs() > 1.0 {
+            assert!(
+                (sy - top).abs() > 1.0,
+                "居中跳页 ≠ 顶对齐（去居中偏移即红）：content_top={sy:.2} 不应 = 页上缘 {top:.2}"
+            );
+        }
+        // Esc 取消：焦点归还 PDF 阅读器 + 输入框同步当前页（不跳页）。
+        cx.dispatch_keystroke(w, gpui::Keystroke::parse("escape").unwrap());
+        for _ in 0..6 {
+            cx.run_until_parked();
+        }
+        let viewer_focused = cx.update(|window, cx| {
+            let fh = pv.read(cx).focus_handle_ref();
+            window.focused(cx) == Some(fh)
+        });
+        assert!(viewer_focused, "Esc 后焦点应归还 PDF 阅读器");
+        let exp = cx.update(|_w, cx| {
+            pv.read(cx).current_page().map(|(p, _)| p).unwrap_or(1)
+        });
+        assert_eq!(
+            cx.update(|_, cx| input.read(cx).value().to_string()),
+            exp.to_string(),
+            "Esc 后输入框应回显当前页 {exp}"
+        );
+    }
+
+    /// A3 交互补齐：页码输入框**失焦提交**——输入页码后点击其它处（焦点移走）应视同 Enter 跳页，
+    /// 而不是「只认 Enter、跳不了且输入被还原」。Esc 取消仍走还原（值已同步回当前页 → 不提交）。
+    #[gpui::test]
+    async fn status_bar_pdf_page_input_commits_on_blur(cx: &mut TestAppContext) {
+        if pdf::test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _pdf_guard = pdf::test_util::lock().lock().unwrap();
+        init_test(cx);
+        let (app, mut cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let pv = open_pdf_loaded(&app, &mut cx);
+        for _ in 0..4 {
+            cx.run_until_parked();
+        }
+        let input = cx.update(|_w, cx| {
+            app.read(cx)
+                .pdf_page_input
+                .clone()
+                .expect("PDF 帧应已懒建页码输入框")
+        });
+        let target = 10usize; // 1 基（中段，clamp 不生效）
+        let w = cx.windows().first().copied().expect("有测试窗口");
+        cx.update(|window, cx| {
+            let fh = input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            input.update(cx, |s, scx| s.set_value(target.to_string(), window, scx));
+        });
+        cx.run_until_parked();
+        // 失焦：焦点移到 PDF 阅读器（模拟「点击其它处」）→ 失焦边沿提交应跳页。
+        cx.update(|window, cx| {
+            let fh = pv.read(cx).focus_handle_ref();
+            window.focus(&fh, cx);
+        });
+        for _ in 0..6 {
+            cx.run_until_parked();
+        }
+        let cur = cx.update(|_w, cx| {
+            pv.read(cx).current_page().map(|(p, _)| p).unwrap_or(1)
+        });
+        assert_eq!(cur, target, "失焦提交应跳到第 {target} 页，实际当前页 {cur}");
+        assert_eq!(
+            cx.update(|_, cx| input.read(cx).value().to_string()),
+            target.to_string(),
+            "失焦提交后输入框应回显跳转页"
+        );
+        // 反向判别：Esc 仍走取消（还原当前页、不提交）。
+        cx.update(|window, cx| {
+            let fh = input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            input.update(cx, |s, scx| s.set_value((target + 1).to_string(), window, scx));
+        });
+        cx.run_until_parked();
+        cx.dispatch_keystroke(w, gpui::Keystroke::parse("escape").unwrap());
+        for _ in 0..6 {
+            cx.run_until_parked();
+        }
+        let after = cx.update(|_w, cx| {
+            pv.read(cx).current_page().map(|(p, _)| p).unwrap_or(1)
+        });
+        assert_eq!(after, target, "Esc 取消不应跳页（仍停在第 {target} 页）");
+    }
+
     /// P2-11 状态栏分区化：三区布局 + 分隔线 + 语言徽标（含徽记色点 pill）。
     /// - 未命名空选项卡：语言徽标（占位）显示、中间区（光标位置）省略、右侧主题/编码状态项恒在。
     /// - `.md`：自动预览 → 右侧出现「预览」状态项；有内容 → 中间区出现 `status-cursor`。

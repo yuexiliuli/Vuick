@@ -683,11 +683,189 @@ impl PdfViewer {
         if self.grid_storm {
             cx.notify();
         }
+        // S2 旋转动画（本线）：旋转 reload 后的待启动标记 → 本帧（窗口在手）落地动画源；
+        // 动画在途 → 推进帧 + 强制 notify（防静止停帧）；全部 applied 后停 notify（静态
+        // 等新栅格替换，避免永久 60fps 空泵）。
+        if let Some((pages, quarter)) = self.grid_rotate_pending.take() {
+            self.prepare_grid_rotate(&pages, quarter, window, cx);
+        }
+        if self.grid_rotate_anim.is_some() {
+            self.pump_grid_rotate_anim(cx);
+            if self
+                .grid_rotate_anim
+                .as_ref()
+                .is_some_and(|a| a.targets.iter().any(|t| !t.applied))
+            {
+                cx.notify();
+            }
+        }
         if self.collect_grid_results() {
             cx.notify();
         }
         self.schedule_grid_thumbs(window);
         self.evict_grid_thumbs(window);
         self.ensure_tile_pump(cx);
+    }
+
+    // ---- S2 网格旋转动画（本线）：启动（prepare）+ 每帧泵（pump） ----
+
+    /// S2 旋转动画**启动**（`grid_rotate_pending` 消费）：对每个被转页——**且**在当前网格
+    /// 可视带内（`grid_visible_range`）——**且** `grid_thumbs` 有旧条目（有旧图可作动画源）
+    /// → 取旧图字节、就地面积平均降采样 ≤96px（[`GRID_ROT_MAX_SRC_W`]）存 `GridRotateSrc`。
+    /// 无旧图（走 S1 占位从一开始）或带外（滚入时新栅格已接管）页不进入动画。
+    /// 全部筛选后仍有目标才挂 `grid_rotate_anim`（`started = now`，fake 时钟可控）；空 →
+    /// 本次旋转无可动画目标（占位/新图路径），不挂。只在本帧（窗口在手）调用一次。
+    /// `pub(super)`：`view::tests` 合成状态机测试直接驱动（`ensure_window_grid` 被
+    /// worker 守卫——合成 viewer 无 worker 不经过管线，见 T5b 测试注释）。
+    pub(super) fn prepare_grid_rotate(
+        &mut self,
+        pages: &[usize],
+        quarter: i32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dims.is_empty() {
+            return;
+        }
+        let (vw, vh) = self.grid_viewport(window);
+        let layout = grid_layout(
+            self.grid_layout_dims(),
+            self.grid_card_width(),
+            GRID_GAP,
+            GRID_PADDING,
+            vw,
+        );
+        let offset = f32::from(-self.grid_scroll.offset().y);
+        let Some((start, end)) = grid_visible_range(&layout, offset, vh) else {
+            return;
+        };
+        let mut targets = Vec::new();
+        for &p in pages {
+            if p < start || p > end {
+                continue;
+            }
+            let Some(t) = self.grid_thumbs.get(&p) else {
+                continue; // 无旧图 → S1 占位从一开始，不动画
+            };
+            let Some(bytes) = t.image.as_bytes(0) else {
+                continue;
+            };
+            let luma = t.image.is_luma(0);
+            let sz = t.image.size(0);
+            let (w, h) = (sz.width.0 as u32, sz.height.0 as u32);
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let bpp = if luma { 1u32 } else { 4u32 };
+            let (dw, dh, px) = downsample_max(bytes, w, h, bpp, GRID_ROT_MAX_SRC_W);
+            targets.push(GridRotateTarget {
+                page: p,
+                src: GridRotateSrc {
+                    w: dw,
+                    h: dh,
+                    luma,
+                    px,
+                },
+                anim: None,
+                applied: false,
+                last_step: None,
+            });
+        }
+        if targets.is_empty() {
+            return;
+        }
+        // 新旋转会话接管：旧动画（若有，含已 settle 等新栅格替换的残留）纹理转 pending_drops，
+        // 防二次旋转替换时旧帧纹理泄漏残留（Arc 丢引用由 atlas 回收，显式下线更稳）。
+        if let Some(old) = self.grid_rotate_anim.take() {
+            for t in old.targets {
+                if let Some(img) = t.anim {
+                    self.pending_drops.push(img);
+                }
+            }
+        }
+        self.grid_rotate_anim = Some(GridRotateAnim {
+            targets,
+            quarter,
+            started: cx.background_executor().now(),
+        });
+    }
+
+    /// S2 旋转动画**每帧泵**（`ensure_window_grid` 内、render 前驱动）：
+    /// - 摘除：该页新栅格已到（`grid_thumbs[page].bucket != 0` = S1 新图替换）、或
+    ///   `grid_thumbs` 条目丢失（被逐出/回收）——摘除页的 anim 纹理转 `pending_drops`；
+    ///   全部摘除 → 整会话移除（渲染 100% 回退 S1 路径）。
+    /// - 余下未 applied 目标：`deg = quarter·90·t`（连续）或量化为 `round(N·t)/N` 步
+    ///   （`VUICK_GRID_ROT_STEPS`）；t<1 → `rotate_bgra_angle` 每帧重建 ≤96px 纹理；
+    ///   t≥1 → `transpose_quarter` **零采样精确转置**落定 + `applied=true`（单向不再回退
+    ///   未旋旧图，此后只等待新栅格替换）。量化档同档（`last_step` 未变）不重建纹理。
+    pub(super) fn pump_grid_rotate_anim(&mut self, cx: &mut Context<Self>) {
+        let Some(mut anim) = self.grid_rotate_anim.take() else {
+            return;
+        };
+        let now = cx.background_executor().now();
+        let dt_ms = now.duration_since(anim.started).as_secs_f32() * 1000.0;
+        // 时钟前进 ≥260ms → t 钳 1.0 → 终态零采样转置落定（applied 单向）。
+        let t = ease_out_cubic((dt_ms / GRID_ROT_ANIM_MS).clamp(0.0, 1.0));
+        let quarter = anim.quarter.rem_euclid(4) as u32;
+        let steps = grid_rot_steps();
+        // IM1：t≥1 = 终态帧 —— 量化同档跳过（同档不重建）**不得**吞本帧的终态转置 +
+        // `applied=true`（单向落定）：末档 step 在 t 逼近 1 时圆整提前 ==steps，若 continue
+        // 有 t≥1 仍命中 → applied 永不置位、终态停在量化末帧、永久 60fps 泵。
+        let reached_final = t >= 1.0;
+        // 摘除已完成目标（read grid_thumbs，独立字段借用；stale 逆序 remove）。
+        let mut stale = Vec::with_capacity(anim.targets.len());
+        for (i, tgt) in anim.targets.iter().enumerate() {
+            let done = match self.grid_thumbs.get(&tgt.page) {
+                Some(gt) => gt.bucket != 0, // S1 新图替换
+                None => true,               // 条目丢失（逐出/回收）
+            };
+            if done {
+                stale.push(i);
+            }
+        }
+        for &i in stale.iter().rev() {
+            if let Some(img) = anim.targets.remove(i).anim {
+                self.pending_drops.push(img);
+            }
+        }
+        if anim.targets.is_empty() {
+            return; // 空 → 不装回 = 整会话移除
+        }
+        for tgt in anim.targets.iter_mut() {
+            if tgt.applied {
+                continue;
+            }
+            let (deg, step) = if steps > 1 {
+                let step = (t * steps as f32).round().clamp(0.0, steps as f32) as u32;
+                // IM2：中间量化弧用**有符号** quarter（−1=CCW 走短弧 −90°·k/N；+1 与
+                // rem_euclid 恒同）。`rotate_bgra_angle` 内部 rem_euclid 归一，近 ±90° 归一成
+                // 同向整数步；精确终态由下方 t≥1 的 transpose（`quarter.rem_euclid(4)`）兜底。
+                (anim.quarter as f32 * 90.0 * (step as f32 / steps as f32), Some(step))
+            } else {
+                (anim.quarter as f32 * 90.0 * t, None)
+            };
+            // IM1：量化同档跳过重建只在 t<1（reached_final 前）。t≥1 必走下方 transpose 落定
+            // （+ applied 单向）——否则末档 continue 把终态转置吞掉，终帧停在量化末帧非精确角、
+            // applied 永不置位、永久 60fps 泵。
+            if steps > 1 && !reached_final && tgt.last_step == step {
+                continue; // 量化档同档不重建纹理
+            }
+            tgt.last_step = step;
+            let luma = tgt.src.luma;
+            let (ow, oh, px) = if reached_final {
+                transpose_quarter(&tgt.src.px, tgt.src.w, tgt.src.h, luma, quarter as u8)
+            } else {
+                rotate_bgra_angle(&tgt.src.px, tgt.src.w, tgt.src.h, luma, deg)
+            };
+            if let Ok(img) = crate::pdf::wrap_render_image(px, ow, oh, luma) {
+                if let Some(old) = tgt.anim.replace(img) {
+                    self.pending_drops.push(old);
+                }
+                if reached_final {
+                    tgt.applied = true;
+                }
+            }
+        }
+        self.grid_rotate_anim = Some(anim);
     }
 }

@@ -9,7 +9,7 @@ use pdfium_render::prelude::*;
 
 use super::{
     CharBox, DocId, PageText, PageTextCache, PdfImageBox, PdfImagePixels, PdfTextChar, PdfWorker,
-    resolve_char_box,
+    resolve_char_box, rotate_box_quarters, rotate_origin_quarters,
 };
 
 /// 打开文档并取每页 (宽, 高)（PDF 点单位）。dll 路径自动定位（进程级缓存）。
@@ -27,6 +27,20 @@ fn char_box_from_rect(r: PdfRect) -> CharBox {
         bottom: r.bottom().value,
         right: r.right().value,
         top: r.top().value,
+    }
+}
+
+/// 页 /Rotate quarter（0..=3，顺时针 90° 步数）。pdfium-render 高层的
+/// `PdfPageRenderRotation::as_pdfium()` 是 `pub(crate)`（跨 crate 不可用），故就地 match；
+/// 读取失败（`FPDFPage_GetRotation` 异常）按 0。
+fn page_rotation_quarters(page: &PdfPage<'_>) -> u8 {
+    use PdfPageRenderRotation as R;
+    match page.rotation() {
+        Ok(R::None) => 0,
+        Ok(R::Degrees90) => 1,
+        Ok(R::Degrees180) => 2,
+        Ok(R::Degrees270) => 3,
+        _ => 0,
     }
 }
 
@@ -66,13 +80,23 @@ pub(crate) fn cached_page_text(
 ///   复制时按此拼接，与视觉阅读顺序在复杂排版下可能略有出入——见 pdfium 文档说明）。
 /// - 每字符取 `tight_bounds`（`FPDFText_GetCharBox`），退化时按 [`resolve_char_box`]
 ///   回退 `loose_bounds`（`FPDFText_GetLooseCharBox`）并标记 `synthetic`。
-/// - 所有盒夹到页内，保证下游命中测试/高亮不越界。
+/// - 字符盒/原点位于**未旋转内容空间**（pdfium 文本坐标不随 /Rotate 翻转）；按页
+///   /Rotate quarter 经 [`rotate_box_quarters`] 烘焙到**旋转后显示空间**（先夹内容页界、
+///   烘焙、防御再夹显示页界）。0° 路径恒等、与旧实现逐字节一致。
+/// - `PageText.width/height` = 旋转后显示尺寸（`FPDF_GetPageWidthF/HeightF`）；
+///   `rotation_quarters` = 烘焙采用的 quarter（下游据此换行轴）。
 /// - 页面无文本（扫描件）返回 `Some(PageText { chars: [] })`；页/文档不存在返回 `None`。
 pub(crate) fn extract_page_text(doc: &PdfDocument<'_>, page_index: usize) -> Option<PageText> {
     #[cfg(test)]
     EXTRACT_PAGE_TEXT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let page = doc.pages().get(page_index as i32).ok()?;
-    let (page_w, page_h) = (page.width().value, page.height().value);
+    // 显示（旋转后）尺寸：`FPDF_GetPageWidthF/HeightF` 已按 /Rotate 折算（与 view dims 同源）。
+    let d_w = page.width().value;
+    let d_h = page.height().value;
+    // /Rotate quarter（0..=3，顺时针 90° 步数）：文本盒在未旋转内容空间，烘焙需 rot。
+    let rot = page_rotation_quarters(&page);
+    // 未旋转内容尺寸：rot 奇 = 显示尺寸宽高互换（90/270 换轴）。
+    let (usr_w, usr_h) = if rot % 2 == 1 { (d_h, d_w) } else { (d_w, d_h) };
     let text = page.text().ok()?;
     let mut chars = Vec::with_capacity(text.len().max(0) as usize);
     let mut synthetic_count = 0usize;
@@ -83,33 +107,39 @@ pub(crate) fn extract_page_text(doc: &PdfDocument<'_>, page_index: usize) -> Opt
         if synthetic {
             synthetic_count += 1;
         }
-        // 基线原点（PDF 点；失败为 0，仅影响基线校验不参与命中测试）
+        // 基线原点（未旋转内容空间 PDF 点；失败为 0，仅影响基线校验不参与命中测试）
         let (origin_x, origin_y) = c
             .origin()
             .map(|o| (o.0.value, o.1.value))
             .unwrap_or((0.0, 0.0));
-        // 夹到页内（防负坐标/越界；到屏幕的 Y 翻转与缩放由 P1 的映射层完成）
-        b.left = b.left.clamp(0.0, page_w);
-        b.right = b.right.clamp(0.0, page_w);
-        b.bottom = b.bottom.clamp(0.0, page_h);
-        b.top = b.top.clamp(0.0, page_h);
+        // ① 先夹到「未旋转内容空间」页界（0° 时 usr==显示、与既有 clamp 逐字节一致；
+        //    rot≠0 直接夹显示尺寸是错界——字符盒/原点坐标在内容空间）。
+        b.left = b.left.clamp(0.0, usr_w);
+        b.right = b.right.clamp(0.0, usr_w);
+        b.bottom = b.bottom.clamp(0.0, usr_h);
+        b.top = b.top.clamp(0.0, usr_h);
+        // ② 按旋转表烘焙到显示空间（rot==0 恒等；结果本来就已夹内容界）。
+        let (l, bt, r, tp) = rotate_box_quarters(b.left, b.bottom, b.right, b.top, rot, d_w, d_h);
+        let (ox, oy) = rotate_origin_quarters(origin_x, origin_y, rot, d_w, d_h);
+        // ③ 防御性再夹到显示页界（rot==0 时 new==b，二次夹=无操作，零回归）。
         chars.push(PdfTextChar {
             ch: c.unicode_char().unwrap_or('\u{FFFD}'),
-            left: b.left,
-            bottom: b.bottom,
-            right: b.right,
-            top: b.top,
+            left: l.clamp(0.0, d_w),
+            right: r.clamp(0.0, d_w),
+            bottom: bt.clamp(0.0, d_h),
+            top: tp.clamp(0.0, d_h),
             synthetic,
-            origin_x,
-            origin_y,
+            origin_x: ox,
+            origin_y: oy,
         });
     }
     Some(PageText {
         page_index,
-        width: page_w,
-        height: page_h,
+        width: d_w,
+        height: d_h,
         chars,
         synthetic_count,
+        rotation_quarters: rot,
     })
 }
 
@@ -118,12 +148,19 @@ pub(crate) fn extract_page_text(doc: &PdfDocument<'_>, page_index: usize) -> Opt
 /// （路径/文本/表单/未支持对象跳过）；页或文档不存在 → `None`，页无图片 → `Some([])`。
 /// 盒按 pdfium 对象顺序排列，`obj_index` 即 `objects().iter()` 的下标（`objects().get`
 /// 取回后再 `as_image_object()` 即原图），供命中测试与「复制图片」取像素回指。
+///
+/// 坐标与 [`extract_page_text`] 同一烘焙口径：对象盒位于**未旋转内容空间**，按页
+/// /Rotate quarter 经 [`rotate_box_quarters`] 烘焙到**旋转后显示空间**（0° 恒等、零回归）。
 pub(crate) fn extract_page_images(
     doc: &PdfDocument<'_>,
     page_index: usize,
 ) -> Option<Vec<PdfImageBox>> {
     let page = doc.pages().get(page_index as i32).ok()?;
-    let (page_w, page_h) = (page.width().value, page.height().value);
+    // 显示（旋转后）尺寸 + /Rotate quarter（同 [`extract_page_text`]）。
+    let d_w = page.width().value;
+    let d_h = page.height().value;
+    let rot = page_rotation_quarters(&page);
+    let (usr_w, usr_h) = if rot % 2 == 1 { (d_h, d_w) } else { (d_w, d_h) };
     let mut images = Vec::new();
     for (idx, obj) in page.objects().iter().enumerate() {
         if obj.object_type() != PdfPageObjectType::Image {
@@ -149,11 +186,18 @@ pub(crate) fn extract_page_images(
             natural_w,
             natural_h,
         };
-        // 夹到页内并丢弃退化盒（空/越界不可命中，取数也不可靠）。
-        b.x0 = b.x0.clamp(0.0, page_w);
-        b.x1 = b.x1.clamp(0.0, page_w);
-        b.y0 = b.y0.clamp(0.0, page_h);
-        b.y1 = b.y1.clamp(0.0, page_h);
+        // ① 先夹到未旋转内容空间页界（0° 时 usr==显示，与既有 clamp 一致）。
+        b.x0 = b.x0.clamp(0.0, usr_w);
+        b.x1 = b.x1.clamp(0.0, usr_w);
+        b.y0 = b.y0.clamp(0.0, usr_h);
+        b.y1 = b.y1.clamp(0.0, usr_h);
+        // ② 按 /Rotate 烘焙到显示空间（rot==0 恒等）。
+        let (x0, y0, x1, y1) = rotate_box_quarters(b.x0, b.y0, b.x1, b.y1, rot, d_w, d_h);
+        // ③ 防御再夹显示页界并丢弃退化盒（空/越界不可命中，取数也不可靠）。
+        b.x0 = x0.clamp(0.0, d_w);
+        b.x1 = x1.clamp(0.0, d_w);
+        b.y0 = y0.clamp(0.0, d_h);
+        b.y1 = y1.clamp(0.0, d_h);
         if b.valid() && b.natural_w > 0 && b.natural_h > 0 {
             images.push(b);
         }

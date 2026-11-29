@@ -1189,7 +1189,7 @@ impl PdfViewer {
         };
         let (vw, vh) = self.grid_viewport(window);
         let layout = grid_layout(
-            &self.dims,
+            self.grid_layout_dims(),
             self.grid_card_width(),
             GRID_GAP,
             GRID_PADDING,
@@ -1446,7 +1446,7 @@ impl PdfViewer {
         }
         let (vw, vh) = self.grid_viewport(window);
         let layout = grid_layout(
-            &self.dims,
+            self.grid_layout_dims(),
             self.grid_card_width(),
             GRID_GAP,
             GRID_PADDING,
@@ -1519,6 +1519,8 @@ impl PdfViewer {
     /// 清空全部网格缩略图与在途请求（退出网格 / 文档重载 / 释放共用）：卡图全部转
     /// `pending_drops` 下帧集中 `drop_image` 下线，在途通道丢弃。
     pub(super) fn clear_grid_resources(&mut self) {
+        // S2：旋转动画随网格资源一并清（退出网格/结构性重载/释放；动画纹理转 pending_drops）。
+        self.clear_grid_rotate_anim();
         if !self.grid_thumbs.is_empty() {
             let thumbs: Vec<Arc<RenderImage>> =
                 self.grid_thumbs.drain().map(|(_, t)| t.image).collect();

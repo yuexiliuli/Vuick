@@ -136,6 +136,8 @@ impl PdfViewer {
             worker: None,
             doc_id: 0,
             dims: Vec::new(),
+            page_layout_dims: Vec::new(),
+            pending_rotation: None,
             page_tops: Vec::new(),
             total_height: 0.0,
             slots: Vec::new(),
@@ -250,6 +252,9 @@ impl PdfViewer {
             grid_gen: 0,
             grid_bytes: 0,
             grid_prewarm_pushed: None,
+            // S2 网格旋转动画：无待启动标记、无动画会话（磁盘新开 = 全新会话）。
+            grid_rotate_pending: None,
+            grid_rotate_anim: None,
             // wave5 网格多选：进入/退出网格时清空，见 `set_grid_mode`
             grid_selected: HashSet::new(),
             grid_anchor: None,
@@ -270,6 +275,13 @@ impl PdfViewer {
     /// 批G2-P1a/B：优先**路径直开**（超大文件免整档入读内存）；书签目录不再随 Open 同步
     /// 返回（首帧不被 TOC 重文档拖后），由 [`Self::spawn_outline_fetch`] 后台异步送达填入。
     pub(super) fn start_load(&mut self, cx: &mut Context<Self>) {
+        // S1：磁盘新开 = 全新文档会话——网格稳定纵横比锚清空（`apply_loaded` 按当前
+        // dims 重装）、旋转待确认标记复位（防残留旧标记干扰本档 assemble 判别；旋转
+        // 标记只由 `rotate_pages` Ok 在 `open_from_bytes` 路径消费）。
+        self.page_layout_dims.clear();
+        self.pending_rotation = None;
+        // S2：磁盘新开 = 全新会话 → 旋转动画一并清（旧文档旋转动画不跨新档）。
+        self.clear_grid_rotate_anim();
         let path = self.path.clone();
         cx.spawn(async move |weak, cx| {
             let result = cx
@@ -348,9 +360,21 @@ impl PdfViewer {
         outlines: Vec<PdfOutlineEntry>,
         cx: &mut Context<Self>,
     ) {
+        // S1：稳定纵横比锚与旋转判别前置——`pending_rotation` 在 `rotate_pages` Ok 分支
+        // 置位、此处消费（`take`）；`prev_len` 在 `dims` 被替换前定格（旋转不改页数则
+        // 新 len == prev_len）。
+        let prev_len = self.dims.len();
+        let rot = self.pending_rotation.take();
         self.worker = Some(worker);
         self.doc_id = doc_id;
         self.dims = dims;
+        // S1 网格稳定纵横比锚：旋转 reload（rot 置位且页数不变）**保留**锚（旋转不改格的
+        // 纵横比/行高/总高）；结构性 / 磁盘新开把锚刷新为当前 dims（阅读/文件流仍用旋转
+        // 后 `dims` 显示尺寸，仅网格布局走锚）。
+        let rot_is_rotation = rot.is_some() && self.dims.len() == prev_len;
+        if !rot_is_rotation {
+            self.page_layout_dims = self.dims.clone();
+        }
         // 缓存全文档最小纵横比（contain-fit 用；读缓存字段，勿每帧 O(n) 全扫 dims）。
         self.doc_min_ar = min_ar(&self.dims);
         self.outlines = outlines;
@@ -398,10 +422,32 @@ impl PdfViewer {
         }
         self.pending_drops.extend(old_images);
         self.slots = vec![Slot::default(); self.dims.len()];
-        // 文档重载/重开：网格模式复位到单列，旧网格缩略图与在途请求清空（旧 doc 尺寸
-        // 已不适用，卡图与行带全作废）。
-        self.grid_mode = false;
-        self.clear_grid_resources();
+        // S1 网格资源按「旋转 vs 结构性」分派：
+        // - **旋转 reload**：**不**复位 `grid_mode`、**不** `clear_grid_resources`——旧
+        //   `grid_thumbs` 全量保留作桥（新栅格异步逐格替换，杜绝整屏占位白闪）。只在途
+        //   请求作废（旧 worker 在途结果属旋转前几何/旋转内容，作废）；选中仍清（旋转清
+        //   选中 = 既有语义，`grid_selected.clear()` 在下方保留）。
+        // - **非旋转**（磁盘打开/结构性重载）：既有全清——旧 doc 尺寸已不适用，卡图与
+        //   行带全作废。
+        if rot_is_rotation {
+            self.pending_grid.clear();
+        } else {
+            self.grid_mode = false;
+            self.clear_grid_resources();
+        }
+        // S1 旋转 reload：把被转页的旧桥图标标 stale（`bucket=0` 哨兵——真实桶 ≥
+        // GRID_BUCKET_PX=32，0 使 `schedule_grid_thumbs` idle 段 B 的 `bucket != full_bucket`
+        // 判定成立 → 视作「桥 → 重派全清替换」）；无旧图的页不动（走占位从一开始）。
+        // S2：同一分支登记旋转动画**待启动标记**（`apply_loaded` 无 window 句柄，实际起
+        // 动画延迟到首个 `ensure_window_grid` 帧——`grid_rotate_pending` 消费清空）。
+        if rot_is_rotation && let Some((targets, quarter)) = &rot {
+            for &p in targets {
+                if let Some(t) = self.grid_thumbs.get_mut(&p) {
+                    t.bucket = 0;
+                }
+            }
+            self.grid_rotate_pending = Some((targets.clone(), *quarter));
+        }
         // wave5：页数已变 → 选中集/锚点按新页码集合作废（选中集是页码下标语义）。
         self.grid_selected.clear();
         self.grid_anchor = None;
@@ -466,6 +512,90 @@ impl PdfViewer {
         }
         let top = self.page_tops.get(page_index).copied().unwrap_or(0.0);
         self.scroll.set_offset(gpui::point(px(0.), px(-top)));
+    }
+
+    /// 滚动到指定页并**垂直居中**（状态栏页码输入框跳页用，A3）。页码越界时忽略。
+    ///
+    /// 与 [`Self::scroll_to_page`]（顶对齐）同结构，仅把「页顶对齐视口顶」换成「目标页
+    /// **垂直居中**」：
+    /// - 连续：`scroll_y = page_tops[page] − (视口高 − 该页显示高)/2`，clamp 进
+    ///   `[0, total_height]`（页显示高 == 视口高时才恒等退化为顶对齐；页显示高 > 视口时
+    ///   页顶位在视口顶上方「下滚进页居中」，页显示高 < 视口其上钳 0。clamp 为粗钳，
+    ///   gpui 布局再按真实量程 content−viewport 回夹，末页贴底不减居中语义）。
+    /// - 分页（Facing）：`scroll_y = row_top[r]×zoom − (视口高 − cell_h[page]×zoom)/2`，
+    ///   clamp `paged_max_scroll()`；沿用 `reset_x_zoom` + `facing_anchor_col` 确定性锚事件
+    ///   （与 `scroll_to_page` 同源 —— `facing_anchor_col` 把 sticky 列钉到所跳之页所在列，
+    ///   供 `reading_progress` 分页分支还原「真正当前页」）。
+    pub fn scroll_to_page_centered(&mut self, page_index: usize) {
+        if page_index >= self.dims.len() {
+            return;
+        }
+        // 跳页 = 确定性锚事件：复位非溢出水平偏移/沟槽兜底锚（回中，同 scroll_to_page）。
+        self.reset_x_zoom();
+        if self.paged_mode_active()
+            && let Some(layout) = self.paged_layout_cell.borrow().clone()
+            && layout.rows > 0
+        {
+            if layout.cols > 0 {
+                self.facing_anchor_col = page_index % layout.cols;
+            }
+            let r = (page_index / layout.cols).min(layout.rows - 1);
+            // 演算（K177）：视口高 = scroll.bounds().size.height（显示 px，同 reading_progress
+            // 分页分支的 vh 源）。目标内容顶 = 行顶×zoom −（视口高 − 该页显示高 cell_h[page]×zoom）/2
+            // —— cell_h 按页索引（每页自身高，行内两页不等高时以目标页自身高居中，与该页
+            // reading_progress 的 frac 同分母语义）。clamp 进分页纵向量程 paged_max_scroll。
+            let zoom = self.zoom.max(0.01);
+            let vh = f32::from(self.scroll.bounds().size.height);
+            let cell_h = layout.cell_h.get(page_index).copied().unwrap_or(0.0);
+            let row_top_z = layout.row_top[r] * zoom;
+            let mag =
+                (row_top_z - (vh - cell_h * zoom) / 2.0).clamp(0.0, self.paged_max_scroll());
+            self.scroll.set_offset(gpui::point(px(0.), px(-mag)));
+            return;
+        }
+        // 连续：页上缘 −（视口高 − 该页显示高）/2，clamp 进 [0, total_height]。
+        let top = self.page_tops.get(page_index).copied().unwrap_or(0.0);
+        let disp_h = self
+            .dims
+            .get(page_index)
+            .copied()
+            .map_or(0.0, |d| display_height(d, self.page_width()));
+        let vh = f32::from(self.scroll.bounds().size.height);
+        let mag = (top - (vh - disp_h) / 2.0).clamp(0.0, self.total_height.max(0.0));
+        self.scroll.set_offset(gpui::point(px(0.), px(-mag)));
+    }
+
+    /// PDF 阅读器的**焦点句柄**（外壳状态栏页码输入框 Esc 取消后归还焦点用）。渲染期
+    /// 阅读滚动容器 `.track_focus(&self.focus_handle)` 挂焦，聚焦即接住键盘事件。
+    pub fn focus_handle_ref(&self) -> gpui::FocusHandle {
+        self.focus_handle.clone()
+    }
+
+    /// `#[doc(hidden)]`：外壳状态栏 E2E 测试取证（K138 锁真实对位量）——返回当前读数
+    /// `(内容已下滚 px scroll_y, 视口高 px vh, 目标页显示上缘 px top, 目标页显示高 px h)`
+    /// （0 基页；未加载/越界 → `None`）。**分页** 显示口径 = 行顶/页高 × zoom（与
+    /// [`Self::scroll_to_page_centered`] / `reading_progress` 分页分支同源）；**连续** =
+    /// `page_tops` / `display_height`。测试据此按同一算式独立推导期望居中偏移并断言。
+    #[doc(hidden)]
+    pub fn page_reading_geometry(&self, page: usize) -> Option<(f32, f32, f32, f32)> {
+        if self.dims.is_empty() || self.page_tops.len() != self.dims.len() {
+            return None;
+        }
+        let scroll_y = f32::from(-self.scroll.offset().y);
+        let vh = f32::from(self.scroll.bounds().size.height);
+        if self.paged_mode_active()
+            && let Some(layout) = self.paged_layout_cell.borrow().as_ref()
+            && layout.rows > 0
+        {
+            let zoom = self.zoom.max(0.01);
+            let r = (page / layout.cols).min(layout.rows.saturating_sub(1));
+            let top = layout.row_top[r] * zoom;
+            let h = layout.cell_h.get(page).copied().unwrap_or(0.0) * zoom;
+            return Some((scroll_y, vh, top, h));
+        }
+        let top = self.page_tops.get(page)?;
+        let dim = self.dims.get(page)?;
+        Some((scroll_y, vh, *top, display_height(*dim, self.page_width())))
     }
 
     /// 把页列滚到「内容已滚动的像素数」（0 = 顶部；越界夹到文档量程内）。`#[doc(hidden)]`：
@@ -1011,7 +1141,7 @@ impl PdfViewer {
             }
         };
         let layout = grid_layout(
-            &self.dims,
+            self.grid_layout_dims(),
             self.grid_card_width(),
             GRID_GAP,
             GRID_PADDING,
@@ -1124,6 +1254,9 @@ impl PdfViewer {
         self.grid_mode = enabled;
         if enabled {
             self.grid_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            // S2：进入网格 = 全新网格会话 → 清「旋转待启动」与动画（阅读态/其它会话残留
+            // 的旋转动画不跨界续跑；本帧起按当前网格会话从头调度）。
+            self.clear_grid_rotate_anim();
             self.grid_prewarm_pushed = None; // 进入新会话：确保下帧/下推用新几何开启带宽预熟
             // 本批「带宽预熟」杠杆：进入网格即通知 worker 以**全清 + 低清两档**目标宽 +
             // 带宽几何开启当前文档的中心带宽预熟（worker 只在四桶全空时空闲补渲近/中带缓存，

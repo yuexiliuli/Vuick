@@ -207,6 +207,7 @@
             height: 100.0,
             chars,
             synthetic_count: 1,
+            rotation_quarters: 0,
         };
         let ndl = |s: &str| s.chars().collect::<Vec<char>>();
         // 可见序列 "abABc"：大小写折叠下 ab/AB/aB 都在 0..2 与 3..5 两处命中
@@ -257,6 +258,7 @@
                 })
                 .collect(),
             synthetic_count: 0,
+            rotation_quarters: 0,
         };
         assert_eq!(search_page_text(&rep, &ndl("aa")), vec![(0, 2), (2, 4)], "非重叠命中");
         // 空串 / 长于文本 → 空
@@ -1525,6 +1527,247 @@
         assert_eq!(dims2, dims, "撤销后页尺寸序列应还原");
         let r_first3 = render_page_probes(&worker, d2, 0, 3);
         assert_eq!(r_first3, first3, "撤销后前 3 页渲染哈希应还原为原图");
+    }
+
+    // ---- 页面旋转（worker 侧 /Rotate 写回）：MemOpRotate ----
+    //
+    // 客观 oracle（同 wave7a/b）：「页尺寸序列」（`open_and_dims` 的 dims = 每页显示尺寸，
+    // 即 MediaBox 按 /Rotate 折算）+「逐页渲染像素哈希」（`render_page_probe` (w,h,hash)）。
+    // 期望映射均为手工推导（K177/K143：先写算式再落断言）。旋转 90° = /Rotate 字典项
+    // (cur+1)%4：显示尺寸宽高互换；渲染位图宽高同步互换、内容哈希必变（内容旋转）。
+    // 判别式（K201/K173 防假绿）：撤掉 rotate_edit_mem 的 FPDFPage_SetRotation 循环 →
+    // dims 不互换 / hash 不变 → 本批全红。
+
+    /// 90° 顺旋单页：dims[p] 宽高互换；再 −1 逆旋还原（CW/CCW 双方向）。
+    #[test]
+    fn mem_rotate_90_swaps_dims() {
+        if crate::pdf::test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        let p = target_pdf_paths()[0].clone();
+        assert!(p.exists(), "测试 PDF 应存在: {}", p.display());
+        let bytes = std::fs::read(&p).expect("读取 PDF 应成功");
+        let (worker, doc_id, dims) = PdfWorker::open_and_dims(bytes).expect("打开应成功");
+        let n = dims.len();
+        assert!(n >= 2, "夹具页数需 ≥2，实际 {n}");
+        // 期望（算式）：90° 顺旋后该页显示尺寸 (w,h) → (h,w)。
+        let (w0, h0) = dims[0];
+        assert!((w0 - h0).abs() > 1.0, "夹具首页须非正方形（宽高异），才能断言互换");
+        let mem = worker
+            .mem_rotate_pages(doc_id, vec![0], 1)
+            .expect("90° 顺旋应成功");
+        assert_eq!(mem.count, n, "旋转不改页数");
+        let (_, _, dims2) = PdfWorker::open_and_dims(mem.after).expect("旋转后镜像可打开");
+        assert_eq!(dims2[0], (h0, w0), "90° 顺旋后首页 dims 应宽高互换");
+        // −1 逆旋还原 → dims 还原为原 (w0,h0)。
+        let mem2 = worker
+            .mem_rotate_pages(doc_id, vec![0], -1)
+            .expect("−1 逆旋还原应成功");
+        let (_, _, dims3) = PdfWorker::open_and_dims(mem2.after).expect("还原后镜像可打开");
+        assert_eq!(dims3[0], (w0, h0), "−1 逆旋后 dims 应还原为原 (w0,h0)");
+    }
+
+    /// 4×90°（360°）往返：dims 还原 且渲染探针与原始页一致 —— /Rotate 经 SaveAsCopy
+    /// 逐次持久（若只改内存不变入镜像，第 2 次旋转基于原态重算，第 4 次结果会错位）。
+    #[test]
+    fn mem_rotate_4x90_roundtrip() {
+        if crate::pdf::test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        let p = target_pdf_paths()[0].clone();
+        assert!(p.exists(), "测试 PDF 应存在: {}", p.display());
+        let bytes = std::fs::read(&p).expect("读取 PDF 应成功");
+        let (worker, doc_id, dims) = PdfWorker::open_and_dims(bytes).expect("打开应成功");
+        let n = dims.len();
+        assert!(n >= 2, "夹具页数需 ≥2，实际 {n}");
+        let orig_probe = render_page_probe(&worker, doc_id, 0);
+        // 4 次 90°：每次基于最新镜像重开后续转（mem_rotate_pages 操作 stores 最新镜像）。
+        let mut mem = None;
+        for _ in 0..4 {
+            mem = Some(
+                worker
+                    .mem_rotate_pages(doc_id, vec![0], 1)
+                    .expect("90° 顺旋应成功"),
+            );
+        }
+        let mem = mem.expect("循环必产生结果");
+        assert_eq!(mem.count, n, "4×90° 旋转不改页数");
+        let (_, d2, dims2) = PdfWorker::open_and_dims(mem.after).expect("4×90° 后镜像可打开");
+        assert_eq!(dims2[0], dims[0], "4×90°=360° → 首页 dims 还原");
+        let round_probe = render_page_probe(&worker, d2, 0);
+        assert_eq!(round_probe, orig_probe, "4×90° → 渲染探针 (w,h,hash) 与原始页一致");
+    }
+
+    /// 90° 顺旋后渲染位图宽高互换 + 内容哈希变化（旋转前 hash ≠ 旋转后 hash）。
+    #[test]
+    fn mem_rotate_render_bitmap_swapped() {
+        if crate::pdf::test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        let p = target_pdf_paths()[0].clone();
+        assert!(p.exists(), "测试 PDF 应存在: {}", p.display());
+        let bytes = std::fs::read(&p).expect("读取 PDF 应成功");
+        let (worker, doc_id, dims) = PdfWorker::open_and_dims(bytes).expect("打开应成功");
+        let n = dims.len();
+        assert!(n >= 2, "夹具页数需 ≥2，实际 {n}");
+        let (w0, h0) = dims[0];
+        assert!((w0 - h0).abs() > 1.0, "夹具首页须非正方形（宽高异），才能断言互换");
+        let orig = render_page_probe(&worker, doc_id, 0);
+        let mem = worker
+            .mem_rotate_pages(doc_id, vec![0], 1)
+            .expect("90° 顺旋应成功");
+        assert_eq!(mem.count, n, "旋转不改页数");
+        let (_, d2, _dims2) = PdfWorker::open_and_dims(mem.after).expect("旋转后镜像可打开");
+        let rotated = render_page_probe(&worker, d2, 0);
+        // 期望（算式）：90° 顺旋 → 渲染位图 (w,h) 互换 + 内容哈希必变。
+        assert_eq!(
+            (rotated.0, rotated.1),
+            (orig.1, orig.0),
+            "90° 顺旋后渲染位图宽高应互换（{:?} -> {:?}）",
+            (orig.0, orig.1),
+            (rotated.0, rotated.1)
+        );
+        assert_ne!(rotated.2, orig.2, "旋转后渲染内容哈希应变化（内容被旋转）");
+    }
+
+    // ---- 文本层旋转烘焙（90/270 文本盒坐标 /Rotate 变换）----
+    //
+    // 字符盒/原点的烘焙公式（usr→显示空间）见 [`rotate_box_quarters`]。
+    // 判别式（K201/K173 防假绿）：撤掉 extract 的烘焙（不解变换）→ 旋转页盒 = 原 usr 值 →
+    // `rotate90_text_boxes_transform` 红。
+
+    /// 纯公式（手算期望，K177/K143）：usr 页 W=100×H=200，rot 各值逐项断言。
+    /// rot=1（90°CW，显示 (H,W)=(200,100)）盒 (10,20,30,40) → (b,W−r,t,W−l)=(20,70,40,90)；
+    /// rot=2（180°）盒 → (W−r,H−t,W−l,H−b)=(70,160,90,180)；
+    /// rot=3（270°CW）盒 → (H−t,l,H−b,r)=(160,10,180,30)；rot=0 恒等。
+    #[test]
+    fn rotate_box_quarters_matches_table() {
+        // rot=1：显示 d=(H,W)=(200,100)；usr=(W,H)=(100,200)。
+        assert_eq!(
+            rotate_box_quarters(10.0, 20.0, 30.0, 40.0, 1, 200.0, 100.0),
+            (20.0, 70.0, 40.0, 90.0),
+            "rot=1 盒 (l,b,r,t)->(b, W−r, t, W−l)"
+        );
+        assert_eq!(
+            rotate_origin_quarters(5.0, 7.0, 1, 200.0, 100.0),
+            (7.0, 95.0),
+            "rot=1 原点 (ox,oy)->(oy, W−ox)"
+        );
+        // rot=2：显示 = usr = (W,H)=(100,200)。
+        assert_eq!(
+            rotate_box_quarters(10.0, 20.0, 30.0, 40.0, 2, 100.0, 200.0),
+            (70.0, 160.0, 90.0, 180.0),
+            "rot=2 盒 (l,b,r,t)->(W−r, H−t, W−l, H−b)"
+        );
+        assert_eq!(
+            rotate_origin_quarters(5.0, 7.0, 2, 100.0, 200.0),
+            (95.0, 193.0),
+            "rot=2 原点 (ox,oy)->(W−ox, H−oy)"
+        );
+        // rot=3：显示 d=(H,W)=(200,100)；usr=(W,H)=(100,200)。
+        assert_eq!(
+            rotate_box_quarters(10.0, 20.0, 30.0, 40.0, 3, 200.0, 100.0),
+            (160.0, 10.0, 180.0, 30.0),
+            "rot=3 盒 (l,b,r,t)->(H−t, l, H−b, r)"
+        );
+        assert_eq!(
+            rotate_origin_quarters(5.0, 7.0, 3, 200.0, 100.0),
+            (193.0, 5.0),
+            "rot=3 原点 (ox,oy)->(H−oy, ox)"
+        );
+        // rot=0：恒等（0° 路径与旧实现逐字节一致的纯函数面）。
+        assert_eq!(
+            rotate_box_quarters(10.0, 20.0, 30.0, 40.0, 0, 100.0, 200.0),
+            (10.0, 20.0, 30.0, 40.0)
+        );
+        assert_eq!(rotate_origin_quarters(5.0, 7.0, 0, 100.0, 200.0), (5.0, 7.0));
+    }
+
+    /// 90° 顺旋后重开取文本层：同一下标字符盒 == `(b, W−r, t, W−l)`（W = 未旋转内容宽 =
+    /// 原页宽）、`PageText.width/height` 互换、`rotation_quarters==1`。判别式：撤掉烘焙 → 盒
+    /// = usr 原值 → 红。
+    #[test]
+    fn rotate90_text_boxes_transform() {
+        if crate::pdf::test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        let p = target_pdf_paths()[0].clone();
+        assert!(p.exists(), "测试 PDF 应存在: {}", p.display());
+        let bytes = std::fs::read(&p).expect("读取 PDF 应成功");
+        let (worker, doc_id, dims) = PdfWorker::open_and_dims(bytes).expect("打开应成功");
+        let n = dims.len();
+        assert!(n >= 2, "夹具页数需 ≥2，实际 {n}");
+        // 原始文本层（rot=0 → 盒即未旋转内容空间坐标 = 烘焙输入）。
+        let raw_rx = worker.request_text(doc_id, 0);
+        let raw = raw_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("应收到文本结果")
+            .expect("文本提取应成功");
+        assert!(!raw.chars.is_empty(), "夹具 0 页应有文本");
+        let (raw_w, raw_h) = (raw.width, raw.height);
+        // 稠密页首个可见字符盒（K177：用真实盒做几何断言，不拍脑袋）。
+        let (idx, c0) = raw
+            .chars
+            .iter()
+            .enumerate()
+            .find(|(_, c)| !c.synthetic && c.right > c.left && c.top > c.bottom)
+            .expect("夹具 0 页应有可见字符盒");
+        let (l, b, r, t) = (c0.left, c0.bottom, c0.right, c0.top);
+        // 期望（算式）：90° 顺旋 → 显示空间盒 = (b, W−r, t, W−l)，W = 未旋转内容宽 =
+        // 原页宽 raw_w；显示 PageText 尺寸 = (原高, 原宽)。
+        let mem = worker
+            .mem_rotate_pages(doc_id, vec![0], 1)
+            .expect("90° 顺旋应成功");
+        assert_eq!(mem.count, n, "旋转不改页数");
+        let (_, d2, _dims2) = PdfWorker::open_and_dims(mem.after).expect("旋转后镜像可打开");
+        let rot_rx = worker.request_text(d2, 0);
+        let rot = rot_rx
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .expect("应收到旋转页文本结果")
+            .expect("旋转页文本提取应成功");
+        assert_eq!(rot.rotation_quarters, 1, "旋转页文本应标记 rotation_quarters=1");
+        assert!(
+            (rot.width - raw_h).abs() <= 1e-2,
+            "旋转后 PageText 宽 = 原高（{raw_h}），实 {}",
+            rot.width
+        );
+        assert!(
+            (rot.height - raw_w).abs() <= 1e-2,
+            "旋转后 PageText 高 = 原宽（{raw_w}），实 {}",
+            rot.height
+        );
+        let rc = &rot.chars[idx];
+        let expect = (b, raw_w - r, t, raw_w - l);
+        assert!(
+            (rc.left - expect.0).abs() <= 1e-2,
+            "盒左缘 90° 应 = b={b}，实 {}",
+            rc.left
+        );
+        assert!(
+            (rc.bottom - expect.1).abs() <= 1e-2,
+            "盒下缘 90° 应 = W−r={}，实 {}",
+            expect.1,
+            rc.bottom
+        );
+        assert!(
+            (rc.right - expect.2).abs() <= 1e-2,
+            "盒右缘 90° 应 = t={t}，实 {}",
+            rc.right
+        );
+        assert!(
+            (rc.top - expect.3).abs() <= 1e-2,
+            "盒上缘 90° 应 = W−l={}，实 {}",
+            expect.3,
+            rc.top
+        );
     }
 
     // ---- 页面网格视图 wave7b：提取多页 / 拆分区间 / 合并另一 PDF ----

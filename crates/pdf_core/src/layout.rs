@@ -6,11 +6,13 @@
 //! 的瓦片矩形必须逐像素一致，拼片才不会错位。
 mod grid;
 mod paged;
+mod rotate;
 mod single;
 mod text;
 
 pub use grid::*;
 pub use paged::*;
+pub use rotate::*;
 pub use single::*;
 pub use text::*;
 

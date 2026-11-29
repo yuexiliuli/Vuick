@@ -379,6 +379,16 @@ pub struct EditorApp {
     pub music: Option<gpui::Entity<music::MusicView>>,
     /// 音乐视图事件订阅（`MusicEvent::ExitRequested` → 退出音乐模式并把焦点还给编辑区）。
     _music_sub: Option<Subscription>,
+    /// 状态栏 PDF 页码输入框（A3，`ui::InputState` 实体）：懒建于首个 PDF 阅读帧。
+    /// Enter 提交跳页（居中，[`pdf::PdfViewer::scroll_to_page_centered`]）、Esc 取消归还
+    /// 焦点、未聚焦时每帧同步为当前页（外部翻页/目录跳页输入框跟着变）。实体自持，
+    /// 切走 PDF 选项卡不销毁（回来按当前页同步）。
+    pdf_page_input: Option<gpui::Entity<InputState>>,
+    /// 页码输入框上帧聚焦态（用于「失焦边沿 = 提交」：点击其它处把已输入页码当作 Enter 提交，
+    /// 避免跳页只认 Enter、点别处输入被还原）。Esc 取消已把值同步回当前页，边沿提交自然 no-op。
+    _pdf_page_input_focused: bool,
+    /// 页码输入框订阅（提交/取消/变化），懒建时创建并挂宿主。
+    _pdf_page_input_sub: Option<Subscription>,
     /// 宿主实体自身弱句柄/实体 id——`AppHost` 的 `&self` 服务方法经它再入宿主实体
     /// （订阅回调 / 延迟回调 / 异步任务里读模型需在回调体进行，见 host.rs 借用约束）。
     own_weak: WeakEntity<EditorApp>,

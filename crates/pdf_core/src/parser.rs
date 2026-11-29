@@ -210,6 +210,13 @@ enum WorkerMsg {
     /// 「不能删除仅剩的 1 页」不变式），随后按索引**降序**循环走既有单页内存删除
     /// （升序删会因下标位移错删）。只改 stores、不碰磁盘。成功回传 [`MemOpResult`]。
     MemOpBatchDelete(DocId, Vec<usize>, mpsc::Sender<Result<MemOpResult>>),
+    /// **内存级旋转页面**（写回型 /Rotate）：`pages` 为 0 基目标页数组（逐页 < 当前页数、
+    /// 去重；非法 → Err 零副作用）；`quarter` = 顺时针 90° 步数（+1=CW 顺旋 90°、−1=CCW
+    /// 逆旋 90°；每页新 /Rotate = `(cur + quarter).rem_euclid(4)`，恒在 0..=3）。实现 =
+    /// worker 用 pdfium 低层 `FPDFPage_SetRotation` 逐目标页改写 /Rotate 字典项 →
+    /// `save_raw_doc_to_bytes` 重编码镜像（`count` = 旋转后页数，不变）。只改 stores、
+    /// 不碰磁盘。成功回传 [`MemOpResult`]。
+    MemOpRotate(DocId, Vec<usize>, i32, mpsc::Sender<Result<MemOpResult>>),
     /// **提取多页到新文件**（wave7b）：`pages` 为 0 基待提取页数组，**可为任意顺序/非连续**、
     /// 允许少于全页（副本语义：按给定序逐段 `FPDF_ImportPages` 追加成新文档并落盘
     /// `out_path`，**不改变当前文档 / 不更新 stores**）。严格校验（K122/K124）：每页
@@ -830,6 +837,22 @@ impl PdfWorker {
         let (tx, rx) = mpsc::channel();
         self.tx
             .send((0, 0, WorkerMsg::MemOpBatchDelete(doc_id, pages, tx)))
+            .context("pdfium 工作线程已退出")?;
+        rx.recv().context("pdfium 工作线程已退出")?
+    }
+
+    /// **内存级**旋转页面（`pages` 为 0 基目标页数组、去重；逐页越界 → Err 零副作用）。
+    /// `quarter` = 顺时针 90° 步数（+1=CW 顺旋 90°、−1=CCW 逆旋 90°、0/±4 无操作）。
+    /// 只改 stores、不写盘。成功回传 [`MemOpResult`]（count = 旋转后页数，不变）。
+    pub fn mem_rotate_pages(
+        &self,
+        doc_id: DocId,
+        pages: Vec<usize>,
+        quarter: i32,
+    ) -> Result<MemOpResult> {
+        let (tx, rx) = mpsc::channel();
+        self.tx
+            .send((0, 0, WorkerMsg::MemOpRotate(doc_id, pages, quarter, tx)))
             .context("pdfium 工作线程已退出")?;
         rx.recv().context("pdfium 工作线程已退出")?
     }
@@ -1638,6 +1661,11 @@ impl PdfWorker {
                                 }
                                 Ok(unsafe { b.FPDF_GetPageCount(raw) } as usize)
                             });
+                        let _ = tx.send(result);
+                    }
+                    WorkerMsg::MemOpRotate(doc_id, pages, quarter, tx) => {
+                        let result =
+                            rotate_edit_mem(&mut stores, &docs, fpdf, doc_id, &pages, quarter);
                         let _ = tx.send(result);
                     }
                     WorkerMsg::ExportPages(doc_id, pages, out, tx) => {
