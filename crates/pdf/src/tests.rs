@@ -1562,7 +1562,7 @@
         zoom_wait_frames(cx, 40);
         let (c0, tl0, pf0) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.cover_reqs, v.tile_reqs, v.prefetch_reqs)
+            (v.obs.cover_reqs, v.obs.tile_reqs, v.obs.prefetch_reqs)
         });
         // 连续多档缩放（模拟连续滚轮事件流，每档后推进几帧），并观察**计数净增量**：
         // - `prefetch_reqs` 增长（防抖窗内只派 0.5 密度 preview）；
@@ -1586,7 +1586,7 @@
         zoom_wait_frames(cx, 30);
         let (c1, tl1, pf1) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.cover_reqs, v.tile_reqs, v.prefetch_reqs)
+            (v.obs.cover_reqs, v.obs.tile_reqs, v.obs.prefetch_reqs)
         });
         let d_cover = c1 - c0;
         let d_tile = tl1 - tl0;
@@ -1638,7 +1638,7 @@
         zoom_wait_frames(cx, 40);
         let (c0, tl0) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.cover_reqs, v.tile_reqs)
+            (v.obs.cover_reqs, v.obs.tile_reqs)
         });
         // 两档放大后不再缩放 → 防抖到期 → 收口。
         cx.simulate_event(zoom_wheel(true, 240.0));
@@ -3267,12 +3267,12 @@
         // 防抖到期收口 → 最终档 cover/tile 派发（非零游走）。
         let (c0, t0, r0) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.cover_reqs, v.tile_reqs, v.raster_reqs)
+            (v.obs.cover_reqs, v.obs.tile_reqs, v.obs.raster_reqs)
         });
         zoom_wait_frames(cx, 30);
         let (c1, t1, r1) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.cover_reqs, v.tile_reqs, v.raster_reqs)
+            (v.obs.cover_reqs, v.obs.tile_reqs, v.obs.raster_reqs)
         });
         eprintln!(
             "[Z2] 清后收口：cover {c0}→{c1} tile {t0}→{t1} raster {r0}→{r1}"
@@ -3305,7 +3305,7 @@
         >| {
             let (c0, t0) = cx.update(|_w, cx| {
                 let v = holder.borrow().as_ref().unwrap().read(cx);
-                (v.cover_reqs, v.tile_reqs)
+                (v.obs.cover_reqs, v.obs.tile_reqs)
             });
             for _ in 0..3 {
                 cx.simulate_event(zoom_wheel(true, 240.0));
@@ -3319,7 +3319,7 @@
             zoom_wait_frames(cx, 25);
             let (c1, t1) = cx.update(|_w, cx| {
                 let v = holder.borrow().as_ref().unwrap().read(cx);
-                (v.cover_reqs, v.tile_reqs)
+                (v.obs.cover_reqs, v.obs.tile_reqs)
             });
             (c1 - c0, t1 - t0)
         };
@@ -4153,7 +4153,7 @@
             std::thread::sleep(Duration::from_millis(2));
             (dispatch, burst_consumed) = cx.update(|_w, cx| {
                 let v = holder.borrow().as_ref().unwrap().read(cx);
-                (v.settle_tile_burst_dispatch, !v.settle_tile_burst)
+                (v.obs.settle_tile_burst_dispatch, !v.settle_tile_burst)
             });
             if dispatch > 0 {
                 break;
@@ -5532,7 +5532,7 @@
         // 阶段 1：Fast 带内持续滚动 18 帧 → 只派封面不派瓦片
         let (c0, t0) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.cover_reqs, v.tile_reqs)
+            (v.obs.cover_reqs, v.obs.tile_reqs)
         });
         let mut fast_frames = 0usize;
         let mut saw_pending_cover = false;
@@ -5548,8 +5548,8 @@
                     v.speed_state,
                     v.pending_cover.len(),
                     v.pending_tiles.len(),
-                    v.cover_reqs,
-                    v.tile_reqs,
+                    v.obs.cover_reqs,
+                    v.obs.tile_reqs,
                 )
             });
             if st.0 == crate::pdf::view::SpeedState::Fast {
@@ -5561,8 +5561,8 @@
         let (c1, t1, pc1, pt1) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             (
-                v.cover_reqs,
-                v.tile_reqs,
+                v.obs.cover_reqs,
+                v.obs.tile_reqs,
                 v.pending_cover.len(),
                 v.pending_tiles.len(),
             )
@@ -5688,8 +5688,8 @@
         let (c0, t0, pc0, pt0) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             (
-                v.cover_reqs,
-                v.tile_reqs,
+                v.obs.cover_reqs,
+                v.obs.tile_reqs,
                 v.pending_cover.len(),
                 v.pending_tiles.len(),
             )
@@ -5706,8 +5706,8 @@
                 let v = holder.borrow().as_ref().unwrap().read(cx);
                 (
                     v.speed_state,
-                    v.cover_reqs,
-                    v.tile_reqs,
+                    v.obs.cover_reqs,
+                    v.obs.tile_reqs,
                     v.pending_cover.len(),
                     v.pending_tiles.len(),
                 )
@@ -5721,7 +5721,7 @@
         }
         let (c1, t1) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.cover_reqs, v.tile_reqs)
+            (v.obs.cover_reqs, v.obs.tile_reqs)
         });
         eprintln!(
             "[F3-E2] pan_frames={pan_frames} all_veryfast={all_very_fast} cover {c0}→{c1} tile {t0}→{t1}"
@@ -6802,7 +6802,7 @@
         };
         // 校验「打开/长跳停稳后每可见页有底图 + 静置零加载」：阶段 s。
         let read_hits = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).loading_placeholder_hits.get())
+            cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.loading_placeholder_hits.get())
         };
         let check_phase = |cx: &mut gpui::VisualTestContext, tag: &str| {
             // 停稳后再推 5 帧静置，采样「加载中」计数是否零增长
@@ -6953,7 +6953,7 @@
         jump(cx, 20);
         settle(cx);
         // idle 期推 60 帧：空闲分支逐帧派发走廊 + 泵收集，直到 [vis±2] 填满/预算
-        let p0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).prefetch_reqs);
+        let p0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.prefetch_reqs);
         for _ in 0..60 {
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.run_until_parked();
@@ -6976,7 +6976,7 @@
                     p
                 })
                 .collect();
-            (v.prefetch_reqs, pages, bytes, off_y)
+            (v.obs.prefetch_reqs, pages, bytes, off_y)
         });
         eprintln!(
             "[F4-B] phase1 prefetch_reqs {p0}→{p1} covers={pf_covers:?} bytes={}MB off_y={off_y:.0}",
@@ -7072,7 +7072,7 @@
         }
         let (prefetch_reqs_before, pf_converged) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.prefetch_reqs, v.pending_prefetch_cover.is_empty())
+            (v.obs.prefetch_reqs, v.pending_prefetch_cover.is_empty())
         });
         // 再连推 30 帧静置：走廊在途保持 0、预取请求数不再增长（收敛而非空转）。
         let mut pf_never_nonempty = true;
@@ -7083,7 +7083,7 @@
             std::thread::sleep(Duration::from_millis(3));
             let (pf_inflight, reqs_now) = cx.update(|_w, cx| {
                 let v = holder.borrow().as_ref().unwrap().read(cx);
-                (v.pending_prefetch_cover.is_empty(), v.prefetch_reqs)
+                (v.pending_prefetch_cover.is_empty(), v.obs.prefetch_reqs)
             });
             pf_never_nonempty &= pf_inflight;
             reqs_stable &= reqs_now == prefetch_reqs_before;
@@ -7182,12 +7182,12 @@
 
         let read_hits = |cx: &mut gpui::VisualTestContext| {
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).loading_placeholder_hits.get()
+                holder.borrow().as_ref().unwrap().read(cx).obs.loading_placeholder_hits.get()
             })
         };
         let hits0 = read_hits(cx);
         let nav0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).nav_gen);
-        let cov0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).cover_reqs);
+        let cov0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.cover_reqs);
 
         // 一次性 30 页大跳（模拟滚动条拖到终点：单帧位移 ≫ JUMP_PAGES_THRESHOLD）
         cx.update(|_w, cx| {
@@ -7302,7 +7302,7 @@
         // 大跳确已发生（nav_gen 推进 + 落点封面派发）
         let (nav1, cov1) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.nav_gen, v.cover_reqs)
+            (v.nav_gen, v.obs.cover_reqs)
         });
         assert!(nav1 > nav0, "大跳应推进 nav_gen：{nav0}→{nav1}");
         assert!(cov1 > cov0, "大跳落点应派发封面：{cov0}→{cov1}");
@@ -7398,7 +7398,7 @@
 
         let (cov0, nav0) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.cover_reqs, v.nav_gen)
+            (v.obs.cover_reqs, v.nav_gen)
         });
         // 30 页大跳
         cx.update(|_w, cx| {
@@ -7443,7 +7443,7 @@
         let e2e_ms = wall0.elapsed().as_secs_f64() * 1e3;
         let (cov1, nav1) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.cover_reqs, v.nav_gen)
+            (v.obs.cover_reqs, v.nav_gen)
         });
         let dispatch_frames = pend_first_frame.map_or(0, |f| f + 1); // 落点→封面在途 = 派发段
         let render_frames = land30_frame.zip(pend_first_frame).map_or(0, |(l, p)| l.saturating_sub(p)); // 入队→入槽 = worker+collect 段
@@ -7551,7 +7551,7 @@
         };
         settle(cx);
 
-        let tile0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).tile_reqs);
+        let tile0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.tile_reqs);
         cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
                 v.scroll_to_page(30);
@@ -7576,7 +7576,7 @@
                         || s.mid.is_some()
                         || !s.tiles.is_empty()
                 };
-                (has(30), has(31), v.slots[30].cover.is_some(), v.tile_reqs > tile0)
+                (has(30), has(31), v.slots[30].cover.is_some(), v.obs.tile_reqs > tile0)
             });
             if base30 && t_base30.is_none() {
                 t_base30 = Some(f);
@@ -7729,7 +7729,7 @@
 
         let (nav0, cov0) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.nav_gen, v.cover_reqs)
+            (v.nav_gen, v.obs.cover_reqs)
         });
         assert_eq!(nav0, 0, "基线世代应 0");
 
@@ -7754,7 +7754,7 @@
             (
                 v.nav_gen,
                 v.pending_cover.len(),
-                v.cover_reqs,
+                v.obs.cover_reqs,
                 v.worker.as_ref().unwrap().navigate_gen(v.doc_id),
             )
         });
@@ -7873,7 +7873,7 @@
                 .filter(|(_, s)| s.prefetch_cover.is_some())
                 .map(|(p, _)| p)
                 .collect();
-            (v.prefetch_reqs, vis0, off_y, pages)
+            (v.obs.prefetch_reqs, vis0, off_y, pages)
         });
         assert!(p0 > 0, "初始 idle 走廊应已预取过（基线非零）");
         assert!(off0.abs() < 1.0, "起始应在文档顶部");
@@ -7897,7 +7897,7 @@
             let st = cx.update(|_w, cx| {
                 let v = holder.borrow().as_ref().unwrap().read(cx);
                 (
-                    v.prefetch_reqs,
+                    v.obs.prefetch_reqs,
                     v.speed_state == crate::pdf::view::SpeedState::VeryFast,
                 )
             });
@@ -7939,7 +7939,7 @@
                     p
                 })
                 .collect();
-            (v.prefetch_reqs, bytes, pages, vis1, off_y)
+            (v.obs.prefetch_reqs, bytes, pages, vis1, off_y)
         });
         eprintln!(
             "[L3] corridor_rearm prefetch {p0}→{p1} saw_veryfast={saw_veryfast} vis {vis0}→{vis1} off {off0:.0}→{off_y1:.0} pages0={pages0:?} pages1={pages1:?} bytes={}MB",
@@ -8043,7 +8043,7 @@
             false
         };
         assert!(settled_now(cx), "首屏应在 400 帧内停稳");
-        let t0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).tile_reqs);
+        let t0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.tile_reqs);
 
         // 远跳翻页（快速态走占位 → 停稳补封面）：目标页同样 affordable 且同密度 →
         // 封面先行供给、不得派发瓦片（旧语义翻页会补一屏瓦片 → `tile_reqs` 增长）。
@@ -8057,9 +8057,9 @@
         let (t1, cover_reqs, raster_reqs, n, sf) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             (
-                v.tile_reqs,
-                v.cover_reqs,
-                v.raster_reqs,
+                v.obs.tile_reqs,
+                v.obs.cover_reqs,
+                v.obs.raster_reqs,
                 v.page_count(),
                 _w.scale_factor(),
             )
@@ -8195,7 +8195,7 @@
         let ready_ms = t0.elapsed().as_secs_f64() * 1e3;
         let (tile_reqs, cover_reqs, raster_reqs, sf, dw, dh) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.tile_reqs, v.cover_reqs, v.raster_reqs, _w.scale_factor(), v.dims[0].0, v.dims[0].1)
+            (v.obs.tile_reqs, v.obs.cover_reqs, v.obs.raster_reqs, _w.scale_factor(), v.dims[0].0, v.dims[0].1)
         });
         eprintln!(
             "[BENCH-FIRST-SCREEN] ready_ms={:.0} tile_reqs={tile_reqs} cover_reqs={cover_reqs} raster_reqs={raster_reqs} settled={settled} sf={sf} dim0={dw:.0}x{dh:.0}",
@@ -8282,7 +8282,7 @@
 
         // 3) 连发无变化帧：被门控跳过（计数递增）、不产生待派、状态不掉
         let skips_before = cx
-            .update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).idle_gate_skips);
+            .update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.idle_gate_skips);
         for _ in 0..20 {
             cx.update(|_w, cx| {
                 holder
@@ -8297,7 +8297,7 @@
         let (skips_after, still) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             (
-                v.idle_gate_skips,
+                v.obs.idle_gate_skips,
                 (v.window_settled, v.pending_tiles.is_empty(), v.pending_cover.is_empty()),
             )
         });
@@ -8614,10 +8614,10 @@
         let ready_ms = t1.elapsed().as_secs_f64() * 1e3;
         let (tile0, cover0, rast0) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.tile_reqs, v.cover_reqs, v.raster_reqs)
+            (v.obs.tile_reqs, v.obs.cover_reqs, v.obs.raster_reqs)
         });
         let rerend0 =
-            cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).cover_re_renders);
+            cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.cover_re_renders);
 
         // Facing 深跳：0 -> n-5（位移 > JUMP_PAGES_THRESHOLD=7 → nav_gen++ + 落点 preview 底图）
         let target = (n as i64 - 5).max(1) as usize;
@@ -8670,9 +8670,9 @@
                     }
                 }
                 (
-                    v.tile_reqs,
-                    v.cover_reqs,
-                    v.raster_reqs,
+                    v.obs.tile_reqs,
+                    v.obs.cover_reqs,
+                    v.obs.raster_reqs,
                     covers_held,
                     mids_held,
                     thumbs_held,
@@ -8774,7 +8774,7 @@
         }
         let (c1, rr1, r1) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.cover_reqs, v.cover_re_renders, v.raster_reqs)
+            (v.obs.cover_reqs, v.obs.cover_re_renders, v.obs.raster_reqs)
         });
         eprintln!(
             "[T1-FIRST-SCREEN] cover_reqs={c1} cover_re_renders={rr1} raster_reqs={r1} settled={settled}"
@@ -8879,7 +8879,7 @@
                         .collect()
                 })
                 .unwrap_or_default();
-            (v.raster_reqs, v.tile_bytes, cover_ptr, tile_ptrs)
+            (v.obs.raster_reqs, v.tile_bytes, cover_ptr, tile_ptrs)
         });
         assert!(
             cover0.is_some() || !tiles0.is_empty(),
@@ -8931,7 +8931,7 @@
                         .collect()
                 })
                 .unwrap_or_default();
-            (v.raster_reqs, v.tile_bytes, cover_ptr, tile_ptrs)
+            (v.obs.raster_reqs, v.tile_bytes, cover_ptr, tile_ptrs)
         });
         assert_eq!(req1, req0, "切档后 worker 应收到 0 条新栅格命令（Render/RenderTile/Mid/Thumb）");
         assert_eq!(bytes1, bytes0, "切档不失效缓存槽：瓦片字节应保持不变");
@@ -8986,7 +8986,7 @@
                         .collect()
                 })
                 .unwrap_or_default();
-            (v.raster_reqs, v.tile_bytes, cover_ptr, tile_ptrs)
+            (v.obs.raster_reqs, v.tile_bytes, cover_ptr, tile_ptrs)
         });
         assert_eq!(req2, req0, "切回默认档同样应收到 0 条新栅格命令");
         let recolor_back = cx.update(|_w, cx| {
@@ -9150,7 +9150,7 @@
             }
         }
         let req0 = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).raster_reqs
+            holder.borrow().as_ref().unwrap().read(cx).obs.raster_reqs
         });
         // 各切档阶段统一「停稳」：泵/帧推进直到在途请求清空（真实 worker 渲染回传），
         // 再取 raster_reqs——避免「同门控 0 重栅」断言被未停稳的收尾派发污染。
@@ -9188,7 +9188,7 @@
         });
         settle(cx);
         let req1 = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).raster_reqs
+            holder.borrow().as_ref().unwrap().read(cx).obs.raster_reqs
         });
         assert!(
             req1 > req0,
@@ -9239,7 +9239,7 @@
         });
         settle(cx);
         let req2 = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).raster_reqs
+            holder.borrow().as_ref().unwrap().read(cx).obs.raster_reqs
         });
         assert_eq!(
             req2, req1,
@@ -9261,7 +9261,7 @@
         });
         settle(cx);
         let req3 = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).raster_reqs
+            holder.borrow().as_ref().unwrap().read(cx).obs.raster_reqs
         });
         assert!(
             req3 > req2,
@@ -9408,7 +9408,7 @@
             let v = holder.borrow().as_ref().unwrap().read(cx);
             v.worker.as_ref().unwrap().raw_cache_len(v.doc_id)
         });
-        let req0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).raster_reqs);
+        let req0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.raster_reqs);
 
         // 切夜间 → 泵/帧推进到重着色刷新收完。
         cx.update(|_w, cx| {
@@ -9445,15 +9445,15 @@
         let (scope_keys, received, req1, tiles_present) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             let scope_keys: Vec<(RawKind, usize, u32, u32)> = v
-                .recolor_scope
+                .obs.recolor_scope
                 .iter()
                 .map(|k: &RecolorKey| (k.kind, k.page, k.row, k.col))
                 .collect();
-            let received = v.recolor_received.clone();
+            let received = v.obs.recolor_received.clone();
             let tiles_present = v.slots.first().map_or(false, |s| {
                 s.cover.is_some() || !s.tiles.is_empty()
             });
-            (scope_keys, received, v.raster_reqs, tiles_present)
+            (scope_keys, received, v.obs.raster_reqs, tiles_present)
         });
 
         assert!(tiles_present, "首可视页应有在位封面/瓦片");
@@ -9589,7 +9589,7 @@
                 v.slots
                     .first()
                     .map_or(false, |s| s.cover.is_some() || !s.tiles.is_empty()),
-                v.cover_reqs,
+                v.obs.cover_reqs,
             )
         });
         assert_eq!(epoch, 2, "view 世代保持 2（apply_loaded 补推携带，worker 采纳对齐）");
@@ -9669,7 +9669,7 @@
                 break;
             }
         }
-        let req0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).raster_reqs);
+        let req0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.raster_reqs);
         let full_cache = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             v.worker.as_ref().unwrap().raw_cache_len(v.doc_id)
@@ -9709,11 +9709,11 @@
         let (scope_keys, received, req1) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             let scope_keys: Vec<(RawKind, usize, u32, u32)> = v
-                .recolor_scope
+                .obs.recolor_scope
                 .iter()
                 .map(|k: &RecolorKey| (k.kind, k.page, k.row, k.col))
                 .collect();
-            (scope_keys, v.recolor_received.clone(), v.raster_reqs)
+            (scope_keys, v.obs.recolor_received.clone(), v.obs.raster_reqs)
         });
         let scope_set: std::collections::HashSet<(RawKind, usize, u32, u32)> =
             scope_keys.iter().copied().collect();
@@ -9822,7 +9822,7 @@
                 break;
             }
         }
-        let req0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).raster_reqs);
+        let req0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.raster_reqs);
         // 全缓存条目数（含滚动路过的毒页）——与可见集 scope 对比「只刷可见集」的比例证据。
         let full_cache = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
@@ -9852,7 +9852,7 @@
                 std::thread::sleep(Duration::from_millis(2));
                 let (rc, pr, received_n) = cx.update(|_w, cx| {
                     let v = holder.borrow().as_ref().unwrap().read(cx);
-                    (v.raster_reqs, v.pending_recolor.is_none(), v.recolor_received.len())
+                    (v.obs.raster_reqs, v.pending_recolor.is_none(), v.obs.recolor_received.len())
                 });
                 if first_ready.is_none() && received_n > 0 {
                     // 首帧就绪：首个回传条目到达（view 已收集到重着色副本）。
@@ -9873,7 +9873,7 @@
             v[v.len() / 2]
         };
         let scope = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).recolor_scope.len()
+            holder.borrow().as_ref().unwrap().read(cx).obs.recolor_scope.len()
         });
         eprintln!(
             "[BENCH-RECOLOR] switch_ms_med={:.0} first_ready_ms_med={:.0} entries_final={entries_done:?} visible_scope={scope} full_cache={full_cache} raster_delta=0 rounds={}",
@@ -10909,7 +10909,7 @@
                     || s.prefetch_cover.is_some()
                     || s.mid.is_some()
                     || s.thumb.is_some(),
-                v.loading_placeholder_hits.get(),
+                v.obs.loading_placeholder_hits.get(),
             )
         });
         assert!(base_ok, "页 200 停稳后底图链应非空（A 线修复点）");
@@ -10924,7 +10924,7 @@
                     .as_ref()
                     .unwrap()
                     .read(cx)
-                    .loading_placeholder_hits
+                    .obs.loading_placeholder_hits
                     .get()
             })
         };
@@ -11099,7 +11099,7 @@
                     .as_ref()
                     .unwrap()
                     .read(cx)
-                    .loading_placeholder_hits
+                    .obs.loading_placeholder_hits
                     .get()
             })
         };

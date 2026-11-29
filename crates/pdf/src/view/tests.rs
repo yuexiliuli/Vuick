@@ -36,16 +36,8 @@
                     pending_tiles: HashMap::new(),
                     pending_cover: HashMap::new(),
                     pending_prefetch_cover: HashMap::new(),
-                    prefetch_reqs: 0,
-                    loading_placeholder_hits: std::cell::Cell::new(0),
-                    last_frame_tiles_drawn: std::cell::Cell::new(0),
+                    obs: ObsCounters::new(),
                     pending_recolor: None,
-                    raster_reqs: 0,
-                    recolor_scope: Vec::new(),
-                    recolor_received: Vec::new(),
-                    tile_reqs: 0,
-                    cover_reqs: 0,
-                    cover_re_renders: 0,
                     tile_bytes: 0,
                     tile_budget_state: None,
                     degrade_frames: HashMap::new(),
@@ -64,7 +56,6 @@
                     stop_small_frames: 0,
                     zoom_armed: false,
                     settle_tile_burst: false,
-                    settle_tile_burst_dispatch: 0,
                     zoom_idle_frames: 0,
                     zoom_epoch: 0,
                     scroll: ScrollHandle::new(),
@@ -104,7 +95,6 @@
                     scale_factor: 1.0,
                     window_sig: None,
                     window_settled: false,
-                    idle_gate_skips: 0,
                     reload_anchor: None,
                     restore_anchor: None,
                     restore_pending: None,
@@ -127,14 +117,9 @@
                     grid_scroll: ScrollHandle::new(),
                     grid_thumbs: HashMap::new(),
                     pending_grid: HashMap::new(),
-                    grid_last_range: std::cell::Cell::new((0, 0)),
-                    grid_last_drawn: std::cell::Cell::new(0),
-                    grid_placeholder_hits: std::cell::Cell::new(0),
                     grid_storm: false,
-                    grid_last_offset: 0.0,
                     grid_storm_idle_frames: 0,
                     grid_scroll_dir: 0,
-                    grid_dispatch_order: Vec::new(),
                     grid_storm_last_center: None,
                     grid_gen: 0,
                     grid_bytes: 0,
@@ -144,9 +129,9 @@
                     grid_press: None,
                     grid_drag: None,
                     grid_layout_cell: std::cell::RefCell::new(None),
+                    grid_layout_cache: std::cell::RefCell::new(None),
                     paged_layout_cell: std::cell::RefCell::new(None),
                     paged_fingerprint: None,
-                    paged_layout_rebuilds: 0,
                     grid_hold_on_reload: false,
             mode_switch_gen: 0,
                 };
@@ -313,16 +298,8 @@
                     pending_tiles: HashMap::new(),
                     pending_cover: HashMap::new(),
                     pending_prefetch_cover: HashMap::new(),
-                    prefetch_reqs: 0,
-                    loading_placeholder_hits: std::cell::Cell::new(0),
-                    last_frame_tiles_drawn: std::cell::Cell::new(0),
+                    obs: ObsCounters::new(),
                     pending_recolor: None,
-                    raster_reqs: 0,
-                    recolor_scope: Vec::new(),
-                    recolor_received: Vec::new(),
-                    tile_reqs: 0,
-                    cover_reqs: 0,
-                    cover_re_renders: 0,
                     tile_bytes: 0,
                     tile_budget_state: None,
                     degrade_frames: HashMap::new(),
@@ -341,7 +318,6 @@
                     stop_small_frames: 0,
                     zoom_armed: false,
                     settle_tile_burst: false,
-                    settle_tile_burst_dispatch: 0,
                     zoom_idle_frames: 0,
                     zoom_epoch: 0,
                     scroll: ScrollHandle::new(),
@@ -381,7 +357,6 @@
                     scale_factor: 1.0,
                     window_sig: None,
                     window_settled: false,
-                    idle_gate_skips: 0,
                     reload_anchor: None,
                     restore_anchor: None,
                     restore_pending: None,
@@ -404,14 +379,9 @@
                     grid_scroll: ScrollHandle::new(),
                     grid_thumbs: HashMap::new(),
                     pending_grid: HashMap::new(),
-                    grid_last_range: std::cell::Cell::new((0, 0)),
-                    grid_last_drawn: std::cell::Cell::new(0),
-                    grid_placeholder_hits: std::cell::Cell::new(0),
                     grid_storm: false,
-                    grid_last_offset: 0.0,
                     grid_storm_idle_frames: 0,
                     grid_scroll_dir: 0,
-                    grid_dispatch_order: Vec::new(),
                     grid_storm_last_center: None,
                     grid_gen: 0,
                     grid_bytes: 0,
@@ -421,9 +391,9 @@
                     grid_press: None,
                     grid_drag: None,
                     grid_layout_cell: std::cell::RefCell::new(None),
+                    grid_layout_cache: std::cell::RefCell::new(None),
                     paged_layout_cell: std::cell::RefCell::new(None),
                     paged_fingerprint: None,
-                    paged_layout_rebuilds: 0,
                     grid_hold_on_reload: false,
             mode_switch_gen: 0,
                 }
@@ -495,16 +465,8 @@
                     pending_tiles: HashMap::new(),
                     pending_cover: HashMap::new(),
                     pending_prefetch_cover: HashMap::new(),
-                    prefetch_reqs: 0,
-                    loading_placeholder_hits: std::cell::Cell::new(0),
-                    last_frame_tiles_drawn: std::cell::Cell::new(0),
+                    obs: ObsCounters::new(),
                     pending_recolor: None,
-                    raster_reqs: 0,
-                    recolor_scope: Vec::new(),
-                    recolor_received: Vec::new(),
-                    tile_reqs: 0,
-                    cover_reqs: 0,
-                    cover_re_renders: 0,
                     tile_bytes: 0,
                     tile_budget_state: None,
                     degrade_frames: HashMap::new(),
@@ -523,7 +485,6 @@
                     stop_small_frames: 0,
                     zoom_armed: false,
                     settle_tile_burst: false,
-                    settle_tile_burst_dispatch: 0,
                     zoom_idle_frames: 0,
                     zoom_epoch: 0,
                     scroll: ScrollHandle::new(),
@@ -563,7 +524,6 @@
                     scale_factor: 1.0,
                     window_sig: None,
                     window_settled: false,
-                    idle_gate_skips: 0,
                     reload_anchor: None,
                     restore_anchor: None,
                     restore_pending: None,
@@ -586,14 +546,9 @@
                     grid_scroll: ScrollHandle::new(),
                     grid_thumbs: HashMap::new(),
                     pending_grid: HashMap::new(),
-                    grid_last_range: std::cell::Cell::new((0, 0)),
-                    grid_last_drawn: std::cell::Cell::new(0),
-                    grid_placeholder_hits: std::cell::Cell::new(0),
                     grid_storm: false,
-                    grid_last_offset: 0.0,
                     grid_storm_idle_frames: 0,
                     grid_scroll_dir: 0,
-                    grid_dispatch_order: Vec::new(),
                     grid_storm_last_center: None,
                     grid_gen: 0,
                     grid_bytes: 0,
@@ -603,9 +558,9 @@
                     grid_press: None,
                     grid_drag: None,
                     grid_layout_cell: std::cell::RefCell::new(None),
+                    grid_layout_cache: std::cell::RefCell::new(None),
                     paged_layout_cell: std::cell::RefCell::new(None),
                     paged_fingerprint: None,
-                    paged_layout_rebuilds: 0,
                     grid_hold_on_reload: false,
             mode_switch_gen: 0,
                 };
@@ -676,16 +631,8 @@
             pending_tiles: HashMap::new(),
             pending_cover: HashMap::new(),
             pending_prefetch_cover: HashMap::new(),
-            prefetch_reqs: 0,
-            loading_placeholder_hits: std::cell::Cell::new(0),
-            last_frame_tiles_drawn: std::cell::Cell::new(0),
+            obs: ObsCounters::new(),
             pending_recolor: None,
-            raster_reqs: 0,
-            recolor_scope: Vec::new(),
-            recolor_received: Vec::new(),
-            tile_reqs: 0,
-            cover_reqs: 0,
-            cover_re_renders: 0,
             tile_bytes: 0,
             tile_budget_state: None,
             degrade_frames: HashMap::new(),
@@ -704,7 +651,6 @@
             stop_small_frames: 0,
             zoom_armed: false,
             settle_tile_burst: false,
-            settle_tile_burst_dispatch: 0,
             zoom_idle_frames: 0,
             zoom_epoch: 0,
             scroll: ScrollHandle::new(),
@@ -744,7 +690,6 @@
             scale_factor: 1.0,
             window_sig: None,
             window_settled: false,
-            idle_gate_skips: 0,
             reload_anchor: None,
             restore_anchor: None,
             restore_pending: None,
@@ -767,14 +712,9 @@
             grid_scroll: ScrollHandle::new(),
             grid_thumbs: HashMap::new(),
             pending_grid: HashMap::new(),
-            grid_last_range: std::cell::Cell::new((0, 0)),
-            grid_last_drawn: std::cell::Cell::new(0),
-            grid_placeholder_hits: std::cell::Cell::new(0),
             grid_storm: false,
-            grid_last_offset: 0.0,
             grid_storm_idle_frames: 0,
             grid_scroll_dir: 0,
-            grid_dispatch_order: Vec::new(),
             grid_storm_last_center: None,
             grid_gen: 0,
             grid_bytes: 0,
@@ -784,9 +724,9 @@
             grid_press: None,
             grid_drag: None,
             grid_layout_cell: std::cell::RefCell::new(None),
+            grid_layout_cache: std::cell::RefCell::new(None),
             paged_layout_cell: std::cell::RefCell::new(None),
             paged_fingerprint: None,
-            paged_layout_rebuilds: 0,
             grid_hold_on_reload: false,
             mode_switch_gen: 0,
         }
@@ -1341,7 +1281,7 @@
                     );
                 }
             });
-            ent.read(cx).loading_placeholder_hits.get()
+            ent.read(cx).obs.loading_placeholder_hits.get()
         });
         cx.update(|_w, cx| {
             holder
@@ -1356,9 +1296,9 @@
         let (drawn1, partial, hits1) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             (
-                v.last_frame_tiles_drawn.get(),
+                v.obs.last_frame_tiles_drawn.get(),
                 v.slots[page].tiles.len(),
-                v.loading_placeholder_hits.get(),
+                v.obs.loading_placeholder_hits.get(),
             )
         });
         assert!(
@@ -1394,9 +1334,9 @@
         let (drawn2, full, hits2) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             (
-                v.last_frame_tiles_drawn.get(),
+                v.obs.last_frame_tiles_drawn.get(),
                 v.slots[page].tiles.len(),
-                v.loading_placeholder_hits.get(),
+                v.obs.loading_placeholder_hits.get(),
             )
         });
         assert_eq!(
@@ -2260,7 +2200,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .paged_layout_rebuilds
+                .obs.paged_layout_rebuilds
         });
         assert!(
             settled >= 1,
@@ -2277,7 +2217,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .paged_layout_rebuilds
+                .obs.paged_layout_rebuilds
         });
         let fp_before =
             cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).paged_fingerprint);
@@ -2295,7 +2235,7 @@
             cx.run_until_parked();
             (resized, fp_after) = cx.update(|_w, cx| {
                 let v = holder.borrow().as_ref().unwrap().read(cx);
-                (v.paged_layout_rebuilds, v.paged_fingerprint)
+                (v.obs.paged_layout_rebuilds, v.paged_fingerprint)
             });
             if resized > still {
                 break;
@@ -3176,7 +3116,7 @@
         );
         let (range, drawn) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.grid_last_range.get(), v.grid_last_drawn.get())
+            (v.obs.grid_last_range.get(), v.obs.grid_last_drawn.get())
         });
         assert_eq!(
             range,
@@ -3385,7 +3325,7 @@
                     .as_ref()
                     .unwrap()
                     .read(cx)
-                    .grid_last_range
+                    .obs.grid_last_range
                     .get()
             });
             if band == band_after {
@@ -3402,7 +3342,7 @@
             (
                 v.grid_card_width(),
                 v.grid_mode(),
-                v.grid_last_range.get(),
+                v.obs.grid_last_range.get(),
                 v.grid_zoom,
                 v.zoom,
             )
@@ -4064,7 +4004,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .grid_placeholder_hits
+                .obs.grid_placeholder_hits
                 .get()
         });
         cx.simulate_event(grid_zoom_wheel(true, 240.0));
@@ -4083,7 +4023,7 @@
             let (hits, now_replaced) = cx.update(|_w, cx| {
                 let v = holder.borrow().as_ref().unwrap().read(cx);
                 (
-                    v.grid_placeholder_hits.get(),
+                    v.obs.grid_placeholder_hits.get(),
                     v.grid_thumbs.values().any(|t| t.bucket == bucket_after),
                 )
             });
@@ -4182,7 +4122,7 @@
         );
         let (range, drawn) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.grid_last_range.get(), v.grid_last_drawn.get())
+            (v.obs.grid_last_range.get(), v.obs.grid_last_drawn.get())
         });
         assert_eq!(
             range,
@@ -4318,7 +4258,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .grid_placeholder_hits
+                .obs.grid_placeholder_hits
                 .get()
         });
         // 目标页 = 旧带末页（离开可视 / 仍在带或保留窗内），滚回时应保留不重载
@@ -4338,7 +4278,7 @@
         let (hits_back, has_target, target_pending) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             (
-                v.grid_placeholder_hits.get(),
+                v.obs.grid_placeholder_hits.get(),
                 v.grid_thumbs.get(&target).is_some(),
                 v.pending_grid.contains_key(&target),
             )
@@ -5030,7 +4970,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .grid_placeholder_hits
+                .obs.grid_placeholder_hits
                 .get()
         });
         let _ = storm_scroll_frames(&holder, cx, 5);
@@ -5050,7 +4990,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .grid_placeholder_hits
+                .obs.grid_placeholder_hits
                 .get()
         });
         let delta = hits_after - hits_before;
@@ -5123,7 +5063,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .grid_placeholder_hits
+                .obs.grid_placeholder_hits
                 .get()
         });
         for _ in 0..5 {
@@ -5139,7 +5079,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .grid_placeholder_hits
+                .obs.grid_placeholder_hits
                 .get()
         });
         assert_eq!(
@@ -5303,7 +5243,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .grid_placeholder_hits
+                .obs.grid_placeholder_hits
                 .get()
         });
         eprintln!(
@@ -5354,7 +5294,7 @@
                         evicted += 1;
                     }
                 }
-                (unloaded, kept, evicted, v.grid_placeholder_hits.get())
+                (unloaded, kept, evicted, v.obs.grid_placeholder_hits.get())
             });
             rows_out.push((off, unloaded, kept, evicted, hits));
             prev_band = cx.update(|_w, cx| {
@@ -5441,7 +5381,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .grid_placeholder_hits
+                .obs.grid_placeholder_hits
                 .get()
         });
         eprintln!(
@@ -5673,7 +5613,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .grid_placeholder_hits
+                .obs.grid_placeholder_hits
                 .get()
         });
         let cache_before = worker.grid_cache_len(doc_id);
@@ -5725,7 +5665,7 @@
                         evicted += 1;
                     }
                 }
-                (unloaded, kept, evicted, v.grid_placeholder_hits.get())
+                (unloaded, kept, evicted, v.obs.grid_placeholder_hits.get())
             });
             rows_out.push((*off, unloaded, kept, evicted, hits));
             prev_band = cx.update(|_w, cx| {
@@ -5819,7 +5759,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .grid_placeholder_hits
+                .obs.grid_placeholder_hits
                 .get()
         });
         let cache_after = worker.grid_cache_len(doc_id);
@@ -6154,7 +6094,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .grid_placeholder_hits
+                .obs.grid_placeholder_hits
                 .get()
         });
         // 回滚到顶部（原近带仍驻留 → 缓存命中）。
@@ -6196,7 +6136,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .grid_placeholder_hits
+                .obs.grid_placeholder_hits
                 .get()
         });
         let return_delta = hits_after - hits_before;
@@ -6365,7 +6305,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .grid_placeholder_hits
+                .obs.grid_placeholder_hits
                 .get()
         });
         // 回滚到中段原近带（直接落到中段行顶，单帧跳变——中间无逐行穿行带）。
@@ -6408,7 +6348,7 @@
                 .as_ref()
                 .unwrap()
                 .read(cx)
-                .grid_placeholder_hits
+                .obs.grid_placeholder_hits
                 .get()
         });
         let return_delta = hits_after - hits_before;
@@ -6537,7 +6477,7 @@
             );
             let (s, e) = grid_visible_range(&l, jump_off, b.size.height.as_f32()).unwrap_or((0, 0));
             (
-                v.grid_dispatch_order.clone(),
+                v.obs.grid_dispatch_order.clone(),
                 v.grid_storm,
                 v.grid_scroll_dir,
                 (s + e) / 2,
@@ -8333,7 +8273,7 @@
         // 真实渲染路径：无图页从第一帧就落占位。
         let (hits, has_thumb) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.grid_placeholder_hits.get(), v.grid_thumbs.contains_key(&0))
+            (v.obs.grid_placeholder_hits.get(), v.grid_thumbs.contains_key(&0))
         });
         assert!(hits > 0, "无图页应落占位（从一开始显示），hits={hits}");
         assert!(!has_thumb, "合成 viewer 无 worker → 页 0 无缩略图");
@@ -8433,7 +8373,7 @@
         let (baseline, id0_pre, id1_pre) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             (
-                v.grid_placeholder_hits.get(),
+                v.obs.grid_placeholder_hits.get(),
                 v.grid_thumbs.get(&0).map(|t| t.image.id.0).unwrap_or(0),
                 v.grid_thumbs.get(&1).map(|t| t.image.id.0).unwrap_or(0),
             )
@@ -8464,7 +8404,7 @@
                         && v.dims[1] == (d1.1, d1.0),
                     v.grid_thumbs.contains_key(&0),
                     v.grid_thumbs.contains_key(&1),
-                    v.grid_placeholder_hits.get(),
+                    v.obs.grid_placeholder_hits.get(),
                     v.grid_thumbs.get(&0).map(|t| t.bucket).unwrap_or(0),
                     v.grid_thumbs.get(&1).map(|t| t.bucket).unwrap_or(0),
                     v.grid_thumbs.get(&0).map(|t| t.image.id.0).unwrap_or(0),
@@ -9696,8 +9636,8 @@ fn storm_view_snapshot(
     vcx.update(|_w, cx| {
         let v = holder.borrow().as_ref().unwrap().read(cx);
         (
-            v.raster_reqs,
-            v.prefetch_reqs,
+            v.obs.raster_reqs,
+            v.obs.prefetch_reqs,
             v.nav_gen,
             v.speed_state,
             v.pending_tiles.len()

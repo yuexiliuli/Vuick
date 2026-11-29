@@ -77,7 +77,7 @@ impl PdfViewer {
                     PAGE_PAD_X,  // 四周外白（X/Y 取齐 = PAGE_PAD_X，防分页几何不对称）
                 ));
                 self.paged_fingerprint = Some(fp);
-                self.paged_layout_rebuilds += 1;
+                self.obs.paged_layout_rebuilds += 1;
             }
         } else {
             // 连续/网格/空文档：清掉残留分页快照与指纹（模式切换后渲染走连续/网格分支，
@@ -319,7 +319,7 @@ impl PdfViewer {
                     crate::pdf::timing_ms()
                 );
             }
-            self.idle_gate_skips += 1;
+            self.obs.idle_gate_skips += 1;
             // F4 空闲预取走廊（WPS「好像全部已加载」的来源）：静置帧早退**之前**为走廊
             // [vis±2] 补 0.5 密度封面——idle 四队列全空（上方已核），把低成本整页底图在
             // 空闲期消化掉；高速平移（VeryFast）切入时新页大概率已有可显示底图。派发在途后
@@ -630,7 +630,7 @@ impl PdfViewer {
         // 低清派发 + 占位弱化）；连续 GRID_STORM_IDLE_FRAMES 帧几乎静止 → 退出（idle 升级
         // 接管）。风暴标志本帧即被 schedule_grid_thumbs / build_grid_cards 同帧读取。
         let off = f32::from(-self.grid_scroll.offset().y);
-        if (off - self.grid_last_offset).abs() >= GRID_STORM_CHANGE_PX {
+        if (off - self.obs.grid_last_offset).abs() >= GRID_STORM_CHANGE_PX {
             self.grid_storm = true;
             self.grid_storm_idle_frames = 0;
         } else {
@@ -641,13 +641,13 @@ impl PdfViewer {
         }
         // 滚动方向（本批「方向感知预取」）：偏移显著增大 = 向下滚（dir=+1，超前补下方大行号
         // 页）、显著减小 = 向上滚（dir=−1）；静止微移保持上一方向（防抖动翻转）。
-        let delta = off - self.grid_last_offset;
+        let delta = off - self.obs.grid_last_offset;
         if delta >= GRID_STORM_CHANGE_PX {
             self.grid_scroll_dir = 1;
         } else if delta <= -GRID_STORM_CHANGE_PX {
             self.grid_scroll_dir = -1;
         }
-        self.grid_last_offset = off;
+        self.obs.grid_last_offset = off;
         // 带宽预熟**滚动重定中心推送（节流）**（本线）：每帧按当前视口计算 `(中心页, 近/中带
         // 区间, 全清桶)`，与上次推送比较——只有**跨行/跨桶**（几何真正变化）才 `set_grid_prewarm`
         // 重新定心（同一窗口内静止/微移幂等跳过）。滚动把中心重定 → worker 从新中心重扫

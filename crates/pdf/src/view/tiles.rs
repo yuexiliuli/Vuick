@@ -266,14 +266,14 @@ impl PdfViewer {
             // （每突发帧前置零再累加；headless 断言「出清预算到位」的确定性证据，不依赖 worker）。
             let (budget, burst) = if self.settle_tile_burst {
                 let b = config::pdf::SETTLE_TILE_BURST_MAX.saturating_sub(self.pending_tiles.len());
-                self.settle_tile_burst_dispatch = 0;
+                self.obs.settle_tile_burst_dispatch = 0;
                 (b, b.saturating_sub(TILE_INFLIGHT))
             } else {
                 (TILE_INFLIGHT.saturating_sub(self.pending_tiles.len()), 0)
             };
             self.settle_tile_burst = false;
             if burst > 0 {
-                self.settle_tile_burst_dispatch += burst as u64;
+                self.obs.settle_tile_burst_dispatch += burst as u64;
             }
             for (page, row, col, _) in need.into_iter().take(budget) {
                 let scale = render_scale(
@@ -293,8 +293,8 @@ impl PdfViewer {
                     self.nav_gen,    // L2.2：发送时打戳当前导航世代
                     self.zoom_epoch, // Z2：发送时打戳当前缩放世代
                 );
-                self.raster_reqs += 1; // 切档不重栅回归计数
-                self.tile_reqs += 1; // T1 首屏「封面 vs 瓦片」构成计数
+                self.obs.raster_reqs += 1; // 切档不重栅回归计数
+                self.obs.tile_reqs += 1; // T1 首屏「封面 vs 瓦片」构成计数
                 self.pending_tiles
                     .insert((page, row, col), (scale, self.nav_gen, rx));
             }
@@ -379,7 +379,7 @@ impl PdfViewer {
             }
             self.slots[page].thumb_loading = true;
             let rx = worker.request_thumb(self.doc_id, page, self.nav_gen, self.zoom_epoch); // L2.2 enqueue-n_gen
-            self.raster_reqs += 1; // 切档不重栅回归计数
+            self.obs.raster_reqs += 1; // 切档不重栅回归计数
             self.pending_thumb.insert(page, (self.nav_gen, rx));
             budget -= 1;
         }
@@ -515,8 +515,8 @@ impl PdfViewer {
                 self.nav_gen,    // L2.2 enqueue-n_gen
                 self.zoom_epoch, // Z2：发送时打戳当前缩放世代
             );
-            self.raster_reqs += 1; // 切档不重栅回归计数
-            self.prefetch_reqs += 1; // F4 观测计数（断言 idle 预取确实发生）
+            self.obs.raster_reqs += 1; // 切档不重栅回归计数
+            self.obs.prefetch_reqs += 1; // F4 观测计数（断言 idle 预取确实发生）
             self.pending_prefetch_cover
                 .insert(page, (pscale, self.nav_gen, rx));
             budget -= 1;
@@ -747,7 +747,7 @@ impl PdfViewer {
                 let stale = slot.cover.is_some() && (slot.cover_scale - cscale).abs() > 1e-4;
                 if stale && let Some(old) = slot.cover.take() {
                     slot.prev_cover = Some(old);
-                    self.cover_re_renders += 1;
+                    self.obs.cover_re_renders += 1;
                 }
             }
             // 整页不超预算 且 无封面 且 未在途 → 派发（W2：封面已拉黑页跳过——不盲目重试，
@@ -777,8 +777,8 @@ impl PdfViewer {
                     self.nav_gen,
                     self.zoom_epoch,
                 ); // L2.2+Z2 stamp
-                self.raster_reqs += 1; // 切档不重栅回归计数
-                self.cover_reqs += 1; // T1 首屏「封面 vs 瓦片」构成计数
+                self.obs.raster_reqs += 1; // 切档不重栅回归计数
+                self.obs.cover_reqs += 1; // T1 首屏「封面 vs 瓦片」构成计数
                 // 记录**请求时** recolor 世代（NIT：旧世代请求的失败不拉黑，语义纯净）。
                 // L2.4：记录导航世代 nav_gen（大跳世代推进时按世代清旧条目、预算立即释放）。
                 self.pending_cover
@@ -1129,7 +1129,7 @@ impl PdfViewer {
                     self.nav_gen,
                     self.zoom_epoch,
                 ); // L2.2+Z2 stamp
-                self.raster_reqs += 1; // 切档不重栅回归计数
+                self.obs.raster_reqs += 1; // 切档不重栅回归计数
                 self.pending_mid.insert(page, (self.nav_gen, rx));
                 budget -= 1;
             }
@@ -1153,7 +1153,7 @@ impl PdfViewer {
                 }
                 self.slots[page].thumb_loading = true;
                 let rx = worker.request_thumb(self.doc_id, page, self.nav_gen, self.zoom_epoch); // L2.2 enqueue-n_gen
-                self.raster_reqs += 1; // 切档不重栅回归计数
+                self.obs.raster_reqs += 1; // 切档不重栅回归计数
                 self.pending_thumb.insert(page, (self.nav_gen, rx));
                 tb -= 1;
             }
@@ -1197,7 +1197,7 @@ impl PdfViewer {
         );
         let offset = f32::from(-self.grid_scroll.offset().y);
         let Some((start, end)) = grid_visible_range(&layout, offset, vh) else {
-            self.grid_dispatch_order.clear();
+            self.obs.grid_dispatch_order.clear();
             return;
         };
         // A′ 中心优先派发：带内页按「距可视中心行距离」由近及远（次 key 页下标升序）——
@@ -1219,7 +1219,7 @@ impl PdfViewer {
         } else {
             band_pages.sort_by_key(|&i| (i.abs_diff(center), i));
         }
-        self.grid_dispatch_order.clear();
+        self.obs.grid_dispatch_order.clear();
         // 全清/低清两档的 view 侧分桶统一沿用既有口径 `grid_bucket_width(请求卡宽)`（逻辑
         // 卡宽、scale-blind，与 worker 内部 `卡宽×scale` 的渲染宽解耦——view 侧 bucket 只是
         // 「当前全清桶 vs 低清/旧桶桥」的判别标签）。低清档传给 worker 的卡宽 `quick_card`：
@@ -1255,7 +1255,7 @@ impl PdfViewer {
                         self.zoom_epoch,
                     );
                     self.pending_grid.insert(i, (self.grid_gen, full_card, rx));
-                    self.grid_dispatch_order.push(i);
+                    self.obs.grid_dispatch_order.push(i);
                     budget -= 1;
                 }
             } else {
@@ -1275,7 +1275,7 @@ impl PdfViewer {
                         self.zoom_epoch,
                     );
                     self.pending_grid.insert(i, (self.grid_gen, quick_card, rx));
-                    self.grid_dispatch_order.push(i);
+                    self.obs.grid_dispatch_order.push(i);
                     budget -= 1;
                 }
             }
@@ -1309,7 +1309,7 @@ impl PdfViewer {
                     self.zoom_epoch,
                 );
                 self.pending_grid.insert(i, (self.grid_gen, quick_card, rx));
-                self.grid_dispatch_order.push(i);
+                self.obs.grid_dispatch_order.push(i);
                 quick_budget -= 1;
             }
             // 段 B：全清升级——带内「已有图（低清/旧桶桥）」页派全清替换（预算
@@ -1340,7 +1340,7 @@ impl PdfViewer {
                     self.zoom_epoch,
                 );
                 self.pending_grid.insert(i, (self.grid_gen, full_card, rx));
-                self.grid_dispatch_order.push(i);
+                self.obs.grid_dispatch_order.push(i);
                 full_budget -= 1;
             }
         } else {
@@ -1367,7 +1367,7 @@ impl PdfViewer {
                     self.zoom_epoch,
                 );
                 self.pending_grid.insert(i, (self.grid_gen, full_card, rx));
-                self.grid_dispatch_order.push(i);
+                self.obs.grid_dispatch_order.push(i);
                 budget -= 1;
             }
         }
@@ -1977,8 +1977,8 @@ impl PdfViewer {
                 self.nav_gen,    // L2.2 enqueue-n_gen（世代语义不变）
                 self.zoom_epoch, // Z2：发送时打戳当前缩放世代
             );
-            self.raster_reqs += 1;
-            self.prefetch_reqs += 1; // F4 观测计数（降级 preview 与走廊同计通道，预算语义一致）
+            self.obs.raster_reqs += 1;
+            self.obs.prefetch_reqs += 1; // F4 观测计数（降级 preview 与走廊同计通道，预算语义一致）
             self.pending_prefetch_cover
                 .insert(page, (pscale, self.nav_gen, rx));
         }
@@ -2173,7 +2173,7 @@ impl PdfViewer {
             };
             // 回归计数：记录收到的条目 key（含被守卫丢弃者）——「切档只刷可见集」断言：
             // 收到的集合 == 请求的可见集 scope（窗外/已淘汰条目不回传）。
-            self.recolor_received
+            self.obs.recolor_received
                 .push((entry.kind, entry.page, entry.row, entry.col));
             if entry.page >= self.dims.len() {
                 continue;
@@ -2734,8 +2734,8 @@ impl PdfViewer {
                 self.nav_gen, // L2.2 enqueue-gen（跳变后续世代推进可清 stale，只渲最新落点）
                 self.zoom_epoch, // Z2：发送时打戳当前缩放世代
             );
-            self.raster_reqs += 1;
-            self.prefetch_reqs += 1; // F4 观测计数（跳变铺底也计走廊预取，预算/收敛语义一致）
+            self.obs.raster_reqs += 1;
+            self.obs.prefetch_reqs += 1; // F4 观测计数（跳变铺底也计走廊预取，预算/收敛语义一致）
             self.pending_prefetch_cover
                 .insert(page, (pscale, self.nav_gen, rx));
         }
@@ -2841,8 +2841,8 @@ impl PdfViewer {
                 self.nav_gen, // L2.2 enqueue-n_gen（世代语义不变：防抖收口后下一档若推进可清 stale）
                 self.zoom_epoch, // Z2：发送时打戳当前缩放世代
             );
-            self.raster_reqs += 1;
-            self.prefetch_reqs += 1; // F4 观测计数（缩放 preview 与走廊同计通道，预算/收敛语义一致）
+            self.obs.raster_reqs += 1;
+            self.obs.prefetch_reqs += 1; // F4 观测计数（缩放 preview 与走廊同计通道，预算/收敛语义一致）
             self.pending_prefetch_cover
                 .insert(page, (pscale, self.nav_gen, rx));
             budget -= 1;

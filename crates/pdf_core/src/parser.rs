@@ -41,7 +41,7 @@ pub(crate) use text_cache::*;
 pub use types::*;
 pub use writeback::*;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::raw::c_int;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1511,7 +1511,7 @@ impl PdfWorker {
                                 doc_id,
                                 needle: needle.chars().collect(),
                                 next_page: 0,
-                                page_count: doc.pages().len().max(0) as usize,
+                                page_count: doc.pages().len() as usize,
                                 hits: Vec::new(),
                                 truncated: false,
                                 tx,
@@ -1645,6 +1645,9 @@ impl PdfWorker {
                             writeback_edit_mem(&mut stores, &docs, fpdf, doc_id, |b, raw| {
                                 let count = unsafe { b.FPDF_GetPageCount(raw) } as usize;
                                 // 逐页校验 + 去重（重复项只删一次，不视作错误）。
+                                // HashSet 记录已见页：插入成功 = 首次出现 → 保序收集（O(n)，
+                                // 替代原 `Vec::contains` 的 O(n²)）。
+                                let mut seen: HashSet<usize> = HashSet::with_capacity(pages.len());
                                 let mut to_delete: Vec<usize> = Vec::with_capacity(pages.len());
                                 for &p in pages.iter() {
                                     if p >= count {
@@ -1652,7 +1655,7 @@ impl PdfWorker {
                                             "页码越界：批量删除第 {p} 页（共 {count} 页）"
                                         ));
                                     }
-                                    if !to_delete.contains(&p) {
+                                    if seen.insert(p) {
                                         to_delete.push(p);
                                     }
                                 }
@@ -1904,6 +1907,18 @@ impl PdfWorker {
             //      已到达的批次。全部回传完（keys 空）→ 记录 `last_refreshed`、断通道；
             //      raw 恒为未着色单真值（现算现发，绝不改缓存）。
             if let Some(mut pr) = pending_refresh.take() {
+                // 预建 (kind,page,row,col)→条目下标 索引：每 key O(1) 查，替代原逐 key
+                // 线性扫描缓存的 O(keys×cache)。本块内 raw_cache 不被改动，整块复用同一
+                // 不可变借用（cache_vec），batch 内 `&RawEntry` 亦借用自它。
+                let cache_vec = raw_cache.get(&pr.doc_id);
+                let index: HashMap<(RawKind, usize, u32, u32), usize> = cache_vec
+                    .map(|v| {
+                        v.iter()
+                            .enumerate()
+                            .map(|(i, e)| ((e.kind, e.page, e.row, e.col), i))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 let mut budget = RECOLOR_BATCH_BYTES as i64;
                 let mut batch: Vec<&RawEntry> = Vec::new();
                 while let Some(key) = pr.keys.front().copied() {
@@ -1913,13 +1928,10 @@ impl PdfWorker {
                     // 封面恰是最早写入的最旧条目，最易被挤出 → 刷新对该 key 为空跳过 = **部分
                     // 刷新**（回传 ⊆ 仍驻留缓存的可见集子集），靠下一交互重渲恢复——这是预算
                     // 取舍下的预期行为，不是缺陷（WARN-1 注释 + WARN-2 专项测试钉死）。
-                    let raw = raw_cache.get(&pr.doc_id).and_then(|v| {
-                        v.iter().find(|e| {
-                            e.kind == key.kind
-                                && e.page == key.page
-                                && e.row == key.row
-                                && e.col == key.col
-                        })
+                    let raw = cache_vec.and_then(|v| {
+                        index
+                            .get(&(key.kind, key.page, key.row, key.col))
+                            .map(|&i| &v[i])
                     });
                     match raw {
                         Some(raw) => {

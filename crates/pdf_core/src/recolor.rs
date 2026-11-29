@@ -470,19 +470,27 @@ fn shade_fullband(
     ink_g: f32,
     ink_b: f32,
 ) {
+    // 预计算 3×[u8;256] 查找表（li→BGRA）：表项 = round(bg + (ink-bg)×FULLBAND_WEIGHT_LUT[li])，
+    // 与原逐像素算式逐位一致（同一 f32 运算，仅把循环不变的 bg/ink 提到循环外）。内层每像素
+    // 由「3× f32 mul+add+round」降为「整数亮度 → 3 次查表 + 写」。
+    let mut lut_b = [0u8; 256];
+    let mut lut_g = [0u8; 256];
+    let mut lut_r = [0u8; 256];
+    for li in 0..256 {
+        let w = FULLBAND_WEIGHT_LUT[li];
+        lut_b[li] = (bg_b + (ink_b - bg_b) * w).round() as u8;
+        lut_g[li] = (bg_g + (ink_g - bg_g) * w).round() as u8;
+        lut_r[li] = (bg_r + (ink_r - bg_r) * w).round() as u8;
+    }
     let n = bgra.len() / 4;
     let mut i = 0usize;
     for _ in 0..n {
         // FullBand 输出只依赖整数亮度（不读原色）——整段亮度单调重映射到纸↔墨轴。
         let li = ((299 * (bgra[i + 2] as u32) + 587 * (bgra[i + 1] as u32) + 114 * (bgra[i] as u32))
             / 1000) as usize;
-        let w = FULLBAND_WEIGHT_LUT[li];
-        let b = bg_b + (ink_b - bg_b) * w;
-        let g = bg_g + (ink_g - bg_g) * w;
-        let r = bg_r + (ink_r - bg_r) * w;
-        bgra[i] = b.round() as u8;
-        bgra[i + 1] = g.round() as u8;
-        bgra[i + 2] = r.round() as u8;
+        bgra[i] = lut_b[li];
+        bgra[i + 1] = lut_g[li];
+        bgra[i + 2] = lut_r[li];
         bgra[i + 3] = 255;
         i += 4;
     }

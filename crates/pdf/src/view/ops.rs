@@ -76,15 +76,8 @@ impl PdfViewer {
                 .await;
             let _ = this.update(cx, move |v, cx| match res {
                 Ok(mem) => {
-                    v.last_modify_error = None;
-                    // 撤销条目：恢复操作前的内存镜像 + 操作前待存注释快照
-                    v.push_undo_restore(mem.before, v.pending_annots.clone());
-                    v.pending_page_ops += 1;
-                    shift(&mut v.pending_annots);
-                    // 结构变了 → 灰框几何可能漂移，清空最稳
-                    v.focused_annot = None;
-                    v.open_from_bytes(mem.after, anchor, cx);
-                    cx.notify();
+                    // 公共尾样板；anchor = 重载后定位页（插页/删页保位）。
+                    v.finish_mem_op(mem, &*shift, anchor, cx);
                 }
                 Err(e) => {
                     v.last_modify_error = Some(format!("{e:#}"));
@@ -191,20 +184,16 @@ impl PdfViewer {
                 .await;
             let _ = this.update(cx, move |v, cx| match res {
                 Ok(mem) => {
-                    v.last_modify_error = None;
-                    // 撤销条目：恢复操作前的内存镜像 + 操作前待存注释快照
-                    v.push_undo_restore(mem.before, v.pending_annots.clone());
-                    v.pending_page_ops += 1;
-                    // 待存注释按反查表平移（页随重排落到新位置）。
-                    for a in v.pending_annots.iter_mut() {
-                        if let Some(&np) = inv.get(a.page) {
-                            a.page = np;
+                    // 待存注释按反查表重排（页随重排落到新位置）；reorder 无 shift 变量，
+                    // 就地闭包作 shift 钩子传入（在撤销快照之后、清焦之前施加，保序）。
+                    let shift = |annots: &mut Vec<PendingAnnot>| {
+                        for a in annots.iter_mut() {
+                            if let Some(&np) = inv.get(a.page) {
+                                a.page = np;
+                            }
                         }
-                    }
-                    // 结构变了 → 灰框几何可能漂移，清空最稳。
-                    v.focused_annot = None;
-                    v.open_from_bytes(mem.after, None, cx);
-                    cx.notify();
+                    };
+                    v.finish_mem_op(mem, &shift, None, cx);
                 }
                 Err(e) => {
                     v.last_modify_error = Some(format!("{e:#}"));
@@ -269,45 +258,37 @@ impl PdfViewer {
                 .await;
             let _ = this.update(cx, move |v, cx| match res {
                 Ok(mem) => {
-                    v.last_modify_error = None;
-                    // 撤销条目：恢复操作前的内存镜像 + 操作前待存注释快照（**快照含旋转前旧
-                    // quads**，撤销时与旧 /Rotate 字节配对恢复自洽——旧快照不改动）。
-                    v.push_undo_restore(mem.before, v.pending_annots.clone());
-                    v.pending_page_ops += 1;
-                    // 旋转后待存注释 quads 同步变换（仅 in-flight live pending）。每页新显示
-                    // 尺寸 = 旧 dims 宽高互换（quarter 奇）或不变（偶），与重载后 dims 一致；
-                    // quads 经 rotate_box_quarters 按增量 quarter 烘焙到新显示空间（与文本
-                    // re-bake 逐点吻合；非 0 前置旋转复用同一切换表核验亦然，K190 参数化）。
-                    let q = quarter.rem_euclid(4);
-                    for &page in &transform_targets {
-                        let (old_w, old_h) = old_dims[page];
-                        let (new_w, new_h) = if q % 2 == 1 {
-                            (old_h, old_w)
-                        } else {
-                            (old_w, old_h)
-                        };
-                        for annot in v.pending_annots.iter_mut().filter(|a| a.page == page) {
-                            for quad in annot.quads_pt.iter_mut() {
-                                let (x0, y0, x1, y1) = rotate_box_quarters(
-                                    quad.x0, quad.y0, quad.x1, quad.y1, q as u8, new_w, new_h,
-                                );
-                                quad.x0 = x0;
-                                quad.y0 = y0;
-                                quad.x1 = x1;
-                                quad.y1 = y1;
+                    // 旋转特有前置：登记待确认标记（`apply_loaded` 消费）。必须在
+                    // `open_from_bytes`（helper 内）之前置——helper 入口不清本标记，旋转正靠
+                    // 它传递到 `apply_loaded`；此处独立字段，先于公共尾置位不改变行为。
+                    v.pending_rotation = Some((transform_targets.clone(), quarter));
+                    // quads 同步变换作 shift 钩子（在撤销快照之后、清焦之前施加，保序）：
+                    // 每页新显示尺寸 = 旧 dims 宽高互换（quarter 奇）或不变（偶），与重载后
+                    // dims 一致；quads 经 rotate_box_quarters 按增量 quarter 烘焙到新显示空间
+                    // （与文本 re-bake 逐点吻合；非 0 前置旋转复用同一切换表核验亦然，K190）。
+                    let shift = |annots: &mut Vec<PendingAnnot>| {
+                        let q = quarter.rem_euclid(4);
+                        for &page in &transform_targets {
+                            let (old_w, old_h) = old_dims[page];
+                            let (new_w, new_h) = if q % 2 == 1 {
+                                (old_h, old_w)
+                            } else {
+                                (old_w, old_h)
+                            };
+                            for annot in annots.iter_mut().filter(|a| a.page == page) {
+                                for quad in annot.quads_pt.iter_mut() {
+                                    let (x0, y0, x1, y1) = rotate_box_quarters(
+                                        quad.x0, quad.y0, quad.x1, quad.y1, q as u8, new_w, new_h,
+                                    );
+                                    quad.x0 = x0;
+                                    quad.y0 = y0;
+                                    quad.x1 = x1;
+                                    quad.y1 = y1;
+                                }
                             }
                         }
-                    }
-                    // 旋转不改页号/顺序 → 待存注释页号不平移；灰框几何随页面尺寸互换
-                    // 可能漂移，清空最稳（同 reorder 姿势）。
-                    v.focused_annot = None;
-                    // S1：登记旋转待确认标记（`apply_loaded` 消费）：grid 与 reading 共用、
-                    // 任何旋转都保留网格稳定纵横比锚 + 不清网格缩略图（作桥防闪烁）。
-                    // 必须在 `open_from_bytes` 之前置——`open_from_bytes` 入口不清本标记
-                    // （旋转正靠它传递到 `apply_loaded`）。
-                    v.pending_rotation = Some((transform_targets.clone(), quarter));
-                    v.open_from_bytes(mem.after, anchor, cx);
-                    cx.notify();
+                    };
+                    v.finish_mem_op(mem, &shift, anchor, cx);
                 }
                 Err(e) => {
                     v.last_modify_error = Some(format!("{e:#}"));
@@ -381,15 +362,8 @@ impl PdfViewer {
                 .await;
             let _ = this.update(cx, move |v, cx| match res {
                 Ok(mem) => {
-                    v.last_modify_error = None;
-                    // 撤销条目：恢复操作前的内存镜像 + 操作前待存注释快照（整批一次可撤）。
-                    v.push_undo_restore(mem.before, v.pending_annots.clone());
-                    v.pending_page_ops += 1;
-                    shift(&mut v.pending_annots);
-                    // 结构变了 → 灰框几何可能漂移，清空最稳。
-                    v.focused_annot = None;
-                    v.open_from_bytes(mem.after, None, cx);
-                    cx.notify();
+                    // 公共尾样板；批删 anchor = None（留在网格/不滚动阅读）。
+                    v.finish_mem_op(mem, &*shift, None, cx);
                 }
                 Err(e) => {
                     v.last_modify_error = Some(format!("{e:#}"));
@@ -661,14 +635,9 @@ impl PdfViewer {
                 .await;
             let _ = this.update(cx, move |v, cx| match res {
                 Ok((_written, mem)) => {
-                    v.last_modify_error = None;
-                    v.push_undo_restore(mem.before, v.pending_annots.clone());
-                    v.pending_page_ops += 1;
-                    shift(&mut v.pending_annots);
-                    v.focused_annot = None;
+                    // 拆分特有：成功信号（helper 前置位，独立字段，供壳层 observe 弹 toast）。
                     v.last_extract_success = Some(success_msg);
-                    v.open_from_bytes(mem.after, None, cx);
-                    cx.notify();
+                    v.finish_mem_op(mem, &*shift, None, cx);
                 }
                 Err(e) => {
                     v.last_modify_error = Some(format!("{e:#}"));
@@ -713,12 +682,8 @@ impl PdfViewer {
                 .await;
             let _ = this.update(cx, move |v, cx| match res {
                 Ok(mem) => {
-                    v.last_modify_error = None;
-                    v.push_undo_restore(mem.before, v.pending_annots.clone());
-                    v.pending_page_ops += 1;
-                    v.focused_annot = None;
-                    v.open_from_bytes(mem.after, None, cx);
-                    cx.notify();
+                    // 追加不搬移既有页 → 无页号平移（no-op shift 钩子）。
+                    v.finish_mem_op(mem, &|_annots: &mut Vec<PendingAnnot>| {}, None, cx);
                 }
                 Err(e) => {
                     v.last_modify_error = Some(format!("{e:#}"));
@@ -1169,6 +1134,32 @@ impl PdfViewer {
         Some(rx)
     }
 
+    /// 六个内存级页操作（插/删/重排/旋转/批删/拆分/合并）成功回流的**公共尾样板**：
+    /// 清错 → 压撤销栈（操作前镜像 + 操作前待存注释快照）→ `pending_page_ops` 计数 +1 →
+    /// 施加 `shift`（待存注释页号平移/重排/旋转 quads 变换，由各操作以闭包传入）→ 清灰框
+    /// 焦 → 内存级重载（`anchor` 定位）→ notify。各操作特有的前置/独立状态（旋转的
+    /// `pending_rotation`、拆分的 `last_extract_success`）由调用方在调用本 helper 前自行
+    /// 置位，不进本 helper（保持「公共尾」纯净、行为逐字不变）。
+    fn finish_mem_op(
+        &mut self,
+        mem: crate::MemOpResult,
+        shift: &dyn Fn(&mut Vec<PendingAnnot>),
+        anchor: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.last_modify_error = None;
+        // 撤销条目：恢复操作前的内存镜像 + 操作前待存注释快照
+        let before = mem.before;
+        let annots_before = self.pending_annots.clone();
+        self.push_undo_restore(before, annots_before);
+        self.pending_page_ops += 1;
+        shift(&mut self.pending_annots);
+        // 结构变了 → 灰框几何可能漂移，清空最稳。
+        self.focused_annot = None;
+        self.open_from_bytes(mem.after, anchor, cx);
+        cx.notify();
+    }
+
     /// 推进一条「整档内存快照」撤销条目并裁剪预算（所有 `RestoreMemory` 入栈点的唯一入口，
     /// 见 [`enforce_undo_mem_budget`]；`RemoveAnnot`/`AddAnnotBack` 这类不含整档镜像的条目
     /// 仍走 `undo_stack.push_back` 直推）。预算只在一处执行，杜绝各操作各写各推漏约束。
@@ -1282,8 +1273,8 @@ impl PdfViewer {
         self.pending_tiles.clear();
         self.pending_cover.clear();
         self.pending_recolor = None;
-        self.recolor_scope.clear();
-        self.recolor_received.clear();
+        self.obs.recolor_scope.clear();
+        self.obs.recolor_received.clear();
         self.mid_lru.clear();
         self.tile_bytes = 0;
         self.tile_pump_running = false;

@@ -674,6 +674,54 @@ pub(crate) struct ZoomMouseFocus {
     pub(crate) py: f32,
 }
 
+/// PDF 阅读器**纯观测/回归计数**聚合（god-object 字段面收敛）：全部为无副作用计数器/
+/// 观测记录，语义与自增点逐字不变——本重构仅把访问路径 `self.X` → `self.obs.X`。
+/// 字段与 [`PdfViewer`] 原扁平字段一一对应，默认全零/空（`Default`）。
+#[derive(Default)]
+pub(crate) struct ObsCounters {
+    /// F4 观测计数：累计向 worker 派发的走廊封面栅格请求数（回归断言 idle 预取确实发生）。
+    pub(crate) prefetch_reqs: u64,
+    /// 「第 N 页 加载中…」占位分支命中次数（`render::page_base_image` 全空才自增）。
+    pub(crate) loading_placeholder_hits: std::cell::Cell<u64>,
+    /// 最近一帧实际挂入页卡 DOM 的瓦片 img 元素总数（每帧覆写）。
+    pub(crate) last_frame_tiles_drawn: std::cell::Cell<usize>,
+    /// 累计派发的栅格类请求数（Render/RenderTile/Mid/Thumb）；切档不重栅回归计数。
+    pub(crate) raster_reqs: u64,
+    /// 最近一次重着色刷新请求的可见集 scope（worker 按 key 逐条现算回传）。
+    pub(crate) recolor_scope: Vec<RecolorKey>,
+    /// 本次重着色刷新收到的全部条目 key（含被守卫丢弃的）；每次新刷新开始置空。
+    pub(crate) recolor_received: Vec<(RawKind, usize, u32, u32)>,
+    /// 仅瓦片栅格的累计派发计数（区分封面/占位）。
+    pub(crate) tile_reqs: u64,
+    /// 仅封面栅格的累计派发计数。
+    pub(crate) cover_reqs: u64,
+    /// 封面重派（同页双渲）累计计数。
+    pub(crate) cover_re_renders: u64,
+    /// 收口突发帧净超常规 [`config::pdf::TILE_INFLIGHT`] 的部分派发瓦片数（>0 ⇔ burst 生效）。
+    pub(crate) settle_tile_burst_dispatch: u64,
+    /// 已被静态帧门控跳过的帧计数（门控分支每命中一次 +1）。
+    pub(crate) idle_gate_skips: u64,
+    /// 网格 render 帧观测：上帧实际物化/绘制的页区间（非网格帧 = (0,0)）。
+    pub(crate) grid_last_range: std::cell::Cell<(usize, usize)>,
+    /// 网格 render 帧观测：上帧实际物化的页卡总数。
+    pub(crate) grid_last_drawn: std::cell::Cell<usize>,
+    /// 网格占位命中计数（卡完全无缩略图才画占位时自增）。
+    pub(crate) grid_placeholder_hits: std::cell::Cell<u64>,
+    /// 网格滚动风暴检测：上一帧的内容滚动偏移 y（px）。
+    pub(crate) grid_last_offset: f32,
+    /// 网格本帧实际派发页序（方向预取可观测性；每帧覆盖写、非累积）。
+    pub(crate) grid_dispatch_order: Vec<usize>,
+    /// 分页快照实际重建次数（`ensure_window` 指纹变化分支 +1）。
+    pub(crate) paged_layout_rebuilds: u64,
+}
+
+impl ObsCounters {
+    /// 全零/空构造（等价 [`Default`]）。
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+}
+
 /// PDF 阅读器：自包含的瓦片级虚拟化视图。
 pub struct PdfViewer {
     /// 文件路径（含文件名，标题用）。
@@ -723,41 +771,12 @@ pub struct PdfViewer {
     /// 继续出帧以收集走廊结果。`nav_gen` 用于 L2.4 大跳世代推进清旧条目。
     pub(crate) pending_prefetch_cover:
         HashMap<usize, (f32, u64, mpsc::Receiver<Option<RenderResult>>)>,
-    /// F4 观测计数：累计向 worker 派发的**走廊封面**栅格请求数（回归断言 idle 预取确实
-    /// 发生、且窗口移动后不再增长用；纯观测，无副作用）。
-    pub(crate) prefetch_reqs: u64,
-    /// F4 观测计数：「第 N 页 加载中…」占位分支的实际命中次数（`render::page_base_image`
-    /// 全空时才自增；`release` 时归零）。回归断言「常态主路径不再让可见页落加载态」用。
-    /// `Cell<u64>`：渲染路径只持 `&Self`（`build_visible_page_cards`），内部可变性计数。
-    pub(crate) loading_placeholder_hits: std::cell::Cell<u64>,
-    /// S 系列「原子换」观测探针：**最近一帧**实际挂入页卡 DOM 的瓦片 img 元素总数
-    /// （`render::PdfViewer::build_visible_page_cards` 每帧覆写：门控通过 = 本帧瓦片数、
-    /// 未通过/无瓦片 = 0）。供回归断言「旧密度底图 + 部分新密度瓦片」同帧不混叠——
-    /// 部分瓦片在场时本值必须为 0（整组一次换），补齐整组后本值 == 可见组大小。
-    pub(crate) last_frame_tiles_drawn: std::cell::Cell<usize>,
+    /// **纯观测/回归计数**聚合（原扁平字段收敛到此子结构；语义/自增点逐字不变）。
+    pub(crate) obs: ObsCounters,
     /// 在途**重着色刷新**结果接收通道（`set_recolor` 时向 worker 请求）：worker 把已缓存
     /// 原图现算新着色副本逐条回传，本通道 drain 完（断开）即清。驱动一次「切档不重栅」
     /// 的显示刷新；非 None 期间自刷新泵持续出帧直到收完（防晚到结果无帧可收集）。
     pub(crate) pending_recolor: Option<mpsc::Receiver<RecolorEntry>>,
-    /// 本阅读器累计向 worker 派发的**栅格类请求数**（Render/RenderTile/Mid/Thumb）。
-    /// 纯回归计数（无副作用）：`切档不重栅`测试断言「重着色切换前后该计数不变」。
-    pub(crate) raster_reqs: u64,
-    /// 最近一次重着色刷新请求的**可见集 scope**（view 侧定义，按近中心页排序；worker
-    /// 按其 key 逐条现算回传）。回归断言「切档只刷可见集」：收到的 key 集合 == 本 scope。
-    pub(crate) recolor_scope: Vec<RecolorKey>,
-    /// 回归计数：本次重着色刷新**收到**的全部条目 key（`(kind, page, row, col)`，含被
-    /// 密度/槽位守卫丢弃的——计数的是 worker 回传条目的集合）。每次新刷新开始时置空。
-    pub(crate) recolor_received: Vec<(RawKind, usize, u32, u32)>,
-    /// T1：仅**瓦片**栅格的累计派发计数（区分封面/占位）。回归断言「封面 affordable 的
-    /// 首屏不派同页瓦片」用：封面先行时瓦片系计数应为 0，而 `raster_reqs` ≥ 封面数。
-    pub(crate) tile_reqs: u64,
-    /// T1：仅**封面**栅格的累计派发计数（与 `tile_reqs` 共同给出首屏「栅格命令构成」）。
-    pub(crate) cover_reqs: u64,
-    /// T1：封面**重派（同页双渲）**累计计数——既有 stale→prev_cover→按新密度重派通道
-    /// 每触发一次 +1。Facing 冷开回归断言「分页封面窗全 None 帧跳过派发后该计数降至
-    /// ≤1」消除「邻居降档 2.0 → 满密度 2.138」的同页双渲（配合 `schedule_covers` 的全
-    /// None 守卫，见 tiles.rs；残余 1 属模式翻转密度沉降）。
-    pub(crate) cover_re_renders: u64,
     /// 当前已驻留瓦片的估算字节（近似 RGBA 内存；淘汰时重算自愈漂移）。
     pub(crate) tile_bytes: u64,
     /// R1-R3 **动态瓦片预算/钉住集状态**（本帧有效值，由 `open::ensure_window` 每帧经
@@ -826,9 +845,6 @@ pub struct PdfViewer {
     /// 据此把单一 [`config::pdf::TILE_INFLIGHT`]=6 临时抬到 [`config::pdf::SETTLE_TILE_BURST_MAX`]
     /// 一次性入队可见瓦片（旧中间档已由 Z2 清）。只抬**在途**不增驻留；普通滚动恒 false。
     pub(crate) settle_tile_burst: bool,
-    /// #5 观测计数：收口突发帧净超常规 [`config::pdf::TILE_INFLIGHT`] 的部分派发瓦片数
-    /// （>0 ⇔ burst 生效；headless 断言「settle 出清预算到位」的确定性证据，不依赖 worker）。
-    pub(crate) settle_tile_burst_dispatch: u64,
     /// 竖向滚动句柄（页列外层 scroll 容器）。
     pub(crate) scroll: ScrollHandle,
     /// **非溢出档水平内容偏移**（Ctrl+滚轮鼠标焦点 x 锚专用，2026-11-20）：页列在视口内
@@ -953,9 +969,6 @@ pub struct PdfViewer {
     /// （即确认过「没有待派的新 tile 请求」）。门控必要条件——只有确认过无待派才允许
     /// 静态帧跳过调度（防「快速拖动刚停 / 首帧」等尚未补调的场景出现贴图迟滞）。
     pub(crate) window_settled: bool,
-    /// 已被静态帧门控跳过的帧计数（Sprint 5）：门控分支每命中一次 +1。纯观测计数
-    /// （静态跳过分支每次 ~1ns），供回归测试断言「静置帧确实跳过调度、变化帧不门」。
-    pub(crate) idle_gate_skips: u64,
     /// 重载锚点：写回成功后重开文档应恢复到的目标页（0 基；None=维持当前第一可见页）。
     /// 由 [`super::open::PdfViewer::submit_modify`] 在提交时按操作语义设定，`start_load`
     /// 打开成功铺槽后消费（插入保持在原页之后 / 删除夹取到合法页）。
@@ -1042,23 +1055,11 @@ pub struct PdfViewer {
     /// 桶」统一打戳（低清在途被错标成全清桶、破坏「桥 + idle 升级」语义）。
     pub(crate) pending_grid:
         HashMap<usize, (u64, f32, mpsc::Receiver<Option<RenderResult>>)>,
-    /// 网格 render 帧观测：上帧实际物化/绘制的页区间（含行带 ±1 缓冲）——headless
-    /// 虚拟化断言用（对齐 `last_frame_tiles_drawn` 既有观测姿势；非网格帧 = (0,0)）。
-    pub(crate) grid_last_range: std::cell::Cell<(usize, usize)>,
-    /// 网格 render 帧观测：上帧实际物化的页卡总数（= `grid_last_range` 覆盖页数）。
-    pub(crate) grid_last_drawn: std::cell::Cell<usize>,
-    /// 网格占位命中计数：网格卡**完全无缩略图**（无当前桶、也无旧桶桥图）才画占位时分支
-    /// 自增（`render::build_grid_cards` 的 None 分支；与单列 `loading_placeholder_hits` 对称，
-    /// 二者不共享——单列计数不覆盖网格卡路径）。回归断言网格 Ctrl+滚轮跨桶缩放期间桥图
-    /// 生效、占位不增长而新增；`release` 时归零。
-    pub(crate) grid_placeholder_hits: std::cell::Cell<u64>,
     /// 网格**滚动风暴**标志：相邻帧滚动偏移差 ≥ [`GRID_STORM_CHANGE_PX`] 进入（快滚期低清
     /// 派发 + 占位弱化）；连续 [`GRID_STORM_IDLE_FRAMES`] 帧 < 阈值退出（idle 升级接管）。
     /// 由 `ensure_window_grid` 每帧首行更新（open.rs），`schedule_grid_thumbs`/`build_grid_cards`
     /// 同帧读取。首帧默认 false（回退旧「第 N 页」占位与全清派发）。
     pub(crate) grid_storm: bool,
-    /// 网格滚动风暴检测：上一帧的内容滚动偏移 y（px，`-grid_scroll.offset().y`）。
-    pub(crate) grid_last_offset: f32,
     /// 网格滚动风暴检测：已连续「几乎静止」（偏移差 < [`GRID_STORM_CHANGE_PX`]）的帧数，
     /// ≥ [`GRID_STORM_IDLE_FRAMES`] 时宣告停滚（退出风暴）。
     pub(crate) grid_storm_idle_frames: u32,
@@ -1066,9 +1067,6 @@ pub struct PdfViewer {
     /// 更新——`+1` = 向下滚（内容上移、应超前补下方大行号页）、`-1` = 向上滚、`0` = 静止
     /// （保持上一方向，避免抖动翻转）。`schedule_grid_thumbs` 风暴分支据此沿方向超前派发。
     pub(crate) grid_scroll_dir: i8,
-    /// 网格**本帧实际派发页序**（本批方向预取的可观测性，供测试断言派发序；仅风暴分支按
-    /// 方向超前序填充、idle 分支填中心优先序，每帧 `schedule_grid_thumbs` 覆盖写、非累积）。
-    pub(crate) grid_dispatch_order: Vec<usize>,
     /// 批S2：网格风暴期**上次步进世代时的可见中心页**——风暴中每帧计算当前中心页，
     /// 与上一次值不同（滚动把中心推向新行/新页）→ [`Self::grid_step_gen`]（worker 出队时把
     /// 已滚走的旧风暴网格请求世代 drop，不再 FIFO 逐条渲成「已滚走整带」浪费、也不再延迟
@@ -1124,6 +1122,11 @@ pub struct PdfViewer {
     /// 网格布局每帧快照（wave6）：「渲染期写、事件期读」对齐 TabBoundsRecorder 姿势——
     /// render 每帧把 [`GridLayout`] 抄入，`on_drag_move` 事件期读上一帧布局算插入命中。
     pub(crate) grid_layout_cell: std::cell::RefCell<Option<GridLayout>>,
+    /// 网格布局**缓存**（性能）：render 每帧以 [`GridFingerprint`] 比对输入
+    /// （`grid_layout_dims()` 长度/内容、`grid_card_width()`、视口宽 `vw`），输入不变 →
+    /// move 出复用上帧 [`GridLayout`]（零 O(行数) 向量分配），变化才 `grid_layout` 重建
+    /// （对齐 `paged_layout_cell` 指纹门控范式；纯滚动/静止帧零重建，几何同源逐字不变）。
+    pub(crate) grid_layout_cache: std::cell::RefCell<Option<(GridFingerprint, GridLayout)>>,
     /// 分页页排（Facing）布局每帧快照：`ensure_window` 以 zoom=1（fit）口径、
     /// 真实阅读视口重算 [`PagedLayout`] 并抄入，render 期读上一帧布局做分页定位（同
     /// `grid_layout_cell`「渲染期写、render 期读」姿势，下一页排命中/滚动沿用本快照）。
@@ -1135,13 +1138,49 @@ pub struct PdfViewer {
     /// `None` = 连续/网格/空文档或未算过。`ensure_window` 先比对指纹、只在变化时重建
     /// 分页快照并更新；连续/网格分支清为 `None`（模式切换后不误复用旧几何）。
     pub(crate) paged_fingerprint: Option<PagedFingerprint>,
-    /// 问题 B 观测计数：分页快照**实际重建**次数（`ensure_window` 指纹变化分支 +1）。
-    /// 纯回归观测（无副作用）：守门测试断言「同视口静止帧零重建、resize 后必重建」。
-    pub(crate) paged_layout_rebuilds: u64,
     /// 拖拽重排后的 reload 保持网格模式（wave6）：`grid_drag_release` 提交前置位，
     /// [`PdfViewer::apply_loaded`] 消费后清——拖拽重组是网格内操作，reload 不应把用户踢
     /// 回单列（默认 reload 复位到单列语义仅适用非拖拽的普通重载）。
     pub(crate) grid_hold_on_reload: bool,
+}
+
+/// 网格布局的**指纹**：由 [`grid_layout`] 的全部可变输入压实而成，供
+/// `render_pdf_grid` 判断「上帧网格快照是否仍可用」——纯滚动/静止帧输入不变 → 复用上帧
+/// [`GridLayout`]，跳过每帧 O(行数) 的 `row_top`/`row_page_start`/`cell_h` 向量分配与几何
+/// 重算（对齐 [`PagedFingerprint`] 范式）。`gap`/`padding` 为编译期常量、不运行时变，故不
+/// 入指纹（与任务口径 `(dims 长度/内容, card_w, vw)` 一致）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct GridFingerprint {
+    /// 页数（`dims.len()`；页数变了必重建，快路径）。
+    dims_len: usize,
+    /// `dims` 内容压实的 64 位哈希（FNV-1a over 每页 (w,h) 的 `f32::to_bits`）——
+    /// 页数相同但尺寸变化（旋转 reload / 页操作）也能检出。
+    dims_hash: u64,
+    /// 请求卡宽（`grid_card_width()`，derived from zoom）的 bit 表示（逐位比较，避免
+    /// 浮点近似把「微变」放行）。
+    card_w_bits: u32,
+    /// 视口宽的 bit 表示（`f32::to_bits` 逐位比较，同 `card_w_bits`）。
+    vw_bits: u32,
+}
+
+impl GridFingerprint {
+    /// 由布局输入压实（纯 u64/u32 归并，无分配）：`dims` 逐页 (w,h) 的 `f32::to_bits`
+    /// 混入 FNV-1a，`card_w`/`vw` 的 bit 直接并入尾项（与 [`PagedFingerprint::of`] 同姿势）。
+    fn of(dims: &[(f32, f32)], card_w: f32, vw: f32) -> Self {
+        let mut h = 0xcbf2_9ce4_8422_2325u64;
+        for &(w, hh) in dims {
+            h ^= w.to_bits() as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+            h ^= hh.to_bits() as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        Self {
+            dims_len: dims.len(),
+            dims_hash: h,
+            card_w_bits: card_w.to_bits(),
+            vw_bits: vw.to_bits(),
+        }
+    }
 }
 
 impl PdfViewer {

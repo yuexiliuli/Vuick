@@ -213,17 +213,23 @@ pub struct PdfImageBox {
     pub natural_h: u32,
 }
 
+/// 盒有效性共享判定（正宽高 + 四边有限值）：`PdfImageBox` 与 `CharBox` 两处 `valid`
+/// 语义完全一致，抽取为单一真值源（参数序 = 左、下、右、上）。
+fn box_valid(l: f32, b: f32, r: f32, t: f32) -> bool {
+    r - l > 0.0
+        && t - b > 0.0
+        && l.is_finite()
+        && r.is_finite()
+        && b.is_finite()
+        && t.is_finite()
+}
+
 impl PdfImageBox {
     /// 盒是否可用于命中测试（正宽高 + 有限值）。
     ///
     /// 跨簇可见性（模块重组）：`extract::extract_page_images` 调用 → 升 `pub(crate)`。
     pub(crate) fn valid(self) -> bool {
-        self.x1 - self.x0 > 0.0
-            && self.y1 - self.y0 > 0.0
-            && self.x0.is_finite()
-            && self.x1.is_finite()
-            && self.y0.is_finite()
-            && self.y1.is_finite()
+        box_valid(self.x0, self.y0, self.x1, self.y1)
     }
 
     /// 页内 PDF 点是否落在盒内（含 1pt 级容差，与注释命中 [`ANNOT_HIT_TOL_PT`]
@@ -268,12 +274,7 @@ impl CharBox {
 
     /// 盒是否可用于命中测试（正宽高 + 有限值）。
     fn valid(self) -> bool {
-        self.right - self.left > 0.0
-            && self.top - self.bottom > 0.0
-            && self.left.is_finite()
-            && self.right.is_finite()
-            && self.bottom.is_finite()
-            && self.top.is_finite()
+        box_valid(self.left, self.bottom, self.right, self.top)
     }
 }
 

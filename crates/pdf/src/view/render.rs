@@ -415,7 +415,7 @@ impl PdfViewer {
         let mut cards: Vec<gpui::AnyElement> = Vec::with_capacity(end - start + 1);
         // 观测探针：整次页列渲染前清零，pass 内逐页累加（本帧挂入的瓦片 img 元素总数，
         // 多页窗 = 各页之和；渲染未跑/无页 = 0）。
-        self.last_frame_tiles_drawn.set(0);
+        self.obs.last_frame_tiles_drawn.set(0);
         // #1 页卡设备像素网格对齐（去缩放换档「跳一下再归位」pop 本体）：页卡 top 原本是
         // 布局算出的 f32 分数值 → 旧底图（prev_cover，旧密度）被拉伸到分数设备位的卡片，
         // 与新栅格（ceil 整数位图像素）的 PDF→设备映射差 ≤1 设备 px/轴，换档瞬间内容
@@ -556,8 +556,8 @@ impl PdfViewer {
                 // 观测探针：本帧实际挂入卡片 DOM 的瓦片 img 元素数（S-series 原子换回归断言，
                 // 区分「旧底图 img」与「新瓦片 img」：修复前部分瓦片即 element 落树）。
                 // pass 级累加（见函数首清零），多页窗 = 各页之和。
-                self.last_frame_tiles_drawn
-                    .set(self.last_frame_tiles_drawn.get() + tiles.len());
+                self.obs.last_frame_tiles_drawn
+                    .set(self.obs.last_frame_tiles_drawn.get() + tiles.len());
             }
             let mut overlays = selection_overlays_for_page(
                 i,
@@ -692,8 +692,8 @@ impl PdfViewer {
                 // F4 观测：此处是「第 N 页 加载中…」唯一来源（底图链 cover→prev_cover→
                 // 廊封面→mid→thumb 全空）。自增计数器供回归断言「常态主路径不再让可见页
                 // 长时间落加载态」（仅剩 worker 未回的第一帧可短暂命中）。
-                self.loading_placeholder_hits
-                    .set(self.loading_placeholder_hits.get() + 1);
+                self.obs.loading_placeholder_hits
+                    .set(self.obs.loading_placeholder_hits.get() + 1);
                 div()
                     .size_full()
                     .relative()
@@ -1224,13 +1224,20 @@ impl PdfViewer {
         if self.grid_zoom < z_min - 1e-4 || self.grid_zoom > z_max + 1e-4 {
             self.set_grid_zoom(self.grid_zoom.clamp(z_min, z_max), cx);
         }
-        let layout = grid_layout(
-            self.grid_layout_dims(),
-            self.grid_card_width(),
-            GRID_GAP,
-            GRID_PADDING,
-            vw,
-        );
+        // 网格布局缓存：按输入指纹 (dims 长度/内容, card_w, vw) 门控——命中则 move 出复用
+        // （零 O(行数) 向量分配），指纹变/首帧才 `grid_layout` 重建。move 出后本帧用引用，
+        // 用毕（content 建好）再 move 回缓存供下帧复用（纯滚动/静止帧零重建，几何同源逐字
+        // 不变；对齐 `paged_layout_cell` 指纹门控范式）。
+        let grid_dims = self.grid_layout_dims();
+        let card_w = self.grid_card_width();
+        let fp = GridFingerprint::of(grid_dims, card_w, vw);
+        let layout = {
+            let mut cache = self.grid_layout_cache.borrow_mut();
+            match cache.take() {
+                Some((cached_fp, cached_layout)) if cached_fp == fp => cached_layout,
+                _ => grid_layout(grid_dims, card_w, GRID_GAP, GRID_PADDING, vw),
+            }
+        };
         // wave6：**仅拖拽态**把布局快照抄入拖拽命中槽——未拖拽时消费者为空（`grid_drag_move`
         // 只在拖拽中读上一帧布局算插入位），避免每帧全量 `clone` 一份 GridLayout；
         // 进入拖拽后下一帧自会重新写入（on_drag 建立拖拽态 → 本帧/下帧写快照）。
@@ -1242,13 +1249,13 @@ impl PdfViewer {
         // 观测探针（headless 断言虚拟化的确定性证据）：记录本帧实际物化区间与卡数。
         let mut cards: Vec<gpui::AnyElement> = match grid_visible_range(&layout, offset, vh) {
             Some((start, end)) => {
-                self.grid_last_range.set((start, end));
-                self.grid_last_drawn.set(end - start + 1);
+                self.obs.grid_last_range.set((start, end));
+                self.obs.grid_last_drawn.set(end - start + 1);
                 self.build_grid_cards(cx, &layout, start, end, page_bg, page_border)
             }
             None => {
-                self.grid_last_range.set((0, 0));
-                self.grid_last_drawn.set(0);
+                self.obs.grid_last_range.set((0, 0));
+                self.obs.grid_last_drawn.set(0);
                 Vec::new()
             }
         };
@@ -1276,6 +1283,8 @@ impl PdfViewer {
             // 滚动容器垂直滚动。与单列 `pdf-column-wrap` 的挂载姿势一致。
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .children(cards);
+        // 布局用毕（content 已建，后续不再读 layout）→ move 回缓存供下帧复用（命中下帧零分配）。
+        *self.grid_layout_cache.borrow_mut() = Some((fp, layout));
         div()
             .id("pdf-grid-root")
             .debug_selector(|| "pdf-grid-root".into())
@@ -1469,8 +1478,8 @@ impl PdfViewer {
                 None => {
                     // 完全无图（无当前桶、也无旧桶桥）才画占位——网格占位计数。与单列
                     // `loading_placeholder_hits` 对称但独立（单列计数不覆盖网格卡路径）。
-                    self.grid_placeholder_hits
-                        .set(self.grid_placeholder_hits.get() + 1);
+                    self.obs.grid_placeholder_hits
+                        .set(self.obs.grid_placeholder_hits.get() + 1);
                     // 批G1 跨模式底图复用（接缝最小）：可视带内页若已有**阅读缓存/槽位底图**
                     // （cover → mid → prefetch_cover → thumb 依次取可用者），以其作首屏底图
                     // CSS 拉伸铺满卡盒，替换纯「第 N 页」占位——进入网格瞬间读侧已就位的页

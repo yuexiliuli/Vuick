@@ -202,6 +202,20 @@ unsafe fn save_raw_doc_to_bytes(
     Ok(buf)
 }
 
+/// 计算写回临时文件路径（与 [`save_raw_doc_to_file`] / [`write_bytes_atomic`] 共用）：
+/// 临时文件目录须与目标**同卷**（Windows `MoveFileExW` 不跨卷，跨卷 rename 必失败）：
+/// 有父目录 → 用父目录（天然同卷）；无父目录（裸文件名，相对当前目录解析）→ 用当前目录
+/// （= 目标所在卷），不再用可能跨卷的 `temp_dir`。文件名 = 同目录 `.` 前缀隐藏文件，随进程
+/// id + 序号唯一；同名写回/重载无碰撞风险。
+fn writeback_tmp_path(target: &Path) -> std::path::PathBuf {
+    let dir = match target.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir()),
+    };
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{}.{seq}.tmp.pdf", std::process::id()))
+}
+
 /// 把 raw 句柄文档保存到 `target`：先写**同目录临时文件**，成功后再原子替换目标
 /// （Windows 上 `std::fs::rename` = `MoveFileExW + MOVEFILE_REPLACE_EXISTING`，可覆盖已存
 /// 文件）。任一步失败都保留原目标文件完好（先落盘再替换，防中途损坏原文件）。
@@ -210,13 +224,7 @@ pub(crate) unsafe fn save_raw_doc_to_file(
     doc_handle: FPDF_DOCUMENT,
     target: &Path,
 ) -> Result<()> {
-    let dir = match target.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
-        _ => std::env::temp_dir(),
-    };
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    // 同目录 . 前缀隐藏文件，随进程 id + 序号唯一；同名写回/重载无碰撞风险
-    let tmp = dir.join(format!(".{}.{seq}.tmp.pdf", std::process::id()));
+    let tmp = writeback_tmp_path(target);
     let mut file = std::fs::File::create(&tmp)?;
     // w 持有 `&mut file`：块作用域收尾即结束借用（回调同步返回后无需显式 drop）。
     let ok = unsafe {
@@ -235,6 +243,30 @@ pub(crate) unsafe fn save_raw_doc_to_file(
     }
     // rename 成功 → 临时文件随操作移走；失败（被占用/只读/磁盘满等） → commit_rename
     // 内清理临时文件并映射成用户可操作的中文文案（防 `.pid.seq.tmp.pdf` 点文件残留）。
+    commit_rename(&tmp, target)
+}
+
+/// 把内存 `bytes` 原子落盘到 `target`：写**同目录临时文件**（同卷，路径由
+/// [`writeback_tmp_path`] 算）→ `write_all` → `sync_all` → 释放句柄 → [`commit_rename`]
+/// 原子替换。原子写语义与 [`save_raw_doc_to_file`] **逐字一致**（同卷 temp、commit_rename
+/// 错误映射、失败清 temp），唯一差别是字节来源为内存而非 `FPDF_SaveAsCopy` 回调——供
+/// [`writeback_edit`] 落盘后直接拿同一份 bytes 更新 stores 镜像，免 `std::fs::read` 整文件
+/// 回读。任一步失败都保留原目标文件完好（先落盘再替换）。
+unsafe fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
+    let tmp = writeback_tmp_path(target);
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file); // 释放句柄后才能 rename（Windows 语义）
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        // 写盘/同步失败：清理临时文件（防 `.pid.seq.tmp.pdf` 点文件残留）后上抛。
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    // rename 成功 → 临时文件随操作移走；失败 → commit_rename 内清理临时文件并映射文案。
     commit_rename(&tmp, target)
 }
 
@@ -529,8 +561,10 @@ pub struct MemOpResult {
 /// worker 内“载入 raw 句柄 → edit 修改 → 落盘 → 收尾”的统一骨架。
 ///
 /// - `edit` 闭包在 raw 句柄上做修改并返回「结果数」（注释条数 / 新页数）；
-/// - 成功路径：`FPDF_SaveAsCopy` 落到 `output_path`（原子替换），然后**更新内存 bytes**
-///   镜像（后续操作基于新内容）；
+/// - 成功路径：先经 [`save_raw_doc_to_bytes`] 在 raw 仍活时把新内容重编码成内存 bytes，
+///   再经 [`write_bytes_atomic`] 原子落到 `output_path`（同卷 temp + commit_rename），
+///   最后用**同一份 bytes** 更新内存镜像（后续操作基于新内容）——免落盘后 `std::fs::read`
+///   整文件回读；
 /// - 失败路径：关闭 raw 句柄后原样上抛，目标文件不受影响。
 ///
 /// T3：源镜像先经 [`materialize_stores`] 惰性取（缺镜像即从 live doc SaveAsCopy 物化一次）。
@@ -547,14 +581,21 @@ pub(crate) fn writeback_edit(
         let raw = load_raw_doc(bindings, &bytes)?;
         let result_out = match edit(bindings, raw) {
             Ok(n) => {
-                if let Err(e) = save_raw_doc_to_file(bindings, raw, output_path) {
+                // raw 仍活时先重编码出新内容 bytes（SaveAsCopy 须在 CloseDocument 前调用）。
+                let new_bytes = match save_raw_doc_to_bytes(bindings, raw) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        bindings.FPDF_CloseDocument(raw);
+                        return Err(e);
+                    }
+                };
+                // 原子落盘（同卷 temp + commit_rename，语义与 save_raw_doc_to_file 逐字一致）。
+                if let Err(e) = write_bytes_atomic(output_path, &new_bytes) {
                     bindings.FPDF_CloseDocument(raw);
                     return Err(e);
                 }
-                // 读回已写入的新文件 bytes 作内存镜像（后续写回/重载基于新内容）
-                if let Ok(new_bytes) = std::fs::read(output_path) {
-                    stores.insert(doc_id, Arc::new(new_bytes));
-                }
+                // 直接用同一份 bytes 更新内存镜像（后续写回/重载基于新内容），免整文件回读。
+                stores.insert(doc_id, Arc::new(new_bytes));
                 n
             }
             Err(e) => {

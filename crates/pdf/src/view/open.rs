@@ -147,16 +147,8 @@ impl PdfViewer {
             pending_tiles: HashMap::new(),
             pending_cover: HashMap::new(),
             pending_prefetch_cover: HashMap::new(),
-            prefetch_reqs: 0,
-            loading_placeholder_hits: std::cell::Cell::new(0),
-            last_frame_tiles_drawn: std::cell::Cell::new(0),
+            obs: ObsCounters::new(),
             pending_recolor: None,
-            raster_reqs: 0,
-            recolor_scope: Vec::new(),
-            recolor_received: Vec::new(),
-            tile_reqs: 0,
-            cover_reqs: 0,
-            cover_re_renders: 0,
             tile_bytes: 0,
             tile_budget_state: None,
             degrade_frames: HashMap::new(),
@@ -175,7 +167,6 @@ impl PdfViewer {
             stop_small_frames: 0,
             zoom_armed: false,
             settle_tile_burst: false,
-            settle_tile_burst_dispatch: 0,
             zoom_idle_frames: 0,
             zoom_epoch: 0,
             scroll: ScrollHandle::new(),
@@ -216,7 +207,6 @@ impl PdfViewer {
             scale_factor: 1.0,
             window_sig: None,
             window_settled: false,
-            idle_gate_skips: 0,
             reload_anchor: None,
             restore_anchor: None,
             restore_pending: None,
@@ -240,14 +230,9 @@ impl PdfViewer {
             grid_scroll: ScrollHandle::new(),
             grid_thumbs: HashMap::new(),
             pending_grid: HashMap::new(),
-            grid_last_range: std::cell::Cell::new((0, 0)),
-            grid_last_drawn: std::cell::Cell::new(0),
-            grid_placeholder_hits: std::cell::Cell::new(0),
             grid_storm: false,
-            grid_last_offset: 0.0,
             grid_storm_idle_frames: 0,
             grid_scroll_dir: 0,
-            grid_dispatch_order: Vec::new(),
             grid_storm_last_center: None,
             grid_gen: 0,
             grid_bytes: 0,
@@ -264,9 +249,9 @@ impl PdfViewer {
             grid_press: None,
             grid_drag: None,
             grid_layout_cell: std::cell::RefCell::new(None),
+            grid_layout_cache: std::cell::RefCell::new(None),
             paged_layout_cell: std::cell::RefCell::new(None),
             paged_fingerprint: None,
-            paged_layout_rebuilds: 0,
             grid_hold_on_reload: false,
         };
         this.start_load(cx);
@@ -410,6 +395,11 @@ impl PdfViewer {
                 old_images.push(arc);
             }
             if let Some(arc) = slot.prev_cover.take() {
+                old_images.push(arc);
+            }
+            // 预取封面与封面同族 GPU 纹理，漏收即每次重载泄漏整页显存（与 release:1757、
+            // invalidate_page_bitmaps_for_r8_flip:1643 两处一致，K14）。
+            if let Some(arc) = slot.prefetch_cover.take() {
                 old_images.push(arc);
             }
             if let Some(arc) = slot.thumb.take() {
@@ -1598,9 +1588,9 @@ impl PdfViewer {
                 // CPU 通道：重着色刷新，圈定「显示槽真实需要的可见集」只刷它（窗外/已淘汰
                 // 条目保留在 raw 缓存，滚回重取时现算）。scope 按近中心页排序 → worker 分批
                 // 分帧回传时首批即首可视页（首帧尽早呈现）。
-                self.recolor_scope = self.current_recolor_scope();
-                self.recolor_received.clear();
-                let rx = w.request_recolor_refresh(self.doc_id, self.recolor_scope.clone());
+                self.obs.recolor_scope = self.current_recolor_scope();
+                self.obs.recolor_received.clear();
+                let rx = w.request_recolor_refresh(self.doc_id, self.obs.recolor_scope.clone());
                 self.pending_recolor = Some(rx);
             }
             // T4 GPU 通道：同门控内的切档只改图片元素参数（着色在 GPU 绘制时完成）→ 0 重算
@@ -1807,12 +1797,12 @@ impl PdfViewer {
         self.grid_zoom = 1.0;
         // Z2：缩放世代随文档释放复位（worker 镜像侧重置到 0，新档从 0 起）。
         self.zoom_epoch = 0;
-        self.prefetch_reqs = 0;
-        self.loading_placeholder_hits.set(0);
-        self.grid_placeholder_hits.set(0);
+        self.obs.prefetch_reqs = 0;
+        self.obs.loading_placeholder_hits.set(0);
+        self.obs.grid_placeholder_hits.set(0);
         self.pending_recolor = None;
-        self.recolor_scope.clear();
-        self.recolor_received.clear();
+        self.obs.recolor_scope.clear();
+        self.obs.recolor_received.clear();
         self.tile_bytes = 0;
         // 快速态随文档释放复位：若 release 前处于 fast 态（`update_fast_flag` 置位、滚动骤停
         // 未及 EMA 衰减），不自清 `prev_fast`/`speed_state` 会让 `pump_still_needed` 的

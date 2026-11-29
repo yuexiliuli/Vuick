@@ -275,7 +275,10 @@ pub(crate) fn extract_image_pixels(
     // 定稿尺寸：重渲后应 = 请求；防御性兜底——仍差 ≤1 则裁/补到请求尺寸（短 = 复制末行、
     // 长 = 截尾），绝不把 pdfium 漂移尺寸外泄；差 ≥2 视为真实内容差，用实际尺寸并保持自洽。
     let (rw, rh) = (w as u32, h as u32);
-    let within = (bw as i64 - rw as i64).abs() <= 1 && (bh as i64 - rh as i64).abs() <= 1;
+    // 宽漂移不可 flat 截断：bgra 按 bw 行跨距铺布，若 bw≠rw 而强行截到 rw 宽，
+    // 逐行解读会错位斜切损坏图。仅宽相等且高 ±1 才归一化到请求尺寸；
+    // 宽漂移则用实际 (bw,bh) 自洽（行跨距与实际宽度一致）。
+    let within = bw == rw && (bh as i64 - rh as i64).abs() <= 1;
     let (out_w, out_h) = if within { (rw, rh) } else { (bw, bh) };
     let want = (out_w as usize) * (out_h as usize) * 4;
     if bgra.len() > want {
