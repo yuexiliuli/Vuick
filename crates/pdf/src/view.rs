@@ -370,10 +370,10 @@ pub(crate) struct TileBudgetState {
 }
 
 // ---- 网格视图（Grid）常量（wave3；推导见各条注释）----
-/// 网格缩略图**请求卡宽**（逻辑 px）：A4（595×842pt，纵横比 ≈1.41）在 280px 宽下卡高
-/// ≈396px，一屏 ~5 列可辨标题/段落结构；与阅读器 L0 缩略图同量级栅格带宽。请求目标宽经
+/// 网格缩略图**请求卡宽**（逻辑 px）：A4（595×842pt，纵横比 ≈1.41）在 140px 宽下卡高
+/// ≈198px，一屏 ~6 列可辨标题/段落结构；与阅读器 L0 缩略图同量级栅格带宽。请求目标宽经
 /// worker 按 [`config::pdf::GRID_BUCKET_PX`] 分桶缓存（相邻宽落同桶复用，不重栅）。
-pub(crate) const GRID_CARD_WIDTH: f32 = 280.0;
+pub(crate) const GRID_CARD_WIDTH: f32 = 140.0;
 /// 网格卡片行内/行间间距（px）。取 12：与页列视图 [`PAGE_GAP`]（卡片间距）同量级；过大
 /// 切碎整屏卡数、过小卡卡粘连难区分。
 pub(crate) const GRID_GAP: f32 = 12.0;
@@ -427,7 +427,7 @@ pub(crate) const GRID_STORM_IDLE_FRAMES: u32 = 10;
 pub(crate) const GRID_STORM_AHEAD_ROWS: usize = 2;
 /// S2 旋转动画源**内部分辨率封顶**（宽 px）：动画期间每帧在 ≤96px 低位副本上旋转（每帧
 /// 重建 ≤96px 纹理开销可控，K199 探针 `grid_rot_anim_frame_cost` 量级见 ensure.rs；>6ms/卡
-/// 时默认置 STEPS 兜底）。取 96：网格全清档卡宽 280px 缩小 ~3×，旋转观感仍可辨、每帧清
+/// 时默认置 STEPS 兜底）。取 96：网格全清档卡宽 140px 缩小 ~1.5×，旋转观感仍可辨、每帧清
 /// 耗 sub-ms 级。
 pub(crate) const GRID_ROT_MAX_SRC_W: u32 = 96;
 /// S2 旋转动画时长（ms）：ease-out 从 0° 到 `90°·quarter`。取 260ms：>1 帧可视、
@@ -640,6 +640,8 @@ pub(crate) struct GridRotateAnim {
     /// 动画起点时刻（fake 时钟可控，`cx.background_executor().now()`）。
     pub(crate) started: std::time::Instant,
 }
+
+// ---- 模式切换动画（slice3）：阅读页排模式翻转的覆盖层快照插值 + 时间泵 ----
 
 /// 阅读页排模式（状态层打桩：本切片**只存状态**，渲染三路分派/滚动锚点恢复由后续切片接）：
 /// - [`Continuous`]：连续滚动（单列全文，默认）
@@ -1099,6 +1101,11 @@ pub struct PdfViewer {
     /// 仅**有旧图的可视带内被转页**进入（无旧图页走 S1 占位从一开始）；新栅格替换逐页
     /// 摘除，全摘除后整会话移除。见 [`Self::prepare_grid_rotate`]/[`Self::pump_grid_rotate_anim`]。
     pub(crate) grid_rotate_anim: Option<GridRotateAnim>,
+    // ---- 模式切换淡入沉降（slice3 简化版）：内容层 opacity 0.7→1 淡入，~200ms ----
+    /// 模式切换世代：`set_page_mode` 真实翻转 / `set_grid_mode` 切换时 `+1`，render 用它键控
+    /// `with_animation` 的 id（每次 gen 变 → 动画重启）。仅驱动 opacity 淡入，**不改布局几何**
+    /// （不影响 rect/命中/滚动）。reduce_motion 由 `with_animation` 自动跳终态（K12）。
+    pub(crate) mode_switch_gen: u64,
     // ---- 网格多选（wave5）：选中集模型 + Shift 范围锚点 ----
     /// 当前网格**选中页下标集**（`HashSet` 提供 O(1) 存在查询；页数为千级时全选集内存
     /// ~几十 KB，量级可接受）。**一次网格会话语义**：进入网格、退出网格（含点卡跳页、

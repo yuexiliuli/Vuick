@@ -81,7 +81,7 @@ impl PdfViewer {
             }
         } else {
             // 连续/网格/空文档：清掉残留分页快照与指纹（模式切换后渲染走连续/网格分支，
-            // 不读它；指纹清空保证再进 Facing 时首帧重建而非误用旧几何）。
+            // 不读它；指纹清空保证再进分页时首帧重建而非误用旧几何）。
             *self.paged_layout_cell.borrow_mut() = None;
             self.paged_fingerprint = None;
         }

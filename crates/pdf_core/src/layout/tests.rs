@@ -1777,7 +1777,7 @@
     /// （该处 cols 恰 9）。
     #[test]
     fn grid_zoom_limits_clamp_columns_to_two_and_nine() {
-        const BASE: f32 = 280.0; // GRID_CARD_WIDTH
+        const BASE: f32 = 140.0; // GRID_CARD_WIDTH
         const GAP: f32 = 12.0; // GRID_GAP
         const PAD: f32 = 16.0; // GRID_PADDING
         // 渲染同口径 cols 解码器：与 grid_layout 同一公式（空 pages 只取 cols，不依赖页数）。

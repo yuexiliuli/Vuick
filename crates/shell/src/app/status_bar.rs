@@ -506,19 +506,33 @@ impl EditorApp {
         // PDF 页面视图控制组：紧跟「预览」、置于「只读」左侧（用户验收项：不放最右边）；
         // 仅激活选项卡为 PDF 阅读器时显示（PDF 恒只读全屏预览、无「全屏/还原」冲突）。
         if pdf_active {
-            // 页排钮：双页（选中=高亮 pill）/ 网格（独立于 page_mode、保留既有
-            // `toggle_grid` 语义）；连续阅读 = 双页钮不选中。
+            // 页排钮：单页 / 双页（选中=高亮 pill）/ 网格（独立于 page_mode、保留既有
+            // `toggle_grid` 语义）；「单页」= 连续自由滚动（`PageMode::Continuous`）、「双页」=
+            // Facing 两页对开。三者互斥：网格亮时单/双页 selected 因 `!pdf_grid_on` 自动灭；
+            // 点亮某页钮经 `set_page_mode` 退出网格（单页 target=Continuous 即「确保连续+退网格」，
+            // 双页 target=Facing 弹起回连续）。
             // 显示比例滑条仅阅读模式（非网格）挂载——网格有独立 grid_zoom，滑条只控
             // 单列阅读缩放（与 Ctrl+滚轮共享同一 zoom 源 → 滑块与中间区 zoom% 双向同步）。
             right = right
                 .child(self.status_pdf_mode_btn(
+                    "status-pdf-single-btn",
+                    "单页",
+                    pdf_page_mode == PageMode::Continuous && !pdf_grid_on,
+                    pdf_grid_on,
+                    pdf_page_mode,
+                    PageMode::Continuous,
+                    cx,
+                    ui::icon::IconName::File,
+                ))
+                .child(self.status_pdf_mode_btn(
                     "status-pdf-facing-btn",
                     "双页",
-                    pdf_page_mode == PageMode::Facing,
+                    pdf_page_mode == PageMode::Facing && !pdf_grid_on,
                     pdf_grid_on,
                     pdf_page_mode,
                     PageMode::Facing,
                     cx,
+                    ui::icon::IconName::BookOpen,
                 ))
                 .child(self.status_pdf_grid_btn(pdf_grid_on, cx));
         }
@@ -705,7 +719,7 @@ impl EditorApp {
         })
     }
 
-    /// 状态栏右侧「双页」页排模式切换按钮（仅激活选项卡为 PDF 阅读器时挂载，
+    /// 状态栏右侧页排模式切换按钮（单页 / 双页共用，仅激活选项卡为 PDF 阅读器时挂载，
     /// 置于「网格」钮左侧）：两态视觉复刻 `status_pdf_grid_btn`——未选中 = 纯文字可点
     /// （`chip_text`、无底色），选中 = 高亮 pill（`selected_bg` 选中底色）。选中态 =
     /// 当前阅读页排模式 `page_mode` 与目标一致（页排与网格总览正交：网格进出保留
@@ -720,6 +734,7 @@ impl EditorApp {
         current: PageMode,
         target: PageMode,
         cx: &mut Context<Self>,
+        icon: ui::icon::IconName,
     ) -> gpui::AnyElement {
         let active_bg: gpui::Hsla = ui::theme::Theme::global(cx).colors.selected_bg.into();
         // 图标颜色跟随文字色（未选中 muted chip_text / 选中 pill_fg），两态图标文字同色不跳。
@@ -730,7 +745,7 @@ impl EditorApp {
         // 两态共用**同一 Pill 壳**（同 19px 高 / 同 px_2 内边距 / 同 rounded_sm）→ 几何恒定，
         // 仅底色与文字色翻转（未选中 = 透明底，选中 = selected_bg 高亮）——消除「纯文字 div
         // ↔ Pill」切换的高度/内边距差导致的左右抖动（2026-11-20 用户反馈「点击双页会左移」）。
-        // 图标 = 自绘 SVG（`BookOpen` 对开双页，Fluent 线性描边，无字体缺字风险）。
+        // 图标 = 自绘 SVG（单页 `File` / 双页 `BookOpen`，Fluent 线性描边，无字体缺字风险）。
         let (bg, fg): (gpui::Hsla, gpui::Hsla) = if selected {
             (active_bg, pill_fg)
         } else {
@@ -750,7 +765,7 @@ impl EditorApp {
                     .items_center()
                     .gap(px(4.))
                     .child(
-                        ui::icon::Icon::new(ui::icon::IconName::BookOpen)
+                        ui::icon::Icon::new(icon)
                             .size(px(13.))
                             .text_color(fg),
                     )

@@ -148,6 +148,7 @@
                     paged_fingerprint: None,
                     paged_layout_rebuilds: 0,
                     grid_hold_on_reload: false,
+            mode_switch_gen: 0,
                 };
                 // 先滚到文档中段（纵向负偏移），作为缩放重锚的基准。⚠️ 须落在新布局
                 // max_offset 内（600 < 放大一档后的 `total_new−viewport` ≈ 1249）——越界
@@ -424,6 +425,7 @@
                     paged_fingerprint: None,
                     paged_layout_rebuilds: 0,
                     grid_hold_on_reload: false,
+            mode_switch_gen: 0,
                 }
             })
         });
@@ -605,6 +607,7 @@
                     paged_fingerprint: None,
                     paged_layout_rebuilds: 0,
                     grid_hold_on_reload: false,
+            mode_switch_gen: 0,
                 };
                 // 先给出「静置已确认」状态，验证变更会复位它（触发一帧收集重着色结果并重绘），
                 // 而**不**清缓存/不停泵（切档不重栅：泵里在途瓦片结果仍有效、须继续收集）。
@@ -785,6 +788,7 @@
             paged_fingerprint: None,
             paged_layout_rebuilds: 0,
             grid_hold_on_reload: false,
+            mode_switch_gen: 0,
         }
     }
 
@@ -3341,7 +3345,7 @@
             )
         });
         assert!(n > 120, "夹具应足量页（pdf测试2.pdf），实际 {n}");
-        // 前置：初始卡宽 = 280×grid_zoom（grid_zoom 默认 1.0），阅读 self.zoom 独立为 1.0。
+        // 前置：初始卡宽 = 140×grid_zoom（grid_zoom 默认 1.0），阅读 self.zoom 独立为 1.0。
         let (gz0, rz0) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             (v.grid_zoom, v.zoom)
@@ -3350,7 +3354,7 @@
             (gz0 - 1.0).abs() < 1e-6 && (rz0 - 1.0).abs() < 1e-6,
             "前置：grid_zoom/阅读 zoom 初始均 1.0：grid={gz0} read={rz0}"
         );
-        // 手算目标几何（K177）：grid_zoom=2.0 ⇒ 卡宽 560，列数 = floor((vw-2·pad+gap)/(560+gap)) < 基线列数。
+        // 手算目标几何（K177）：grid_zoom=2.0 ⇒ 卡宽 280，列数 = floor((vw-2·pad+gap)/(280+gap)) < 基线列数。
         let grid_zoom = 2.0f32;
         let target_w = GRID_CARD_WIDTH * grid_zoom;
         let layout_before = grid_layout(&dims, GRID_CARD_WIDTH, GRID_GAP, GRID_PADDING, vw);
@@ -3405,7 +3409,7 @@
         });
         assert!(
             (card_w - target_w).abs() < 1e-3,
-            "缩放后卡宽应 = 280×2=560，实际 {card_w}"
+            "缩放后卡宽应 = 140×2=280，实际 {card_w}"
         );
         assert!(mode, "网格缩放应停留网格模式（不退出、不跳页）");
         assert_eq!(vis_range, band_after, "缩放后可视页集合 = 新布局派生区间");
@@ -3418,7 +3422,7 @@
             "网格 set_grid_zoom 不得改阅读 zoom（独立缩放）：{rz1}"
         );
         // 效果断言：跨桶缩放**保留旧桶缩略图作桥**（不清空），下一帧按新分桶重取
-        // **替换**桥——轮询直到出现当前桶图（bucket == grid_bucket_width(560) = 576）。
+        // **替换**桥——轮询直到出现当前桶图（bucket == grid_bucket_width(280) = 288）。
         // 不确定 worker 时序 → 推进虚拟时钟 + 少量真实等待轮询，与既有缩略图测试同姿势。
         let bucket_new = grid_bucket_width(target_w);
         let mut got = false;
@@ -3471,7 +3475,7 @@
     /// item 3b：网格 **Ctrl+滚轮** 交互分支（input.rs `on_scroll_wheel` 网格臂）——真实
     /// 输入路径（非程序化 `set_grid_zoom`）。gpui 测试平台可派发真实 `ScrollWheelEvent`（带 ctrl
     /// 修饰键，同单列 `pdf_ctrl_wheel_zooms_in_out`）。断五件事：
-    /// 1) 卡宽按 **grid_zoom** 步进派生（`GRID_CARD_WIDTH × grid_zoom`，280×1.12 手算）；
+    /// 1) 卡宽按 **grid_zoom** 步进派生（`GRID_CARD_WIDTH × grid_zoom`，140×1.12 手算）；
     /// 2) **独立性**：`self.zoom`（阅读缩放）**不变**——网格缩放与阅读缩放解耦；
     /// 3) `grid_scroll` 偏移按 `ratio = new_card/old_card` **同比重锚**（offset×ratio）；
     /// 4) 网格模式保持（不退出、不跳页）；
@@ -3552,7 +3556,7 @@
         assert!(gz1 > gz0, "Ctrl+向上滚应放大 grid_zoom：{gz0} → {gz1}");
         assert!(
             (card1 - GRID_CARD_WIDTH * gz1).abs() < 1e-3,
-            "缩放后卡宽应 = 280×grid_zoom，实际 {card1}"
+            "缩放后卡宽应 = 140×grid_zoom，实际 {card1}"
         );
         assert!(
             (read1 - read0).abs() < 1e-6,
@@ -3810,7 +3814,7 @@
 
     /// item 3c：**阅读缩放与网格卡宽双向独立**——起始在单列阅读模式 `set_zoom(1.5)`
     /// （程序化阅读缩放）→ `self.zoom=1.5`；随后进入网格 → `grid_card_width()` 仍按
-    /// **独立 grid_zoom**（默认 1.0）= 280（**不是** 280×1.5），`self.zoom` 保持 1.5；
+    /// **独立 grid_zoom**（默认 1.0）= 140（**不是** 140×1.5），`self.zoom` 保持 1.5；
     /// 退出网格回单列阅读 → `self.zoom` 仍 1.5（网格缩放不串读阅读）。
     #[gpui::test]
     async fn reading_zoom_independent_of_grid_card_width(cx: &mut TestAppContext) {
@@ -3862,7 +3866,7 @@
             (card_reading - GRID_CARD_WIDTH).abs() < 1e-3,
             "阅读 set_zoom 不应改网格卡宽（grid_zoom 默认 1.0）：{card_reading}"
         );
-        // 进入网格：卡宽应仍按独立 grid_zoom（默认 1.0）= 280，而非 280×1.5=420。
+        // 进入网格：卡宽应仍按独立 grid_zoom（默认 1.0）= 140，而非 140×1.5=210。
         enter_grid(&holder, cx);
         let (card, grid_z, read_z1, mode) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
@@ -3870,7 +3874,7 @@
         });
         assert!(
             (card - GRID_CARD_WIDTH).abs() < 1e-3,
-            "阅读缩放后进网格，卡宽应仍按 grid_zoom（默认 1.0）=280，实际 {card}（不是 280×阅读zoom）"
+            "阅读缩放后进网格，卡宽应仍按 grid_zoom（默认 1.0）=140，实际 {card}（不是 140×阅读zoom）"
         );
         assert!(
             (grid_z - 1.0).abs() < 1e-6,
@@ -3896,9 +3900,9 @@
 
     /// item 3（同桶复用裁决 + 跨桶保桥）：网格缩放按 `grid_bucket_width` GRID_BUCKET_PX=32
     /// 量化分桶缓存。断言两翼：
-    /// ① **同桶内**缩放（factor=1.012 → 卡宽 280→283.36，手算 283.36/32=8.855→round 9→288，
-    ///    与 280 同 288 桶）→ 已入槽缩略图**保留**（不清、不闪占位）；
-    /// ② **跨桶**缩放（factor=1.12 → 卡宽 313.6 → 320 桶 ≠ 288）→ 旧分桶缩略图**保留作桥**
+    /// ① **同桶内**缩放（factor=1.012 → 卡宽 140→141.68，手算 141.68/32=4.4275→round 4→128，
+    ///    与 140 同 128 桶）→ 已入槽缩略图**保留**（不清、不闪占位）；
+    /// ② **跨桶**缩放（factor=1.12 → 卡宽 156.8 → 160 桶 ≠ 128）→ 旧分桶缩略图**保留作桥**
     ///   （清在途不清图，整屏不落占位白闪；R-A），随后按新分桶重取**替换**桥（R-C/R-D）。
     #[gpui::test]
     async fn grid_ctrl_wheel_same_bucket_reuses_thumbs_cross_bucket_keeps_bridge(
@@ -3941,8 +3945,8 @@
             grid_bucket_width(v.grid_card_width())
         });
         assert_eq!(
-            bucket0, 288,
-            "前置：卡宽 280 应落 288 桶（280/32=8.75→round 9）"
+            bucket0, 128,
+            "前置：卡宽 140 应落 128 桶（140/32=4.375→round 4）"
         );
 
         // ① 同桶内缩放：delta_y=0.10 → factor=1+0.10×0.12=1.012 → 卡宽 283.36，仍在 288 桶
@@ -3963,14 +3967,14 @@
         assert_eq!(bucket_mid, bucket0, "小步缩放应仍落在同一分桶（{bucket0}）");
         assert!(
             (card_mid - GRID_CARD_WIDTH * (1.0 + 0.10 * ZOOM_STEP)).abs() < 1e-3,
-            "同桶缩放卡宽应 = 280×(1+0.10×ZOOM_STEP)，实际 {card_mid}"
+            "同桶缩放卡宽应 = 140×(1+0.10×ZOOM_STEP)，实际 {card_mid}"
         );
         assert!(thumbs_mid, "同桶缩放不应清空已入槽缩略图（同桶复用）");
 
         // ② 跨桶缩放：delta_y=240 → factor=1.12 → 卡宽 313.6 → 320 桶 ≠ 288。
         cx.simulate_event(grid_zoom_wheel(true, 240.0));
         // 紧接事件后的同步窗口：旧分桶缩略图**保留作桥**（R-A；不再即时清空——旧图拉伸
-        // 顶住新卡盒防整屏占位白闪）；此刻调度重派尚未发生，已入槽图应仍属旧桶 288（全
+        // 顶住新卡盒防整屏占位白闪）；此刻调度重派尚未发生，已入槽图应仍属旧桶 128（全
         // 部 stale）。
         let (thumbs_kept, all_stale, bucket_after) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
@@ -4678,7 +4682,7 @@
         let _pdf_guard = test_util::lock().lock().unwrap();
         let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
         let (_root, cx) = open_grid_host_fixture(&holder, cx, 1);
-        // 前置：确证低清/全清分桶可区分（默认卡宽 280 一定可区分；退化则跳过判别）
+        // 前置：确证低清/全清分桶可区分（默认卡宽 140 一定可区分；退化则跳过判别）
         let (fb, qb) = grid_test_buckets(&holder, cx);
         let qb_distinct = qb != fb;
         let _ = storm_scroll_frames(&holder, cx, 5);
@@ -5613,7 +5617,7 @@
                 (ph / pw) as f64,
             )
         });
-        let w = bucket; // 576（560 → 桶）
+        let w = bucket; // 当前桶（卡宽×scale 量化）
         let h = (w * aspect).round();
         let bytes_full_card = (w * h * 4.0) as u64;
         let pages_256mb = (256u64 * 1024 * 1024) as f64 / bytes_full_card as f64;
@@ -6087,7 +6091,7 @@
     /// 窗口内前滚 → 滚回顶部带 → `grid_placeholder_hits` 回程 ~0（在窗口内命中缓存不重渲——
     /// 旧整本 242p 超 256MB cap → LRU 滑动窗弃首带 → 回程整本重渲数百脉冲，基线 873），且
     /// worker 缓存**有界**（`< 2×页数`，不整本两档补齐）+ 顶部近带常驻不逐出。fixture 用
-    /// `pdf测试2.pdf` + `set_grid_zoom(×2)`（2 列 → 窗口 ±10 行 ×2 ≈42 页 < 87 页，窗口语义
+    /// `pdf测试2.pdf` + `set_grid_zoom(×4)`（2 列 → 窗口 ±10 行 ×2 ≈42 页 < 87 页，窗口语义
     /// 可观测；文本渲染快，回程队列不压在扫描件串行吞吐墙上——242p 扫描件吞吐墙由 6e DIAG 取证）。
     #[gpui::test]
     async fn grid_keep_all_no_reevap_on_far_return(cx: &mut TestAppContext) {
@@ -6098,10 +6102,10 @@
         let _pdf_guard = test_util::lock().lock().unwrap();
         let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
         let (_root, cx) = open_grid_host_fixture(&holder, cx, 1);
-        // 缩至 2 列 → 窗口 ±10 行 ×2 ≈42 页 < 87 页（窗口与远带都可观测）。
+        // 缩至 2 列（140×4=560）→ 窗口 ±10 行 ×2 ≈42 页 < 87 页（窗口与远带都可观测）。
         cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
-                v.set_grid_zoom(2.0, cx);
+                v.set_grid_zoom(4.0, cx);
             });
         });
         pump_grid_frames(cx, 30);
@@ -6282,7 +6286,7 @@
     /// 快滚若干屏（不越出原窗口）→ **滚回原近/中带** → 回程 `grid_placeholder_hits` ~0（在
     /// 当前窗口内命中缓存不重渲——对比旧整本 242p 基线回程 hits≈873：整本两档 535MB 超 256MB
     /// cap → LRU 滑动窗弃首带 → 整带重渲；新模型窗口固定几十 MB 有界常驻，滚回当前窗口内
-    /// 命中零重栅）。**fixture 选 pdf测试2.pdf（87 页文本型、渲染快）+ `set_grid_zoom(×2)`
+    /// 命中零重栅）。**fixture 选 pdf测试2.pdf（87 页文本型、渲染快）+ `set_grid_zoom(×4)`
     /// 使 2 列** → 窗口 ±10 行 ≈42 页 < 87 页（窗口语义可观测），且文本渲染快 → 回程队列
     /// 不压在旧整本语义的串行增面重渲上（长扫描件 242p 的 worker 串行吞吐墙是既有物理墙，
     /// 用 6e 的 242p DIAG 单独取证；本测试 B 只锁「窗口内命中零重渲」的回归语义）。
@@ -6295,10 +6299,10 @@
         let _pdf_guard = test_util::lock().lock().unwrap();
         let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
         let (_root, cx) = open_grid_host_fixture(&holder, cx, 1);
-        // 缩至 2 列（卡宽 560）→ 窗口 ±10 行 ×2 ≈42 页 < 87 页，窗口语义可观测。
+        // 缩至 2 列（140×4=560）→ 窗口 ±10 行 ×2 ≈42 页 < 87 页，窗口语义可观测。
         cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
-                v.set_grid_zoom(2.0, cx);
+                v.set_grid_zoom(4.0, cx);
             });
         });
         pump_grid_frames(cx, 30);
@@ -6313,7 +6317,7 @@
                 GRID_PADDING,
                 b.size.width.as_f32(),
             );
-            assert!(l.cols == 2, "grid_zoom=2 应给 2 列，实际 cols={}", l.cols);
+            assert!(l.cols == 2, "grid_zoom=4 应给 2 列，实际 cols={}", l.cols);
             assert!(l.rows > 20, "夹具需 >20 行网格，实际 {}", l.rows);
             l.row_top[12]
         });
@@ -8828,6 +8832,67 @@
         );
     }
 
+    // ---- 模式切换淡入沉降（slice3 简化版）：世代触发 ----
+
+    /// 模式切换淡入沉降 **世代触发**：`set_page_mode` 真实翻转 / `set_grid_mode` 切换 →
+    /// `mode_switch_gen` +1（render 用它键控 `with_animation` 重启淡入）；reduce_motion 下
+    /// 切换不崩（`with_animation` 自动跳终态）。判别式：撤 gen 自增 = 红。
+    #[gpui::test]
+    async fn mode_switch_gen_bumps_on_mode_and_grid_switch(cx: &mut TestAppContext) {
+        let (holder, cx) = open_paged_host(cx);
+        cx.update(|_w, cx| {
+            assert_eq!(
+                holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen,
+                0,
+                "初始世代应为 0"
+            );
+        });
+        // set_page_mode 真实翻转（Continuous→Facing）→ gen+1。
+        cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        });
+        cx.update(|_w, cx| {
+            assert_eq!(
+                holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen,
+                1,
+                "set_page_mode 翻转应 gen+1（撤自增 = 红）"
+            );
+        });
+        // set_grid_mode 切换 → gen+1。
+        cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |v, vcx| v.set_grid_mode(true, vcx));
+        });
+        cx.update(|_w, cx| {
+            assert_eq!(
+                holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen,
+                2,
+                "set_grid_mode 切换应 gen+1"
+            );
+        });
+        // reduce_motion 下切模式不崩（with_animation 自动跳终态）。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+                vcx.set_reduce_motion(true);
+                v.set_grid_mode(false, vcx); // 退网格 → gen+1
+                v.set_page_mode(PageMode::Continuous, vcx); // 翻回 → gen+1
+            });
+        });
+        cx.update(|_w, cx| {
+            assert!(
+                holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen >= 3,
+                "reduce_motion 下切换仍 gen+1 且不崩"
+            );
+        });
+    }
+
     /// S2 T5c（真实夹具端到端，补 T5b 合成直驱的接线盲区）：「rotate → `apply_loaded`
     /// 登记 `grid_rotate_pending` → 真实 `ensure_window_grid` 帧消费 → `prepare_grid_rotate`
     /// → `pump_grid_rotate_anim`（render 借 anim 上屏）→ 新全清栅格替换 → anim 摘下」。
@@ -9245,8 +9310,8 @@ fn pdf_open_stage_timings() {
 
     // 对齐 Folio bench：SCALE=2.0、PAGES=24（folo 无窗口纯引擎）。
     const PAGES: usize = 24;
-    // 默认网格卡宽（config::pdf GRID_CARD_WIDTH=280 逻辑 px）；首屏卡数为窗口估计值。
-    const GRID_CARD_WIDTH: f32 = 280.0;
+    // 默认网格卡宽（config::pdf GRID_CARD_WIDTH=140 逻辑 px）；首屏卡数为窗口估计值。
+    const GRID_CARD_WIDTH: f32 = 140.0;
     const GRID_CARDS: usize = 8;
 
     let path = test_util::test_pdf_paths()[0].clone(); // pdf测试.pdf（~87 页，主夹具）
@@ -9459,7 +9524,7 @@ fn pdf_long_stage_timings() {
     }
 
     const TILE_SIZE: u32 = 512;
-    const GRID_CARD_WIDTH: f32 = 280.0;
+    const GRID_CARD_WIDTH: f32 = 140.0;
     const GRID_GAP: f32 = 12.0;
     const GRID_PADDING: f32 = 16.0;
     const VIEW_W: f32 = 1500.0;

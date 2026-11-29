@@ -232,7 +232,8 @@ pub const GRID_QUICK_PREFETCH_INFLIGHT: usize = 8;
 //     GRID_KEEP_ROWS=2 → 每侧 ≥4 行）——「可视带永不失图」由 view keep_range 保纹理、
 //      worker 近带保位图，回看零重栅；
 //  ② 中带（每侧额外 [`GRID_MBAND_ROWS`] 行）仅低清——滚回中带命中即显、不再占全清内存。
-// 内存落点推导（242p 长文档、A4、default 卡宽 280px、grid_zoom=2 档卡宽 560px → 2 列）：
+// 内存落点推导（242p 长文档、A4、default 卡宽 140px、grid_zoom=4 档卡宽 560px → 2 列；
+//   default/zoom1 约 6 列、列数随视口变，此处按 2 列示例口径）：
 //   近带 ±4 行 = 9 行 × 2 列 = 18 页 × (全清 1.77MB + 低清 0.44MB ≈ 2.2MB) ≈ 40MB；
 //   中带 ±6 行（中带外沿 ±10 行，中带仅 = 12 行）× 2 列 = 24 页 × 低清 0.44MB ≈ 10.6MB；
 //   合计 ≈ 50MB（几十 MB 量级，且**与文档总页数无关**——242p 整本两档 ≈ 535MB 超

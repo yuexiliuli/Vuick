@@ -255,6 +255,8 @@ impl PdfViewer {
             // S2 网格旋转动画：无待启动标记、无动画会话（磁盘新开 = 全新会话）。
             grid_rotate_pending: None,
             grid_rotate_anim: None,
+            // 模式切换淡入沉降（slice3 简化版）：初始世代 0（新开无切换）。
+            mode_switch_gen: 0,
             // wave5 网格多选：进入/退出网格时清空，见 `set_grid_mode`
             grid_selected: HashSet::new(),
             grid_anchor: None,
@@ -1249,6 +1251,8 @@ impl PdfViewer {
         if self.grid_mode == enabled {
             return;
         }
+        // 模式切换淡入沉降：进出网格也触发（世代 +1 → render with_animation 重启淡入）。
+        self.mode_switch_gen += 1;
         // 进出网格 = 非「鼠标缩放」水平位移 → 复位非溢出水平偏移（回中，见复位规则）。
         self.reset_x_zoom();
         self.grid_mode = enabled;
@@ -1308,12 +1312,19 @@ impl PdfViewer {
         if self.page_mode == mode && !self.grid_mode {
             return;
         }
+        // 真实阅读模式翻转（非网格态）：翻转前捕获，供页对应重锚。
+        let real_flip = self.page_mode != mode;
+        // 模式切换淡入沉降（slice3 简化版）：真实翻转 → 世代 +1（render 用它键控 with_animation
+        // 重启 opacity 淡入）。不改布局几何，仅视觉淡入。
+        if real_flip && !self.grid_mode {
+            self.mode_switch_gen += 1;
+        }
         // 模式切换 = 非「鼠标缩放」水平位移 → 复位非溢出水平偏移（回中，见复位规则）。
         self.reset_x_zoom();
         // 真实模式翻转（非网格态）→ 页对应重锚：用当前模式既有口径捕获 (页, 页内比例)，
         // 交给 ensure_window 的 restore_pending 逆换算在下一帧落地（镜像阅读进度恢复时序）。
         // 文档未加载（reading_progress=None）→ 不设 pending（保持滚动位，等效旧行为）。
-        if self.page_mode != mode
+        if real_flip
             && !self.grid_mode
             && let Some((page, frac, _zoom)) = self.reading_progress()
         {
@@ -1932,30 +1943,14 @@ impl PdfViewer {
     pub(crate) fn paged_display_rect(&self, page: usize) -> Option<crate::pdf::layout::Rect> {
         let guard = self.paged_layout_cell.borrow();
         let layout = guard.as_ref()?;
-        let r = layout.cell_rect(page)?;
-        let z = self.zoom.max(0.01);
-        let cw = r.w * z;
-        let ch = r.h * z;
-        let cols = layout.cols as f32;
-        let gap = layout.h_gap * z;
-        let spread = cols * cw + (cols - 1.0) * gap;
-        // 视口宽 = 阅读滚动容器宽（= 视口宽）；首帧/退化（≤0）回退到「恰容纳整行 + 两侧 padding」。
-        let mut viewport_w = f32::from(self.scroll.bounds().size.width);
-        if viewport_w <= 0.0 {
-            viewport_w = spread + 2.0 * layout.padding;
-        }
-        let left_pad = ((viewport_w - spread) / 2.0).max(0.0);
-        let c = (page % layout.cols) as f32;
-        // 非溢出档鼠标缩放水平偏移叠加（语义与连续列 `column_left + x_zoom_offset` 同界，
-        // 2026-11-20；`|x_zoom_offset| ≤ left_pad` 由 `zoom_target_impl` 非溢出分派夹住，
-        // 保证整行仍在视口内）。渲染/命中/瓦片同经本唯一显示矩形源（K153）。
-        let x = left_pad + self.x_zoom_offset + c * (cw + gap);
-        Some(crate::pdf::layout::Rect {
-            x,
-            y: r.y * z,
-            w: cw,
-            h: ch,
-        })
+        let viewport_w = f32::from(self.scroll.bounds().size.width);
+        paged_rect_from_layout(
+            layout,
+            page,
+            self.zoom.max(0.01),
+            self.x_zoom_offset,
+            viewport_w,
+        )
     }
 
     /// (**B 线密度真源**) 页卡显示尺寸 `(w, h)`（CSS px）：分页 = `paged_display_rect(page)`
@@ -2084,6 +2079,41 @@ impl PdfViewer {
     pub fn focused_annot_id(&self) -> Option<u64> {
         self.focused_annot
     }
+}
+
+/// 分页显示矩形纯变换（[`PdfViewer::paged_display_rect`] 与模式切换动画 to 矩形共用）：
+/// 把 zoom=1 fit 口径的 `layout.cell_rect(page)` 换算到当前 `zoom` 的显示矩形。
+/// - 尺寸随 zoom 缩放：`cw = r.w·z`、`ch = r.h·z`。
+/// - 水平按视口重算居中：`spread = cols·cw + (cols−1)·gap·z`；`left_pad = max(0,
+///   (viewport_w − spread)/2)`；`x = left_pad + x_off + c·(cw + gap·z)`（`viewport_w ≤ 0`
+///   回退「恰容纳整行 + 两侧 padding」）。
+/// - 垂直：`y = r.y·z`。
+fn paged_rect_from_layout(
+    layout: &PagedLayout,
+    page: usize,
+    z: f32,
+    x_off: f32,
+    viewport_w_in: f32,
+) -> Option<crate::pdf::layout::Rect> {
+    let r = layout.cell_rect(page)?;
+    let cw = r.w * z;
+    let ch = r.h * z;
+    let cols = layout.cols as f32;
+    let gap = layout.h_gap * z;
+    let spread = cols * cw + (cols - 1.0) * gap;
+    let mut viewport_w = viewport_w_in;
+    if viewport_w <= 0.0 {
+        viewport_w = spread + 2.0 * layout.padding;
+    }
+    let left_pad = ((viewport_w - spread) / 2.0).max(0.0);
+    let c = (page % layout.cols) as f32;
+    let x = left_pad + x_off + c * (cw + gap);
+    Some(crate::pdf::layout::Rect {
+        x,
+        y: r.y * z,
+        w: cw,
+        h: ch,
+    })
 }
 
 #[cfg(test)]

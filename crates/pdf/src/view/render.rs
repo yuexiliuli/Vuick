@@ -741,7 +741,7 @@ impl Render for PdfViewer {
         let sel_overlay = self.sel_card_element(window, cx);
 
         // 外层：PDF 主体铺满画布。目录已统一由侧边栏提供，此处不再有内部目录面板。
-        div()
+        let root = div()
             .id("pdf-viewer")
             .debug_selector(|| "pdf-viewer".into())
             .size_full()
@@ -792,7 +792,19 @@ impl Render for PdfViewer {
                             }),
                     ),
             )
-            .when_some(sel_overlay, |this, o| this.child(o))
+            .when_some(sel_overlay, |this, o| this.child(o));
+        // 模式切换淡入沉降（slice3 简化版）：根层 opacity 0.7→1 淡入 ~200ms ease-out。
+        // id 含 `mode_switch_gen`——每次切换 gen+1 → 动画重启；reduce_motion 由 `with_animation`
+        // 自动跳终态（oneshot 落 opacity=1、不调度帧，K12）。**仅 opacity，不改布局几何**
+        // （根层尺寸不变、AnimationElement 布局透明，不影响 rect/命中/滚动）；div 无 transform，
+        // 故「沉降」以淡入替代（无白框/越界）。
+        use gpui::AnimationExt as _;
+        root.with_animation(
+            format!("pdf-mode-fade-{}", self.mode_switch_gen),
+            gpui::Animation::new(std::time::Duration::from_millis(200))
+                .with_easing(|t: f32| 1.0 - (1.0 - t).powi(3)),
+            |el, v| el.opacity(0.7 + 0.3 * v),
+        )
     }
 }
 
@@ -1107,7 +1119,8 @@ impl PdfViewer {
                 self.dims.len(),
                 RENDER_BUF_ROWS,
             )
-                && start <= end {
+                && start <= end
+            {
                     // 预取可见页文本层/图片盒（与连续阅读同节奏懒加载）。
                     if !self.prev_fast {
                         self.prefetch_texts(start, end);
