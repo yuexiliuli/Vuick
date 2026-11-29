@@ -168,8 +168,13 @@ pub fn print_dialog(owner: isize, page_count: u32) -> Option<(isize, RangeSel)> 
 }
 
 /// COM/OLE 初始化 RAII guard（`PrintDlgExW` 要求调用线程先 `CoInitializeEx`）。
+///
+/// 元组 `bool` = 本次 `CoInitializeEx` 是否真正（新增）持有了本线程的 COM 引用：
+/// 仅 `S_OK` / `S_FALSE` 才置 `true`，此时 Drop 才配对 `CoUninitialize`；
+/// `RPC_E_CHANGED_MODE`（已被他处按别的并发模型初始化）等返回不持有引用，
+/// 若仍 `CoUninitialize` 会下溢他处引用计数 → 置 `false` 跳过。
 #[cfg(windows)]
-struct ComInit(());
+struct ComInit(bool);
 
 #[cfg(windows)]
 impl ComInit {
@@ -179,17 +184,23 @@ impl ComInit {
             fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
             fn CoUninitialize();
         }
-        // COINIT_APARTMENTTHREADED（0x2）；S_OK / RPC_E_CHANGED_MODE 等成功码均视为已初始化。
-        unsafe {
-            CoInitializeEx(std::ptr::null_mut(), 0x2);
-        }
-        ComInit(())
+        // COINIT_APARTMENTTHREADED（0x2）。
+        // 检查返回值：S_OK(0) / S_FALSE(1) 表示本线程（新增）持有 COM 引用，Drop 须配对释放；
+        // RPC_E_CHANGED_MODE(0x8001_0106) 等表示未持有引用，Drop 不得 CoUninitialize（防下溢）。
+        const S_OK: i32 = 0;
+        const S_FALSE: i32 = 1;
+        let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2) };
+        ComInit(hr == S_OK || hr == S_FALSE)
     }
 }
 
 #[cfg(windows)]
 impl Drop for ComInit {
     fn drop(&mut self) {
+        // 仅当 new() 真正持有了引用才释放；否则跳过，避免 COM 引用计数下溢。
+        if !self.0 {
+            return;
+        }
         #[link(name = "ole32")]
         unsafe extern "system" {
             fn CoUninitialize();

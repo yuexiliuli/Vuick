@@ -5,6 +5,19 @@
 use super::super::*;
 use gpui::prelude::FluentBuilder as _;
 
+/// 叠加层几何基座：绝对定位 + 左上/宽高（PDF 点 → 卡片局部后的局部矩形）。
+/// `w`/`h` 各 `.max(1.0)` 兜底——与 5 处叠加层（选区 / 图片描框 / 注释高亮 / 焦注释框 /
+/// 检索命中）原逐字一致；底色 / 边框各异，由调用方链式追加（`.bg` / `.border_*`）。
+/// 删除线/下划线用自定义细条高（非 `(y1-y0)`），故不走本 helper。
+fn quad_el(x0: f32, y0: f32, x1: f32, y1: f32) -> gpui::Div {
+    div()
+        .absolute()
+        .left(px(x0))
+        .top(px(y0))
+        .w(px((x1 - x0).max(1.0)))
+        .h(px((y1 - y0).max(1.0)))
+}
+
 /// 选区背景色（半透蓝；深浅两版，与 markdown 预览同一套色值，视觉统一）。
 /// 已收编：读 `ui::theme::ColorScheme::doc_selection_bg`（明暗两值 = 本函数收编前原值）。
 pub(super) fn selection_color(cx: &App) -> Hsla {
@@ -50,17 +63,7 @@ pub(super) fn selection_overlays_for_page(
     for (l, b, r, t) in selection_spans_pt(text, lo, hi) {
         let (x0, y_top) = pt_to_local(l, t, dim.0, dim.1, display_w, scale); // (left, top → 小 y)
         let (x1, y_bottom) = pt_to_local(r, b, dim.0, dim.1, display_w, scale); // (right, bottom → 大 y)
-        let (x, y, w, h) = (x0, y_top, (x1 - x0).max(1.0), (y_bottom - y_top).max(1.0));
-        out.push(
-            div()
-                .absolute()
-                .left(px(x))
-                .top(px(y))
-                .w(px(w))
-                .h(px(h))
-                .bg(color)
-                .into_any_element(),
-        );
+        out.push(quad_el(x0, y_top, x1, y_bottom).bg(color).into_any_element());
     }
     out
 }
@@ -148,12 +151,7 @@ pub(super) fn image_select_frame_overlay_for_page(
     let (x0, y_top) = pt_to_local(b.x0 - pad, b.y1 + pad, dim.0, dim.1, display_w, scale);
     let (x1, y_bottom) = pt_to_local(b.x1 + pad, b.y0 - pad, dim.0, dim.1, display_w, scale);
     Some(
-        div()
-            .absolute()
-            .left(px(x0))
-            .top(px(y_top))
-            .w(px((x1 - x0).max(1.0)))
-            .h(px((y_bottom - y_top).max(1.0)))
+        quad_el(x0, y_top, x1, y_bottom)
             .border_1()
             .border_color(color)
             .into_any_element(),
@@ -183,12 +181,7 @@ pub(super) fn pending_annot_overlays_for_page(
                 let (x0, y_top) = pt_to_local(q.x0, q.y1, dim.0, dim.1, display_w, scale);
                 let (x1, y_bottom) = pt_to_local(q.x1, q.y0, dim.0, dim.1, display_w, scale);
                 out.push(
-                    div()
-                        .absolute()
-                        .left(px(x0))
-                        .top(px(y_top))
-                        .w(px((x1 - x0).max(1.0)))
-                        .h(px((y_bottom - y_top).max(1.0)))
+                    quad_el(x0, y_top, x1, y_bottom)
                         .bg(annot_highlight_color())
                         .into_any_element(),
                 );
@@ -263,12 +256,7 @@ pub(super) fn annot_focus_frame_overlay_for_page(
     // 已收编：待存注释聚焦填充底 `ui::content_colors::PDF_ANNOT_FOCUS_FILL_GRAY`（rgba(0x6b6b6b14)
     // = 灰框同色相的低透明填充，与边框 `PDF_ANNOT_FRAME_GRAY` 配套）。
     Some(
-        div()
-            .absolute()
-            .left(px(x0))
-            .top(px(y_top))
-            .w(px((x1 - x0).max(1.0)))
-            .h(px((y_bottom - y_top).max(1.0)))
+        quad_el(x0, y_top, x1, y_bottom)
             .border_1()
             .border_color(annot_focus_frame_color())
             .bg(ui::content_colors::PDF_ANNOT_FOCUS_FILL_GRAY)
@@ -315,16 +303,7 @@ pub(super) fn search_overlays_for_page(
         for (l, b, r, t) in selection_spans_pt(text, lo, hi) {
             let (x0, y_top) = pt_to_local(l, t, dim.0, dim.1, display_w, scale);
             let (x1, y_bottom) = pt_to_local(r, b, dim.0, dim.1, display_w, scale);
-            out.push(
-                div()
-                    .absolute()
-                    .left(px(x0))
-                    .top(px(y_top))
-                    .w(px((x1 - x0).max(1.0)))
-                    .h(px((y_bottom - y_top).max(1.0)))
-                    .bg(color)
-                    .into_any_element(),
-            );
+            out.push(quad_el(x0, y_top, x1, y_bottom).bg(color).into_any_element());
         }
     }
     out

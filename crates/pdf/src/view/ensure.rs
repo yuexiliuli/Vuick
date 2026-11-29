@@ -2,6 +2,7 @@
 //! 回收在途结果、估速、静态帧门控、按视口调度瓦片 / 网格缩略、淘汰超预算缓存。
 
 use super::*;
+use crate::pdf::parser::grid_bucket_width;
 
 impl PdfViewer {
     // ---- 每帧装配 / 调度驱动 ----
@@ -312,6 +313,10 @@ impl PdfViewer {
             && self.pending_cover.is_empty()
             && self.pending_mid.is_empty()
             && self.pending_thumb.is_empty()
+            // P3：补查在途——重着色刷新 / 空闲预取走廊封面在途时**不门**，让全量路径
+            // 收集结果（防 recolor 晚到结果停在旧着色；走廊在途期间也走全量收口）。
+            && self.pending_recolor.is_none()
+            && self.pending_prefetch_cover.is_empty()
         {
             if timing_view() {
                 eprintln!(
@@ -429,6 +434,9 @@ impl PdfViewer {
             let excess = mid_retained - MID_CACHE_PAGES;
             let mut evicted = 0usize;
             let mut dropped: Vec<Arc<RenderImage>> = Vec::new();
+            // P3：淘汰页先收集到 evicted_set，循环外单次 retain 删除——替代原每页一次
+            // `mid_lru.retain(|&p| p != idx)` 的 O(n) → 整体 O(n²)（且 427 已同步 retain 一次）。
+            let mut evicted_set: HashSet<usize> = HashSet::new();
             // 第一遍：只淘汰可见窗之外的**最久未用**页（回翻场景保最近看过的）；
             // 第二遍：窗口内兜底（全部可见时仍能压回预算）。
             for pass in 0..2 {
@@ -449,11 +457,15 @@ impl PdfViewer {
                         continue;
                     };
                     if let Some(arc) = slot.mid.take() {
-                        self.mid_lru.retain(|&p| p != idx);
+                        evicted_set.insert(idx);
                         dropped.push(arc);
                         evicted += 1;
                     }
                 }
+            }
+            // 单次 retain 移除全部已淘汰页（替代循环内逐页 retain 的 O(n²)）。
+            if !evicted_set.is_empty() {
+                self.mid_lru.retain(|&p| !evicted_set.contains(&p));
             }
             self.pending_drops.extend(dropped);
         }
@@ -654,7 +666,34 @@ impl PdfViewer {
         // 近/中带（旧窗口已缓存页快速跳过、只渲新入带页）；风暴期不逐帧重启（成本只限新入
         // 带页，且 gate 后的 5.5 步本就在 view 派发排空后跑）。`push_grid_prewarm` 内部按
         // `grid_prewarm_pushed` 比较节流，故每帧调用零赘余。
-        self.push_grid_prewarm(Some(window));
+        // P3：几何一次算两处用——push 与下方风暴中心共用同一 `grid_prewarm_geom`，省一次
+        // grid_layout 分配。内联 push_grid_prewarm 的推送体（逻辑与 grid.rs 逐字一致，仅复用
+        // 已算 geom；grid.rs 版供 set_grid_mode/set_grid_zoom 的 None 路径继续用）。
+        let prewarm_geom = self.grid_prewarm_geom(Some(window));
+        if let Some(geom) = prewarm_geom {
+            if let Some(worker) = self.worker.clone() {
+                let scale = self.scale_factor.max(1.0);
+                let full_card = self.grid_card_width();
+                let quick_card = grid_quick_target_px(full_card * scale) / scale;
+                let key = (
+                    geom.center_page,
+                    geom.window,
+                    geom.near,
+                    grid_bucket_width(full_card),
+                    geom.storm,
+                );
+                if self.grid_prewarm_pushed != Some(key) {
+                    worker.set_grid_prewarm(
+                        self.doc_id,
+                        full_card,
+                        quick_card,
+                        self.scale_factor,
+                        geom,
+                    );
+                    self.grid_prewarm_pushed = Some(key);
+                }
+            }
+        }
         // 批S2 **风暴期网格世代步进**：风暴中每帧计算当前可视带中心页，与上次步进时不同
         // （滚动把中心推向新行/新页）→ [`PdfViewer::grid_step_gen`] 推进**网格专用世代**
         // （与读侧 `nav_gen` 独立、不污染阅读在途）——worker 出队时把「已滚走旧中心/旧带」
@@ -666,9 +705,7 @@ impl PdfViewer {
         // 当前带也可能被下一帧步进 drop（快滚期看不到卡是预期，代价是零 pdfium 浪费；停滚
         // 10 帧 drain 期中心未变不步进 → 落底带立即渲）。
         if self.grid_storm {
-            let center = self
-                .grid_prewarm_geom(Some(window))
-                .map(|g| g.center_page);
+            let center = prewarm_geom.map(|g| g.center_page);
             if center.is_some() && center != self.grid_storm_last_center {
                 self.grid_step_gen();
                 self.grid_storm_last_center = center;

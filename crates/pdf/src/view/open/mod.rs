@@ -320,7 +320,16 @@ impl PdfViewer {
         cx: &mut Context<Self>,
     ) {
         cx.spawn(async move |weak, cx| {
-            let outlines = worker.request_outlines(doc_id).recv().unwrap_or_default();
+            // 阻塞 recv 移到后台执行器：千级书签目录由 worker 线程算出，但 `recv()` 若留在
+            // 前台 `cx.spawn` 会霸占主线程（同步阻塞整个事件循环）。放进 `background_executor`
+            // 后主线程仅 `.await` 让出，完成再 hop 回前台 `weak.update` 落地——参照 K167 /
+            // file_tree_ops 的「background spawn → 回主线程落地」范式。
+            let outlines = cx
+                .background_executor()
+                .spawn(async move {
+                    worker.request_outlines(doc_id).recv().unwrap_or_default()
+                })
+                .await;
             let _ = weak.update(cx, |this, cx| {
                 // doc_id 守卫：仅当实体仍是同一文档（加载/重载未切走 doc_id）才写入——防
                 // 「同实体重载」后旧文档迟到的 async outline 盖掉新文档目录；notify 也随之

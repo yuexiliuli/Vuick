@@ -181,17 +181,14 @@ impl PdfViewer {
             .text_size(px(13.))
             .text_color(if enabled { fg } else { fg_disabled })
             .when(enabled, |this| this.hover(|this| this.bg(hover_bg)))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                    if !enabled {
-                        return;
-                    }
-                    if let Some(f) = &on_click {
-                        f(this, window, cx);
-                    }
-                }),
-            )
+            .on_click(cx.listener(move |this, _: &gpui::ClickEvent, window, cx| {
+                if !enabled {
+                    return;
+                }
+                if let Some(f) = &on_click {
+                    f(this, window, cx);
+                }
+            }))
             .child(label)
             .into_any_element()
     }

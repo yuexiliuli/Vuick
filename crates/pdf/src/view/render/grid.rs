@@ -165,14 +165,22 @@ impl PdfViewer {
             .cell_rect(drag.dragging[0])
             .map(|(_, _, w, h)| (w, h))
             .unwrap_or((layout.cell_w, 120.0));
+        // ghost **双向夹**：内容盒 = (`last_grid_viewport_w` × `layout.total_height`)，与
+        // `pdf-grid` 容器 `.w(vw).h(total_height)` 同源。左上 `.max(0.0)` 只夹了上/左，指针
+        // 近右/下缘时 `pointer - 半宽高` 会越界 → 溢出内容盒；补 `.min(vw-w)` / `.min(vh-h)`
+        // 夹回右下。w>vw（卡比视口宽，防御）时上界取 0 → 退化贴左，不越界。
+        let vw = self.last_grid_viewport_w;
+        let vh = layout.total_height;
+        let gx = (drag.pointer.x - w / 2.0).max(0.0).min((vw - w).max(0.0));
+        let gy = (drag.pointer.y - h / 2.0).max(0.0).min((vh - h).max(0.0));
         let mut out = Vec::with_capacity(2);
         out.push(
             div()
                 .id("pdf-grid-ghost")
                 .debug_selector(|| "pdf-grid-ghost".into())
                 .absolute()
-                .left(px((drag.pointer.x - w / 2.0).max(0.0)))
-                .top(px((drag.pointer.y - h / 2.0).max(0.0)))
+                .left(px(gx))
+                .top(px(gy))
                 .w(px(w))
                 .h(px(h))
                 .rounded(px(6.))

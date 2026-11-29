@@ -603,6 +603,8 @@ impl PdfViewer {
             return;
         }
         self.selecting = false;
+        // P3 安全声明（不改行为）：selection 非空即弹卡——含双击/三击选词（a≠b），与
+        // on_mouse_down 设区间一致；单击（a==b，锚==活动）不弹卡走灰框命中分支。
         let dragged = self.selection().is_some_and(|(a, b)| a != b);
         if dragged {
             self.focused_annot = None;
@@ -633,7 +635,10 @@ impl PdfViewer {
         cx: &mut Context<Self>,
     ) {
         let m = event.keystroke.modifiers;
+        // P3：仅在实际状态变更分支置 changed（末尾据此 notify；未命中任何键不 notify）。
+        let mut changed = false;
         if (m.control || m.platform) && !m.alt && !m.shift && event.keystroke.key == "c" {
+            // 复制到剪贴板不改视图状态 → 不置 changed（无需重绘）。
             self.copy_selection(window, cx);
         }
         // 旋转（切3）：Ctrl+R 顺旋 90°（quarter=+1）、Ctrl+Shift+R 逆旋 90°（quarter=−1），
@@ -648,6 +653,7 @@ impl PdfViewer {
             if let Some((pg, _)) = self.current_page() {
                 self.rotate_pages(vec![pg.saturating_sub(1)], q, cx);
                 cx.stop_propagation();
+                changed = true;
             }
         }
         if (m.control || m.platform)
@@ -658,17 +664,25 @@ impl PdfViewer {
         {
             self.undo_last(cx);
             cx.stop_propagation();
+            changed = true;
         }
         if event.keystroke.key == "escape" && self.sel_card.is_some() {
             self.sel_card = None;
+            // 与相邻 grid_drag 分支一致：消费 Esc 后 stop_propagation，防全局 Esc 双消费。
+            cx.stop_propagation();
+            changed = true;
         }
         // wave6：网格拖拽中 Esc → 取消拖拽（放弃提交、选中保持原样），并 stop_propagation
         // 不冒泡给全局（避免其它 Escape 消费方误处理）。
         if event.keystroke.key == "escape" && self.grid_drag.is_some() {
             self.grid_drag_cancel(cx);
             cx.stop_propagation();
+            changed = true;
         }
-        cx.notify();
+        // P3：仅在实际状态变更分支 notify（未命中任何键不 notify，省无谓重绘）。
+        if changed {
+            cx.notify();
+        }
     }
 
     /// 把当前选区文本写入系统剪贴板。
@@ -789,7 +803,10 @@ impl PdfViewer {
             let Some(text) = self.text_pages.get(&page) else {
                 continue;
             };
-            let dim = self.dims.get(page)?;
+            // P3：缺 dims 页跳过（尽力而为，与 selected_text 口径一致），不再整段 None。
+            let Some(&dim) = self.dims.get(page) else {
+                continue;
+            };
             let n = text.chars.len();
             if n == 0 {
                 continue;

@@ -10,6 +10,12 @@
 //! - **纯逻辑与模型读写**：路径 / 序列化 / 落盘 / 缓存与模型读数 [`bookmarks_for`] /
 //!   模型写数 [`add_bookmark`] / [`remove_bookmark`] 均在本 crate；宿主 `EditorApp` 只留
 //!   薄适配（notify/toast 由宿主落地）。
+//!
+//! - **并发模型（best-effort / 单进程）**：本模块按「单进程、无外部并发写同一
+//!   `pdf_bookmarks.json`」设计——读改写（`add_bookmark` / `remove_bookmark` 的
+//!   `store().load()` → 改 → `save`）非原子事务，多窗口靠「以最新盘面为底增量」缓解
+//!   旧快照覆盖（见各函数文档 A4），但**不**保证多进程/外部进程同时写不丢更新。
+//!   若出现多进程并发写同一文件，需引入文件锁或单写者 IPC，超出当前 best-effort 范围。
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

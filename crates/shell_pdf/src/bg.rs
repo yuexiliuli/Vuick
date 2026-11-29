@@ -149,7 +149,8 @@ pub fn pick_color(initial: Option<gpui::Hsla>, owner_hwnd: isize) -> Option<Stri
     let mut custom = CUSTOM
         .get_or_init(|| std::sync::Mutex::new([0x00ff_ffff; 16]))
         .lock()
-        .unwrap();
+        // 中毒（持锁线程 panic）时回收内层数据继续用，避免整条取色路径 panic。
+        .unwrap_or_else(|e| e.into_inner());
     let initial_rgba: gpui::Rgba = initial.unwrap_or(gpui::white()).into();
     let to8 = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u32;
     let r = to8(initial_rgba.r);

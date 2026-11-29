@@ -146,8 +146,9 @@ pub fn insert_page_action<H: PdfHost>(
                 return;
             }
             let _ = cx.update_window_entity(&entity, |this, _window, cx| {
-                let p = pdf2.clone();
-                p.update(cx, |v, cx| v.insert_blank_page_after(page_index, cx));
+                // pdf2 为外层 async move 捕获的 owned clone；`Entity::update`/`read` 均取
+                // `&self`，直接调用即可，无需再 clone（去掉冗余内层 clone）。
+                pdf2.update(cx, |v, cx| v.insert_blank_page_after(page_index, cx));
                 if let Some(err) = pdf2.read(cx).last_modify_error() {
                     this.pdf_host_toast("插入页面失败", pdf_modify_error_msg(err));
                 }
@@ -247,8 +248,8 @@ pub fn delete_page_action<H: PdfHost>(
                 return;
             }
             let _ = cx.update_window_entity(&entity, |this, _window, cx| {
-                let p = pdf2.clone();
-                p.update(cx, |v, cx| v.delete_page(page_index, cx));
+                // 同上：pdf2 为 owned clone，update/read 取 &self，去掉冗余内层 clone。
+                pdf2.update(cx, |v, cx| v.delete_page(page_index, cx));
                 if let Some(err) = pdf2.read(cx).last_modify_error() {
                     this.pdf_host_toast("删除页面失败", pdf_modify_error_msg(err));
                 }
