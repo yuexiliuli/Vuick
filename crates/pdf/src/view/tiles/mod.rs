@@ -1,0 +1,368 @@
+//! PDF 阅读器子模块：纹理/瓦片/缩略图/预取/逐出/预算子系统（原 `view/tiles.rs` 拆出）。
+//!
+//! 覆盖瓦片级虚拟化的「产出侧」：自刷新泵（在途瓦片清空前的 ~16ms 重绘驱动）、
+//! 常态瓦片调度、快速拖动占位、在途结果回收与逐类内存预算淘汰。调度入口由 `open`
+//! 子模块的 `ensure_window` 每帧驱动；回收的 `RenderImage` 一律经 `pending_drops`
+//! 显式 `drop_image` 下线（防显存/提交内存缓慢累积）。
+//!
+//! 纯搬移自 `view/tiles.rs`（K205 拆分），逻辑逐字不变。子模块按职责拆到 `tiles/` 下：
+//! - [`schedule`]：常态/快速/占位调度 + 可见几何 + 瓦片规划；
+//! - [`collect`]：在途瓦片/封面/中清/缩略/重着色结果回收；
+//! - [`evict`]：瓦片/封面/走廊/高倍 cover 逐出与缩放前置迁移；
+//! - [`budget`]：动态瓦片预算 + R4 均匀降级状态机；
+//! - [`thumbs`]：网格（Grid）缩略图通道（派发/回收/逐出/世代/清退）；
+//! - [`prefetch`]：空闲预取走廊 + 跳变/缩放低清底图派发。
+//! 本模块保留自刷新泵、内存水位、速度状态机、导航/网格世代与大跳检测、中清缓存命中。
+
+#![allow(clippy::too_many_arguments)]
+
+use super::*;
+
+mod budget;
+mod collect;
+mod evict;
+mod prefetch;
+mod schedule;
+mod thumbs;
+
+impl PdfViewer {
+    // ---- 瓦片在途自刷新泵 ----
+
+    /// 瓦片在途期间的自刷新泵：仅当「有在途瓦片/封面」或「已加载但滚动容器尚未拿到真实
+    /// 布局高度（首帧 bounds=0，此时视口为空 → 调度不到任何瓦片）」时启动，每 ~16ms 触发
+    /// 一次窗口重绘（`refresh_windows`），直到工作清空后自动停止。避免"派发了瓦片但没有任何
+    /// 事件触发重绘 → 首屏永远停留在占位/加载中"以及"首帧 bounds=0 → 永远调不到瓦片"。
+    pub(crate) fn ensure_tile_pump(&mut self, cx: &mut Context<Self>) {
+        if self.tile_pump_running || !self.pump_still_needed() {
+            return;
+        }
+        self.tile_pump_running = true;
+        if timing_view() {
+            eprintln!(
+                "[{:.1}ms] [VIEW-PUMP] start pending_t={}",
+                crate::pdf::timing_ms(),
+                self.pending_tiles.len()
+            );
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(16))
+                    .await;
+                let still = this
+                    .update(cx, |v, cx| {
+                        if timing_view() {
+                            eprintln!(
+                                "[{:.1}ms] [VIEW-PUMP] tick pending_t={}",
+                                crate::pdf::timing_ms(),
+                                v.pending_tiles.len()
+                            );
+                        }
+                        // 关键：`refresh_windows()` 无条件要求全部窗口重绘（不依赖实体是否被
+                        // 窗口 tracking，测试/真实 app 都可靠）。单用 `notify()` 在实体未被
+                        // `tracked_entities` 收录时是空操作 → “worker 渲完了但从未重绘”。
+                        // 16ms 泵节流，工作清空即停。
+                        cx.refresh_windows();
+                        v.pump_still_needed()
+                    })
+                    .unwrap_or(false);
+                if !still {
+                    break;
+                }
+            }
+            let _ = this.update(cx, |v, _cx| v.tile_pump_running = false);
+        })
+        .detach();
+    }
+
+    /// 泵是否仍需运行：有在途瓦片/封面 → 重绘收图；已加载但滚动容器布局仍为零高
+    /// （首帧 layout 落后于 render）→ 重绘以拿到真实视口、否则瓦片永远调度不出来。
+    /// **额外关键分支：仍处快速模式（`prev_fast`）时持续出帧。** 速度 EMA 靠“帧”衰减，
+    /// 而帧由输入驱动——滚轮骤停时最后几帧速度还在快速阈值上（`fast=true` 且无在途 →
+    /// 泵自停 → 再没有帧 → `prev_fast` 卡死、`ensure_window` 不再跑 → 可见页停在低清占位，
+    /// 直到用户下一次输入才换挡补瓦片（实测日志：1.7 秒无 `[VIEW-TICK]`，正是“随机页先
+    /// 模糊、数秒后清晰”的根因）。本分支让泵一直驱动到退出快速态并完成清尾，无需输入。
+    pub(crate) fn pump_still_needed(&self) -> bool {
+        // S3 缩放防抖：`zoom_armed` 期间持续出帧——否则缩放事件后的渲染帧只有一次
+        // （preview 收完泵就停、无输入就无新帧），`zoom_idle_frames` 永远到不了
+        // [`config::pdf::ZOOM_DEBOUNCE_FRAMES`]，防抖永不收敛收口（雾感/空白无从消灭）。
+        if self.zoom_armed {
+            return true;
+        }
+        if self.prev_fast {
+            return true;
+        }
+        if !self.pending_tiles.is_empty() || !self.pending_cover.is_empty() {
+            return true;
+        }
+        // F4/B：中清/缩略在途也要续帧收集——否则 Fast 带派发的中清/缩略在换挡后
+        // `pump_still_needed` 停泵、结果滞留无人收集（静置 idle 门/预取走廊要求四队列
+        // 全空才能触发，滞留会让走廊永远等不到空闲帧）。中清/缩略渲染 ~1-5ms，多出几帧即清。
+        if !self.pending_mid.is_empty() || !self.pending_thumb.is_empty() {
+            return true;
+        }
+        // 网格缩略图在途：继续出帧收集（网格模式无输入时唯一驱动重绘的来源——派发后若无
+        // 泵，grid 卡图永远停留在占位）。
+        if !self.pending_grid.is_empty() {
+            return true;
+        }
+        // F4 走廊封面在途：继续出帧收集空闲预取结果（idle 分支派发后自启动泵的延续）。
+        if !self.pending_prefetch_cover.is_empty() {
+            return true;
+        }
+        // 重着色刷新在途：继续出帧直到 worker 回传的新着色副本 drain 完（否则晚到的
+        // 回传没有下一帧可收集，重着色画面停在旧着色上）。
+        if self.pending_recolor.is_some() {
+            return true;
+        }
+        if !self.state.loading && !self.dims.is_empty() && self.state.load_error.is_none() {
+            let viewport_h = f32::from(self.scroll.bounds().size.height);
+            if viewport_h <= 0.0 {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// 渲染驻留内存水位（计时日志，`VUICK_PDF_TIMING=1` 时每 ~30 帧打一行）：
+    /// 瓦片字节 + 封面（整页位图，按当前密度估算字节）+ 中清/缩略计数，便于实时看
+    /// “内存到底是谁占的”（瓦片 vs 封面 vs 中清 vs pdfium 内部未计入部分）。
+    pub(crate) fn log_memory_waterline(&self, scale_factor: f32) {
+        let pw = self.page_width();
+        let mids = self.slots.iter().filter(|s| s.mid.is_some()).count();
+        let thumbs = self.slots.iter().filter(|s| s.thumb.is_some()).count();
+        let mut covers = 0usize;
+        let mut cover_bytes = 0u64;
+        for (p, s) in self.slots.iter().enumerate() {
+            if s.cover.is_some() {
+                covers += 1;
+                let cscale = cover_scale(self.dims[p], pw, scale_factor);
+                let (w, h) = page_bitmap_size(self.dims[p], cscale);
+                cover_bytes += (w as u64) * (h as u64) * 4;
+            }
+        }
+        // 中清 ~2MB、缩略 ~0.37MB 为近似（不逐页精确，仅用于水位构成）
+        let mid_bytes = mids as u64 * 2 * 1024 * 1024;
+        let thumb_bytes = thumbs as u64 * 385 * 1024;
+        let total = self.tile_bytes + cover_bytes + mid_bytes + thumb_bytes;
+        eprintln!(
+            "[{:.1}ms] [VIEW-MEM] tiles={:.1}MB covers={}({:.1}MB) mids={} thumbs={} est_total={:.1}MB",
+            crate::pdf::timing_ms(),
+            self.tile_bytes as f64 / 1048576.0,
+            covers,
+            cover_bytes as f64 / 1048576.0,
+            mids,
+            thumbs,
+            total as f64 / 1048576.0,
+        );
+    }
+
+    // ---- 快速拖动判定 / 中清缓存命中 ----
+
+    /// 迟滞比较（F3 三速状态机）：进入快速态用 [`MOVE_THRESHOLD_PX`]，退出用其×
+    /// [`MOVE_THRESHOLD_LOWER_RATIO`]（更小）；再上跳高速带（VeryFast）用 ×
+    /// [`MOVE_THRESHOLD_VERY_RATIO`]（≈480px/帧），退出再乘退出比率（≈336px/帧）。
+    /// 中间区间保持上一状态，避免临界速度下 LOD 降级/恢复反复横跳造成调度抖动。
+    /// `speed_state` 为新真值，`prev_fast` = `is_fast()` 派生布尔（两者恒同步）。
+    pub(crate) fn update_fast_flag(&mut self) {
+        let enter = MOVE_THRESHOLD_PX;
+        let exit = MOVE_THRESHOLD_PX * MOVE_THRESHOLD_LOWER_RATIO;
+        let very = MOVE_THRESHOLD_PX * MOVE_THRESHOLD_VERY_RATIO;
+        let very_exit = very * MOVE_THRESHOLD_LOWER_RATIO;
+        let v = self.scroll_velocity;
+        self.speed_state = match self.speed_state {
+            // 非快速带：近静止 → Idle；穿 enter → Fast；高速 flick（首帧即 >very）直接冲进
+            // VeryFast（纯平移，不派新栅格——见 `ensure_window` 的高速带分支）。
+            SpeedState::Idle | SpeedState::Slow => {
+                if v > very {
+                    SpeedState::VeryFast
+                } else if v > enter {
+                    SpeedState::Fast
+                } else if v > 1.0 {
+                    SpeedState::Slow
+                } else {
+                    SpeedState::Idle
+                }
+            }
+            // 中速带内：向上穿 very → VeryFast；向下穿 exit → 慢速（保持进入阈值迟滞）。
+            SpeedState::Fast => {
+                if v > very {
+                    SpeedState::VeryFast
+                } else if v > exit {
+                    SpeedState::Fast
+                } else if v > 1.0 {
+                    SpeedState::Slow
+                } else {
+                    SpeedState::Idle
+                }
+            }
+            // 高速带内：退出用更小的 very_exit（防 480px/帧 附近横跳）；回落幅度大直接进 Fast。
+            SpeedState::VeryFast => {
+                if v > very_exit {
+                    SpeedState::VeryFast
+                } else if v > exit {
+                    SpeedState::Fast
+                } else if v > 1.0 {
+                    SpeedState::Slow
+                } else {
+                    SpeedState::Idle
+                }
+            }
+        };
+        self.prev_fast = self.speed_state.is_fast();
+    }
+
+    // ---- L1 快速跨页跳：停稳快进 / 大跳检测 / 落点直达派发 / 世代失效 ----
+
+    /// L1.3 **停稳快进**：`ensure_window` 每帧在 `update_fast_flag` 后调用。连续
+    /// [`config::pdf::STOP_DETECT_FRAMES`] 帧 |Δy| < [`config::pdf::STOP_DETECT_PX`] → 速度**直落
+    /// Slow**（绕过 0.7ⁿ EMA 衰减）——拖拽停稳瞬间不再等 ~150-250ms 的指数衰减，落点封面立刻
+    /// 可被既有 Slow/Idle 调度（`schedule_tiles`）消费。需 **K 帧连续**约束：拖拽中单帧微停/
+    /// 手指微抖不误触；任何 ≥2px 位移帧清零计数。只影响快速态（Fast/VeryFast）——本就 Slow/
+    /// Idle 时直落无意义（且不破坏 E1/E2/E3 速度门：200/700px/帧 的 dy 恒 > 2px，计数恒 0）。
+    pub(crate) fn update_stop_detection(&mut self, dy: f32) {
+        if dy < config::pdf::STOP_DETECT_PX {
+            self.stop_small_frames = self.stop_small_frames.saturating_add(1);
+            if self.stop_small_frames >= config::pdf::STOP_DETECT_FRAMES
+                && self.speed_state.is_fast()
+            {
+                // 直落 Slow：绕过 0.7ⁿ 衰减，`schedule_tiles`（含封面）即刻接管落点。prev_fast
+                // 派生同步为 false（`Slow.is_fast()==false`），泵/门控/文本预取等消费点同相。
+                // C 实测（E 帧账）：跳变 end-to-end 已由自然 EMA 衰减在 2 帧内降入 Slow、无
+                // 弹回（首 Slow f2 由 velocity < very_exit 自然触发，早于 K=3 stop 检测）——
+                // 同帧归零 velocity 实测首 Slow 帧/VF 帧数零变化 ⇒ 无帧数收益，按「无收益即
+                // 舍弃」已还原，仅保留 K=3 防误触停稳检测。
+                self.speed_state = SpeedState::Slow;
+                self.prev_fast = false;
+            }
+        } else {
+            self.stop_small_frames = 0;
+        }
+    }
+
+    /// 批S1：**世代步进**（`nav_gen++` + worker 镜像 + 清旧世代在途）——让「已滚走页」的封面/
+    /// 瓦片/占位在 worker 出队侧世代 drop，是「never-start」的 dequeue 兜底。被大跳
+    /// （[`Self::update_nav_jump`]）与拖动边界（[`super::ensure_window`] 的进入/落出快速带）
+    /// 调用。
+    pub(crate) fn step_nav_gen(&mut self) {
+        // L2.4：nav_gen++ 当帧清掉世代 < 新 n_gen 的在途条目（预算立即释放）+ 通知 worker
+        // 镜像（控制消息，sweep 当下应用；FIFO 保证早于本帧新渲染请求出队生效）。
+        self.nav_gen = self.nav_gen.saturating_add(1);
+        if let Some(w) = self.worker.as_ref() {
+            w.navigate(self.doc_id, self.nav_gen);
+        }
+        self.clear_stale_pending();
+    }
+
+    /// 批S2：**网格世代步进**（`grid_gen++` + worker 镜像 + 清旧世代网格在途）——网格风暴
+    /// 专用、与读侧 [`Self::step_nav_gen`] 相互独立（风暴期滚动把中心推向新行时由
+    /// `ensure_window_grid` 调用）。worker 出队 Grid 时 `n_gen < grid_gen_mirror[doc]` 直接
+    /// drop（不渲「已滚走旧带」的积压请求——探针基线里 0→150 页全滚走却逐条被渲染成浪费、
+    /// 且 FIFO 延迟落底带整结算窗）。只清 `pending_grid`（按新 grid 世代 retain），**不碰**
+    /// 读侧 pending/预算（网格风暴与阅读互不污染，grid 生命周期由退出网格
+    /// `clear_grid_resources` 收口）。
+    pub(crate) fn grid_step_gen(&mut self) {
+        self.grid_gen = self.grid_gen.saturating_add(1);
+        if let Some(w) = self.worker.as_ref() {
+            w.set_grid_gen(self.doc_id, self.grid_gen);
+        }
+        // 清掉世代 < 新 grid_gen 的在途网格请求（rx drop → worker 已渲结果 send 静默失败）。
+        self.pending_grid.retain(|_, e| e.0 >= self.grid_gen);
+    }
+
+    /// L1.1 **大跳检测**（每帧在 `update_fast_flag` 后、调度前调用；需已算 `start..=end`）：
+    /// 比较当前可见中心页与上帧可见中心页，位移超过 [`config::pdf::JUMP_PAGES_THRESHOLD`]
+    /// （MARGIN 与走廊覆盖够不到的 ~6-8 页）→ 判定「大跳」：置 `jump_armed=true`、
+    /// `jump_target=当前可见中心`，并 L2.4 推进 `nav_gen`（**每帧每 doc 至多一次**）+ 清掉
+    /// 世代 < 新 n_gen 的全部在途条目（预算立即释放，解开 COVER_INFLIGHT 被旧在途占死）。
+    /// 快速连续跳/变向时每帧以当前中心重算（后到覆盖先到，无积压队列）。速度离开快速带
+    /// （VeryFast/Fast）后 `jump_armed` 由调用方随 `dispatch_jump_covers` 落点全到位清空；
+    /// 本方法只负责「检测 + 武装 + 世代推进」，不动调度分派。
+    /// **批S1**：快速带（Fast/VeryFast）的**持续拖**世代步进不在此做（每帧漂移只 0.2-0.5 页、
+    /// 到不了大跳阈值）——改由 [`super::ensure_window`] 在「进入/落出快速带」两个边界各步进一次
+    /// （进入清预拖尘封的走廊/旧在途、落出清本次拖动积压的滚走页封面 => 停滚即回账），避免
+    /// 逐 horizon 步进反复清当前窗在途造成派发 churn（实测 disp 24→224 = 每步回补全窗）。
+    pub(crate) fn update_nav_jump(
+        &mut self,
+        start: usize,
+        end: usize,
+        page_width: f32,
+        scroll_y: f32,
+        viewport_h: f32,
+        window: &Window,
+    ) {
+        let n = self.dims.len();
+        if n == 0 {
+            self.last_center_page = None;
+            return;
+        }
+        let start = start.min(n - 1);
+        let end = end.max(start).min(n - 1);
+        // 当前可见中心页：优先取「真可见页 span」的算术中心（`keep_window` 中心含 MARGIN 缓冲，
+        // 与本帧落点窗口径一致），span 为空（极端横溢/空视口）退化为 keep_window 中心。
+        let center =
+            match self.visible_page_span(start, end, scroll_y, viewport_h, page_width, window) {
+                (Some(a), Some(b)) => (a + b) / 2,
+                _ => (start + end) / 2,
+            };
+        let jumped = self
+            .last_center_page
+            .is_some_and(|prev| center.abs_diff(prev) > config::pdf::JUMP_PAGES_THRESHOLD);
+        if jumped {
+            self.jump_armed = true;
+            self.jump_target = Some(center);
+            self.step_nav_gen();
+        }
+        self.last_center_page = Some(center);
+    }
+
+    /// L2.4 **预算即释**：清掉世代 < 当前 `nav_gen` 的全部在途条目（含封面/瓦片/中清/缩略/
+    /// 走廊封面/网格缩略图）——`nav_gen++` 当帧调用，旧在途条目即刻不再占 `COVER_INFLIGHT`/
+    /// 各额度，目标封面能立刻被派发；到达结果若对应 pending 已不存在则丢弃（rx drop 后
+    /// worker 的 `let _ = tx.send(...)` 静默失败）。只清世代标记：**不清** `cover_failures`/
+    /// `cover_blacklist`
+    /// （W2 语义：封面失败按 recolor 世代判定、黑名单随封面窗滚动复位，与导航世代正交）。
+    pub(crate) fn clear_stale_pending(&mut self) {
+        let n_gen = self.nav_gen;
+        // P1-16：先收集「世代 < 当前 nav_gen」被清在途条目的页集（中清/缩略各一份；封面/瓦片/
+        // 走廊无槽级 loading 标志、其"在途"语义 = pending map 成员本身，不需复位）。
+        let stale_pages: Vec<usize> = self
+            .pending_mid
+            .iter()
+            .filter(|(_, e)| e.0 < n_gen)
+            .map(|(&p, _)| p)
+            .chain(
+                self.pending_thumb
+                    .iter()
+                    .filter(|(_, e)| e.0 < n_gen)
+                    .map(|(&p, _)| p),
+            )
+            .collect();
+        self.pending_cover.retain(|_, e| e.2 >= n_gen);
+        self.pending_tiles.retain(|_, e| e.1 >= n_gen);
+        self.pending_mid.retain(|_, e| e.0 >= n_gen);
+        self.pending_thumb.retain(|_, e| e.0 >= n_gen);
+        self.pending_prefetch_cover.retain(|_, e| e.1 >= n_gen);
+        // 被清条目对应的槽 loading 标志一并复位（对齐 `invalidate_page_bitmaps_for_r8_flip`）
+        // ——否则结果永不回（rx 随条目丢弃、worker send 静默失败）、标志永不复位，
+        // 该页占位链永久失能（永远停「加载中」，大跳后无法再派发）。
+        for page in stale_pages {
+            if let Some(slot) = self.slots.get_mut(page) {
+                slot.mid_loading = false;
+                slot.thumb_loading = false;
+            }
+        }
+    }
+
+    /// P2：O(1) 主线程中清缓存命中（`slots[i].mid` 即内存缓存本体）。命中触摸 `mid_lru`
+    /// （最近使用在队尾）并**复用纹理**——调用方据此跳过 Worker 请求；未命中返回 `None`
+    /// → 走 Worker 渲染路径。仅主线程调用、只做哈希/克隆，不阻塞。
+    pub(crate) fn mid_cached(&mut self, i: usize) -> Option<Arc<RenderImage>> {
+        let img = self.slots.get(i).and_then(|s| s.mid.clone());
+        if img.is_some() {
+            self.mid_lru.retain(|&p| p != i);
+            self.mid_lru.push_back(i);
+        }
+        img
+    }
+}

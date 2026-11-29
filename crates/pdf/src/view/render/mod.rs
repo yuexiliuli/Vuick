@@ -1,0 +1,204 @@
+//! PDF 阅读器子模块：上屏渲染入口（原 `view/render.rs` 拆出，K205 纯搬移）。
+//!
+//! 覆盖 [`gpui::Render`] 全链路：状态路由（错误 / 加载中 / 已加载）、外层画布与滚动条、
+//! **页列 DOM 虚拟化**（[`continuous`] 的 `build_visible_page_cards` → 只铺「可见页 ± MARGIN」
+//! 的绝对定位卡片，长文档换帧 O(可见页)）、三层合成（底图封面/中清/缩略 → 瓦片 → 选区/检索
+//! 高亮）。子模块按职责拆到 `render/` 下：
+//! - [`continuous`]：单列连续页列（页卡构建 + 虚拟化滚动容器）；
+//! - [`paged`]：分页页排（`cell_rect`×zoom 绝对定位，双页 2-up）；
+//! - [`grid`]：网格总览（卡区虚拟化 + 拖拽重组覆盖层）；
+//! - [`toolbar`]：网格顶栏（全选/清空/退出 + 删除·拆分·提取·合并·旋转）；
+//! - [`overlays`]：选区 / 检索命中 / 待存注释 / 图片选中描框的纯几何叠加函数与配色；
+//! - [`sel_card`]：选中文字后的操作菜单浮层（deferred 锚定）。
+//! 本模块保留 [`Render::render`] 入口、根布局、错误/加载占位与两个跨子模块共享的纯函数
+//! （[`page_base_image`] / [`tiles_layer_allowed`]）。
+
+// 页渲染内核逐参数传参 → 放行
+#![allow(clippy::too_many_arguments, clippy::type_complexity)]
+
+use super::*;
+use gpui::StyledImage as _;
+use gpui::prelude::FluentBuilder as _;
+
+mod continuous;
+mod grid;
+mod overlays;
+mod paged;
+mod sel_card;
+mod toolbar;
+
+/// 三层合成中「新密度瓦片层是否允许上屏」的纯判定（S 系列双密度混叠根治，R1/R2/R3）。
+///
+/// 用户反馈放大缩小 PDF「似乎有东西盖在 PDF 上」、代码区缩放中「块状抖动」：settle 收口期
+/// 新密度瓦片**逐块异步到位**、盖在「旧档封面被 CSS 拉伸」的底图上 → 同一页出现
+/// `锐瓦片区 vs 糊底区` 的**扁平密度差**块状混叠。本判定是「同帧不混叠」不变式的唯一
+/// 门控点，三条件任一满足才允许把瓦片层叠上屏：
+/// - **`cover_now`（当前密度整页封面）在位** → 允许：底图与瓦片同密度，无密度差可混叠
+///   （cap 邻域 `cover_serves_scale` 语义已把 4.0 封面视作等效当前密度，沿袭既有判定）；
+/// - **全无底图**（`base == false`）→ 允许：首开/高速平移切入的**从未显示过**的新页没有
+///   任何旧/低密度底可混 → 保持既有逐片流式出片（R3，不得误伤）；
+/// - **瓦片整组就位**（`group_complete`，可见矩形 + `TILE_MARGIN` 每格都在槽，见
+///   [`crate::pdf::layout::tile_range_all_in_slot`]）→ 允许：新密度内容对「已有旧底」的页
+///   **整页一次换**（旧状 → 整页 sharp 一次跳变，R2 原子换）。
+///
+/// 三者全不满足（底图为旧/低密度 `prev_cover`/`prefetch`/`mid`/`thumb`，瓦片只部分到达）→
+/// **禁止**绘制任何部分瓦片：整页统一显示旧底拉伸（**宁糊不混**），块状混叠从根上杜绝。
+pub(crate) fn tiles_layer_allowed(cover_now: bool, base: bool, group_complete: bool) -> bool {
+    cover_now || !base || group_complete
+}
+
+/// 页卡底图选择（缩放期/方向翻位防闪的纯逻辑，见 [`PdfViewer::build_visible_page_cards`]）：
+/// 返回本帧应铺满整页的位图，优先级 **当前密度封面（锐利）→ 过渡底图
+/// （[`Slot::prev_cover`]：旧密度封面缩放过渡 CSS 拉伸兜底，或 F2 方向翻位退位封面桥）
+/// → 空闲预取走廊封面（[`Slot::prefetch_cover`]：0.5 密度、高速平移切入的即时底图）
+/// → 中清 → 缩略**；全空 → `None`（调用方显示「第 N 页 加载中…」——仅首开/极速拖动这类
+/// 真的没有任何位图的页才出现）。缩放瞬间 `cover_now` 为 `None`，但只要过渡图还在，底图
+/// 就是它而非占位——「宁可瞬时模糊也不闪白」。抽成纯函数便于单测钉死该优先级。
+pub(crate) fn page_base_image(
+    cover_now: Option<&Arc<RenderImage>>,
+    cover_stale: Option<&Arc<RenderImage>>,
+    prefetch: Option<&Arc<RenderImage>>,
+    mid: Option<&Arc<RenderImage>>,
+    thumb: Option<&Arc<RenderImage>>,
+) -> Option<Arc<RenderImage>> {
+    cover_now
+        .or(cover_stale)
+        .or(prefetch)
+        .or(mid)
+        .or(thumb)
+        .cloned()
+}
+
+impl Render for PdfViewer {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_window(window, cx);
+        let canvas = self.bg.unwrap_or_else(|| Self::default_canvas(cx));
+        let (page_bg, page_border) = Self::page_card_colors(cx);
+        let page_width = self.page_width();
+
+        // 错误 / 加载中 / 已加载三种状态（已加载再按 grid_mode / page_mode 三路分派：
+        // 网格视图 vs 分页页排 vs 单列连续阅读）
+        let body: gpui::AnyElement = if let Some(err) = &self.state.load_error {
+            Self::pdf_placeholder_body(&format!("无法打开 PDF：{err}"), page_border)
+        } else if self.state.loading || self.dims.is_empty() {
+            Self::pdf_placeholder_body("正在解析 PDF…", page_border)
+        } else if self.grid_mode {
+            self.render_pdf_grid(window, cx)
+        } else if self.page_mode != PageMode::Continuous {
+            self.render_pdf_pages_paged(window, cx, page_width, page_bg, page_border)
+        } else {
+            self.render_pdf_pages(window, cx, page_width, page_bg, page_border)
+        };
+        // Phase B1：选中弹卡（独立 deferred 浮层，随滚动/重选/点外/Esc 关闭）。
+        let sel_overlay = self.sel_card_element(window, cx);
+
+        // 外层：PDF 主体铺满画布。目录已统一由侧边栏提供，此处不再有内部目录面板。
+        let root = div()
+            .id("pdf-viewer")
+            .debug_selector(|| "pdf-viewer".into())
+            .size_full()
+            .relative()
+            .flex()
+            .flex_row()
+            .bg(canvas)
+            .child(
+                div()
+                    .id("pdf-main")
+                    .debug_selector(|| "pdf-main".into())
+                    // 右：PDF 页面主体。flex 行里填满剩余宽度；min_w(0) 允许其压缩到内容
+                    // 最小宽以下——否则自动最小尺寸=页面列宽(~880px)，滚动条叠层越出窗口
+                    // 右侧（横向条的右半不可见）且 bounds/比例与窗口脱节。
+                    .flex_1()
+                    .min_w(px(0.))
+                    .h_full()
+                    .relative()
+                    .child(body)
+                    .child(
+                        div()
+                            .id("pdf-scrollbar-overlay")
+                            .debug_selector(|| "pdf-scrollbar-overlay".into())
+                            .absolute()
+                            .inset_0()
+                            // wave5：网格顶栏贴网格滚动容器顶端——overlay 顶偏工具栏高，滚动条
+                            // 轨道与滚动容器可视区对齐（否则条长多出工具栏高一段，观感错位）。
+                            .when(self.grid_mode, |this| this.top(px(GRID_TOOLBAR_H)))
+                            // 滚动条绑定**当前活动滚动句柄**：单列跑 `scroll`、网格跑独立
+                            // `grid_scroll`（两者状态互不干扰；网格无横向溢出故无横向条）。
+                            .child(
+                                Scrollbar::vertical(if self.grid_mode {
+                                    &self.grid_scroll
+                                } else {
+                                    &self.scroll
+                                })
+                                .mode(ScrollbarMode::Always)
+                                .viewport_from_layout(),
+                            )
+                            // 横向滚动条：仅单列（窗口过窄/放大超宽时 scroll 容器内容宽于
+                            // 视口，横向溢出可滚；网格卡长按视口排布无横向溢出）。
+                            .when(!self.grid_mode, |this| {
+                                this.child(
+                                    Scrollbar::horizontal(&self.scroll)
+                                        .mode(ScrollbarMode::Always)
+                                        .viewport_from_layout(),
+                                )
+                            }),
+                    ),
+            )
+            .when_some(sel_overlay, |this, o| this.child(o));
+        // 模式切换淡入沉降（slice3 简化版）：根层 opacity 0.7→1 淡入 ~200ms ease-out。
+        // id 含 `mode_switch_gen`——每次切换 gen+1 → 动画重启；reduce_motion 由 `with_animation`
+        // 自动跳终态（oneshot 落 opacity=1、不调度帧，K12）。**仅 opacity，不改布局几何**
+        // （根层尺寸不变、AnimationElement 布局透明，不影响 rect/命中/滚动）；div 无 transform，
+        // 故「沉降」以淡入替代（无白框/越界）。
+        use gpui::AnimationExt as _;
+        root.with_animation(
+            format!("pdf-mode-fade-{}", self.mode_switch_gen),
+            gpui::Animation::new(std::time::Duration::from_millis(200))
+                .with_easing(|t: f32| 1.0 - (1.0 - t).powi(3)),
+            |el, v| el.opacity(0.7 + 0.3 * v),
+        )
+    }
+}
+
+impl PdfViewer {
+    /// 错误 / 加载中的居中占位文本（两分支同构，仅文案不同）。
+    /// DOM 与旧手写版本逐字一致（size_full flex 居中 + 14px + `page_border` 色），
+    /// 改由 [`ui::centered_placeholder`] 承载（Pattern 1.1 收敛）。
+    fn pdf_placeholder_body(text: &str, page_border: Hsla) -> gpui::AnyElement {
+        ui::centered_placeholder(text)
+            .color(page_border)
+            .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tiles_layer_allowed;
+
+    /// S 系列「同帧不混叠」门控纯函数表（R1/R2/R3）：
+    /// 旧底 + 部分瓦片 → 禁止；当前密度 cover / 全新页（无底）/ 瓦片整组就位 → 允许。
+    #[test]
+    fn tiles_layer_allowed_only_uniform_density_or_full_group() {
+        // R1 核心不变式：无当前密度 cover、有底图（旧/低密度）、瓦片**部分**到达 → 禁止绘制。
+        assert!(
+            !tiles_layer_allowed(false, true, false),
+            "旧密度底图 + 部分瓦片：宁糊不混，禁止本帧出现瓦片层"
+        );
+        // R2 原子换：组齐全（全部可见格在槽）→ 允许一次全量呈现。
+        assert!(
+            tiles_layer_allowed(false, true, true),
+            "底图旧但不混叠：整组一次换允许"
+        );
+        // 允许三例外：
+        assert!(
+            tiles_layer_allowed(true, true, false),
+            "当前密度 cover 在位 → 底图与瓦片同密度，无密度差可混叠"
+        );
+        assert!(
+            tiles_layer_allowed(false, false, false),
+            "全无底图 → 全新页保持逐片流式（R3）"
+        );
+        assert!(tiles_layer_allowed(true, false, false), "cover 在位即允许");
+        assert!(tiles_layer_allowed(true, true, true), "全满足当然允许");
+    }
+}

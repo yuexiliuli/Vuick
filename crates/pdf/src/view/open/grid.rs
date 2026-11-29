@@ -1,0 +1,423 @@
+//! PDF 阅读器子模块：网格总览（卡宽/缩放/带宽预熟/模式切换/多选/拖拽重组）。
+//! 纯搬移自 `view/open.rs`（K205），逻辑逐字不变；可见性 `pub(crate)`→`pub(crate)`。
+
+use super::super::*;
+use crate::pdf::parser::grid_bucket_width;
+
+impl PdfViewer {
+    /// 网格模式滚动容器可视区 `(宽, 高)`：容器已布局回真实 bounds；首帧 bounds=0 回退
+    /// 窗口尺寸（与 `wrap_width` 首帧口径一致），两轴夹 ≥1 防退化布局。
+    pub(crate) fn grid_viewport(&self, window: &Window) -> (f32, f32) {
+        let bw = f32::from(self.grid_scroll.bounds().size.width);
+        let bh = f32::from(self.grid_scroll.bounds().size.height);
+        let w = if bw > 0.0 {
+            bw
+        } else {
+            window.bounds().size.width.as_f32()
+        };
+        let h = if bh > 0.0 {
+            bh
+        } else {
+            window.bounds().size.height.as_f32()
+        };
+        (w.max(1.0), h.max(1.0))
+    }
+    /// 网格**请求卡宽**（逻辑 px）：由**独立网格缩放 `grid_zoom`** 派生（`GRID_CARD_WIDTH ×
+    /// grid_zoom`），**独立于单列阅读缩放 `self.zoom`**——网格 Ctrl+滚轮只改 `grid_zoom`
+    /// （卡宽/列数变化 + 缩略图按新分桶重取，view/input.rs `on_scroll_wheel` 网格臂），
+    /// 不碰阅读 `zoom`；阅读 Ctrl+滚轮 / `set_zoom` 也不再联动网格卡宽。render 布局 /
+    /// tiles 调度 / evict 三处都走本口径，保证「物化 = 派发 = 保留」同一几何。grid_zoom
+    /// 按 `grid_zoom_limits_for_cols` **列数钳制**（2/9 列，见 [`Self::set_grid_zoom`]）。
+    pub(crate) fn grid_card_width(&self) -> f32 {
+        GRID_CARD_WIDTH * self.grid_zoom
+    }
+    /// 程序化设置**网格独立缩放** `grid_zoom`（按当前视口宽**列数钳制**到
+    /// `[GRID_MIN_COLS, GRID_MAX_COLS]` 列，见 [`grid_zoom_limits_for_cols`]），同比重锚
+    /// `grid_scroll`（保位）+ **仅跨分桶**清缩略图（同 input.rs 网格 Ctrl+滚轮臂口径）+
+    /// `notify`。`#[doc(hidden)]`：供 headless 网格缩放独立性测试用；真实交互走网格
+    /// Ctrl+滚轮（input.rs `on_scroll_wheel` 网格臂），只改 `grid_zoom`、不碰阅读 `self.zoom`。
+    #[doc(hidden)]
+    pub fn set_grid_zoom(&mut self, zoom: f32, cx: &mut Context<Self>) {
+        let old_card = self.grid_card_width();
+        let (z_min, z_max) = grid_zoom_limits_for_cols(
+            GRID_CARD_WIDTH,
+            GRID_GAP,
+            GRID_PADDING,
+            self.grid_zoom_viewport_w(),
+            GRID_MAX_COLS,
+            GRID_MIN_COLS,
+        );
+        let zoom = zoom.clamp(z_min, z_max);
+        if (self.grid_zoom - zoom).abs() < 1e-4 {
+            return;
+        }
+        self.grid_zoom = zoom;
+        let new_card = self.grid_card_width();
+        if (new_card - old_card).abs() > 1e-3 {
+            let ratio = new_card / old_card;
+            let sy = f32::from(-self.grid_scroll.offset().y) * ratio;
+            self.grid_scroll.set_offset(gpui::point(px(0.), px(-sy)));
+            if grid_bucket_width(new_card) != grid_bucket_width(old_card) {
+                // 跨分桶：保图清在途——旧桶缩略图保留作桥（渲染拉伸顶住，防整屏占位白闪），
+                // 只丢弃旧桶在途请求；新桶图异步到达后替换桥。
+                self.reset_grid_dispatch_for_zoom_bucket();
+            }
+            // 本批「带宽预熟」配合：卡宽变化推 worker 更新预熟目标（跨桶 → worker 端按桶级
+            // 比较发现 target bucket 变了、从新中心重扫新桶；同桶小步缩放桶不变不动扫描）。
+            self.push_grid_prewarm(None);
+        }
+        cx.notify();
+    }
+    /// **带宽预熟几何**（本线）：按「渲染同口径」（[`grid_layout`] + 真实视口/滚动偏移）
+    /// 计算当前视口的
+    /// - `center_page` = 可视行带中心行首页（外向扫描对称中心）；
+    /// - `near` = 中心行 ±[`config::pdf::GRID_NBAND_ROWS`] 行的页区间（**完整覆盖可视带 +
+    ///   保留窗** GRID_ROW_BUFFER + GRID_KEEP_ROWS = ±4 行——「可视带永不失图」不变式，
+    ///   worker 近带保位图、view keep_range 保纹理，回看零重栅）；
+    /// - `window` = 中心行 ±(近+中)行的页区间（中带 = window \ near 仅低清）。
+    ///
+    /// 无可见行（视口在内容外 / 空文档 / 未布局）→ `None`（本帧不推，下帧可重算）。
+    /// `window` 为 `None` 时用 `grid_scroll` 自身 bounds 口径（进入网格/缩放无 Window 路径）。
+    pub(crate) fn grid_prewarm_geom(&self, window: Option<&Window>) -> Option<GridPrewarmGeom> {
+        if self.dims.is_empty() {
+            return None;
+        }
+        let (vw, vh) = match window {
+            Some(w) => self.grid_viewport(w),
+            None => {
+                let bw = f32::from(self.grid_scroll.bounds().size.width);
+                let bh = f32::from(self.grid_scroll.bounds().size.height);
+                (bw.max(1.0), bh.max(1.0))
+            }
+        };
+        let layout = grid_layout(
+            self.grid_layout_dims(),
+            self.grid_card_width(),
+            GRID_GAP,
+            GRID_PADDING,
+            vw,
+        );
+        if layout.rows == 0 {
+            return None;
+        }
+        let off = f32::from(-self.grid_scroll.offset().y);
+        let (r0, r1) = layout.first_visible_grid_row(off, vh)?;
+        let rows = layout.rows;
+        let center_row = ((r0 + r1) / 2).min(rows.saturating_sub(1));
+        let n = GRID_NBAND_ROWS as isize;
+        let m = (GRID_NBAND_ROWS + GRID_MBAND_ROWS) as isize;
+        let center_row = center_row as isize;
+        let near_lo_row = (center_row - n).max(0) as usize;
+        let near_hi_row = ((center_row + n) as usize).min(rows - 1);
+        let lo_row = (center_row - m).max(0) as usize;
+        let hi_row = ((center_row + m) as usize).min(rows - 1);
+        // 行 → 页闭区间（row_page_start[len]=总页数；闭区间端点 -1 并 min 夹回文档末页）。
+        let last_page = self.dims.len().saturating_sub(1);
+        let near = (
+            layout.row_page_start[near_lo_row],
+            layout.row_page_start[near_hi_row + 1]
+                .saturating_sub(1)
+                .min(last_page),
+        );
+        let window_interval = (
+            layout.row_page_start[lo_row],
+            layout.row_page_start[hi_row + 1]
+                .saturating_sub(1)
+                .min(last_page),
+        );
+        let center_page = layout.row_page_start[center_row as usize];
+        Some(GridPrewarmGeom {
+            center_page,
+            window: window_interval,
+            near,
+            storm: self.grid_storm,
+        })
+    }
+    /// **带宽预熟推送（节流）**（本线）：进入网格 / 卡宽变化 / 每帧滚动重定中心共用——
+    /// 计算当前几何并 `set_grid_prewarm` 下发给 worker；**节流** = `(中心页, 窗口, 近带, 全清
+    /// 桶, 风暴)` 全部未变（同一窗口内微移/静止）→ 幂等跳过（不每帧刷 worker、不打断推进中
+    /// 的预熟）。几何或跨桶或**风暴翻转**才推——风暴位进节流 key 保证「起手/停滚」边界必重推
+    /// （worker 据此暂停/恢复带宽预熟，见 [`GridPrewarmGeom::storm`]）。`window`：`Some` = 有
+    /// 真实 Window（每帧 `ensure_window_grid`），`None` = 进入网格/缩放无 Window 路径（用
+    /// `grid_scroll` 自身 bounds 口径；首帧未布局几何不可得 → 本帧不推，下帧 `ensure_window_grid`
+    /// 补推）。
+    pub(crate) fn push_grid_prewarm(&mut self, window: Option<&Window>) {
+        let Some(worker) = self.worker.clone() else {
+            return;
+        };
+        let scale = self.scale_factor.max(1.0);
+        let full_card = self.grid_card_width();
+        let quick_card = grid_quick_target_px(full_card * scale) / scale;
+        let pack_key = |g: &GridPrewarmGeom| {
+            (
+                g.center_page,
+                g.window,
+                g.near,
+                grid_bucket_width(full_card),
+                g.storm,
+            )
+        };
+        let Some(geom) = self.grid_prewarm_geom(window) else {
+            return;
+        };
+        let key = pack_key(&geom);
+        if self.grid_prewarm_pushed == Some(key) {
+            return; // 同窗口同桶同风暴幂等：不重推（不打断推进中的带宽预熟）。
+        }
+        worker.set_grid_prewarm(self.doc_id, full_card, quick_card, self.scale_factor, geom);
+        self.grid_prewarm_pushed = Some(key);
+    }
+    /// 网格列数钳用的**当前视口宽**：优先网格滚动容器 bounds（与 [`Self::grid_viewport`]
+    /// 同一口径，网格已布局后恒 > 0）；未布局（首帧前 bounds==0）回退最近一次网格 render
+    /// 已知宽 [`Self::last_grid_viewport_w`]；仍为 0（从未渲染过网格）→ 退化 1.0。
+    /// 本方法与 `input.rs` 网格轮臂的 `self.grid_viewport(window).0` 同源，保证两处钳界一致。
+    pub(crate) fn grid_zoom_viewport_w(&self) -> f32 {
+        let bw = f32::from(self.grid_scroll.bounds().size.width);
+        if bw > 1.0 {
+            bw
+        } else {
+            self.last_grid_viewport_w.max(1.0)
+        }
+    }
+    /// 是否处于网格模式（页卡缩略图视图；shell 状态栏/粘贴面板与测试消费）。
+    pub fn grid_mode(&self) -> bool {
+        self.grid_mode
+    }
+    /// 进入/退出网格模式（供电层 wave4 与测试直接调用）。
+    /// - **进入**：网格独立滚动归零（从顶部开始，简单确定；后续 wave 若需可改为「滚动到
+    ///   当前页所在行」——非本次范围）。卡宽由 `Self::grid_card_width()`（= GRID_CARD_WIDTH ×
+    ///   grid_zoom，独立缩放字段，与阅读 `self.zoom` 无关）派生，进入时不另存固定宽度。
+    /// - **退出**：全部网格缩略图与在途请求清理（旧卡图转 `pending_drops` 下帧集中
+    ///   `drop_image` 下线 GPU 纹理，不留残留引用；与 `release`/`apply_loaded` 同姿势）。
+    ///
+    /// 单列 `scroll` 偏移保持原样——切模式互不干扰，读者退出网格后回到离开时的阅读位置。
+    pub fn set_grid_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.grid_mode == enabled {
+            return;
+        }
+        // 模式切换淡入沉降：进出网格也触发（世代 +1 → render with_animation 重启淡入）。
+        self.mode_switch_gen += 1;
+        // 进出网格 = 非「鼠标缩放」水平位移 → 复位非溢出水平偏移（回中，见复位规则）。
+        self.reset_x_zoom();
+        self.grid_mode = enabled;
+        if enabled {
+            self.grid_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            // S2：进入网格 = 全新网格会话 → 清「旋转待启动」与动画（阅读态/其它会话残留
+            // 的旋转动画不跨界续跑；本帧起按当前网格会话从头调度）。
+            self.clear_grid_rotate_anim();
+            self.grid_prewarm_pushed = None; // 进入新会话：确保下帧/下推用新几何开启带宽预熟
+            // 本批「带宽预熟」杠杆：进入网格即通知 worker 以**全清 + 低清两档**目标宽 +
+            // 带宽几何开启当前文档的中心带宽预熟（worker 只在四桶全空时空闲补渲近/中带缓存，
+            // 优先级最低、任何真实消息到达即抢占，绝不耽误阅读模式——见
+            // `WorkerMsg::SetGridPrewarm`；近带两档都预熟才能让风暴低清 / idle 全清两个方向
+            // 都命中缓存真零闪，中带仅低清、更远不预熟）。
+            self.push_grid_prewarm(None);
+        } else {
+            self.clear_grid_resources();
+        }
+        // wave5：选中集 = **一次网格会话语义**——进入清空（上一会话残留不串场）、退出清空
+        // （本会话选中作废）都在模式翻转时复位，Shift 锚点一并清（点卡跳页经
+        // `set_grid_mode(false)` 走同一条，故点卡退出也自动清选）。
+        self.grid_selected.clear();
+        self.grid_anchor = None;
+        // wave6：拖拽态/待决单击随模式翻转作废（进入 = 无残留拖拽；退出 = 拖拽不可能
+        // 跨模式存活）。
+        self.grid_drag = None;
+        self.grid_press = None;
+        // wave8 评审 R1：模式翻转（进入/退出）都清「保持网格」待办位——该位只该存活于
+        // 「页操作在途 → reload 消费」的瞬时窗口；任意网格翻转（如退出后手动操作）都取
+        // 消它，防「页操作预检失败后 hold 残留 → 下一文档意外以网格模式打开」。
+        self.grid_hold_on_reload = false;
+        cx.notify();
+    }
+    /// 切换网格模式（供 shell 快捷键/工具栏与测试调用）。
+    pub fn toggle_grid(&mut self, cx: &mut Context<Self>) {
+        self.set_grid_mode(!self.grid_mode, cx);
+    }
+    // ---- 网格多选（wave5）：选中集模型 / Shift 范围选 / 全选清空 ----
+
+    /// 切换第 `i` 页在网格多选中的选中态（Ctrl+单击卡 / 卡 checkbox 勾选共用）：选中集
+    /// 含该页 ⇄ 不含，并把 Shift 范围锚点更新为该页（锚点 = 最近一次「单选 / 切换 / 勾选」）。
+    /// 页下标越界忽略；`notify` 驱动重绘。仅在网格模式语义下调用（网格外空转无副作用）。
+    pub(crate) fn grid_toggle_select(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i >= self.dims.len() {
+            return;
+        }
+        if !self.grid_selected.remove(&i) {
+            self.grid_selected.insert(i);
+        }
+        self.grid_anchor = Some(i);
+        cx.notify();
+    }
+    /// Shift+单击范围选：从锚点页到第 `i` 页的**闭区间**（含端点；锚点 > 当前页也正向覆盖）
+    /// 全部选中，**其它已选页保持不变**（不重算成仅该区间）——语义即「把锚点→当前页之间的
+    /// 页加入选中集」；锚点随后更新为该页。无锚点时退化为单选第 `i` 页（等价 toggle 置位）。
+    /// 页下标越界忽略；`notify` 驱动重绘。
+    pub(crate) fn grid_select_range(&mut self, i: usize, cx: &mut Context<Self>) {
+        if i >= self.dims.len() {
+            return;
+        }
+        match self.grid_anchor {
+            Some(a) => {
+                let (lo, hi) = if a <= i { (a, i) } else { (i, a) };
+                for p in lo..=hi {
+                    if p < self.dims.len() {
+                        self.grid_selected.insert(p);
+                    }
+                }
+            }
+            None => {
+                self.grid_selected.insert(i);
+            }
+        }
+        self.grid_anchor = Some(i);
+        cx.notify();
+    }
+    /// 全选：把全部页加入选中集（工具栏「全选」）。锚点保持（批量操作不属「单选」）。
+    pub(crate) fn grid_select_all(&mut self, cx: &mut Context<Self>) {
+        self.grid_selected.extend(0..self.dims.len());
+        cx.notify();
+    }
+    /// 清空选中集（工具栏「清空选择」）。锚点保持。
+    pub(crate) fn grid_clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.grid_selected.clear();
+        cx.notify();
+    }
+    /// 第 `i` 页是否在网格选中集（O(1) 存在查询）。
+    pub(crate) fn grid_selected(&self, i: usize) -> bool {
+        self.grid_selected.contains(&i)
+    }
+    /// 当前选中页数（工具栏操作按钮计数 badge 与可用/禁用判定用）。
+    pub(crate) fn grid_selected_count(&self) -> usize {
+        self.grid_selected.len()
+    }
+    /// Shift 范围选锚点页（`None` = 尚无锚点）。唯一消费方是测试断言 → `#[cfg(test)]`
+    /// 收窄，消除生产构建 dead-code 告警（wave8 评审 R3；禁删，网格 Shift 选测试依赖）。
+    #[cfg(test)]
+    pub(crate) fn grid_selection_anchor(&self) -> Option<usize> {
+        self.grid_anchor
+    }
+    // ---- 网格拖拽重组（wave6）：on_drag 建立 / on_drag_move 更新 / on_mouse_up 收尾 ----
+
+    /// 拖拽开始（卡 `on_drag` 构造器内调用）：若被按页未选中 → **清空既有选择改为单卡选中**
+    /// （契约：拖未选卡先选中再整组拖）；被拖组 = 当前选中集快照（升序）。拖拽态单例
+    /// （覆盖可能残留的旧拖拽态）；`grid_press` 作废（转入拖拽不再当单击）。越界忽略。
+    pub(crate) fn grid_drag_begin(&mut self, page: usize) {
+        if page >= self.dims.len() {
+            return;
+        }
+        if !self.grid_selected.contains(&page) {
+            self.grid_selected.clear();
+            self.grid_selected.insert(page);
+            self.grid_anchor = Some(page);
+        }
+        let mut dragging: Vec<usize> = self.grid_selected.iter().copied().collect();
+        dragging.sort_unstable();
+        self.grid_press = None;
+        // ghost 起始位 = 被按卡中心（内容坐标；首帧即有合理位置，on_drag_move 后随指针）。
+        let pointer = self
+            .grid_layout_cell
+            .borrow()
+            .as_ref()
+            .and_then(|l| {
+                l.cell_rect(page)
+                    .map(|(x, y, w, h)| gpui::point(x + w / 2.0, y + h / 2.0))
+            })
+            .unwrap_or_else(|| gpui::point(0.0, 0.0));
+        self.grid_drag = Some(GridDrag {
+            dragging,
+            insert: None,
+            pointer,
+        });
+    }
+    /// 拖拽移动（`pdf-grid` 内容容器 `on_drag_move`）：把指针**窗口**坐标折成**网格内容**
+    /// 坐标（`ev.bounds` = 内容容器本帧 laid-out 边界、含滚动平移 → 内容坐标 = 指针 − 原点），
+    /// 读上一帧布局快照（[`Self::grid_layout_cell`]）算线性插入位并写回拖拽态（ghost 随
+    /// 指针、插入指示线随 `insert` 更新）。无拖拽态早退（幂等）。
+    pub(crate) fn grid_drag_move(&mut self, ev: &DragMoveEvent<GridDragData>) {
+        let Some(drag) = self.grid_drag.as_mut() else {
+            return;
+        };
+        let x = ev.event.position.x.as_f32() - ev.bounds.origin.x.as_f32();
+        let y = ev.event.position.y.as_f32() - ev.bounds.origin.y.as_f32();
+        let vw = ev.bounds.size.width.as_f32();
+        drag.pointer = gpui::point(x, y);
+        drag.insert = self
+            .grid_layout_cell
+            .borrow()
+            .as_ref()
+            .and_then(|layout| compute_insert_index(layout, vw, x, y));
+    }
+    /// 网格内松手（网格根 `on_mouse_up(Left)`，指针在网格根内即达）：
+    /// - 有拖拽态 → 消费：`insert` Some → 提交重排（`reorder_pages` 成功路径 reload，
+    ///   选中集由 `apply_loaded` 清空，拖拽态在此前已清；无变化 = 拖回原位，不提交但清选）；
+    ///   `insert` None（指针在内容外/工具条/尚未有移动事件）→ 放弃不提交、**选中保持**。
+    /// - 无拖拽态 → 按「待决单击」消费 wave5 语义（见 [`Self::grid_click_commit`]）。
+    pub(crate) fn grid_drag_release(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.grid_drag.take() else {
+            self.grid_click_commit(cx);
+            return;
+        };
+        self.grid_press = None;
+        let n = self.dims.len();
+        let Some(insert) = drag.insert.filter(|&p| p <= n) else {
+            // 网格外松手：放弃提交，选中保持原样（契约）。
+            cx.notify();
+            return;
+        };
+        let new_order = apply_reorder(n, &drag.dragging, insert);
+        if new_order != (0..n).collect::<Vec<_>>() {
+            // 拖拽重排是网格内操作：reload 后保持网格模式（apply_loaded 消费该位）。
+            if self.grid_mode {
+                self.grid_hold_on_reload = true;
+            }
+            self.reorder_pages(new_order, cx);
+        } else {
+            // 拖回原位 / 序列无变化：不提交，但拖拽已结束 → 清选中（一次拖拽会话完结）。
+            self.grid_selected.clear();
+            self.grid_anchor = None;
+            cx.notify();
+        }
+    }
+    /// 网格外松手（网格根 `on_mouse_up_out(Left)`）：与「取消」同语义——放弃提交、
+    /// 拖拽态复位、选中保持原样。无拖拽态幂等。
+    pub(crate) fn grid_drag_release_outside(&mut self, cx: &mut Context<Self>) {
+        self.grid_drag_cancel(cx);
+    }
+    /// 取消拖拽（Esc → `on_key_down`；网格外松手；测试直调）：放弃提交、拖拽态复位、
+    /// **选中保持原样**（契约）。`notify` 驱动 ghost/指示线撤下。
+    pub(crate) fn grid_drag_cancel(&mut self, cx: &mut Context<Self>) {
+        if self.grid_drag.take().is_none() {
+            return;
+        }
+        self.grid_press = None;
+        cx.notify();
+    }
+    /// 待决单击消费（未进入拖拽的松手）：按按下时修饰键 + 点击计数分发——
+    /// Ctrl = 切换选中（不退出网格）、Shift = 范围选中（不退出）、**双击**（click_count ≥ 2）
+    /// = 退出网格 + 跳页、普通单击（click_count == 1）= 切换选中且**留在网格**。
+    /// 「按下即触发」改为「松手判定」是拖拽互斥的必然（位移超阈值转拖拽后不得再误触）。
+    /// gpui 双击序列：第一击 count=1 先「选中」（文件管理器「先选定」）、随后第二击 count=2
+    /// 才「退出跳页」——两语义同卡依次成立，与文件管理器一致。
+    fn grid_click_commit(&mut self, cx: &mut Context<Self>) {
+        let Some(press) = self.grid_press.take() else {
+            return;
+        };
+        if press.page >= self.dims.len() {
+            return;
+        }
+        if press.modifiers.control {
+            self.grid_toggle_select(press.page, cx);
+        } else if press.modifiers.shift {
+            self.grid_select_range(press.page, cx);
+        } else if press.click_count >= 2 {
+            // 双击：退出网格 + 单列滚动到该页（wave3 跳页语义迁到双击）。
+            self.set_grid_mode(false, cx);
+            self.scroll_to_page(press.page);
+            cx.notify();
+        } else {
+            // 普通单击：切换该页选中态，**留在网格**（不退出、不跳页）。
+            self.grid_toggle_select(press.page, cx);
+        }
+    }
+}
