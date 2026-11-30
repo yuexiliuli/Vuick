@@ -2,6 +2,12 @@
 
 /// PDF 页面渲染宽度（px）。
 pub const PAGE_WIDTH: f32 = 840.0;
+/// **自适应宽度（fit-width）**用户偏好（默认开）：打开 PDF 默认按窗口内容宽度铺满
+/// （连续 `base_w = content_w`；Facing `cell_w = cap_w`），窗口/侧边栏拉宽拉窄 → 页面随
+/// 宽度重新适应。关闭（`false`）回 **contain-fit**（整页入屏、高度优先）。
+/// env `VUICK_PDF_FIT_WIDTH` 显式存在时**优先于**本常量：`0` 强制回 contain-fit（等价于
+/// 本常量为 false），非 `0` / 未设置走 fit-width。
+pub const FIT_WIDTH: bool = true;
 /// 模式切换形态变换动画的**漂移取消阈值**（px）：滚动条拖拽/键盘滚动导致 `scroll.offset()`
 /// 漂移超过本值 → 判定为用户直接操作、取消过渡；**不超过本值的亚像素漂移**是形态变换自身
 /// `restore_pending` 恢复滚动被 gpui 按设备像素网格量化（如 −2.039→−2.0，≤0.5 逻辑 px）的
@@ -31,9 +37,9 @@ pub const MAX_RENDER_SCALE: f32 = 1.5;
 /// 内存不再由位图密度承载——瓦片渲染（见下）每片恒 512px，密度再高也只把大页切成更多
 /// 小片、按视口按需渲染，故阈值可以放得很宽（4× → 16×）。
 pub const MAX_BITMAP_SCALE: f32 = 16.0;
-/// 页面缩放倍数范围（Ctrl+滚轮可调）：0.5×～4×。
+/// 页面缩放倍数范围（Ctrl+滚轮可调）：0.5×～8×。
 pub const ZOOM_MIN: f32 = 0.5;
-pub const ZOOM_MAX: f32 = 4.0;
+pub const ZOOM_MAX: f32 = 8.0;
 /// 每格滚轮（≈1 行）的缩放倍率增幅（12%）。
 pub const ZOOM_STEP: f32 = 0.12;
 /// 可见窗口外保留的页数（虚拟化/预取缓冲）。

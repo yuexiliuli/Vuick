@@ -1065,19 +1065,17 @@
                 .expect("应有页列（宽=页宽）");
             assert_eq!(scroll.size.width.as_f32(), pane_w, "滚动可视区宽应为 pane 宽");
             let left_pad = (pages.left() - scroll.left()).as_f32();
-            // **整页入屏**（contain-fit，K177 演算）：页宽 = min(容器宽 − 2·页边距, 视口高×
-            // 全文档 min_ar)。窗口高恒 900、pdf测试.pdf A4 595.28×841.89 → fit = 900×0.7071
-            // ≈ 636.4：
-            //   - pane 1200：min(1160, 636.4) = 636.4 → 页列按滚动可视区**居中**、左白
-            //     (1200−636.4)/2 ≈ 281.8（页宽不再拉满容器——本测试的回归主题「可视区基准
-            //     居中」不变，只把「半宽边距」从 PAGE_PAD_X 换成大留白）；
-            //   - pane 600：min(560, 636.4) = 560 → 页宽=内容区宽、左缘 PAGE_PAD_X=20 且不
-            //     横向溢出（窄 pane 收窄页面，边缘仍留 PAGE_PAD_X 边距）。
-            let fit_w = 900.0 * (595.28_f32 / 841.89); // ≈ 636.4
-            let expected_w = (pane_w - 2.0 * config::pdf::PAGE_PAD_X).min(fit_w);
+            // **自适应宽度**（fit-width，默认）：页宽 = 容宽内容宽 = 容器宽 − 2·页边距
+            // （页列铺满内容宽，窗口/侧边栏拉窄 → 页面随宽度收窄）。回退 contain-fit
+            // （整页入屏、高度优先）已由 `VUICK_PDF_FIT_WIDTH=0` / 用户偏好关闭承载，本测试
+            // 锁默认 fit-width：
+            //   - pane 1200：页宽 1160、左白 = (1200−1160)/2 = 20（= PAGE_PAD_X，无大留白）；
+            //   - pane 600：页宽 560、左缘 PAGE_PAD_X=20 且不横向溢出（窄 pane 收窄页面，
+            //     边缘仍留 PAGE_PAD_X 边距）。
+            let expected_w = pane_w - 2.0 * config::pdf::PAGE_PAD_X;
             assert!(
                 (pages.size.width.as_f32() - expected_w).abs() < 2.0,
-                "页宽应整页入屏（min(容器−2pad, 900×0.7071≈636.4)）：pane={pane_w} 实际={}",
+                "页宽应铺满内容宽（容器−2pad）：pane={pane_w} 实际={}",
                 pages.size.width.as_f32()
             );
             assert!(
@@ -2085,15 +2083,19 @@
         }
         assert!(z_cur >= 2.6, "应已放大到高倍（zoom={z_cur:.2}）");
         // 注入「cap 截断 cover 在位 + 当前密度瓦片就位」的稳态（绕过 worker）。
-        let (p, cscale, cur) = cx.update(|w, cx| {
+        let (p, cscale, cur, zb_len, t_len, tile_scale) = cx.update(|w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             let pw = v.page_width();
             let sf = w.scale_factor();
             let p = 0usize.min(v.dims.len() - 1);
             let cscale = layout::cover_scale(v.dims[p], pw, sf);
             let cur = layout::render_scale(pw, sf, v.dims[p].0);
-            (p, cscale, cur)
+            let s = &v.slots[p];
+            (p, cscale, cur, s.zoom_base.len(), s.tiles.len(), s.tile_scale)
         });
+        eprintln!(
+            "[S5-diag] inject p={p} cscale={cscale:.2} cur={cur:.2} zb_len={zb_len} tiles_before={t_len} tile_scale={tile_scale:.2}"
+        );
         assert!(
             cur > cscale * config::pdf::COVER_RETIRE_MIN_RATIO + 1e-4,
             "高倍前提：render_scale({cur:.2}) 应远超截断后的 cover_scale({cscale:.2})"
@@ -2143,8 +2145,14 @@
             }
         }
         assert!(still_hold, "zoom_armed 期间不得回收 cover（guard 失败）");
-        // 评审 BLOCK③：单片在槽 ≠ 铺满可见区 —— 清除 armed 后首片到达**不得回收**（否则
-        // 高倍滚动/收口期首片即闪底）。
+        // 评审 BLOCK③：单片在槽 ≠ 铺满可见区 —— 清除 armed 后可见组**未齐**期间**不得回收**
+        //（否则高倍滚动/收口期首片即闪底）。**D2 适配（2026-11-30 评审处置，判定 A）**：
+        // D2 的 `harvest_zoom_base` 把上一档真密度瓦片挪进 `zoom_base`、清空 `slot.tiles` →
+        // settle 期常态调度把缺失可见片**全量流式重派**、worker 8 帧内组齐 → 原「8 帧内
+        // worker 不送满」的时间窗前提（慢 worker 假设）被产线改进合法打穿、cover 组齐即合法
+        // 退休。故不再赌时间窗，改断言**时序无关不变式**：任何「可见组未齐」帧 cover 必在槽
+        // （`missing>0 ⇒ held`）——组齐态交给下方手动铺满网格触发退休（判定与 D2 清基/退休
+        // 前缀强弱解耦；撤 retire 的「可见区全在槽」前置即在未齐帧提前退休 → 本断言红）。
         cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().update(cx, |v, _| {
                 v.zoom_armed = false;
@@ -2153,20 +2161,35 @@
                 v.prev_fast = false;
             });
         });
-        let mut held_with_one_tile = false;
+        let mut violated_partial_hold = false;
         for _ in 0..8 {
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
-            held_with_one_tile = cx.update(|_w, cx| {
+            let (missing_p, held) = cx.update(|w, cx| {
                 let v = holder.borrow().as_ref().unwrap().read(cx);
+                let vh = f32::from(v.scroll.bounds().size.height);
+                let missing = v
+                    .visible_tile_presence(w.scale_factor(), vh, w)
+                    .into_iter()
+                    .find(|&(pg, _, _)| pg == p)
+                    .map(|(_, m, _)| m)
+                    .unwrap_or(0);
                 let s = &v.slots[p];
-                s.cover.is_some() && s.cover_scale.abs() > 1e-4 && !s.tiles.is_empty()
+                (missing, s.cover.is_some() && s.cover_scale.abs() > 1e-4)
             });
+            eprintln!("[S5] partial-hold frame missing={missing_p} held={held}");
+            if missing_p > 0 && !held {
+                violated_partial_hold = true;
+                break;
+            }
+            if missing_p == 0 {
+                break; // 可见组已齐（worker 流式送达）→ 退休由下方铺满/既有 retire 接手
+            }
         }
         assert!(
-            held_with_one_tile,
-            "评审③：可见矩形未铺满（单瓦片在槽）时不得回收 cover（防闪底）"
+            !violated_partial_hold,
+            "评审③：可见矩形未铺满（可见组未齐）时不得回收 cover（防闪底）"
         );
         // 铺满整页瓦片网格（含可见矩形必然全在槽）→ 才允许回收。
         let (rows, cols) = cx.update(|w, cx| {
@@ -2337,10 +2360,12 @@
     // ---- 鼠标焦点缩放锚（Ctrl+滚轮以鼠标所指页面点为焦点）----
 
     /// **鼠标锚（连续 Continuous）**：Ctrl+滚轮缩放时，鼠标所指**页内 PDF 内容点**缩放
-    /// 前后钉在同一屏幕位置（y 轴 ≤0.5 逻辑 px；K190 参数化 zoom∈{0.5,1,2} ≠ 1 + 页内多
-    /// 取点）。x 轴仅在横向溢出（`max_sx > 0`）的量程内才有滚动空间可保——本参数取的
-    /// zoom≤2 无溢出（页列居中），x 断言由溢出示例（`zoom_mouse_anchor_continuous_overflow_*`）
-    /// 覆盖；页顶/页底边缘 clamp 导致的锚定失效由「软守卫跳过越可视点」规避（只验量程内）。
+    /// 前后钉在同一屏幕位置（y 轴 ≤0.5 逻辑 px；K190 参数化 zoom∈{2,3} ≠ 1 + 页内多
+    /// 取点）。**仅在横向溢出档**（`max_sx > 0`，页面超过窗口）才保持鼠标锚（P1 语义）；非
+    /// 溢出档（页面 ≤ 窗口）为**视口中心锚**（页居中、不随鼠标），由
+    /// `zoom_mouse_anchor_nonoverflow_zoom_keeps_page_centered` 判别覆盖。本参数取
+    /// zoom≥2（fit-width 下页宽随 zoom 线性放大、必溢出）验证溢出鼠标锚；页顶/页底边缘
+    /// clamp 导致的锚定失效由「软守卫跳过越可视点」规避（只验量程内）。
     #[gpui::test]
     async fn zoom_mouse_anchor_continuous_point_stays_on_screen(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
@@ -2358,9 +2383,10 @@
         zoom_wait_frames(cx, 10);
 
         let mut failures: Vec<String> = Vec::new();
-        // 参数：初 zoom（0.5/1/2，K190） × 页内取点（宽/高比例；fy 取小值保证 zoom=2 时
-        // 页高 1800 > 视口 900 的可见上带内也有点可验，软守卫兜底）。
-        for &zoom0 in &[0.5f32, 1.0, 2.0] {
+        // 参数：初 zoom（3.0——contain 与 fit-width 两档都必横向溢出：contain 页宽≈636·3>
+        // 视口、fit-width≈1460·3>视口，P1 溢出档鼠标锚判别域；K190 参数化）× 页内取点
+        // （宽/高比例；高倍页高超视口，可见上带内的点由软守卫兜底选中）。
+        for &zoom0 in &[3.0f32] {
             for &(fx, fy) in &[(0.5f32, 0.2f32), (0.5, 0.4), (0.3, 0.3), (0.7, 0.25)] {
                 // 基座：初 zoom（无焦点绝对缩放 → 顶锚，安全）→ 再滚回目标页位。
                 cx.update(|_w, cx| {
@@ -2481,8 +2507,10 @@
     }
 
     /// **鼠标锚（双页 Facing）**：分页页拍下 Ctrl+滚轮缩放，鼠标所指页内内容点缩放前后
-    /// 钉同屏（y ≤0.5px）。zoom≤2 无横向溢出量程 → 仅断 y；分页溢出 x 由
-    /// `zoom_mouse_anchor_facing_overflow_*` 验证。
+    /// 钉同屏（y ≤0.5px）。**仅在横向溢出档**（spread > 视口）才保持鼠标锚（P1 语义）；
+    /// 分页溢出 x 由 `zoom_mouse_anchor_facing_overflow_*` 验证。非溢出档为视口中心锚
+    /// （`zoom_nonoverflow_center_anchor_recenters` / `zoom_mouse_anchor_nonoverflow_zoom_keeps_page_centered`
+    /// 判别覆盖）。
     #[gpui::test]
     async fn zoom_mouse_anchor_facing_point_stays_on_screen(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
@@ -2500,7 +2528,7 @@
         });
         zoom_wait_frames(cx, 12);
         let mut failures: Vec<String> = Vec::new();
-        for &zoom0 in &[0.5f32, 1.0, 2.0] {
+        for &zoom0 in &[2.0f32, 3.0] {
             for &(fx, fy) in &[(0.5f32, 0.2f32), (0.5, 0.4), (0.3, 0.3)] {
                 cx.update(|_w, cx| {
                     holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
@@ -2701,29 +2729,31 @@
     // 所指内容整段跳（用户报「②纵向不准」）。坐标空间（容器离窗原点 Δ）自洽性
     // 由 `*_offset_host_*` 用例先取证（roundtrip 恒等 → 候选 a 不含常量偏移）。
 
-    /// 红测 ①：连续**非溢出**（fit，页宽<视口、页列居中）下鼠标在页内**偏离中心**处
-    /// Ctrl+滚轮放大一档 → 断言「该内容点缩放前后同屏 x」。
-    /// **现实现红**：`zoom_target_impl` 的 `new_x.clamp(0, max_sx)` 在非溢出时
-    /// `max_sx=0` → 0 → 页列回到居中，鼠标 x 下的内容点漂移 `(w2−w1)·(fx−0.5)`。
+    /// 判别（2026-11-30 P1，**逆 2026-11-20 语义**）：连续**非溢出**（fit，页宽<视口、页列
+    /// 居中）下鼠标在页内**偏离中心**处 Ctrl+滚轮放大一档 → 页面**保持水平居中**
+    /// （`x_zoom_offset==0` 恒 0、页中列对位视口中心），**不再随鼠标 x 平移**（鼠标下内容点
+    /// 横向漂移 = 预期行为，正是用户「放大缩小不居中、滚动后才回中」反馈的根治方向）。
+    /// 撤掉 P1 修复（非溢出仍按鼠标 x 锚 → 页列带水平偏移不居中）→ 红。
     #[gpui::test]
-    async fn zoom_mouse_anchor_nonoverflow_x_recentered_broken(cx: &mut gpui::TestAppContext) {
+    async fn zoom_mouse_anchor_nonoverflow_zoom_keeps_page_centered(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
         let _guard = crate::pdf::test_util::lock().lock().unwrap();
         let holder = zoom_holder();
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         zoom_wait_frames(cx, 40);
-        // 基座：深页 + zoom=1（fit 非溢出：页宽≈636 < 视口 1500、页列居中、无横向滚动量程）。
+        // 基座：深页 + zoom=0.5（contain 与 fit-width 两档下页宽都 < 视口、页列居中、无横向
+        // 滚动量程；一档放大 ×1.12→0.56 两档下都保持非溢出——判别域与 fit-width 档无关）。
         cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
-                v.set_zoom_abs(1.0, cx);
+                v.set_zoom_abs(0.5, cx);
                 v.scroll_to_page(40.min(v.page_count().saturating_sub(2)));
                 cx.notify();
             });
         });
         zoom_wait_frames(cx, 8);
-        const FX: f32 = 0.7; // 页内偏右（偏离中心），放大后重居中 → x 漂移 (w2-w1)(FX-0.5)
+        const FX: f32 = 0.7; // 页内偏右（偏离中心）：旧语义会把页列向右平移跟到鼠标 x（不居中）
         const FY: f32 = 0.45;
-        let (page, dim, pos, w0, max_sx0, over0) = cx.update(|w, cx| {
+        let (page, dim, pos, w0, max_sx0, over0, left, vw) = cx.update(|w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
             let page = layout::first_visible_page(&v.dims, &v.page_tops, v.page_width(), sy);
@@ -2738,56 +2768,71 @@
                 v.page_width(),
                 v.scroll.max_offset().x.as_f32(),
                 v.horizontal_overflow(),
+                v.scroll.bounds().left().as_f32(),
+                f32::from(v.scroll.bounds().size.width),
             )
         });
-        assert!(!over0, "前提：zoom=1 应非横向溢出（max_sx={max_sx0:.1}）");
+        assert!(!over0, "前提：zoom=0.5 应非横向溢出（max_sx={max_sx0:.1}）");
         eprintln!(
-            "[x-red] 前提 page={page} w0={w0:.1} max_sx={max_sx0:.1} m=({:.1},{:.1})",
+            "[x-center] 前提 page={page} w0={w0:.1} max_sx={max_sx0:.1} m=({:.1},{:.1})",
             pos.x.as_f32(),
             pos.y.as_f32()
         );
         // 放大一档（真实路径带鼠标焦点）。
         cx.simulate_event(zoom_wheel_at(true, 240.0, pos));
         zoom_wait_frames(cx, 6);
-        let (z1, w1, after, over1) = cx.update(|w, cx| {
+        let (z1, w1, xoff, mid_pos, over1) = cx.update(|w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            let after = v.pt_to_window(w, page, dim.0 * FX, dim.1 * (1.0 - FY));
-            (v.zoom, v.page_width(), after, v.horizontal_overflow())
+            let mid = v.pt_to_window(w, page, dim.0 * 0.5, dim.1 * (1.0 - FY));
+            (
+                v.zoom,
+                v.page_width(),
+                v.x_zoom_offset,
+                mid,
+                v.horizontal_overflow(),
+            )
         });
-        assert!(z1 > 1.0 + 1e-4, "放大应生效 zoom0=1 → {z1}");
+        assert!(z1 > 0.5 + 1e-4, "放大应生效 zoom0=0.5 → {z1}");
         assert!(!over1, "前提：放大一档后应仍非溢出（页宽 {w1:.1} < 视口）");
-        let dx = (after.x.as_f32() - pos.x.as_f32()).abs();
-        let dy = (after.y.as_f32() - pos.y.as_f32()).abs();
-        eprintln!(
-            "[x-red] after zoom={z1:.3} w={w1:.1} m=({:.1},{:.1}) after=({:.1},{:.1}) dx={dx:.2} dy={dy:.2}（期望 dx≈{:.1}）",
-            pos.x.as_f32(),
-            pos.y.as_f32(),
-            after.x.as_f32(),
-            after.y.as_f32(),
-            (w1 - w0) * (FX - 0.5)
-        );
-        // 断言前先释放全局 pdfium 锁：红测在大批量中 panic 时不能毒化共享锁（K166）。
         drop(_guard);
+        // ① 页列居中：偏移恒 0（旧非溢出鼠标 x 锚会给 ≈(w1−w0)(FX−0.5)，红）。
         assert!(
-            dx <= 0.5,
-            "非溢出下鼠标 x 所指内容点缩放前后应同屏：dx={dx:.2}（现实现页列被夹回居中，红因=① 横向回中）"
+            xoff.abs() <= 1e-3,
+            "非溢出缩放后页列应居中（x_zoom_offset==0）：off={xoff:.3}"
+        );
+        // 页中列对位视口中心（K138 真实对位量）。
+        let mid_x = mid_pos.x.as_f32();
+        let center = left + vw / 2.0;
+        eprintln!(
+            "[x-center] zoom={z1:.3} w={w0:.1}→{w1:.1} mid_x={mid_x:.1} center={center:.1}"
+        );
+        assert!(
+            (mid_x - center).abs() < 1.0,
+            "非溢出缩放后页中列应保持居中：mid_x={mid_x:.1} center={center:.1}"
         );
     }
 
-    /// 取证：**坐标空间自洽**（候选 a 排查）。读物容器相对窗口原点偏 Δ=(84,48)
-    /// （OffsetZoomProbe → `scroll.bounds().top/left ≠ 0`，仿真生产壳层）时：
-    /// 1) `window_to_pt(pt_to_window(p))` 往返应恒等——两相都用同一 `scroll.bounds()`，
-    ///    偏移早被消掉 → 若不成立即坐标空间/边界处理（候选 a）坐实；
-    /// 2) 单档放大 y 锚仍 ≤0.5 逻辑 px（偏移容器下现实现仍应精确）。
-    /// 若本条绿 → 候选 a（常量偏移）被证伪：真因在「非溢出 x 重居中 → 沟槽回落」线
-    /// （见 `zoom_mouse_anchor_nonoverflow_zoomout_mouse_into_gutter_y_jumps`）。
+    /// 取证（P1 语义下重述，2026-11-30）：**坐标空间自洽**（候选 a 排查）。读物容器相对窗口
+    /// 原点偏 Δ=(84,48)（OffsetZoomProbe → `scroll.bounds().top/left ≠ 0`，仿真生产壳层）时，
+    /// **非溢出**单档放大以**视口中心**为锚——「视口中心对应的页内内容点」缩放前后钉在视口
+    /// 中心、横向页列居中。`pt_to_window`/命中走同一几何链；若候选 a（坐标空间/边界未消容器
+    /// 偏移）成立，中心锚对拍会偏 Δ → 红。
     #[gpui::test]
-    async fn zoom_mouse_anchor_offset_host_coord_roundtrip_and_y(cx: &mut gpui::TestAppContext) {
+    async fn zoom_mouse_anchor_offset_host_center_anchor_consistent(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
         let _guard = crate::pdf::test_util::lock().lock().unwrap();
         let holder = zoom_holder();
         let (_root, cx) = offset_zoom_add_window(cx, &holder, "pdf测试2.pdf");
         zoom_wait_frames(cx, 30);
+        // 基座：zoom=0.5（contain 与 fit-width 两档下都非溢出；单档放大×1.12→0.56 仍非溢出，
+        // 判别域与 fit-width 档无关——含 offset 宿主下不依赖 FitWidthContainGuard 覆写槽）。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_zoom_abs(0.5, cx);
+                cx.notify();
+            });
+        });
+        zoom_wait_frames(cx, 6);
         let (bounds, sf) = cx.update(|w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             (v.scroll.bounds(), w.scale_factor())
@@ -2806,50 +2851,72 @@
             bounds.left().as_f32(),
             bounds.top().as_f32()
         );
-        // 首可见页内取点 p → 窗口位 m（含容器偏移的真实窗口位）。
-        let (page, dim, m) = cx.update(|w, cx| {
+        // 取「视口中心」对应的页内 PDF 点（连续口径：cy = sy + vh/2 → 页 K + 页内比例 frac；
+        // PDF y 上正下负：frac∈[0,1] ↦ py = dim.1·(1−frac)）。
+        let vh = f32::from(bounds.size.height);
+        let vw = f32::from(bounds.size.width);
+        let (page, px_c, py_c) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
-            let page = layout::first_visible_page(&v.dims, &v.page_tops, v.page_width(), sy);
-            let dim = v.dims[page];
-            let px_ = dim.0 * 0.5;
-            let py_ = dim.1 * (1.0 - 0.35);
-            let m = v.pt_to_window(w, page, px_, py_);
-            (page, dim, m)
+            let pw = v.page_width();
+            let cy = sy + vh / 2.0;
+            let k = layout::first_visible_page(&v.dims, &v.page_tops, pw, cy);
+            let dim = v.dims[k];
+            let h = layout::display_height(dim, pw);
+            let frac = ((cy - v.page_tops[k]) / h).clamp(0.0, 1.0);
+            (k, dim.0 * 0.5, dim.1 * (1.0 - frac))
+        });
+        let center_x = bounds.left().as_f32() + vw / 2.0;
+        let center_y = bounds.top().as_f32() + vh / 2.0;
+        // 缩放前中心点应在视口中心（坐标链自检）。
+        let before = cx.update(|w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            v.pt_to_window(w, page, px_c, py_c)
+        });
+        eprintln!(
+            "[offset] 缩放前中心点屏位=({:.1},{:.1}) 期望中心=({:.1},{:.1})",
+            before.x.as_f32(),
+            before.y.as_f32(),
+            center_x,
+            center_y
+        );
+        // 鼠标屏位 = 页内取点 m（含容器偏移的真实窗口位），真实 Ctrl+滚轮放大一档（非溢出
+        // → 视口中心锚）。
+        let m = cx.update(|w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            v.pt_to_window(w, page, v.dims[page].0 * 0.5, v.dims[page].1 * (1.0 - 0.35))
         });
         assert!(
             m.y.as_f32() > HOST_OFFSET_TOP + 5.0 && m.y.as_f32() < 870.0,
             "锚点应在可视区：m.y={:.1}",
             m.y.as_f32()
         );
-        // 单档放大：y 锚仍精确（偏移容器下——若这里红即为候选 a「坐标空间/边界未消偏移」）。
         cx.simulate_event(zoom_wheel_at(true, 240.0, m));
         zoom_wait_frames(cx, 6);
-        let (after, z1) = cx.update(|w, cx| {
+        let (after, z1, over) = cx.update(|w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            let a = v.pt_to_window(w, page, dim.0 * 0.5, dim.1 * (1.0 - 0.35));
-            (a, v.zoom)
+            let a = v.pt_to_window(w, page, px_c, py_c);
+            (a, v.zoom, v.horizontal_overflow())
         });
-        let dy = (after.y.as_f32() - m.y.as_f32()).abs();
-        let dx = (after.x.as_f32() - m.x.as_f32()).abs();
-        eprintln!(
-            "[offset] 放大一档 zoom={z1:.3} dx={dx:.2} dy={dy:.2}（y 应 ≤0.5；x 非溢出被居中→漂移，属 ① 缺陷）"
-        );
+        assert!(z1 > 0.5 + 1e-4, "放大应生效 zoom=0.5 → {z1}");
+        assert!(!over, "前提：一档后仍非溢出（中心锚判别域）");
+        let dx = (after.x.as_f32() - center_x).abs();
+        let dy = (after.y.as_f32() - center_y).abs();
+        eprintln!("[offset] 放大一档后中心点 drift=({dx:.2},{dy:.2}) zoom={z1:.3}");
+        drop(_guard);
         assert!(
-            dy <= 0.5,
-            "偏移容器下单档放大 y 锚应 ≤0.5 逻辑 px：dy={dy:.3}（若红 → 候选 a 坐标空间成立）"
+            dx <= 1.5 && dy <= 1.5,
+            "偏移容器下非溢出缩放应锚视口中心：dx={dx:.2} dy={dy:.2}（坐标链/中心锚不成立 → 候选 a）"
         );
     }
 
-    /// 红测 ②：连续 fit 下鼠标在页内**近右缘**（fx=0.88），固定屏位连续**缩小**：
-    /// 页列因 x 重居中（① 缺陷）不断把鼠标位置推向页缘 → 某档 `window_to_pt` 失命中
-    /// （鼠标落进右侧沟槽，`focus → None`）→ 回落**视口顶锚**（`zoom_rescroll_anchor`，
-    /// 与鼠标无关）→ 鼠标 y 所指内容点整段跳（用户报「②纵向不准」）。
-    /// **现实现红**（第 3 档）：focus 变 None → dy 从 ≤0.5 跳到数十 px。
+    /// 判别（2026-11-30 P1，**逆 2026-11-20 语义**）：连续**非溢出**连续缩小时以**视口中心**
+    /// 为锚——「视口中心对应的页内内容点」逐档钉在视口中心（页列居中 + 纵向不动）。旧语义
+    /// （鼠标 x 锚）会不断把鼠标 x 下的页列平移、缩小时把鼠标推出页缘 → 回落顶锚整段跳
+    /// （用户「②纵向不准」）；P1 中心锚下鼠标屏位不再是锚、该结构性问题整体消除。
+    /// 撤掉 P1 修复（非溢出鼠标 x/y 锚）→ 档间中心点漂移 → 红。
     #[gpui::test]
-    async fn zoom_mouse_anchor_nonoverflow_zoomout_mouse_into_gutter_y_jumps(
-        cx: &mut gpui::TestAppContext,
-    ) {
+    async fn zoom_mouse_anchor_nonoverflow_zoomout_center_stable(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
         let _guard = crate::pdf::test_util::lock().lock().unwrap();
         let holder = zoom_holder();
@@ -2863,100 +2930,83 @@
             });
         });
         zoom_wait_frames(cx, 8);
-        const FX: f32 = 0.88; // 近右缘：缩小重居中后最终落进右侧沟槽
-        const FY: f32 = 0.3;
-        let (page, dim, m) = cx.update(|w, cx| {
+        // 取「视口中心」对应的页内 PDF 点（连续口径：cy = sy + vh/2 → 页 K + frac；py =
+        // dim.1·(1−frac)）。该点即为中心锚要钉住的文档点，逐档应保持视口中心。
+        let (page, px_c, py_c, left, top, vw, vh) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
+            let b = v.scroll.bounds();
+            let vw = f32::from(b.size.width);
+            let vh = f32::from(b.size.height);
+            let left = b.left().as_f32();
+            let top = b.top().as_f32();
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
-            let page = layout::first_visible_page(&v.dims, &v.page_tops, v.page_width(), sy);
-            let dim = v.dims[page];
-            let px_ = dim.0 * FX;
-            let py_ = dim.1 * (1.0 - FY);
-            let m = v.pt_to_window(w, page, px_, py_);
-            (page, dim, m)
+            let pw = v.page_width();
+            let cy = sy + vh / 2.0;
+            let k = layout::first_visible_page(&v.dims, &v.page_tops, pw, cy);
+            let dim = v.dims[k];
+            let h = layout::display_height(dim, pw);
+            let frac = ((cy - v.page_tops[k]) / h).clamp(0.0, 1.0);
+            (k, dim.0 * 0.5, dim.1 * (1.0 - frac), left, top, vw, vh)
         });
-        let (px_, py_) = (dim.0 * FX, dim.1 * (1.0 - FY));
-        eprintln!(
-            "[y-jump] 前提 page={page} fx={FX} m=({:.1},{:.1})",
-            m.x.as_f32(),
-            m.y.as_f32()
-        );
+        let center = (left + vw / 2.0, top + vh / 2.0);
+        // 鼠标固定屏位＝近右缘页内点（旧语义下缩小时会把它推出页缘进沟槽 → 顶锚跳）。
+        let m = cx.update(|w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            v.pt_to_window(w, page, v.dims[page].0 * 0.88, v.dims[page].1 * (1.0 - 0.3))
+        });
+        let pre = cx.update(|w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let p = v.pt_to_window(w, page, px_c, py_c);
+            format!(
+                "zoom={} sy={:.1} center=({:.1},{:.1}) got=({:.1},{:.1})",
+                v.zoom,
+                f32::from(-v.scroll.offset().y).max(0.0),
+                center.0,
+                center.1,
+                p.x.as_f32(),
+                p.y.as_f32()
+            )
+        });
+        eprintln!("[center-stable] 前提 page={page} m=({:.1},{:.1}) 缩放前中心点 {pre}",
+            m.x.as_f32(), m.y.as_f32());
         let mut failures: Vec<String> = Vec::new();
-        let mut seen_off_page: Option<usize> = None;
         for notch in 0..5usize {
-            // 每档派发前先自查「鼠标屏位 m 是否仍在页内」——用**公开状态**复刻
-            // `window_to_pt` 的命中门（连续模式）：m 须落在「页 x-span（bounds.left +
-            // column_left(wrap, page_width)，非溢出下 scroll.x=0）」与「页 y-band
-            // （bounds.top + page_tops[page] − sy .. +display_height）」内。缩小重居中后
-            // 页窄 → m.x 掉出 x-span = 落进侧沟槽 → `window_to_pt → None` → 回落顶锚。
-            let (sy_before, w_before, on_page) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
-                let pw = v.page_width();
-                let wrap = v
-                    .scroll
-                    .bounds()
-                    .size
-                    .width
-                    .as_f32()
-                    .max(pw + 2.0 * config::pdf::PAGE_PAD_X);
-                let span_l = v.scroll.bounds().left().as_f32()
-                    + layout::column_left(wrap, pw);
-                let span_r = span_l + pw;
-                let sy = f32::from(-v.scroll.offset().y).max(0.0);
-                let page_top_win = v.scroll.bounds().top().as_f32() + v.page_tops[page] - sy;
-                let page_bottom_win = page_top_win + layout::display_height(v.dims[page], pw);
-                let mx = m.x.as_f32();
-                let my = m.y.as_f32();
-                let on = mx >= span_l - 0.5
-                    && mx < span_r + 0.5
-                    && my >= page_top_win - 0.5
-                    && my < page_bottom_win + 0.5;
-                (sy, pw, on)
-            });
             cx.simulate_event(zoom_wheel_at(true, -240.0, m));
             zoom_wait_frames(cx, 6);
-            let (z1, sy_after, w_after, after) = cx.update(|w, cx| {
+            let (p, over, z) = cx.update(|w, cx| {
                 let v = holder.borrow().as_ref().unwrap().read(cx);
-                let a = v.pt_to_window(w, page, px_, py_);
                 (
+                    v.pt_to_window(w, page, px_c, py_c),
+                    v.horizontal_overflow(),
                     v.zoom,
-                    f32::from(-v.scroll.offset().y).max(0.0),
-                    v.page_width(),
-                    a,
                 )
             });
-            let dy = (after.y.as_f32() - m.y.as_f32()).abs();
-            let dx = (after.x.as_f32() - m.x.as_f32()).abs();
-            let focus_tag = if on_page { "on-page" } else { "沟槽(None)" };
-            if !on_page && seen_off_page.is_none() {
-                seen_off_page = Some(notch);
+            if over {
+                failures.push(format!("档{notch} 意外进入横向溢出（zoom={z:.2}）"));
+                break;
             }
-            eprintln!(
-                "[y-jump] 档{notch} focus={focus_tag} zoom={z1:.3} w={w_before:.1}→{w_after:.1} sy={sy_before:.1}→{sy_after:.1} dx={dx:.1} dy={dy:.1}"
-            );
-            if dy > 1.0 {
-                failures.push(format!("档{notch} focus={focus_tag} dy={dy:.1}"));
+            let dx = (p.x.as_f32() - center.0).abs();
+            let dy = (p.y.as_f32() - center.1).abs();
+            eprintln!("[center-stable] 档{notch} zoom={z:.3} dx={dx:.2} dy={dy:.2}");
+            if dx > 1.5 || dy > 1.5 {
+                failures.push(format!("档{notch} zoom={z:.3} dx={dx:.2} dy={dy:.2}"));
             }
-        }
-        if let Some(n) = seen_off_page {
-            eprintln!(
-                "[y-jump] ❗ 第 {n} 档起鼠标屏位已落进侧沟槽（x-span 外 → window_to_pt None）→ 回落视口顶锚"
-            );
         }
         // 断言前先释放全局 pdfium 锁：红测在大批量中 panic 时不能毒化共享锁（K166）。
         drop(_guard);
         assert!(
             failures.is_empty(),
-            "鼠标 y 所指内容点每档都应钉在 m.y（≤1px）：{}；红因=② 纵向不准（x 重居中把鼠标推出页缘→顶锚回跳）",
+            "非溢出连续缩小应锚视口中心（页列居中 + 纵向不动）：{}",
             failures.join(" | ")
         );
     }
 
-    /// 回归（2026-11-20，**沟槽兜底锚**，brief 修复向 #3）：连续 Ctrl+滚轮页内缩放一档
-    /// （刷新 `last_mouse_focus`）后，把鼠标移进**左缘沟槽**（x=10 < column_left ≥ PAD →
-    /// 本档 `window_to_pt` 必 None）再缩放一档——应沿用**上一档页内内容点**锚 **y**（该 PDF
-    /// 点钉在上一档屏位 m.y），不瞬回落视口顶锚整段跳。断言该内容点缩放后同屏 y（±1）；
-    /// 若走旧顶锚，深页顶锚与页内点锚差数十 px 必红（测得到真正防御路径，K173）。
+    /// 回归（P1 语义下重述，2026-11-30）：**非溢出**连续 Ctrl+滚轮放大以**视口中心**为锚——
+    /// 无论鼠标在页内还是移进沟槽（`window_to_pt` 失命中），中心点都不跳（P1 中心锚取代旧的
+    /// 「沟槽兜底沿用上一档页内点锚 y」：中心锚下鼠标屏位不再参与，旧「纵向不准」结构性消除）。
+    /// 断言：视口中心对应的页内内容点缩放两档后钉在视口中心；若回落旧顶锚/鼠标锚 → 漂移 → 红。
+    /// 闭环于视口中心；若回落旧顶锚/鼠标锚 → 漂移 → 红。用基座 zoom=0.5（contain 与 fit-width
+    /// 两档下两档放大后都保持非溢出，判别域确定，无需 FitWidthContainGuard 覆写槽）。
     #[gpui::test]
     async fn zoom_mouse_anchor_gutter_falls_back_to_last_inpage_focus(
         cx: &mut gpui::TestAppContext,
@@ -2968,52 +3018,70 @@
         zoom_wait_frames(cx, 40);
         cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
-                v.set_zoom_abs(1.0, cx);
+                v.set_zoom_abs(0.5, cx);
                 v.scroll_to_page(40.min(v.page_count().saturating_sub(2)));
                 cx.notify();
             });
         });
         zoom_wait_frames(cx, 8);
-        // 页内偏中点（fx=0.5：放大净 x 偏移 ≈0 → 兜底断言只盯 y）。
-        let (page, px_, py_, m) = cx.update(|w, cx| {
+        // 取「视口中心」对应的页内 PDF 点（连续口径：cy = sy + vh/2 → 页 K + frac；py =
+        // dim.1·(1−frac)）。
+        let (page, px_c, py_c, left, top, vw, vh, dim) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
+            let b = v.scroll.bounds();
+            let vw = f32::from(b.size.width);
+            let vh = f32::from(b.size.height);
+            let left = b.left().as_f32();
+            let top = b.top().as_f32();
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
-            let page = layout::first_visible_page(&v.dims, &v.page_tops, v.page_width(), sy);
-            let dim = v.dims[page];
-            let px_ = dim.0 * 0.5;
-            let py_ = dim.1 * (1.0 - 0.35);
-            let m = v.pt_to_window(w, page, px_, py_);
-            (page, px_, py_, m)
+            let pw = v.page_width();
+            let cy = sy + vh / 2.0;
+            let k = layout::first_visible_page(&v.dims, &v.page_tops, pw, cy);
+            let dim = v.dims[k];
+            let h = layout::display_height(dim, pw);
+            let frac = ((cy - v.page_tops[k]) / h).clamp(0.0, 1.0);
+            (k, dim.0 * 0.5, dim.1 * (1.0 - frac), left, top, vw, vh, dim)
         });
-        eprintln!(
-            "[fallback] 前提 page={page} fx=0.5 m=({:.1},{:.1})",
-            m.x.as_f32(),
-            m.y.as_f32()
-        );
-        // 第 1 档：鼠标在页内 → 真实 focus（刷新 last_mouse_focus）。
+        let center = (left + vw / 2.0, top + vh / 2.0);
+        // 第 1 档：鼠标在页内（fx=0.5）→ 真实 focus。
+        let m = cx.update(|w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            v.pt_to_window(w, page, dim.0 * 0.5, dim.1 * (1.0 - 0.35))
+        });
         cx.simulate_event(zoom_wheel_at(true, 240.0, m));
         zoom_wait_frames(cx, 6);
-        // 第 2 档：鼠标移到左缘沟槽（x=10 < column_left ≥ PAD）→ 本档 None → 上一档兜底 y 锚。
+        // 第 2 档：鼠标移到左缘沟槽（x=10 < column_left ≥ PAD）→ 本档 focus None → 中心锚
+        // 仍把中心点钉住（不跳）。
         cx.simulate_event(zoom_wheel_at(true, 240.0, gpui::point(gpui::px(10.), m.y)));
         zoom_wait_frames(cx, 6);
-        let (after, z2) = cx.update(|w, cx| {
+        let (after, z2, over) = cx.update(|w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.pt_to_window(w, page, px_, py_), v.zoom)
+            (
+                v.pt_to_window(w, page, px_c, py_c),
+                v.zoom,
+                v.horizontal_overflow(),
+            )
         });
-        let dy = (after.y.as_f32() - m.y.as_f32()).abs();
-        let dx = (after.x.as_f32() - m.x.as_f32()).abs();
-        eprintln!("[fallback] 沟槽第2档后 zoom={z2:.3} dy={dy:.2} dx={dx:.2}");
+        let dy = (after.y.as_f32() - center.1).abs();
+        let dx = (after.x.as_f32() - center.0).abs();
+        eprintln!("[fallback] 沟槽第2档后 zoom={z2:.3} dx={dx:.2} dy={dy:.2} over={over}");
         drop(_guard);
         assert!(
-            dy <= 1.0,
-            "沟槽兜底应沿用上一档页内内容点锚 y（防整段跳）：dy={dy:.2}（旧顶锚会跳数十 px）"
+            !over,
+            "前提：contain zoom 两档内应非溢出（过={over}，判别域失效）"
+        );
+        assert!(
+            dx <= 1.5 && dy <= 1.5,
+            "非溢出中心锚应把视口中心点钉住（页列居中 + 纵向不动）：dx={dx:.2} dy={dy:.2}（旧顶锚/鼠标锚会跳数十 px）"
         );
     }
 
-    /// 回归（2026-11-20，brief #4：**Facing 非溢出同样生效**）：双页页拍（spread ≤ 视口，
-    /// zoom=1 fit）下 Ctrl+滚轮放大一档，鼠标所指页内内容点缩放前后同屏 x+y——经
-    /// `paged_display_rect` **唯一显示矩形**的 `x_zoom_offset` 叠加（与连续列同构，K153）。
-    /// 若偏移只在连续列生效，Facing 非溢出页会像红测①一样重居中 → dx 数十 px 必红。
+    /// 回归（P1 语义下重述，2026-11-30）：**Facing 非溢出**（spread ≤ 视口）Ctrl+滚轮放大以
+    /// **视口中心**为锚——页列水平居中（`x_zoom_offset==0`）+ 纵向「视口中心对应文档 y」不动
+    /// （分页为均匀缩放，中心映射 = `(sy+vh/2)·ratio − vh/2`）。旧语义（非溢出鼠标锚）会让页列
+    /// 带水平偏移、纵向按鼠标；P1 中心锚下不再随鼠标平移。用基座 zoom=0.5（contain 与 fit-width
+    /// 两档下 spread < 视口、放大一档后仍非溢出，判别域确定，无需 FitWidthContainGuard 覆写槽）
+    /// → 撤掉 P1 = 红。
     #[gpui::test]
     async fn zoom_mouse_anchor_facing_nonoverflow_x_stays(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
@@ -3024,60 +3092,72 @@
         cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
-                v.set_zoom_abs(1.0, cx);
+                v.set_zoom_abs(0.5, cx);
                 v.scroll_to_page(40.min(v.page_count().saturating_sub(2)));
                 cx.notify();
             });
         });
         zoom_wait_frames(cx, 12);
-        let (page, dim, m) = cx.update(|w, cx| {
+        let ((page, _dim, m), sy0, vh, w0) = cx.update(|w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             let guard = v.paged_layout_cell.borrow();
             let l = guard.as_ref().expect("Facing 应有分页快照");
             let spread = l.spread_max * v.zoom.max(0.01);
             let viewport_w = f32::from(v.scroll.bounds().size.width);
+            let vh = f32::from(v.scroll.bounds().size.height);
+            let sy0 = f32::from(-v.scroll.offset().y).max(0.0);
             assert!(
                 spread <= viewport_w,
                 "前提：Facing zoom=1 spread={spread:.0} 应 ≤ 视口 {viewport_w:.0}（本用例测非溢出档）"
             );
             let zoom = v.zoom.max(0.01);
             let content_top = f32::from(-v.scroll.offset().y).max(0.0);
-            let vh = f32::from(v.scroll.bounds().size.height) / zoom;
+            let vh_fit = vh / zoom;
             let sy_fit = -(content_top / zoom);
-            let (r0, _) = l.first_visible_row(sy_fit, vh).expect("应有首可见行");
+            let (r0, _) = l.first_visible_row(sy_fit, vh_fit).expect("应有首可见行");
             let page = l.row_page_start[r0];
             let dim = v.dims[page];
-            let px_ = dim.0 * 0.7;
-            let py_ = dim.1 * (1.0 - 0.35);
-            let m = v.pt_to_window(w, page, px_, py_);
-            (page, dim, m)
+            let m = v.pt_to_window(w, page, dim.0 * 0.7, dim.1 * (1.0 - 0.35));
+            ((page, dim, m), sy0, vh, v.page_width())
         });
         eprintln!(
-            "[facing-x] 前提 page={page} m=({:.1},{:.1})",
+            "[facing-x] 前提 page={} m=({:.1},{:.1}) sy0={sy0:.1} vh={vh:.1}",
+            page,
             m.x.as_f32(),
             m.y.as_f32()
         );
         cx.simulate_event(zoom_wheel_at(true, 240.0, m));
         zoom_wait_frames(cx, 6);
-        let (after, z1) = cx.update(|w, cx| {
+        let (z1, w1, xoff, sy1, max_sy) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
-            (v.pt_to_window(w, page, dim.0 * 0.7, dim.1 * (1.0 - 0.35)), v.zoom)
+            let sy = f32::from(-v.scroll.offset().y).max(0.0);
+            let max_sy = v.scroll.max_offset().y.as_f32().max(0.0);
+            (v.zoom, v.page_width(), v.x_zoom_offset, sy, max_sy)
         });
-        let dx = (after.x.as_f32() - m.x.as_f32()).abs();
-        let dy = (after.y.as_f32() - m.y.as_f32()).abs();
-        eprintln!("[facing-x] 放大一档 zoom={z1:.3} dx={dx:.2} dy={dy:.2}");
+        let ratio = w1 / w0;
+        let expected = ((sy0 + vh / 2.0) * ratio - vh / 2.0).clamp(0.0, max_sy);
+        eprintln!(
+            "[facing-x] 放大一档 zoom={z1:.3} xoff={xoff:.2} sy1={sy1:.1} expected={expected:.1}"
+        );
         drop(_guard);
+        // ① 页列水平居中：`x_zoom_offset==0`（旧鼠标 x 锚会给水平偏移 → 红）。
         assert!(
-            dx <= 0.5 && dy <= 0.5,
-            "Facing 非溢出下鼠标所指内容点缩放前后应同屏：dx={dx:.2} dy={dy:.2}"
+            xoff.abs() <= 1e-3,
+            "Facing 非溢出缩放后页列应居中（x_zoom_offset==0）：off={xoff:.3}"
+        );
+        // ② 纵向视口中心锚（分页均匀缩放：cy×ratio − vh/2，锁真实对位量）。
+        assert!(
+            (sy1 - expected).abs() < 1.5,
+            "Facing 非溢出缩放后纵向应锚视口中心：expected={expected:.2} actual={sy1:.2}（r={ratio:.4}）"
         );
     }
 
-    /// 回归（评审 **D1，滑条不复位**）：页内 Ctrl+滚轮一档（非溢出，`last_mouse_focus=Some`
-    /// + 水平偏移生效）后，状态栏滑条 `set_zoom_abs`（**程序化，`window=None`**）应复位
-    /// 水平偏移归 0、`last_mouse_focus=None`（回中，与 `set_zoom` 一致）。此前 `zoom_target_impl`
-    /// 只判 `last_mouse_focus.is_none()` 会因上一档页内缩放留下的 `Some` 而不清 → 页列保持
-    /// 水平偏移不回中（违反复位契约）。用 pub(crate) 状态直读锁「归 0 / 清锚」两个对位量。
+    /// 回归（评审 **D1，滑条不复位**，2026-11-30 P1 语义下重述）：页内 Ctrl+滚轮一档
+    /// （非溢出，`last_mouse_focus=Some`）后，状态栏滑条 `set_zoom_abs`（**程序化，
+    /// `window=None`**）应清 `last_mouse_focus=None` 且页列保持居中（`x_zoom_offset==0`）。
+    /// P1 语义下非溢出缩放本就恒居中（偏移恒 0），故「页列保持水平偏移不回中」这类历史缺陷
+    /// 在结构上不再可能发生；本用例仍锁「兜底锚清空 + 恒居中」两个对位量。撤掉 P1 / 滑条复位
+    /// → 红。
     #[gpui::test]
     async fn zoom_slider_set_zoom_abs_resets_nonoverflow_x_offset(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
@@ -3087,13 +3167,13 @@
         zoom_wait_frames(cx, 40);
         cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
-                v.set_zoom_abs(1.0, cx);
+                v.set_zoom_abs(0.5, cx);
                 v.scroll_to_page(40.min(v.page_count().saturating_sub(2)));
                 cx.notify();
             });
         });
         zoom_wait_frames(cx, 8);
-        // 页内 fx=0.7 鼠标缩放一档（非溢出）→ 水平偏移生效 + 兜底锚置位。
+        // 页内 fx=0.7 鼠标缩放一档（非溢出）→ P1 中心锚：页列恒居中（off==0）+ 兜底锚置位。
         let m = cx.update(|w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
@@ -3108,13 +3188,13 @@
             (v.x_zoom_offset, v.last_mouse_focus.is_some(), v.zoom)
         });
         eprintln!(
-            "[D1] 鼠标缩放后 zoom={z:.3} off={off_before:.2} last={last_before}（前提：off≠0）"
+            "[D1] 鼠标缩放后 zoom={z:.3} off={off_before:.2} last={last_before}（P1：off 应恒 0，last 应 Some）"
         );
         assert!(
-            off_before.abs() > 0.5 && last_before,
-            "前提：页内鼠标缩放应置非溢出水平偏移 + 兜底锚：off={off_before:.2}"
+            off_before.abs() <= 1e-3 && last_before,
+            "前提：页内鼠标缩放应页列居中（off==0）+ 置兜底锚：off={off_before:.2} last={last_before}"
         );
-        // 滑条程序化绝对缩放（window=None）→ 应复位归中。
+        // 滑条程序化绝对缩放（window=None）→ 复位归中 + 清兜底锚。
         cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
                 v.set_zoom_abs(z * 1.25, cx);
@@ -3135,7 +3215,7 @@
         drop(_guard);
         assert!(
             off_after.abs() <= 1e-3 && last_after.is_none(),
-            "滑条 set_zoom_abs 应复位水平偏移归 0 + 清兜底锚：off={off_after:.3}（违反复位契约）"
+            "滑条 set_zoom_abs 应页列居中 + 清兜底锚：off={off_after:.3}（违反复位契约）"
         );
     }
 
@@ -3931,10 +4011,10 @@
         let mut zoom = 1.0f32;
         for _ in 0..max_notches {
             let (below, z) = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
-                let pw = v.page_width();
-                let sf = w.scale_factor();
-                let sy = f32::from(-v.scroll.offset().y);
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let pw = v.page_width();
+            let sf = w.scale_factor();
+            let sy = f32::from(-v.scroll.offset().y);
                 let vh = f32::from(v.scroll.bounds().size.height);
                 let vis = pdf_visible_pages(v, pw, sy, vh);
                 let p = *vis.first().unwrap_or(&0);
@@ -4007,8 +4087,8 @@
                         break;
                     }
                 }
-                assert!(loaded, "测试 PDF 应加载完成");
-                for _ in 0..6 {
+        assert!(loaded, "测试 PDF 应加载完成");
+        for _ in 0..6 {
                     vcx.executor().advance_clock(Duration::from_millis(16));
                     vcx.run_until_parked();
                 }
@@ -4179,7 +4259,8 @@
     }
 
     /// **A1 收敛十字门（高倍钉住收敛，R1-R3）**：真实 A4 fixture + 1200×1400 窗 +
-    /// `set_scale_factor(1.5)` 与 `2.0` + `adjust_zoom` 推到 zoom=4 + quiescent 后，断言每个
+    /// `set_scale_factor(1.5)` 与 `2.0` + `adjust_zoom` 推到 zoom=8（ZOOM_MAX）+ quiescent 后，
+    /// 断言每个
     /// 可见页 `visible_tile_range(可见 bbox + TILE_MARGIN)` 覆盖的**每一格**都在 `slot.tiles`
     /// ——高倍稳态仍是 1:1 锐利、无「缺格露糊底」的方形格子。修前（固定 32MiB 预算逐出可见
     /// 片）sf=2.0 工作集（~42 格 ≈42MiB）超容量 → 崩缺格（红）；修后（动态预算 = max(固定,
@@ -4204,7 +4285,7 @@
             for _ in 0..3 {
                 cx.run_until_parked();
             }
-            // Ctrl+滚轮推到 zoom=4（ZOOM_MAX；12%/档，需 ~13 档）。
+            // Ctrl+滚轮推到 zoom=8（ZOOM_MAX；12%/档，需 ~19 档）。
             let mut z = 0.0f32;
             for _ in 0..40 {
                 cx.simulate_event(zoom_wheel(true, 240.0));
@@ -4219,7 +4300,7 @@
             }
             assert!(
                 z >= config::pdf::ZOOM_MAX - 0.05,
-                "[A1] sf={sf} 应推到 zoom=4：z={z}"
+                "[A1] sf={sf} 应推到 zoom=8：z={z}"
             );
             let (q, _stuck) = zoom_blur_quiesce(&holder, cx, 1100, 2);
             // 注：修前固定 32MiB 预算逐出可见片 → 调度/逐出震荡、quiescent 恒不达（q=false），
@@ -4284,7 +4365,7 @@
                 break;
             }
         }
-        assert!(z >= config::pdf::ZOOM_MAX - 0.05, "[A2] 应推到 zoom=4：z={z}");
+        assert!(z >= config::pdf::ZOOM_MAX - 0.05, "[A2] 应推到 zoom=8：z={z}");
         let (q, _) = zoom_blur_quiesce(&holder, cx, 1100, 2);
         eprintln!("[A2] quiescent={q}");
         let snapshot = |cx: &mut gpui::VisualTestContext| -> (Vec<(usize, u32, u32)>, u64, usize) {
@@ -4322,6 +4403,123 @@
         assert_eq!(need1, 0, "[A2] 2 帧后可见页 plan 仍不应派瓦片：need={need1}");
     }
 
+    /// **D2 判别式（高倍缩放过渡底 = 上一档真密度瓦片马赛克，Folio 对齐核心）**：
+    /// 高倍（render_scale 严格 > [`config::pdf::COVER_SCALE_CAP`]）缩放手势 armed 期，
+    /// `harvest_zoom_base` 把**上一档已渲染的真密度瓦片**（非 cap 4.0 封面）挪进
+    /// `slot.zoom_base`（`zoom_base_scale` = 上一档 `tile_scale`）——render 的 base 层改由
+    /// 该无缝马赛克供给（密度 = 上一档 render_scale，比 cap 4.0 糊封面拉伸更锐）→ 消除
+    /// 「先糊→整组原子换」的「先糊」段。**撤 D2（不 harvest）→ armed 高倍期 `zoom_base`
+    /// 恒空 → 红**（K201：先红后绿）。settle 新全密瓦片对可见带**整组到位后** `zoom_base`
+    /// 被清（`clear_zoom_bases_when_group_complete`）→ 屏显原子切到新全密。
+    #[gpui::test]
+    async fn high_zoom_gesture_base_is_previous_step_density(cx: &mut gpui::TestAppContext) {
+        skip_if_missing_pdf_fixture!();
+        use std::time::Duration;
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        let holder = zoom_holder();
+        let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1400.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        cx.update(|w, _| w.set_scale_factor(2.0));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        // 推到高倍（~6×，低于 ZOOM_MAX 留一格再缩）并 quiesce → 上一档真密度瓦片 settle。
+        let mut z = 0.0f32;
+        for _ in 0..40 {
+            cx.simulate_event(zoom_wheel(true, 240.0));
+            for _ in 0..2 {
+                cx.executor().advance_clock(Duration::from_millis(16));
+                cx.run_until_parked();
+            }
+            z = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+            if z >= 6.0 {
+                break;
+            }
+        }
+        assert!(z >= 6.0, "[D2] 应推到 zoom≥6：z={z}");
+        let (q, _) = zoom_blur_quiesce(&holder, cx, 1100, 2);
+        // 上一档（settle 后）真密度 = 当前 render_scale 匹配的 tile_scale。
+        let (center, prev_tile_scale) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let pw = v.page_width();
+            let sy = f32::from(-v.scroll.offset().y);
+            let vh = f32::from(v.scroll.bounds().size.height);
+            let vis = pdf_visible_pages(&v, pw, sy, vh);
+            assert!(!vis.is_empty(), "[D2] 应有可见页");
+            let center = vis[vis.len() / 2];
+            let s = &v.slots[center];
+            (center, s.tile_scale)
+        });
+        assert!(
+            prev_tile_scale > config::pdf::COVER_SCALE_CAP + 0.5,
+            "[D2] 前置：高倍档 tile_scale 须严格超 cap（封盖只在 cap 截断）：{prev_tile_scale}"
+        );
+        assert!(
+            cx.update(|_w, cx| {
+                !holder.borrow().as_ref().unwrap().read(cx).slots[center].tiles.is_empty()
+            }),
+            "[D2] 前置：settle 后应有真密度瓦片"
+        );
+        // 再缩一格进入 armed → 收割把上一档真密度瓦片挪进 zoom_base。
+        cx.simulate_event(zoom_wheel(true, 240.0));
+        // armed 期推进（1ms 单步保持 `zoom_armed` 恒真，防抖不到期）直到确认收割。
+        let mut harvested = false;
+        for _ in 0..40 {
+            cx.executor().advance_clock(Duration::from_millis(1));
+            cx.update(|_w, cx| {
+                holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                    v.zoom_armed = true;
+                    v.zoom_idle_frames = 0;
+                });
+            });
+            cx.run_until_parked();
+            harvested = cx.update(|_w, cx| {
+                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let s = &v.slots[center];
+                !s.zoom_base.is_empty() && s.zoom_base_scale.abs() > 1e-4
+            });
+            if harvested {
+                break;
+            }
+        }
+        assert!(
+            harvested,
+            "[D2] armed 高倍期应把上一档真密度瓦片收割进 zoom_base（撤 D2/harvest → 红）"
+        );
+        let (n, tiles_empty, base_scale) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let s = &v.slots[center];
+            (s.zoom_base.len(), s.tiles.is_empty(), s.zoom_base_scale)
+        });
+        assert!(n > 0, "[D2] zoom_base 应为上一档瓦片马赛克（非空）");
+        assert!(
+            (base_scale - prev_tile_scale).abs() <= 1e-4,
+            "[D2] zoom_base_scale == 上一档 tile_scale（非 cap 4.0 糊挡）：{base_scale} vs {prev_tile_scale}"
+        );
+        assert!(tiles_empty, "[D2] 收割后 slot.tiles 清空（settle 干净重灌，无混密）");
+        // settle 收口：停下手势（不再喂 wheel / 不再复位 idle 计数）→ 防抖自然到期 → ensure 在
+        // 同帧清 `zoom_armed` + 置 `settle_tile_burst` → 常态 `schedule_tiles` 按最终档重派新
+        // 全密瓦片 → 组齐后 `clear_zoom_bases_when_group_complete` 清 zoom_base（屏显原子切到
+        // 新全密）。⚠️ 不能在帧间手动 `zoom_armed=false`（一切就绪会命中静态帧门控早退、
+        // schedule 不跑、瓦片永不重派——与真实用户路径分叉）。
+        let (q2, _) = zoom_blur_quiesce(&holder, cx, 1300, 2);
+        let cleared = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let s = &v.slots[center];
+            s.zoom_base.is_empty() && s.zoom_base_scale.abs() <= 1e-4
+        });
+        eprintln!(
+            "[D2] z={z:.2} q={q} q2={q2} prev_tile_scale={prev_tile_scale:.2} base_scale={base_scale:.2} n={n} cleared={cleared}"
+        );
+        assert!(
+            cleared,
+            "[D2] settle 新全密瓦片组齐后 zoom_base 应被清（屏显原子切到新全密）：cleared={cleared} q2={q2}"
+        );
+    }
+
     /// **A3 预算触顶 R4 均匀降级 + 自愈（无死锁）**：高倍收敛后把动态预算硬顶覆写为小值
     /// （测试钩子构造「预算触顶 + 可见组不齐」）→ 连续静态 N 帧后该页进入**均匀 0.5 降级**
     /// （瓦片清空、cap 截断 cover 退休、派发 0.5 密度 preview 垫底 = 宁均匀不格子、非整页永糊）；
@@ -4353,7 +4551,7 @@
                 break;
             }
         }
-        assert!(z >= config::pdf::ZOOM_MAX - 0.05, "[A3] 应推到 zoom=4：z={z}");
+        assert!(z >= config::pdf::ZOOM_MAX - 0.05, "[A3] 应推到 zoom=8：z={z}");
         let (q, _) = zoom_blur_quiesce(&holder, cx, 1100, 2);
         eprintln!("[A3] 初始收敛 quiescent={q}");
         // ① 覆写预算硬顶 → 构造「预算触顶 + 组不齐」。
@@ -4363,8 +4561,18 @@
             });
         });
         // ② 推进静态帧（含静态帧门控早退帧）→ 连续 DEGRADE_STATIC_FRAMES 帧后激活降级。
+        // 覆写预算后补一次 spin（`cx.notify` + 一帧）：高倍收口自愈（死 pending void）后
+        // 收敛干净、瓦片泵自停——而降级候选计数只在**新帧**的 `update_tile_budget_and_degrade`
+        // 里推进（生产里覆写场景恒由滚动/缩放帧前置，冷静态无输入帧属测试构造）。
         let mut degraded = false;
         let mut tiles_drained = true;
+        cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |_v, cx| cx.notify());
+        });
         for _ in 0..40 {
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.run_until_parked();
@@ -4412,6 +4620,15 @@
             });
         });
         cx.simulate_resize(gpui::size(gpui::px(1100.), gpui::px(1100.)));
+        // 同 ②：高倍收口自愈后收敛干净、泵自停，恢复重派同样需补一次 spin 让新几何帧
+        // 落一次常态调度（生产里 resize 恒由平台帧驱动，此帧在测试里由 notify 补上）。
+        cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |_v, cx| cx.notify());
+        });
         let mut recovered = false;
         for _ in 0..1200 {
             cx.executor().advance_clock(Duration::from_millis(16));
@@ -4431,6 +4648,79 @@
         assert!(
             recovered,
             "[A3] 预算回落（视口缩小）后应自愈回 1:1（可见格全在槽）：recovered={recovered}"
+        );
+    }
+
+    /// **B1 死 pending 自愈判别式（K201/K173）**：高倍（zoom=8）缩放期 worker 世代/缩放
+    /// 守卫会把「已过期」的在途渲染请求静默 drop——修前该 drop 不回发任何信号，view 侧
+    /// `pending_tiles` 条目永远收不到结果 → 死占 `TILE_INFLIGHT` 预算 → 可见组永不齐、
+    /// 高倍正文停在糊底不收敛（[`A1`] 十字门红）。
+    ///
+    /// B 方案让守卫 drop 前向请求通道回发一个 void（`None`），view 据此移除 pending 条目、
+    /// 释放预算并按当前世代重派（见 `parser::void_render_request`）。本判别式断言两件事：
+    /// 1. **机制真被走到**（K173 防假绿）：缩放期 `render_guard_voided()` 严格递增——证明
+    ///    守卫 drop + void 回发这条防御路径真实执行，而非收敛靠了别的机制；
+    /// 2. **自愈后收敛**（撤掉 void → A1 红）：void 自愈后 quiescent 且可见格无缺格
+    ///    （`visible_tile_presence` 每格都在槽，锁真实对位量而非「pending 被清但格仍糊」）。
+    #[gpui::test]
+    async fn high_zoom_settle_self_heals_voided_pending(cx: &mut gpui::TestAppContext) {
+        skip_if_missing_pdf_fixture!();
+        use std::time::Duration;
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        let holder = zoom_holder();
+        let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
+        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1400.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        cx.update(|w, _| w.set_scale_factor(2.0));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let void0 = crate::pdf::parser::render_guard_voided();
+        let mut z = 0.0f32;
+        for _ in 0..40 {
+            cx.simulate_event(zoom_wheel(true, 240.0));
+            for _ in 0..2 {
+                cx.executor().advance_clock(Duration::from_millis(16));
+                cx.run_until_parked();
+            }
+            z = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+            if z >= config::pdf::ZOOM_MAX - 0.05 {
+                break;
+            }
+        }
+        assert!(
+            z >= config::pdf::ZOOM_MAX - 0.05,
+            "[B1] 应推到 zoom=8：z={z}"
+        );
+        let void1 = crate::pdf::parser::render_guard_voided();
+        let (q, _) = zoom_blur_quiesce(&holder, cx, 1100, 2);
+        let (void2, npend, missing) = cx.update(|w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let vh = f32::from(v.scroll.bounds().size.height);
+            let rows = v.visible_tile_presence(w.scale_factor(), vh, w);
+            let missing = rows.iter().filter(|&&(_, m, _)| m > 0).count();
+            (
+                crate::pdf::parser::render_guard_voided(),
+                v.pending_tiles.len(),
+                missing,
+            )
+        });
+        eprintln!(
+            "[B1] void {void0}→{void1}→{void2} quiescent={q} npend={npend} missing={missing}"
+        );
+        assert!(
+            void1 > void0,
+            "[B1] 高倍缩放期 worker 守卫应回发 void（防御路径真被走到，K173）：{void0}→{void1}"
+        );
+        assert!(
+            missing == 0,
+            "[B1] void 自愈后高倍收口应无缺格（撤 void → A1 红）：missing={missing}"
+        );
+        assert!(
+            void2 >= void1,
+            "[B1] 收口期剩余守卫 drop 也应 void（计数器单调）：{void1}→{void2}"
         );
     }
 
@@ -4503,14 +4793,12 @@
             let v = holder.borrow().as_ref().unwrap().read(cx);
             (v.page_width(), v.total_height)
         });
-        // 整页入屏（contain-fit，K177 演算）：宿主容器 1200×900（ZoomProbe w=1200、h_full）、
-        // pdf测试.pdf A4 (595.28, 841.89) → doc_min_ar ≈ 0.707087、content_w = 1200−2×20
-        // = 1160、fit = 900×0.707087 ≈ 636.38 → base_w = min(1160, 636.38) ≈ 636.38
-        // （不再是旧满宽 1160；与 Facing 同窗 cell_w=636.4 同口径）。
-        let fit_w = 900.0 * (595.28_f32 / 841.89); // ≈ 636.38
+        // **自适应宽度**（fit-width，默认）：宿主容器 1200×900（ZoomProbe w=1200、h_full）、
+        // 页宽基线 = 内容宽 = 1200−2×20 = 1160（页列铺满内容宽，不再高度限幅）。
+        // 回退 contain-fit（整页入屏、高度优先）由 `VUICK_PDF_FIT_WIDTH=0` / 用户偏好承载。
         assert!(
-            (w0 - (1200.0 - 2.0 * config::pdf::PAGE_PAD_X).min(fit_w)).abs() < 2.0,
-            "初始页宽应整页入屏（min(内容宽 1160, 视口高×min_ar≈636.4)）：{w0}"
+            (w0 - (1200.0 - 2.0 * config::pdf::PAGE_PAD_X)).abs() < 2.0,
+            "初始页宽应铺满内容宽（容器−2pad = 1160）：{w0}"
         );
         // 先滚到第 5 页，留出纵向滚动余量；布局稳定后记录滚动偏移作为缩放锚点
         cx.update(|_w, cx| {
@@ -4878,22 +5166,20 @@
             })
         };
 
-        // ① 宽窗 1500×900：整页入屏（contain-fit，K177 演算）——页宽 = min(容器−2·pad,
-        //   视口高×min_ar) = min(1460, 900×595.28/841.89≈636.4) = 636.4（zoom 保持 1.0；
-        //   容器再宽也只到「整页入屏」宽，不再满宽跟随）。与 Facing 同窗 cell_w 同口径。
+        // ① 宽窗 1500×900：**自适应宽度**（fit-width，默认）——页宽 = 内容宽 =
+        //   容器−2·pad = 1460（页列铺满内容宽，整列随窗口宽度缩放；zoom 保持 1.0）。
+        //   回退 contain-fit（整页入屏、高度优先）由 `VUICK_PDF_FIT_WIDTH=0` / 用户偏好承载。
         pump(cx);
         let (w_wide, z0, total_wide, container_wide) = read(cx);
-        let doc_ar = 595.28_f32 / 841.89; // pdf测试.pdf A4 min(w/h) ≈ 0.7071
         assert!(
-            (w_wide - (container_wide - 2.0 * pad).min(900.0 * doc_ar)).abs() < 2.0,
-            "宽窗应整页入屏（min(容器−2pad, 900×0.7071≈636.4)）：期望 {}，实际={w_wide}",
-            (container_wide - 2.0 * pad).min(900.0 * doc_ar)
+            (w_wide - (container_wide - 2.0 * pad)).abs() < 2.0,
+            "宽窗应铺满内容宽（容器−2pad）：期望 {}，实际={w_wide}",
+            container_wide - 2.0 * pad
         );
         assert!(w_wide > 200.0, "页宽应明显非零：{w_wide}");
         assert!((z0 - 1.0).abs() < 1e-4, "起始 zoom 应保持 1.0：{z0}");
 
-        // ② 拉窄窗口 900×700 → 页宽 = min(860, 700×0.7071≈495.0) = 495.0（zoom 倍率不变，
-        // 整列高缩小——仍与容器宽联动，只是高度轴限幅主导）。
+        // ② 拉窄窗口 900×700 → 页宽 = 容器−2·pad = 860（zoom 倍率不变，整列高随宽度缩小）。
         cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
         pump(cx);
         let (w_narrow, z1, total_narrow, container_narrow) = read(cx);
@@ -4902,9 +5188,9 @@
             "容器应变窄：{container_wide} → {container_narrow}"
         );
         assert!(
-            (w_narrow - (container_narrow - 2.0 * pad).min(700.0 * doc_ar)).abs() < 2.0,
-            "窄窗应整页入屏（min(容器−2pad, 700×0.7071≈495.0)）：期望 {}，实际={w_narrow}",
-            (container_narrow - 2.0 * pad).min(700.0 * doc_ar)
+            (w_narrow - (container_narrow - 2.0 * pad)).abs() < 2.0,
+            "窄窗应铺满内容宽（容器−2pad）：期望 {}，实际={w_narrow}",
+            container_narrow - 2.0 * pad
         );
         assert!(w_narrow < w_wide, "页宽应变小：{w_wide} → {w_narrow}");
         assert!((z1 - z0).abs() < 1e-4, "resize 不应改 zoom 倍率：{z0}→{z1}");
@@ -4913,16 +5199,291 @@
             "页宽收窄后整列高应随之减小：{total_wide} → {total_narrow}"
         );
 
-        // ③ 拉回宽窗 1500×900 → 页宽弹回整页入屏宽（zoom 仍保持）。
+        // ③ 拉回宽窗 1500×900 → 页宽弹回内容宽（zoom 仍保持）。
         cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
         pump(cx);
         let (w_back, z2, _, container_back) = read(cx);
         assert!(
-            (w_back - (container_back - 2.0 * pad).min(900.0 * doc_ar)).abs() < 2.0,
-            "拉回宽窗应恢复整页入屏宽（min(容器−2pad, 900×0.7071≈636.4)）：实际={w_back}"
+            (w_back - (container_back - 2.0 * pad)).abs() < 2.0,
+            "拉回宽窗应恢复内容宽（容器−2pad）：实际={w_back}"
         );
         assert!(w_back > w_narrow, "拉宽后页宽应更大：{w_narrow} → {w_back}");
         assert!((z2 - z0).abs() < 1e-4, "全程不应改 zoom 倍率：{z0}→{z2}");
+    }
+
+    // ---- fit-width 判别测试（R4，2026-11-30）：K201「撤掉本修复=红」----
+
+    /// 测试守卫：强制 fit-width **回退 contain**（等价 `VUICK_PDF_FIT_WIDTH=0`），Drop 复位
+    /// （`--test-threads=1` 串行下进程级覆写槽安全；panic 时守卫 Drop 仍复位，防污染后续）。
+    struct FitWidthContainGuard;
+    impl FitWidthContainGuard {
+        fn new() -> Self {
+            crate::pdf::view::set_fit_width_for_test(-1);
+            Self
+        }
+    }
+    impl Drop for FitWidthContainGuard {
+        fn drop(&mut self) {
+            crate::pdf::view::set_fit_width_for_test(0);
+        }
+    }
+
+    /// R4 判别：**默认（fit-width）打开铺满内容宽**——1500×900 开 pdf测试.pdf →
+    /// `page_width() == 容器内容宽（≈1460，非 contain 的 636）`（视觉铺满窗口内容宽）。
+    /// 撤掉 fit-width（改回 contain `min(内容宽, 视口高×min_ar)`）= 红。
+    #[gpui::test]
+    async fn fit_width_open_matches_content_width(cx: &mut gpui::TestAppContext) {
+        skip_if_missing_pdf_fixture!();
+        use gpui::{AppContext, Entity, IntoElement, ParentElement, Render, Styled};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        cx.update(crate::test_support::bind_local_keymaps);
+        let pdf_path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/pdf测试.pdf");
+
+        struct FitProbe {
+            pdf: Entity<crate::pdf::PdfViewer>,
+        }
+        impl Render for FitProbe {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                gpui::div().size_full().child(self.pdf.clone())
+            }
+        }
+
+        let holder: Rc<RefCell<Option<Entity<crate::pdf::PdfViewer>>>> = Rc::default();
+        let (_root, cx) = cx.add_window_view(|_window, cx| {
+            let pdf = cx.new(|cx| crate::pdf::PdfViewer::new(pdf_path.clone(), cx));
+            *holder.borrow_mut() = Some(pdf.clone());
+            FitProbe { pdf }
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let loaded = cx.update(|_w, cx| {
+                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+            });
+            if loaded {
+                break;
+            }
+        }
+        let pump = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..10 {
+                let _ = cx.update(|w, _| w.refresh());
+                cx.run_until_parked();
+            }
+        };
+        pump(cx);
+        let (pw, container) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (v.page_width(), f32::from(v.scroll.bounds().size.width))
+        });
+        let pad = config::pdf::PAGE_PAD_X;
+        assert!(
+            (pw - (container - 2.0 * pad)).abs() < 2.0,
+            "fit-width 应铺满内容宽（容器−2pad = {}），实况 {pw}（contain 会是 636）",
+            container - 2.0 * pad
+        );
+        assert!(pw > 1000.0, "页宽应明显宽于 contain 的 636：{pw}");
+    }
+
+    /// R4 判别：**resize 保持当前页 + 页内相对进度**（R2 重锚）——滚到第 5 页中途 → 窗口
+    /// 1500×900 → 900×700 → `first_visible_page == 5` 且 `(sy−top)/disp_h` 页内比例保持。
+    /// 撤掉 R2 重锚（refit 不搬 scroll）= 红（页会跳位/比例漂移）。
+    #[gpui::test]
+    async fn fit_width_resize_keeps_page_and_inpage_frac(cx: &mut gpui::TestAppContext) {
+        skip_if_missing_pdf_fixture!();
+        use gpui::{AppContext, Entity, IntoElement, ParentElement, Render, Styled};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        cx.update(crate::test_support::bind_local_keymaps);
+        let pdf_path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/pdf测试.pdf");
+
+        struct FitProbe {
+            pdf: Entity<crate::pdf::PdfViewer>,
+        }
+        impl Render for FitProbe {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                gpui::div().size_full().child(self.pdf.clone())
+            }
+        }
+
+        let holder: Rc<RefCell<Option<Entity<crate::pdf::PdfViewer>>>> = Rc::default();
+        let (_root, cx) = cx.add_window_view(|_window, cx| {
+            let pdf = cx.new(|cx| crate::pdf::PdfViewer::new(pdf_path.clone(), cx));
+            *holder.borrow_mut() = Some(pdf.clone());
+            FitProbe { pdf }
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let loaded = cx.update(|_w, cx| {
+                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+            });
+            if loaded {
+                break;
+            }
+        }
+        let pump = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..10 {
+                let _ = cx.update(|w, _| w.refresh());
+                cx.run_until_parked();
+            }
+        };
+        pump(cx);
+        // 锚到第 5 页（index 4）顶，再下移到页内 ~40%（构造页内相对进度）。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.scroll_to_page(4);
+                cx.notify();
+            });
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                let top = v.page_tops[4];
+                let disp_h = layout::display_height(v.dims[4], v.page_width());
+                v.scroll
+                    .set_offset(gpui::point(gpui::px(0.), gpui::px(-(top + 0.4 * disp_h))));
+            });
+        });
+        pump(cx);
+        // 记录旧几何（tops_old / 页宽 / 页内比例）。
+        let (pw_old, tops_old, sy_old, frac_old) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let sy = f32::from(-v.scroll.offset().y);
+            let disp_h = layout::display_height(v.dims[4], v.page_width());
+            let frac = (sy - v.page_tops[4]) / disp_h;
+            (v.page_width(), v.page_tops.clone(), sy, frac)
+        });
+        assert!(
+            (frac_old - 0.4).abs() < 0.02,
+            "前提：页内比例应 ≈0.4，实况 {frac_old:.3}"
+        );
+        // resize → refit → R2 重锚。
+        cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
+        pump(cx);
+        let (page, frac_new, pw_new, container) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            // 锚点页 K = 旧布局下 sy_old 的 first_visible_page（应 = 4）。
+            let k = layout::first_visible_page(&v.dims, &tops_old, pw_old, sy_old);
+            let sy = f32::from(-v.scroll.offset().y);
+            let disp_h = layout::display_height(v.dims[k], v.page_width());
+            let frac = (sy - v.page_tops[k]) / disp_h;
+            (
+                k,
+                frac,
+                v.page_width(),
+                f32::from(v.scroll.bounds().size.width),
+            )
+        });
+        assert_eq!(page, 4, "resize 后锚点页应保持第 5 页（index 4），实况 {page}");
+        assert!(
+            (frac_new - frac_old).abs() < 0.02,
+            "resize 后页内比例应保持（{frac_old:.3} → {frac_new:.3}）"
+        );
+        assert!(
+            (pw_new - (container - 2.0 * config::pdf::PAGE_PAD_X)).abs() < 2.0,
+            "resize 后应仍 fit-width（窄窗内容宽）：{pw_new} vs {container}"
+        );
+    }
+
+    /// R4 判别：**env 回退 `VUICK_PDF_FIT_WIDTH=0` → contain-fit**——打开 1500×900 →
+    /// `page_width ≈ 636`（含最高限幅，非 fit 的 1460），且分支命中计数证明真走了 contain
+    /// 分支（CONTAIN_REFIT_HITS 增、FIT_WIDTH_REFIT_HITS 不增）——防 env 门失效假绿（K215）。
+    #[gpui::test]
+    async fn fit_width_env_disabled_uses_contain(cx: &mut gpui::TestAppContext) {
+        let _fw = FitWidthContainGuard::new();
+        skip_if_missing_pdf_fixture!();
+        use gpui::{AppContext, Entity, IntoElement, ParentElement, Render, Styled};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        cx.update(crate::test_support::bind_local_keymaps);
+        let pdf_path =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/pdf测试.pdf");
+
+        struct FitProbe {
+            pdf: Entity<crate::pdf::PdfViewer>,
+        }
+        impl Render for FitProbe {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                gpui::div().size_full().child(self.pdf.clone())
+            }
+        }
+
+        let hit_fit_before = crate::pdf::view::FIT_WIDTH_REFIT_HITS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let hit_contain_before = crate::pdf::view::CONTAIN_REFIT_HITS
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        let holder: Rc<RefCell<Option<Entity<crate::pdf::PdfViewer>>>> = Rc::default();
+        let (_root, cx) = cx.add_window_view(|_window, cx| {
+            let pdf = cx.new(|cx| crate::pdf::PdfViewer::new(pdf_path.clone(), cx));
+            *holder.borrow_mut() = Some(pdf.clone());
+            FitProbe { pdf }
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let loaded = cx.update(|_w, cx| {
+                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+            });
+            if loaded {
+                break;
+            }
+        }
+        let pump = |cx: &mut gpui::VisualTestContext| {
+            for _ in 0..10 {
+                let _ = cx.update(|w, _| w.refresh());
+                cx.run_until_parked();
+            }
+        };
+        pump(cx);
+        let (pw, container) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (v.page_width(), f32::from(v.scroll.bounds().size.width))
+        });
+        // contain 口径：min(内容宽, 视口高×doc_min_ar)。
+        let doc_ar = 595.28_f32 / 841.89; // pdf测试.pdf A4 ≈ 0.7071
+        let contain_w = (container - 2.0 * config::pdf::PAGE_PAD_X).min(900.0 * doc_ar);
+        assert!(
+            (pw - contain_w).abs() < 2.0,
+            "env 回退应 contain-fit（≈636）：期望 {}，实况 {pw}（fit 会是 {:.0}）",
+            contain_w,
+            container - 2.0 * config::pdf::PAGE_PAD_X
+        );
+        let hit_fit_after = crate::pdf::view::FIT_WIDTH_REFIT_HITS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let hit_contain_after = crate::pdf::view::CONTAIN_REFIT_HITS
+            .load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            hit_contain_after > hit_contain_before,
+            "contain 分支应真被走到（计数 {hit_contain_before} → {hit_contain_after}）"
+        );
+        assert_eq!(
+            hit_fit_after, hit_fit_before,
+            "fit 分支计数不应增长（防 env 门失效假绿）：{hit_fit_before} → {hit_fit_after}"
+        );
     }
 
     /// 瓦片管线端到端（视口驱动）：打开 pdf测试.pdf 后，视口覆盖的首页应经
@@ -10876,16 +11437,16 @@
         });
         paged_settle(cx, &holder);
         // 几何锚（K177 演算，Facing cols=2、窗口 1500×900、pdf测试2.pdf A4 AR=w/h≈0.7071）：
-        // content_w = 1500−2×20 = 1460、cap_w = (1460−PAGED_GAP_X=1)/2 = 729.5、
-        // fit = 900×(595.28/841.89) ≈ 636.4 → cell_w = min(729.5, 636.4) = 636.4
-        // （与 Single 同值：fit 受限主导，列数/列间距只改 cap_w 不动 min）。
+        // **自适应宽度**（fit-width，默认）：content_w = 1500−2×20 = 1460、
+        // cap_w = (1460−PAGED_GAP_X=1)/2 = 729.5 → cell_w = cap_w = 729.5
+        // （spread = 2×729.5+1 = 1460 恰满内容宽）。回退 contain-fit 为 min(729.5, 636.4)。
         let (cw, sf) = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             (v.page_cell_width(200), _w.scale_factor())
         });
         assert!(
-            (cw - 636.4).abs() <= 0.5,
-            "分页卡宽 page_cell_width(200)≈636.4±0.5（实际 {cw}，sf={sf}）"
+            (cw - 729.5).abs() <= 0.5,
+            "分页卡宽 page_cell_width(200)≈729.5±0.5（实际 {cw}，sf={sf}）"
         );
         // 深跳页 200 → 停稳。
         let jump = |cx: &mut gpui::VisualTestContext, page: usize| {
@@ -12060,6 +12621,7 @@
             config::pdf::PAGED_GAP_X,
             config::pdf::PAGED_GAP_Y,
             20.0,
+            false, // contain-fit（本测试锁渲染窗覆盖契约与手算几何，与宽度档无关）
         );
         assert_eq!(l.rows, 2, "Facing 3 页 → 2 行");
         assert!(

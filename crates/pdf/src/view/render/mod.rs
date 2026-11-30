@@ -47,6 +47,25 @@ pub(crate) fn tiles_layer_allowed(cover_now: bool, base: bool, group_complete: b
     cover_now || !base || group_complete
 }
 
+/// 封面位图密度是否**服务于当前显示密度**（D1「渲染门同源」唯一判定点）：直通
+/// [`crate::pdf::layout::cover_serves_scale`]（cap 刀刃稳健化的唯一纯函数），与瓦片派发侧
+/// （`tiles/schedule.rs` `plan_tiles_in_window` 的 `cover_serves_tile_density`）**同一判据**。
+///
+/// 用意：渲染门 `cover_now`（`slot_cover` / morph 揭幕门）必须与派发侧对同一截断封面的
+/// 密度结论**同相**——高倍（`render_scale > COVER_DENSITY_EPS_ZOOM`）下 cap 截断的 4.0
+/// 糊封面**不得再被当 cover_now**，否则 `tiles_layer_allowed` 的「cover_now → 同密度 →
+/// 允许部分瓦片上屏」豁免失效 → 新密度锐瓦片逐帧涌出盖在糊底上 = 每步缩放「糊（cap 底
+/// 拉伸）→ 闪（锐瓦片密度跳变）→ 清晰」；改用本函数后 cap 糊封面被按旧底对待（宁糊不混
+/// 组闸生效），只有整组瓦片到位才**整组原子换**。
+///
+/// morph.rs 揭幕门（`morph_body_base_bitmap` / `morph_body_current_density_cover`）与
+/// continuous.rs `slot_cover` 全部走本函数，防 K153 两路分叉。低倍（`coverscale==scale`）
+/// 与 cap 刀刃区（`(4.0, 4.06]`）行为与既有 `cover_scale` 等值判定逐值一致。
+#[inline]
+pub(crate) fn cover_serves_current_density(slot_cover_scale: f32, scale: f32) -> bool {
+    crate::pdf::layout::cover_serves_scale(slot_cover_scale, scale)
+}
+
 /// 页卡底图选择（缩放期/方向翻位防闪的纯逻辑，见 [`PdfViewer::build_visible_page_cards`]）：
 /// 返回本帧应铺满整页的位图，优先级 **当前密度封面（锐利）→ 过渡底图
 /// （[`Slot::prev_cover`]：旧密度封面缩放过渡 CSS 拉伸兜底，或 F2 方向翻位退位封面桥）
@@ -275,5 +294,75 @@ mod tests {
         );
         assert!(tiles_layer_allowed(true, false, false), "cover 在位即允许");
         assert!(tiles_layer_allowed(true, true, true), "全满足当然允许");
+    }
+
+    /// P0 判别式（缩放文字抖动消除线）：缩放手势期底图密度**恒为满密**（prev_cover），
+    /// 不降级 0.5 预览。模拟 armed 首帧 `relocate_stale_zoomed_covers`（cover=None、
+    /// prev_cover=手势前满密封面）后的 0/1/2/3 帧，每帧到达一枚「当前档 0.5 密度
+    /// preview」→ 底图选择必须每帧都返回 prev_cover Arc（Arc::ptr_eq 锁**位图身份**，
+    /// K173 防假绿——撤掉 `page_base_image` 优先级（preview 排到 prev_cover 前）→ 底图
+    /// 身份每帧切到 preview → 红）。手势期密度不回灌、同帧同页恒单一密度。
+    #[test]
+    fn zoom_gesture_base_density_stays_constant() {
+        let mk = |ch: u8| crate::render_image_from_bgra(vec![ch, ch, ch, 255], 1, 1).expect("位图");
+        let prev_cover = mk(0x30); // 手势前满密度旧封面（relocate 迁入 prev_cover 并全程保持）
+        let mid = mk(0x40);
+        let thumb = mk(0x50);
+        for frame in 0..4 {
+            // 每帧一枚新档 0.5 密度 preview（模拟手势期逐帧派发/回传），恒不得顶替满密底。
+            let preview = mk(0x01 + frame as u8);
+            let base = super::page_base_image(
+                None,              // cover_now：armed relocate 已 cover=None
+                Some(&prev_cover), // cover_stale：prev_cover 桥恒在槽
+                Some(&preview),    // 0.5 预览
+                Some(&mid),
+                Some(&thumb),
+            )
+            .expect("手势期有 prev_cover 必有底图");
+            assert!(
+                std::sync::Arc::ptr_eq(&base, &prev_cover),
+                "帧 {frame}：手势期底图必须恒为满密 prev_cover（0.5 preview 不得顶替）"
+            );
+        }
+        // 对称守卫：无 prev_cover（无桥页）→ 0.5 preview 才作底（正确兜底，不落「加载中」）。
+        let preview = mk(0x11);
+        let base = super::page_base_image(None, None, Some(&preview), Some(&mid), Some(&thumb))
+            .expect("无桥页 preview 兜底");
+        assert!(std::sync::Arc::ptr_eq(&base, &preview), "无桥页应回落到 preview 而非占位");
+    }
+
+    /// P2 判别式（缩放文字抖动消除线）：settle 收口整窗**同帧同密度**。多页可见窗逐页跑
+    /// 「同帧不混叠」门控，核心不变式 = 任何「旧/低密度底 + 瓦片部分到达」的页一律整页回
+    /// 旧底（部分瓦片**永不上屏**）——多页窗内页间**不先分锐**（B 整组就位才一次换、A 部分
+    /// 到达就按住），永不出现「某页一半锐一半糊」。撤掉门控（恒允许部分瓦片上屏）→ 混叠
+    /// 页出现 → 红。
+    #[test]
+    fn zoom_settle_swaps_whole_window_same_density() {
+        use super::tiles_layer_allowed;
+        // 多页可见窗：每页 (cover_now, base, group_complete, 期望瓦片上屏)。
+        let window: [(&str, bool, bool, bool, bool); 4] = [
+            ("A 部分瓦片", false, true, false, false), // 旧底+部分 → 整页旧底
+            ("B 整组就位", false, true, true, true),   // 整组 → 整页一次换
+            ("C 当前密 cover", true, true, false, true), // 同密度 cover → 可画
+            ("D 全新页", false, false, false, true),   // 无底 → 逐片流式
+        ];
+        for (name, cover_now, base, group, want) in window {
+            assert_eq!(
+                tiles_layer_allowed(cover_now, base, group),
+                want,
+                "{name}:同帧密度门控应一致"
+            );
+        }
+        // 抗假绿（K173）：凡「有旧底」的页，本帧瓦片是否上屏必须与「整组就位」**严格同相**
+        // ——部分到达页恒 false、整组页恒 true，窗内绝不出现部分瓦片。
+        for (name, cover_now, base, group, _) in window {
+            if !cover_now && base {
+                assert_eq!(
+                    tiles_layer_allowed(cover_now, base, group),
+                    group,
+                    "{name}:有旧底时瓦片上屏必须与整组就位严格一致"
+                );
+            }
+        }
     }
 }

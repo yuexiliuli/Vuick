@@ -106,6 +106,15 @@ impl PdfViewer {
         if !self.pending_grid.is_empty() {
             return true;
         }
+        // **R4 降级候选待激活**：预算触顶（静态 + 连续 [`config::pdf::DEGRADE_STATIC_FRAMES`]
+        // 帧）才会把候选页计入 `degrade_frames`——而该计数只在**新帧**的
+        // `update_tile_budget_and_degrade` 里推进。若候选出现时瓦片/封面恰好清空（高倍收口
+        // 自愈后收敛干净、泵已自停），无这帧泵则会永远停在「超预算却没降级」的冻结态
+        // （A3 `budget_capped_uniform_degrade_then_recovers` 的 ② 依赖此推进）。候选非空即续帧，
+        // 激活降级（`degrade_frames` 清空）或运动中清计数后自然停，不引入无界逐帧重绘。
+        if !self.degrade_frames.is_empty() {
+            return true;
+        }
         // F4 走廊封面在途：继续出帧收集空闲预取结果（idle 分支派发后自启动泵的延续）。
         if !self.pending_prefetch_cover.is_empty() {
             return true;

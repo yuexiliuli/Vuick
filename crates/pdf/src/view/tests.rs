@@ -756,7 +756,7 @@
                 "set_zoom_abs(2.0) 直设"
             );
         });
-        // 10.0 → 钳到上限 ZOOM_MAX（4.0）
+        // 10.0 → 钳到上限 ZOOM_MAX（8.0）
         cx.update(|app| {
             viewer.update(app, |v, cx| v.set_zoom_abs(10.0, cx));
             assert!(
@@ -2012,6 +2012,83 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
         open_paged_host_pages(cx, vec![(793.0, 1123.0); 3])
     }
 
+    /// env `VUICK_PDF_FIT_WIDTH` 解析纯函数（K215：判别锁解析值，勿只靠整链字节对拍）：未设
+    /// → None（回落 [`config::pdf::FIT_WIDTH`] 默认）；`0` → 强制 contain；其它 → fit-width。
+    #[test]
+    fn fit_width_env_parse_pure_values() {
+        use std::ffi::OsStr;
+        assert_eq!(super::fit_width_from_env_value(None), None, "未设应回落默认");
+        assert_eq!(
+            super::fit_width_from_env_value(Some(OsStr::new("0"))),
+            Some(false),
+            "0 强制 contain"
+        );
+        assert_eq!(
+            super::fit_width_from_env_value(Some(OsStr::new("1"))),
+            Some(true),
+            "1 → fit"
+        );
+        assert_eq!(
+            super::fit_width_from_env_value(Some(OsStr::new("true"))),
+            Some(true),
+            "true → fit"
+        );
+        assert_eq!(
+            super::fit_width_from_env_value(Some(OsStr::new("anything"))),
+            Some(true),
+            "非 0 任意值 → fit"
+        );
+    }
+
+    /// R4 判别（view 层，K201）：Facing `cell_w = cap_w`（fit-width 默认）且**恰满内容宽**
+    /// （spread = 2·cap_w + h_gap）——contain 高度限幅（`min(cap, vh·min_ar)`）在此宽视口会
+    /// 给 494.3 ≠ 729.5，撤掉 fit-width = 红。合成 viewer（worker=None）+ 宽视口 1500×700
+    /// （判别域：cap_w < contain fit_w）。
+    #[gpui::test]
+    async fn fit_width_facing_spread_fills_width(cx: &mut TestAppContext) {
+        let (holder, cx) = open_paged_host(cx);
+        // 宽视口 1500×700：content_w = 1460、cap_w = (1460−PAGED_GAP_X)/2 = 729.5；
+        // contain fit_w = 700×0.70614 ≈ 494.3 < cap_w → 判别域（fit 与 contain 分道）。
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(700.)));
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_page_mode(PageMode::Facing, cx);
+            });
+        });
+        for _ in 0..10 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        let (w0, w1, spread, pad) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let l = v.paged_layout_cell.borrow().clone().expect("Facing 应有快照");
+            (
+                l.cell_w_per_row[0],
+                l.cell_w_per_row[1],
+                l.spread_max,
+                l.left_pad_per_row[0],
+            )
+        });
+        let cap_w = (1460.0 - PAGED_GAP_X) / 2.0; // 729.5
+        assert!(
+            (w0 - cap_w).abs() < 0.05,
+            "Facing cell_w 应 = cap_w={cap_w}（fit-width），实况 {w0}"
+        );
+        assert!(
+            (w1 - cap_w).abs() < 0.05,
+            "ragged 行页宽同满行 cap_w"
+        );
+        assert!(
+            (spread - (2.0 * cap_w + PAGED_GAP_X)).abs() < 0.05,
+            "spread 应恰满内容宽（2·cap_w+gap={}），实况 {spread}",
+            2.0 * cap_w + PAGED_GAP_X
+        );
+        assert!(
+            pad.abs() < 1e-3,
+            "满内容宽无左留白，实况左 pad {pad}"
+        );
+    }
+
     // ---- T2：分页深跳落点封面窗「行界收窄」（paged_jump_cover_window，buf_rows=0）----
     // `maybe_dispatch_jump_covers` 分页分支的纯几何映射（K177 口径）：buf_rows=0 = 仅当前
     // 可见行（目标行 2 列 ≈ 2 页）；半行压两行 ≤4 页不缩水下可见页；滚动在途/算不出可见行
@@ -2027,6 +2104,7 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
             PAGED_GAP_X,
             PAGED_GAP_Y,
             PAGE_PAD_X,
+            true,
         )
     }
 
@@ -2105,7 +2183,7 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
             "首页行 0 = 页 0/1"
         );
         // 空布局 / 空文档 → None（无可见行、无目标行）。
-        let empty = paged_layout(&[], 1000.0, 700.0, 2, PAGED_GAP_X, PAGED_GAP_Y, PAGE_PAD_X);
+        let empty = paged_layout(&[], 1000.0, 700.0, 2, PAGED_GAP_X, PAGED_GAP_Y, PAGE_PAD_X, true);
         assert!(paged_jump_cover_window(&empty, 1.0, 0, 0.0, 700.0, 0).is_none());
     }
 
@@ -2472,6 +2550,7 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
                 PAGED_GAP_X,
                 PAGED_GAP_Y,
                 PAGE_PAD_X,
+                fit_width_enabled(),
             );
             (l.total_height - b.size.height.as_f32()).max(0.0)
         });
@@ -2802,6 +2881,149 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
         );
     }
 
+    /// P2 判别（K201，2026-11-30 用户反馈「重开 PDF 不保留上次缩放」修复）：`apply_restore_anchor`
+    /// 消费恢复锚时**只恢复阅读位置（页 + 页内进度）、zoom 重置为 1.0（fit-width 适配宽基准）**、
+    /// 存档 zoom 被忽略、锚被消费。撤掉修复（恢复读回 `self.zoom = 存档 zoom`）= 红（zoom==2.7）。
+    #[gpui::test]
+    async fn reopen_restore_anchor_resets_zoom_to_fit_width(cx: &mut TestAppContext) {
+        let (holder, cx) = open_paged_host(cx); // 已加载（dims 非空）
+        let (page, frac, saved_zoom) = (2usize, 0.42f32, 2.7f32);
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+                v.set_restore_anchor(page, frac, saved_zoom);
+                v.apply_restore_anchor();
+            });
+        });
+        let (zoom, pending, anchor) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (v.zoom, v.restore_pending, v.restore_anchor)
+        });
+        assert_eq!(zoom, 1.0, "重开 zoom 应重置为 fit-width 1.0（存档 {saved_zoom}）");
+        assert_eq!(pending, Some((page, frac)), "重开应恢复页 + 页内进度");
+        assert!(anchor.is_none(), "恢复锚应已被消费");
+    }
+
+    /// P1 判别（K201/K173，2026-11-30 用户反馈「放大缩小不居中、滚动后才回中」修复）：
+    /// **非溢出档 Ctrl+滚轮缩放 = 视口中心锚**（Folio 语义）——页内容宽 ≤ 视口时不随鼠标
+    /// 平移：横向页列恒居中（`x_zoom_offset==0`、页中列对位视口中心）且纵向「视口中心对应的
+    /// 文档 y」缩放前后不动。鼠标屏位刻意离开**视口中心**（判别：若走鼠标锚则两者结果不同）。
+    /// 撤掉修复（恢复鼠标锚：非溢出横向带 x 偏移 + 纵向按鼠标 y）→ 红。
+    #[gpui::test]
+    async fn zoom_nonoverflow_center_anchor_recenters(cx: &mut TestAppContext) {
+        let (holder, cx) = open_paged_host(cx); // 连续 3 页 A4，视口 1000×700，base_w=840
+        // 基座：zoom=1（页宽 840 < 视口 1000 → 非溢出）+ 滚到第 1 页中段（上下留余量防 clamp）。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_zoom_abs(1.0, cx);
+                v.scroll_to_page(1);
+                v.scroll_to_top_px(1450.0);
+                cx.notify();
+            });
+        });
+        for _ in 0..4 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        // 前提取证：视口几何 + 鼠标屏位（页内偏右点，x/y 均离开视口中心 → 判别有意义）。
+        let (page, dim, m, sy0, w0, tops0, dims0, left, top, vw, vh) = cx.update(|w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let b = v.scroll.bounds();
+            let vw = b.size.width.as_f32();
+            let vh = b.size.height.as_f32();
+            let sy = f32::from(-v.scroll.offset().y).max(0.0);
+            let page = first_visible_page(&v.dims, &v.page_tops, v.page_width(), sy);
+            let dim = v.dims[page];
+            let m = v.pt_to_window(w, page, dim.0 * 0.7, dim.1 * (1.0 - 0.25));
+            (
+                page,
+                dim,
+                m,
+                sy,
+                v.page_width(),
+                v.page_tops.clone(),
+                v.dims.clone(),
+                b.left().as_f32(),
+                b.top().as_f32(),
+                vw,
+                vh,
+            )
+        });
+        let m_x = m.x.as_f32();
+        let m_y = m.y.as_f32();
+        let cx_w = left + vw / 2.0;
+        let cy_w = top + vh / 2.0;
+        assert!(
+            vw > 800.0 && (vh - 700.0).abs() < 30.0,
+            "前提：视口应 ≈1000×700（实况 {vw:.0}×{vh:.0}）"
+        );
+        assert!(
+            (m_x - cx_w).abs() > 60.0,
+            "前提：鼠标 x 应离开视口中心（m_x={m_x:.1} center={cx_w:.1}）→ 判别有意义"
+        );
+        assert!(
+            (m_y - cy_w).abs() > 40.0,
+            "前提：鼠标 y 应离开视口中心（m_y={m_y:.1} center={cy_w:.1}）→ 判别有意义"
+        );
+        // 真实 Ctrl+滚轮放大一档（鼠标焦点路径）。
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: m,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(240.))),
+            modifiers: gpui::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        for _ in 0..4 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        let (z1, w1, xoff1, sy1, tops1, total1) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (
+                v.zoom,
+                v.page_width(),
+                v.x_zoom_offset,
+                f32::from(-v.scroll.offset().y).max(0.0),
+                v.page_tops.clone(),
+                v.total_height,
+            )
+        });
+        assert!(z1 > 1.0 + 1e-4, "放大应生效 zoom=1 → {z1}");
+        assert!(
+            w1 + 2.0 * PAGE_PAD_X <= vw + 1e-3,
+            "前提：一档后仍非溢出（页宽 {w1:.1} < 视口 {vw:.1}）"
+        );
+        // ① 页列居中：x_zoom_offset == 0（旧鼠标锚实现带 ≈(w1−w0)(fx−0.5)，红）。
+        assert!(
+            xoff1.abs() <= 1e-3,
+            "非溢出缩放后页列应居中（x_zoom_offset==0）：off={xoff1:.3}"
+        );
+        // 页中列对位视口中心（K138 真实对位量，旧实现带 xoff → 偏）。
+        let mid_x = cx.update(|w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            v.pt_to_window(w, page, dim.0 * 0.5, dim.1 * (1.0 - 0.25)).x.as_f32()
+        });
+        assert!(
+            (mid_x - cx_w).abs() < 1.0,
+            "非溢出缩放后页中列应居中（mid_x={mid_x:.1} center={cx_w:.1}）"
+        );
+        // ② 纵向视口中心锚：独立推导「视口中心所在页 K 的页内相对位置锚」→ 对拍实际 sy。
+        let ratio = w1 / w0;
+        let cy = sy0 + vh / 2.0;
+        let k = first_visible_page(&dims0, &tops0, w0, cy);
+        let top0 = tops0.get(k).copied().unwrap_or(0.0);
+        let h0 = display_height(dims0[k], w0).max(f32::EPSILON);
+        let frac = ((cy - top0) / h0).clamp(0.0, 1.0);
+        let new_center =
+            tops1.get(k).copied().unwrap_or(top0 * ratio) + frac * (h0 * ratio);
+        let expected = (new_center - vh / 2.0).clamp(0.0, (total1 - vh).max(0.0));
+        assert!(
+            (sy1 - expected).abs() < 1.5,
+            "非溢出纵向应锚视口中心：expected={expected:.2} actual={sy1:.2}（K={k} cy={cy:.1} f={frac:.2} r={ratio:.4}）"
+        );
+    }
+
     /// R6：分页缩放使 cell_w 变 → WindowSig 变化（静态帧门不早退）。
     #[gpui::test]
     async fn paged_window_sig_changes_on_cell_width(cx: &mut TestAppContext) {
@@ -2873,7 +3095,7 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
                 v.zoom.max(0.01),
             )
         });
-        let l = paged_layout(&dims, vw, vh, cols, PAGED_GAP_X, PAGED_GAP_Y, PAGE_PAD_X);
+        let l = paged_layout(&dims, vw, vh, cols, PAGED_GAP_X, PAGED_GAP_Y, PAGE_PAD_X, fit_width_enabled());
         let r = l.cell_rect(page)?;
         let cw = r.w * zoom;
         let ch = r.h * zoom;
@@ -10665,12 +10887,14 @@ async fn fast_storm_multi_page_visible_never_start_keeps_all_visible(cx: &mut Te
     }
 
     // 多页可见：直接收缩阅读缩放（绕过 ZOOM_MIN，构造「单屏 ≥8 页可见」的几何，评审 P1
-    // 场景）——`page_width = base_w × zoom`，A4 页在 900px 视口下 zoom≈0.115 → 显示高 ≈104px
-    // → ~8-9 页可见。① 设小 zoom；② 按新 `page_width` 重算 layout（`compute_layout`，同
+    // 场景）——`page_width = base_w × zoom`，A4 页在 900px 视口下 zoom≈0.05（**fit-width
+    // 默认 base_w = 内容宽 1460**；旧 contain 值 0.115 按 base_w=636 校准，页宽放大 2.3× 后
+    // 显示高翻倍、单屏只剩 4 页——需按新基线下调）→ 显示高 ≈104px → ~8-9 页可见。
+    // ① 设小 zoom；② 按新 `page_width` 重算 layout（`compute_layout`，同
     // `set_zoom` 姿势——`base_w` 与 zoom 正交，后续 `ensure_window` 不覆写）；③ 复核可见页数。
     vcx.update(|_w, cx| {
         holder.borrow().as_ref().unwrap().update(cx, |v, _| {
-            v.zoom = 0.115;
+            v.zoom = 0.05;
             let pw = v.page_width();
             let (tops, total) = compute_layout(&v.dims, pw);
             v.page_tops = tops;

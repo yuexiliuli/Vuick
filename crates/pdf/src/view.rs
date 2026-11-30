@@ -214,6 +214,61 @@ fn diag_enabled() -> bool {
     *EN.get_or_init(|| std::env::var_os("VUICK_DIAG").is_some())
 }
 
+/// env `VUICK_PDF_FIT_WIDTH` 的**解析纯函数**（K215：判别只锁解析值，勿只靠整链字节对拍）：
+/// 未设置 → `None`（回落 [`config::pdf::FIT_WIDTH`] 常量默认）；设置 `0` → `Some(false)`
+/// （强制回 contain-fit）；其它值（`1`/`true`/任意非 0）→ `Some(true)`（fit-width）。
+fn fit_width_from_env_value(v: Option<&std::ffi::OsStr>) -> Option<bool> {
+    v.map(|s| s != "0")
+}
+
+/// 是否开启「自适应宽度」（fit-width，铺满窗口内容宽）：默认按 [`config::pdf::FIT_WIDTH`]
+/// （用户偏好，默认 ON）；env `VUICK_PDF_FIT_WIDTH` 显式存在时**优先**（`0` 强制回
+/// contain-fit）。测试经 [`set_fit_width_for_test`] 覆写槽确定性切两条路（串联
+/// `--test-threads=1` 下进程级静态安全，同 `grid_rot_steps` 姿势）。
+#[cfg(not(test))]
+pub(crate) fn fit_width_enabled() -> bool {
+    let from_env = *FIT_WIDTH_ENV_CACHE
+        .get_or_init(|| fit_width_from_env_value(std::env::var_os("VUICK_PDF_FIT_WIDTH").as_deref()));
+    from_env.unwrap_or(config::pdf::FIT_WIDTH)
+}
+
+/// 测试构建：先查覆写槽（>0=强制 fit、<0=强制 contain），未设回落 env/常量同生产。
+#[cfg(test)]
+pub(crate) fn fit_width_enabled() -> bool {
+    let o = FIT_WIDTH_TEST_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if o != 0 {
+        return o > 0;
+    }
+    let from_env = *FIT_WIDTH_ENV_CACHE
+        .get_or_init(|| fit_width_from_env_value(std::env::var_os("VUICK_PDF_FIT_WIDTH").as_deref()));
+    from_env.unwrap_or(config::pdf::FIT_WIDTH)
+}
+
+/// [`fit_width_enabled`] 的 env 结果缓存（OnceLock）：进程内只读 env 一次。
+static FIT_WIDTH_ENV_CACHE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+
+/// [`fit_width_enabled`] 的测试覆写槽：`0`=未设（回落 env/常量）、`>0` 强制 fit-width、
+/// `<0` 强制 contain-fit（`VUICK_PDF_FIT_WIDTH=0` 等价态）。只读测试构建——OnceLock 首调
+/// 缓存后测试内改 env 无效（K215 判别，同 [`set_grid_rot_steps_for_test`]）。
+#[cfg(test)]
+static FIT_WIDTH_TEST_OVERRIDE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(0);
+
+/// 测试注入口：钉死 fit-width 档（`v>0` 强制 fit、`v<0` 强制 contain）后复位 0。
+/// 串联 `--test-threads=1` 下进程级静态安全；并行混跑同一覆写槽会串扰，禁并行。
+#[cfg(test)]
+pub(crate) fn set_fit_width_for_test(v: i8) {
+    FIT_WIDTH_TEST_OVERRIDE.store(v, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// fit-width vs contain-fit **分支命中计数**（K215 判别：证明 view refit 真走了不同宽度
+/// 分支，防 env 门失效/覆写槽失效的假绿）。`ensure_window` 每次按实际走的分支自增，
+/// 测试取快照差断言「预期分支计数增、另一分支零增」。进程级原子、只增不减。
+pub(crate) static FIT_WIDTH_REFIT_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+/// 见 [`FIT_WIDTH_REFIT_HITS`]。
+pub(crate) static CONTAIN_REFIT_HITS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// S2 旋转动画**弧度量化作数**（`VUICK_GRID_ROT_STEPS=N`，进程内缓存一次）：
 /// N≥2 → 把连续弧度量化为 N 步（每步角度 = `quarter·90·round(N·t)/N`，配合同档缓存避免
 /// 每帧重建纹理 = 低端机降级姿态）；0 / 未设 / 1 → 连续弧变（每帧新纹理；`pump` 的

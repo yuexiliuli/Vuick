@@ -51,6 +51,22 @@ pub struct Slot {
     pub prefetch_cover: Option<std::sync::Arc<gpui::RenderImage>>,
     /// 走廊封面对应的渲染倍率（px/pt，= 0.5× `cover_scale`）；render 按新页宽 CSS 拉伸铺满。
     pub prefetch_cover_scale: f32,
+    /// **D2 高倍缩放过渡活基**（Folio 对齐核心，2026-11-30）：armed 首帧对**高倍可见页**
+    /// （当前 `render_scale` 严格超出 [`config::pdf::COVER_SCALE_CAP`]）把 [`Slot::tiles`]
+    /// **整组挪用**（Arc 移动、零新分配）为缩放过渡期的屏显底图——每步缩放过渡期屏显 =
+    /// **上一档真密度瓦片马赛克**（密度可持续到渲染上限），替代被 `COVER_SCALE_CAP` 截断的
+    /// 4.0 糊封面拉伸 → 消除「先模糊→闪→清晰」中的「先模糊」段（D1 已消除「闪」）。
+    /// 各片携带在页位图中的绝对几何（[`TileSlot::x0/y0/w/h`]），render 按其位图密度
+    /// （[`Slot::zoom_base_scale`]）逐片**无缝马赛克**拼接（相邻 tile 接缝对齐、禁 bleed）。
+    /// settle 收口新全密瓦片**整组到位后清空**（见 `view/tiles/evict.rs`
+    /// `clear_zoom_bases_when_group_complete`），屏显原子切到新全密。生命周期：仅 armed 高倍
+    /// 过渡期驻留、settle 组齐即弃；open/release/recolor 随 [`Slot::prev_cover`] 一并回收。
+    /// 字节已从 [`Slot::tile_bytes`] 统计迁出（`harvest_zoom_base` 扣账），不再计预算压力
+    /// （防逐远页误逐出的假预算压力）。低倍/首屏 armed 不触发 → 恒空、零开销。
+    pub zoom_base: Vec<TileSlot>,
+    /// [`Slot::zoom_base`] 各瓦片的渲染倍率（px/pt，= 被挪用前的 [`Slot::tile_scale`]）；
+    /// render 按此算位图→CSS 分轴缩放铺马赛克。清空 zoom_base 时一并归 0。
+    pub zoom_base_scale: f32,
 }
 
 /// 一块已完成栅格化的瓦片：图像本体 + 它在页位图中的几何。
@@ -404,6 +420,30 @@ pub fn snap_to_device(v: f32, scale_factor: f32) -> f32 {
     (v * sf).round() / sf
 }
 
+/// P3 设备空间整 rect round（对照 Folio `device_rect` + `image.snap(true)`）：输入
+/// **屏幕空间**四缘 `(left, top, right, bottom)`（已含 scroll 平移，见调用方），逐缘
+/// 对齐设备像素网格后原样返回，宽高由 snapped 边缘隐含差出（四角全落设备网格、宽高
+/// 不自相矛盾）。既有 [`snap_to_device`] 只把 top 钉到设备网格——x / 右下缘仍是分数
+/// 设备位，旧拉伸底图（prev_cover）与新栅格「共用同一放置网格」的前提不完整，换档映射
+/// 差 ≤1 设备 px/轴仍可抖；本函数把四缘一并对齐 → 缩放各档页面恒驻同一设备网格、新旧
+/// 密度共用同一放置网格，换档零重采样偏移。纯函数、幂等，只改绘制放置，不打滚动/布局
+/// 账；调用方把返回的 left/top 换算回 CSS 空间（减 scroll）再放置。
+pub fn snap_to_device_rect(
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    scale_factor: f32,
+) -> (f32, f32, f32, f32) {
+    let sf = scale_factor.max(0.01);
+    (
+        (left * sf).round() / sf,
+        (top * sf).round() / sf,
+        (right * sf).round() / sf,
+        (bottom * sf).round() / sf,
+    )
+}
+
 /// 封面密度是否**等效**于瓦片密度（D cap 刀刃稳健化的唯一判定点）：
 /// ① 精确到 1e-4 内相等 → 同密度（既有语义）；② `coverscale` 被 [`config::pdf::COVER_SCALE_CAP`]
 /// 截断（≈4.0）、而 `scale ∈ (cap, COVER_DENSITY_EPS_ZOOM]` → 视作同密度 cover-served：
@@ -625,4 +665,94 @@ pub fn local_to_pt(
 /// 页列左偏移：wrap 容器内居中对齐（列宽 = 页宽）。P2 命中测试与渲染同式。
 pub fn column_left(wrap_w: f32, page_width: f32) -> f32 {
     ((wrap_w - page_width) / 2.0).max(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// P1 判别式（缩放文字抖动消除线）：cap 双翼无「离-回翻转」。
+    /// `cover_serves_scale(cap, ·)` 的传递函数在 zoom-up 序列上必须**单调**（F→T 一次、
+    /// T→F 一次，永无中间 flapping 离-回）：`(cap, COVER_DENSITY_EPS_ZOOM]` 区带内恒
+    /// cover-served（cap 截断封面视作等效瓦片密度，防 cap 刀刃同显百分比落两翼时锐时糊）。
+    /// 区带放行是唯一翻转刃口（4.06 之上 1:1 瓦片保证清晰度）。撤掉区带（严格 1e-4 判定）
+    /// → 4.06 档 F、放大过程中出现「从 cover 离、立即翻回」的离-回 → 红。
+    #[test]
+    fn zoom_cover_serves_scale_no_wing_flip() {
+        let cap = config::pdf::COVER_SCALE_CAP;
+        assert!((cap - 4.0).abs() < 1e-6, "本测试依赖 COVER_SCALE_CAP==4.0，实际 {cap}");
+        let eps = config::pdf::COVER_DENSITY_EPS_ZOOM;
+        assert!(eps > cap, "区带上界须高于 cap：{eps}");
+        // brief 序列 3.99 / 4.0 / 4.06 / 4.07：F,T,T,F——只有边界两处翻转变迁，无离-回。
+        let got: [bool; 4] = [
+            cover_serves_scale(cap, 3.99),
+            cover_serves_scale(cap, cap),
+            cover_serves_scale(cap, eps),
+            cover_serves_scale(cap, eps + 0.01),
+        ];
+        assert_eq!(
+            got,
+            [false, true, true, false],
+            "cap 传递函数应单调 F→T→F（放大过程无离-回 flapping）"
+        );
+        // 区带内逐档恒 T（一档 1.12 步进放大覆盖整个区带不留 F 孔）。
+        for k in 0..=((eps - cap) * 100.0).round() as i32 {
+            let step = (cap + 0.01 * k as f32).min(eps);
+            assert!(
+                cover_serves_scale(cap, step),
+                "cap 区带内 {step} 应恒 cover-served（防刀刃两翼翻转）"
+            );
+        }
+        // 缩回方向：一档回到区带内立即 T（到达放行域不振荡）；超区带确凿 1:1 瓦片。
+        assert!(cover_serves_scale(cap, eps - 0.001), "缩回区带应即翻转回 cover-served");
+        assert!(!cover_serves_scale(cap, eps + 0.001), "超区带应确凿转瓦片档");
+        // 精确同密度恒 cover-served（非 cap 路径不受本函数影响）。
+        assert!(cover_serves_scale(1.4, 1.4));
+        assert!(!cover_serves_scale(1.4, 1.5));
+    }
+
+    /// P3 判别式（缩放文字抖动消除线）：设备空间整 rect round 四缘残余 ≤0.5 设备 px。
+    /// K190 参数化 zoom 0.5/1/2（scale_factor 反比模拟不同物理密度）；K138 锁真实对位量：
+    /// 任意输入的 snap 残余（设备 px）都被 round 钉在 ±0.5 内 —— 缩放各档页面恒驻设备
+    /// 网格、新旧密度共用同一放置网格（换档零重采样偏移）。若实现只 round 单缘或把残留
+    /// 放宽成 >0.5，判别式红。
+    #[test]
+    fn zoom_snap_residual_bounded_half_device_px() {
+        for &(zoom, sf) in &[(0.5, 2.0), (1.0, 1.0), (2.0, 0.5)] {
+            // 典型页卡放置：x 居中分数、y 页顶分数、w 页宽、h 页高（按 zoom 折算）。
+            let x = 37.0 * zoom;
+            let y = 5.7 * zoom;
+            let w = 840.0 * zoom;
+            let h = 1188.0 * zoom;
+            let (l, t, r, b) = snap_to_device_rect(x, y, x + w, y + h, sf);
+            for (name, snap, raw) in [
+                ("left", l, x),
+                ("top", t, y),
+                ("right", r, x + w),
+                ("bottom", b, y + h),
+            ] {
+                // ① 设备对位量：snap 必落在设备像素网格（snap·sf ≈ 整数）——这是「做不做
+                // round」的判别（K173 防假绿：只断「snap≈raw」连不 round 也恒过）。
+                let dev = snap * sf;
+                assert!(
+                    (dev - dev.round()).abs() <= 1e-3,
+                    "zoom={zoom} sf={sf} {name} snap·sf={dev} 应落在设备网格"
+                );
+                // ② 残余 ≤0.5 设备 px（round 的天然界，防过度量化）。
+                let residual = (snap - raw) * sf;
+                assert!(
+                    residual.abs() <= 0.5 + 1e-4,
+                    "zoom={zoom} sf={sf} {name} 残余 {residual} 设备 px 应 ≤0.5"
+                );
+            }
+            // 四角全落设备网格：宽/高分别由 snapped 边缘差出，永远 ≥0 且不自相矛盾。
+            assert!(r - l >= 0.0 && b - t >= 0.0, "snapped 宽高不应为负");
+            // 幂等（同输入恒同输出）、往返闭合。
+            assert_eq!(
+                snap_to_device_rect(l, t, r, b, sf),
+                snap_to_device_rect(x, y, x + w, y + h, sf),
+                "snap 应幂等"
+            );
+        }
+    }
 }

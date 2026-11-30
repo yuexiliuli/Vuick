@@ -382,16 +382,9 @@ impl PdfViewer {
         if let Some(w) = self.worker.as_ref() {
             w.set_recolor(self.doc_id, self.recolor, self.recolor_epoch);
         }
-        // 阅读进度恢复锚消费：先落 zoom，再把 `(页, 页内比例)` 暂存为待落地滚动——真实
-        // scroll 施加延到**首个 ensure_window（base_w refit 后）**，因本刻 base_w 还是
-        // `PAGE_WIDTH` 窗口宽回退值、非真实可视宽（refit 会重算 tops；若即刻 set_offset
-        // 会按回退档 tops 算页，refit 后仍不搬 scroll → 落到错档/错页）。
-        if let Some((page, frac, zoom)) = self.restore_anchor.take() {
-            self.zoom = zoom.clamp(config::pdf::ZOOM_MIN, config::pdf::ZOOM_MAX);
-            if !self.dims.is_empty() {
-                self.restore_pending = Some((page, frac));
-            }
-        }
+        // 阅读进度恢复锚消费（P2：zoom 重置为 1 = fit-width 适配宽基准，只恢复位置——见
+        // `apply_restore_anchor`）。真实 scroll 施加延到首个 ensure_window（base_w refit 后）。
+        self.apply_restore_anchor();
         let (tops, total) = compute_layout(&self.dims, self.page_width());
         self.page_tops = tops;
         self.total_height = total;
@@ -406,6 +399,12 @@ impl PdfViewer {
             if let Some(arc) = slot.prev_cover.take() {
                 old_images.push(arc);
             }
+            // D2 高倍过渡活基与封面同族 GPU 纹理，reload 漏收即每次重载泄漏整页显存（K14，
+            // 与 release/invalidate_page_bitmaps_for_r8_flip 两处一致）。
+            for ts in slot.zoom_base.drain(..) {
+                old_images.push(ts.image);
+            }
+            slot.zoom_base_scale = 0.0;
             // 预取封面与封面同族 GPU 纹理，漏收即每次重载泄漏整页显存（与 release:1757、
             // invalidate_page_bitmaps_for_r8_flip:1643 两处一致，K14）。
             if let Some(arc) = slot.prefetch_cover.take() {
@@ -680,6 +679,19 @@ impl PdfViewer {
             zoom.clamp(ZOOM_MIN, ZOOM_MAX),
         ));
     }
+    /// 消费「阅读进度恢复锚」（`apply_loaded` 装配后调用）：恢复阅读位置 `(页, 页内进度)`，
+    /// 但缩放**重置为 1.0 = fit-width 适配宽基准**（P2：重开 PDF 不再恢复上次缩放倍率，
+    /// 只恢复位置——`zoom` 字段读回被忽略）。`#[doc(hidden)]`：headless 判别测直接驱动本
+    /// 入口（`apply_loaded` 需真实 `PdfWorker`，无 pdfium 夹具造不出）。
+    #[doc(hidden)]
+    pub(crate) fn apply_restore_anchor(&mut self) {
+        if let Some((page, frac, _zoom)) = self.restore_anchor.take() {
+            self.zoom = 1.0;
+            if !self.dims.is_empty() {
+                self.restore_pending = Some((page, frac));
+            }
+        }
+    }
     /// 页数（文档尚未加载完时为 0）。P4 拆 crate 后根包 app::tests 亦消费，取消 `cfg(test)`。
     pub fn page_count(&self) -> usize {
         self.dims.len()
@@ -755,8 +767,13 @@ impl PdfViewer {
     ///   翻状态不动 scroll 像素：同一像素跨模式深向差
     ///   ≈4.5×（连续页高 2079px vs Facing 行高 912px）→ 切到 Facing 页号 ≈4× 跳变 + 内容
     ///   偏上半个行高（无吸附时代由行内比例保留偏移兜底）。
-    /// - **网格正交守卫**：网格激活时不重锚——网格滚动由 [`Self::grid_scroll`] 独立驱动、
-    ///   不与 page_mode 联动，此时 `reading_progress` 捕到的阅读位是过期值，跳过以免错锚。
+    /// - **网格也捕获**（2026-11-30 修正，K221）：网格只是一时总览，进出网格不改单列
+    ///   `scroll`（网格滚动由独立 [`Self::grid_scroll`] 驱动），故网格态 `reading_progress`
+    ///   走连续分支、读到的恰是「进入网格前」的阅读位 = 读者离开时的正确锚点。真实翻转
+    ///   （`real_flip`）时即使在网格态也必须捕获并先退出网格再落新模式（序列见函数体：
+    ///   先 `restore_pending`、后 `set_grid_mode(false)`），否则跨网格锚丢失、新模式按旧
+    ///   连续偏移反算深页整页跳变（26→85 / 8→29）。`real_flip==false`（页拍同模式，如
+    ///   Facing 进网格再退网格）不捕获、仅退出网格。
     pub fn set_page_mode(&mut self, mode: PageMode, cx: &mut Context<Self>) {
         if self.page_mode == mode && !self.grid_mode {
             return;
@@ -776,11 +793,14 @@ impl PdfViewer {
         }
         // 模式切换 = 非「鼠标缩放」水平位移 → 复位非溢出水平偏移（回中，见复位规则）。
         self.reset_x_zoom();
-        // 真实模式翻转（非网格态）→ 页对应重锚：用当前模式既有口径捕获 (页, 页内比例)，
-        // 交给 ensure_window 的 restore_pending 逆换算在下一帧落地（镜像阅读进度恢复时序）。
+        // 真实模式翻转 → 页对应重锚：用当前模式既有口径捕获 (页, 页内比例)，交给
+        // ensure_window 的 restore_pending 逆换算在下一帧落地（镜像阅读进度恢复时序）。
         // 文档未加载（reading_progress=None）→ 不设 pending（保持滚动位，等效旧行为）。
+        // **网格态也捕获**（2026-11-30 修正）：进出网格不改单列 `scroll`，网格态
+        // `reading_progress` 走连续分支、读到的正是「进入网格前」的阅读位——必须捕获再
+        // 交给下方 `set_grid_mode(false)`，否则跨网格锚丢弃、新模式错锚深页（26→85）。
+        // `real_flip==false`（页拍同模式退出网格）不捕获、保持滚动位原样。
         if real_flip
-            && !self.grid_mode
             && let Some((page, frac, _zoom)) = self.reading_progress()
         {
             self.restore_pending = Some((page, frac));

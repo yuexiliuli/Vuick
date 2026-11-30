@@ -88,6 +88,45 @@ pub fn outline_extract_started() -> u64 {
     OUTLINE_EXTRACT_STARTS.load(Ordering::Relaxed)
 }
 
+/// **死 pending 自愈（B 方案）：worker 世代/缩放守卫 drop 后回发 void 的计数**。
+/// render_q/mid_q/thumb_q 出队时 `enqueue-n_gen < navigate_gen[doc]` 或
+/// `enqueue-zoom < zoom_epoch_mirror[doc]` → 该请求**永不渲染**（版本已过期）→ 向请求
+/// 通道回发 `None`（void），让 view 侧 `collect_*_results` 移除对应 pending 条目、释放
+/// 预算并允许重派（见 [`void_render_request`]）。计数器 = 高倍收口时「守卫真命中、void
+/// 真回发」的判别通道（K173 防假绿：撤 void = A1 红；本计数证明 void 路径被真实走到）。
+/// 只计 render 类（Render/RenderTile/RenderPreview/Mid/Thumb）；`Close` 等非渲染类无世代
+/// 比对、不参与。
+static RENDER_GUARD_VOIDED: AtomicU64 = AtomicU64::new(0);
+
+/// 见 [`RENDER_GUARD_VOIDED`]：当前 worker 累计回发的 guard-void 数（回归断言用差值）。
+pub fn render_guard_voided() -> u64 {
+    RENDER_GUARD_VOIDED.load(Ordering::Relaxed)
+}
+
+/// **死 pending 自愈（B 方案）：世代/缩放守卫 drop 时向请求通道回发 void（`None`）**。
+/// 守卫命中 = 该请求已过期、worker **永不渲染也永不回传**（`continue` 直接丢弃会把
+/// `tx` 一并 drop，view 侧 pending 条目永远收不到信号 → 死占预算、可见组永不齐、
+/// 高倍正文停在糊底——ZOOM_MAX=8 收口冻结根因）。逐变体把 `tx` 取出并 `send(None)`：
+/// view 侧 `collect_*_results` 收到 `None` 即移除 pending（`collect_finished` 归入
+/// finished → `let Some(res) = res else { continue }` 只删条目；或中清/缩略逻辑同时复位
+/// `loading` 标志），随后 `plan_tiles_in_window` 不再视其为在途 → 按当前世代重派。
+/// **不改守卫语义**（该 drop 时照样 drop，只在 drop 前多回发一条 void）；合法在途
+/// （世代 == 镜像，worker 正在渲）永不触发守卫 → 永不收到 void → 不受影响。
+fn void_render_request(msg: &WorkerMsg) {
+    match msg {
+        WorkerMsg::Render(_, _, tx)
+        | WorkerMsg::RenderPreview(_, _, tx)
+        | WorkerMsg::Mid(_, _, _, tx)
+        | WorkerMsg::Thumb(_, _, tx) => {
+            let _ = tx.send(None);
+        }
+        WorkerMsg::RenderTile(_, _, tx) => {
+            let _ = tx.send(None);
+        }
+        _ => {}
+    }
+}
+
 enum WorkerMsg {
     Open(DocId, Vec<u8>, mpsc::Sender<Result<OpenPayload>>),
     /// **路径直开（批G2-P1a）**：用 `load_pdf_from_file`（Rust `File::open` + 经
@@ -1195,10 +1234,18 @@ impl PdfWorker {
                 if let Some(d) = doc {
                     let cur = navigate_gen.get(&d).copied().unwrap_or(0);
                     if n_gen < cur {
+                        // **死 pending 自愈（B）**：守卫命中 = 本请求已过期、永不渲染——向
+                        // 请求通道回发 void（None），view 侧据此移除 pending 条目（否则该条目
+                        // 静默死占在途预算 → 高倍收口封死；见 `void_render_request`）。
+                        void_render_request(&msg);
+                        RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let zcur = zoom_epoch_mirror.get(&d).copied().unwrap_or(0);
                     if z_gen < zcur {
+                        // 同上：缩放中间档请求已过期 → void 回发，防死 pending 占死预算。
+                        void_render_request(&msg);
+                        RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                 }
@@ -1289,13 +1336,19 @@ impl PdfWorker {
                     _ => unreachable!("mid_q 只入 Mid"),
                 };
                 // L2.3 + Z2：同 render_q 的世代/缩放 drop（旧世代中清占位不渲）。
+                // **死 pending 自愈（B）**：守卫命中同样回发 void——否则该中清条目死占
+                // `pending_mid`/`mid_loading`，占位链永久失能（与瓦片死 pending 同病，一并治）。
                 if let Some(d) = doc {
                     let cur = navigate_gen.get(&d).copied().unwrap_or(0);
                     if n_gen < cur {
+                        void_render_request(&msg);
+                        RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let zcur = zoom_epoch_mirror.get(&d).copied().unwrap_or(0);
                     if z_gen < zcur {
+                        void_render_request(&msg);
+                        RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                 }
@@ -1328,13 +1381,19 @@ impl PdfWorker {
                     _ => unreachable!("thumb_q 只入 Thumb"),
                 };
                 // L2.3 + Z2：同 render_q 的世代/缩放 drop（旧世代缩略图占位不渲）。
+                // **死 pending 自愈（B）**：守卫命中同样回发 void——否则该缩略条目死占
+                // `pending_thumb`/`thumb_loading`（与瓦片死 pending 同病，一并治）。
                 if let Some(d) = doc {
                     let cur = navigate_gen.get(&d).copied().unwrap_or(0);
                     if n_gen < cur {
+                        void_render_request(&msg);
+                        RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                     let zcur = zoom_epoch_mirror.get(&d).copied().unwrap_or(0);
                     if z_gen < zcur {
+                        void_render_request(&msg);
+                        RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
                 }

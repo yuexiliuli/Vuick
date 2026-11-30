@@ -222,12 +222,21 @@ pub struct PagedFingerprint {
     pub viewport_h_bits: u32,
     /// 列数（当前恒 2 = Facing；保留进指纹防未来列数可变化时漏重建）。
     pub cols: usize,
+    /// 宽度语义（fit-width vs contain，见 [`paged_layout`]）——宽度档变化（如测试覆写
+    /// 切换）必重建布局，防旧几何快照残留。
+    pub fit_width: bool,
 }
 
 impl PagedFingerprint {
     /// 由布局输入压实（纯 u64/u32 归并，无分配）：`pages` 逐页 (w,h) 的
     /// `f32::to_bits` 混入 FNV-1a，`viewport_w/h` 与 `cols` 直接并入尾项。
-    pub fn of(pages: &[(f32, f32)], viewport_w: f32, viewport_h: f32, cols: usize) -> Self {
+    pub fn of(
+        pages: &[(f32, f32)],
+        viewport_w: f32,
+        viewport_h: f32,
+        cols: usize,
+        fit_width: bool,
+    ) -> Self {
         let mut h = 0xcbf2_9ce4_8422_2325u64;
         for &(w, hh) in pages {
             h ^= w.to_bits() as u64;
@@ -241,6 +250,7 @@ impl PagedFingerprint {
             viewport_w_bits: viewport_w.to_bits(),
             viewport_h_bits: viewport_h.to_bits(),
             cols,
+            fit_width,
         }
     }
 }
@@ -249,11 +259,20 @@ impl PagedFingerprint {
 /// （只用纵横比），`viewport_w/h` 视口、`cols ∈ {1,2}`（0→1、>2→2）、`h_gap` 水平页间距
 /// （双页同行左页↔右页之间）、`v_gap` 垂直行间距（上页↔下页之间）、`padding` 四周外白。
 ///
+/// `fit_width`: `true` = **自适应宽度**（fit-width，默认）：行内页宽直接取列宽上限
+/// `cap_w`，`spread = cols·cap_w + (cols−1)·h_gap == content_w` 恰满内容宽（双页配对宽度一致
+/// 天然保留），页高随宽度变化（可超视口高、纵向滚动）。
+/// `false` = **contain-fit**（整页入屏、高度优先，dormant 回退路径）：行内页宽 =
+/// `min(cap_w, view_h·min_ar)`，最竖页恰一屏高、页高永不超视口高。
+///
 /// 数学（每行 r，页区间 s..=e；K177 演算）：
 /// 1. 列宽上限 `cap_w = max(0, (max(0, viewport_w − 2·padding) − (cols==2 ? h_gap : 0)) / cols)`
 ///    （防负宽：内容区先夹 ≥0，减列间 h_gap 后再夹 ≥0）；
-/// 2. 行内最竖页 `min_ar = min_{i∈s..e}(w_i/h_i)`（跳过 w≤0 ∨ h≤0 退化页，全退化 → 1）；
-///    `fit_w = viewport_h · min_ar`（恰一屏高）；页宽 `cell_w_r = min(cap_w, fit_w).max(0)`；
+/// 2. `fit_width`：
+///    - `true`: `cell_w_r = cap_w`；
+///    - `false`: 行内最竖页 `min_ar = min_{i∈s..e}(w_i/h_i)`（跳过 w≤0 ∨ h≤0 退化页，
+///      全退化 → 1）；`fit_w = viewport_h · min_ar`（恰一屏高）；`cell_w_r =
+///      min(cap_w, fit_w).max(0)`；
 /// 3. 每页高 `cell_h[i] = cell_w_r·(h_i/w_i)`（w≤0 → cell_w_r，与 [`display_height`] 同源兜底）；
 /// 4. 行宽统一按 cols 满行 `spread_r = cols·cell_w_r + (cols−1)·h_gap`（partial 行页靠列左、
 ///    宽度与满行一致，不重算居中基线），`left_pad_r = max(0, (content_w − spread_r)/2)`；
@@ -270,6 +289,7 @@ pub fn paged_layout(
     h_gap: f32,
     v_gap: f32,
     padding: f32,
+    fit_width: bool,
 ) -> PagedLayout {
     let cols = match cols {
         0 | 1 => 1,
@@ -308,7 +328,27 @@ pub fn paged_layout(
     for r in 0..rows {
         let s = row_page_start[r];
         let e = row_page_start[r + 1];
-        // 行内最竖页（w/h 最小 = 按宽度限高时最高者）；跳过退化页，全退化回退比例 1。
+        if fit_width {
+            // 自适应宽度：直接取列宽上限 cap_w（spread 恰满内容宽，双页配对宽度一致）。
+            let cell_w_r = cap_w.max(0.0);
+            for (k, &(w, h)) in pages[s..e].iter().enumerate() {
+                cell_h[s + k] = if w > 0.0 {
+                    cell_w_r * (h / w)
+                } else {
+                    cell_w_r
+                };
+            }
+            let row_h = cell_h[s..e].iter().copied().fold(0.0f32, f32::max);
+            let spread_r = cols as f32 * cell_w_r + (cols - 1) as f32 * h_gap;
+            spread_max = spread_max.max(spread_r);
+            row_top.push(y);
+            cell_w_per_row.push(cell_w_r);
+            left_pad_per_row.push(((content_w - spread_r) / 2.0).max(0.0));
+            y += row_h + v_gap;
+            continue;
+        }
+        // contain-fit（整页入屏、高度优先，dormant 回退路径）：行内最竖页（w/h 最小 =
+        // 按宽度限高时最高者）；跳过退化页，全退化回退比例 1。
         let mut min_ar = f32::INFINITY;
         for &(w, h) in &pages[s..e] {
             if w > 0.0 && h > 0.0 {

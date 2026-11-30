@@ -932,8 +932,8 @@
     }
 
     /// 状态栏 PDF「显示比例」滑条交互：命中盒内按下/拖拽按 x 映射分数 → `set_zoom_abs`，
-    /// pdf.zoom 实时变化（按下 50% ≈ 2.25、拖到 75% ≈ 3.125），中间区 zoom% 文本同源
-    /// （均派生自 `zoom_factor`）；松手保持末值。
+    /// pdf.zoom 实时变化（按下 50% ≈ 4.25、拖到 75% ≈ 6.125，范围 [ZOOM_MIN, ZOOM_MAX]
+    /// = 0.5–8.0），中间区 zoom% 文本同源（均派生自 `zoom_factor`）；松手保持末值。
     #[gpui::test]
     async fn status_bar_pdf_zoom_slider_drag_updates_zoom(cx: &mut TestAppContext) {
         if pdf::test_util::missing_pdf_fixture() {
@@ -956,7 +956,7 @@
             .expect("阅读模式应有显示比例滑条");
         let w = slider.size.width.as_f32();
         let cy = slider.center().y;
-        // 按下 50% → on_change(0.5) → set_zoom_abs(0.5+0.5×3.5=2.25)。
+        // 按下 50% → on_change(0.5) → set_zoom_abs(0.5+0.5×7.5=4.25)。
         let p_half = gpui::Point::new(slider.left() + gpui::px(0.5 * w), cy);
         cx.simulate_mouse_move(p_half, None, Default::default());
         cx.simulate_mouse_down(p_half, MouseButton::Left, Default::default());
@@ -965,10 +965,10 @@
         }
         let zoom_half = cx.update(|_w, cx| pv.read(cx).zoom_factor());
         assert!(
-            (zoom_half - 2.25).abs() < 0.1,
-            "按下 50% 应 set_zoom_abs≈2.25，got {zoom_half}"
+            (zoom_half - 4.25).abs() < 0.1,
+            "按下 50% 应 set_zoom_abs≈4.25，got {zoom_half}"
         );
-        // 拖到 75% → on_change_during_drag(0.75) → set_zoom_abs(0.5+0.75×3.5=3.125)。
+        // 拖到 75% → on_change_during_drag(0.75) → set_zoom_abs(0.5+0.75×7.5=6.125)。
         let p_75 = gpui::Point::new(slider.left() + gpui::px(0.75 * w), cy);
         cx.simulate_mouse_move(p_75, Some(MouseButton::Left), Default::default());
         for _ in 0..3 {
@@ -976,8 +976,8 @@
         }
         let zoom_75 = cx.update(|_w, cx| pv.read(cx).zoom_factor());
         assert!(
-            (zoom_75 - 3.125).abs() < 0.1,
-            "拖到 75% 应 set_zoom_abs≈3.125，got {zoom_75}"
+            (zoom_75 - 6.125).abs() < 0.1,
+            "拖到 75% 应 set_zoom_abs≈6.125，got {zoom_75}"
         );
         // 中间区 zoom% 文本在场（同源：`{:.0}%` 由 zoom_factor 派生，与滑条双向同步）。
         assert!(

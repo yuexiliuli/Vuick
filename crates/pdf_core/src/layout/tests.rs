@@ -86,8 +86,8 @@
             (cont_base - 494.3).abs() < 0.5,
             "连续 contain-fit 基线应≈ 494.3（= viewport_h×min_ar）：{cont_base}"
         );
-        // 与 Facing 同视口高 2 列（无 2-up 封顶时）的 fit_w 逐值一致。
-        let l = paged_layout(&dims, 1500.0, 700.0, 2, PAGED_GAP_X, PAGED_GAP_Y, 20.0);
+        // 与 Facing 同视口高 2 列（无 2-up 封顶时）的 fit_w 逐值一致（contain 口径）。
+        let l = paged_layout(&dims, 1500.0, 700.0, 2, PAGED_GAP_X, PAGED_GAP_Y, 20.0, false);
         assert!(
             (l.cell_w_per_row[0] - cont_base).abs() < 0.5,
             "连续 contain-fit 应与 Facing fit_w 同值（同 min_ar 数学）：cont={cont_base:.2} facing={:.2}",
@@ -716,6 +716,77 @@
             "4.06 上界内 cover-served"
         );
         assert!(!serves(4.2), "4.2 超等效上界 → 1:1 瓦片");
+    }
+
+    /// **>200% 高倍「糊→闪→清晰」复现红测**（2026-11-30 用户真机：放大超 200% 后每步
+    /// Ctrl+滚轮 = 先糊→闪→清晰；Folio 到 800% 无糊无闪）。
+    ///
+    /// 盲区定位：B 线 P0（`page_base_image` 手势期恒满密 prev_cover）与 P1
+    /// （`cover_serves_scale` 纯函数 + 刃测试 `cover_serves_scale_covers_cap_blade` /
+    /// `zoom_cover_serves_scale_no_wing_flip`）只覆盖到 `[COVER_SCALE_CAP, COVER_DENSITY_EPS_ZOOM]`
+    /// 的 cap 刀刃区；**本测试钉的是 `> EPS_ZOOM` 的高倍盲区**，两处判定在此分道：
+    ///
+    /// - **派发侧**（`view/tiles/schedule.rs` `plan_tiles_in_window`）用
+    ///   `cover_serves_scale(cscale, scale)`：`render_scale > EPS_ZOOM` 时恒 false → 正确
+    ///   判定 cap 截断封面密度不足、改派 1:1 瓦片（高倍瓦片**确实**按全密度渲染）。
+    /// - **渲染门**（`view/render/continuous.rs` 的 `slot_cover` 即 `cover_now`）却用
+    ///   「`slot.cover_scale == cover_scale(...)`」判「当前密度」：两式**同被 `COVER_SCALE_CAP`
+    ///   截断**（worker 也按 `cover_scale`=min(render_scale, cap) 渲染）→ 高倍下恒相等 →
+    ///   cap 截断的 4.0 糊封面**恒被当 `cover_now`**。tiles_layer_allowed 的
+    ///   「`cover_now → 同密度 → 允许部分瓦片上屏」豁免随之生效：新密度锐瓦片在糊底上
+    ///   逐帧涌出（SETTLE_TILE_BURST_MAX=16 更接近整组同帧）= 每步「糊（cap 底拉伸）→
+    ///   闪（锐瓦片密度跳变）→ 清晰（瓦片铺满）」。
+    ///
+    /// 判别式：渲染门 `cover_now` 判定必须与派发侧的 `cover_serves_scale` **同相**——
+    /// `cover_serves_scale` 为 false（= cap 截断封面**非同密度**）时渲染门**不得**把它当
+    /// `cover_now`。当前态恒红（门判 true、serve 判 false 矛盾）。修复后应为：
+    /// 渲染门改用 `cover_serves_scale(slot.cover_scale, render_scale)`（或等价「非同密度即
+    /// 不当 cover_now」）；届时本测试的 `gate_cover_now` 表达式一并与修复同步改成
+    /// `cover_serves_scale(capped, render_s)`（= false），转绿。撤掉该修复 = 回落到
+    /// cap-等价判 → 再次红。
+    #[test]
+    fn zoom_render_gate_misjudges_capped_cover_as_current_density_above_eps() {
+        let dims = a4(); // (595.0, 842.0) pt（A4）
+        // 高倍几何（连续页列 page_width = base_w × zoom，覆盖 ≥2× 档 × 常见 DPI 的
+        // render_scale）——render_scale 须越过 COVER_DENSITY_EPS_ZOOM 才进本次场景族；
+        // 未越过的（如 [cap, eps] 刃区）由既有 P1 刃测试覆盖、跳过。
+        let cases: [(f32, f32); 6] = [
+            (1200.0, 2.0),  // ≈2.0× 档前缘（4.03，应跳过：还没越过 eps）
+            (1500.0, 2.0),  // 5.04
+            (1800.0, 1.5),  // 4.54
+            (2000.0, 2.0),  // 6.72
+            (2400.0, 2.0),  // 8.07
+            (3000.0, 1.5),  // 7.56
+        ];
+        let mut hits = 0usize;
+        for (page_w, sf) in cases {
+            let render_s = render_scale(page_w, sf, dims.0);
+            if render_s <= config::pdf::COVER_DENSITY_EPS_ZOOM {
+                continue; // 未超高倍：不在本 bug 场景族（[cap, eps] 由 P1 刃测试覆盖）
+            }
+            hits += 1;
+            // worker 侧封面被 COVER_SCALE_CAP 截断：
+            let capped = cover_scale(dims, page_w, sf);
+            assert_eq!(capped, config::pdf::COVER_SCALE_CAP, "高倍必 cap 截断");
+            assert!(
+                !cover_serves_scale(capped, render_s),
+                "高倍 render_scale={render_s:.2}：cap 截断 cover={capped:.2} 非同密度（派发侧已转 1:1 瓦片）"
+            );
+            // 渲染门 cover_now 判定（`view/render/continuous.rs` slot_cover / morph 揭幕门已
+            // 在 D1 与派发侧**同源**调用 cover_serves_scale）：worker 按 `cover_scale(...)` 渲染
+            // 储值 slot.cover_scale（高倍被 cap 截断为 4.0）、`slot.cover_scale != render_scale`
+            // （1:1 瓦片密度未截断）→ 两式不再同被 cap 截断 → 高倍恒判「非同密度」= false；
+            // 撤 D1 修复（渲染门回「`|slot.cover_scale − cover_scale(...)| ≤ 1e-4` 即 cover_now」的
+            // cap-等价判）→ 恒 true，与派发侧 cover_serves_scale（false）相悖 → 红。
+            let gate_cover_now = cover_serves_scale(capped, render_s);
+            assert!(
+                !gate_cover_now,
+                "渲染门必须与派发侧 cover_serves_scale 判断一致：高倍(page_w={page_w:.0}, \
+                 sf={sf}) render_scale={render_s:.2} 下不得把 cap 截断糊封面当「同密度 cover_now」\
+                 ——否则 tiles_layer_allowed 豁免宁糊不混组闸 → 锐瓦片盖糊底 = 用户「糊→闪→清晰」"
+            );
+        }
+        assert!(hits >= 3, "夹具应至少 3 档命中 render_scale > eps 的高倍区，实际 {hits}");
     }
 
     /// 页内 pt → 卡片局部 px：Y 翻转、边界与单调性（纯函数，不触 pdfium）。
@@ -1885,6 +1956,7 @@
             PAGED_GAP_X,
             PAGED_GAP_Y,
             20.0,
+            true,
         )
     }
 
@@ -1997,6 +2069,7 @@
             PAGED_GAP_X,
             PAGED_GAP_Y,
             20.0,
+            false, // contain-fit（单列高度限幅语义，本测试锁定 cell_w = fit_w ≈ 494.30）
         );
         assert_eq!(l.cols, 1, "cols=1");
         assert_eq!(l.rows, 1, "1 页单列 → 1 行");
@@ -2043,6 +2116,7 @@
             PAGED_GAP_X,
             PAGED_GAP_Y,
             20.0,
+            false, // contain-fit（与 l 同档，lock 单列高度限幅数学）
         );
         assert_eq!(l2.rows, 2);
         assert!(
@@ -2096,7 +2170,7 @@
     #[test]
     fn paged_layout_edge_cases_are_bounded() {
         // 空页：rows/total=0、row_top 空、row_page_start 仅端点 [0]、几何方法一律安全空。
-        let empty = paged_layout(&[], 1000.0, 700.0, 2, PAGED_GAP_X, PAGED_GAP_Y, 20.0);
+        let empty = paged_layout(&[], 1000.0, 700.0, 2, PAGED_GAP_X, PAGED_GAP_Y, 20.0, true);
         assert_eq!(empty.cols, 2, "cols 保留归一值");
         assert_eq!(empty.rows, 0);
         assert!(empty.row_top.is_empty(), "无行");
@@ -2110,17 +2184,17 @@
 
         // cols 归一：0 → 1、5 → 2（>2 按 2）。
         assert_eq!(
-            paged_layout(&[(793.0, 1123.0)], 1000.0, 700.0, 0, PAGED_GAP_X, PAGED_GAP_Y, 20.0)
+            paged_layout(&[(793.0, 1123.0)], 1000.0, 700.0, 0, PAGED_GAP_X, PAGED_GAP_Y, 20.0, true)
                 .cols,
             1
         );
         assert_eq!(
-            paged_layout(&[(793.0, 1123.0)], 1000.0, 700.0, 5, PAGED_GAP_X, PAGED_GAP_Y, 20.0)
+            paged_layout(&[(793.0, 1123.0)], 1000.0, 700.0, 5, PAGED_GAP_X, PAGED_GAP_Y, 20.0, true)
                 .cols,
             2
         );
         assert_eq!(
-            paged_layout(&[(793.0, 1123.0)], 1000.0, 700.0, 1, PAGED_GAP_X, PAGED_GAP_Y, 20.0)
+            paged_layout(&[(793.0, 1123.0)], 1000.0, 700.0, 1, PAGED_GAP_X, PAGED_GAP_Y, 20.0, true)
                 .cols,
             1
         );
@@ -2134,6 +2208,7 @@
             PAGED_GAP_X,
             PAGED_GAP_Y,
             20.0,
+            true, // 窄视口 cap 主导（fit==contain），两档同值
         );
         assert!(
             (narrow.cell_w_per_row[0] - 79.5).abs() < 0.05,
@@ -2156,6 +2231,7 @@
             PAGED_GAP_X,
             PAGED_GAP_Y,
             20.0,
+            true, // 退化视口 cap 夹 0（两档同值）
         );
         assert_eq!(degenerate.rows, 1);
         assert!(
@@ -2181,6 +2257,61 @@
             (degenerate.total_height - 40.0).abs() < 1e-3,
             "退化总高应 = 20 + 0 + 20 = 40: {}",
             degenerate.total_height
+        );
+    }
+
+    /// fit-width（自适应宽度，默认）Facing：`cell_w = cap_w`、spread = 2·cell_w+h_gap
+    /// **恰满内容宽**、行内左右页等宽、left_pad=0——与 contain（`min(cap, view_h·min_ar)`
+    /// 高度限幅）分支对照，判别两路真走了不同宽度（K201/K173 防假绿）。
+    ///
+    /// 演算（K177）：3 页 A4 (793,1123)、视口 1500×700、h_gap=PAGED_GAP_X=1、padding=20：
+    /// content_w = 1460 → cap_w = (1460−1)/2 = 729.5；contain fit_w = 700×0.70614 ≈ 494.3
+    /// （< cap → 判别域：contain cell = 494.3 ≠ fit cell = 729.5）。
+    #[test]
+    fn fit_width_facing_spread_fills_width() {
+        let dims = [(793.0, 1123.0); 3];
+        let l = paged_layout(&dims, 1500.0, 700.0, 2, PAGED_GAP_X, PAGED_GAP_Y, 20.0, true);
+        let contain = paged_layout(&dims, 1500.0, 700.0, 2, PAGED_GAP_X, PAGED_GAP_Y, 20.0, false);
+        let cap_w = (1460.0 - PAGED_GAP_X) / 2.0; // 729.5
+        assert!(
+            (l.cell_w_per_row[0] - cap_w).abs() < 1e-3,
+            "fit cell_w 应 = cap_w={cap_w}，实况 {}",
+            l.cell_w_per_row[0]
+        );
+        assert!(
+            (l.cell_w_per_row[1] - cap_w).abs() < 1e-3,
+            "ragged 末行页宽同满行 cap_w"
+        );
+        // spread = 2·cap_w + h_gap == content_w = 1460（恰满内容宽）。
+        let spread = 2.0 * l.cell_w_per_row[0] + PAGED_GAP_X;
+        assert!((l.spread_max - spread).abs() < 1e-3);
+        assert!(
+            (spread - 1460.0).abs() < 1e-3,
+            "spread 应恰满内容宽：{spread}"
+        );
+        assert!(
+            l.left_pad_per_row[0].abs() < 1e-3,
+            "满宽无左留白：{}",
+            l.left_pad_per_row[0]
+        );
+        // 行内左右页等宽（cell_rect(0) 与 cell_rect(1)）。
+        let p0 = l.cell_rect(0).expect("页 0");
+        let p1 = l.cell_rect(1).expect("页 1");
+        assert!(
+            (p0.w - p1.w).abs() < 1e-3,
+            "左右页等宽：{} vs {}",
+            p0.w,
+            p1.w
+        );
+        // contain 分支对照：高度限幅 → cell ≈ 494.3 ≠ cap_w，判别两路真分道。
+        assert!(
+            (contain.cell_w_per_row[0] - 494.3).abs() < 0.5,
+            "contain cell_w ≈494.3，实况 {}",
+            contain.cell_w_per_row[0]
+        );
+        assert!(
+            (l.cell_w_per_row[0] - contain.cell_w_per_row[0]).abs() > 200.0,
+            "fit 与 contain 两路应显著不同"
         );
     }
 
@@ -2247,7 +2378,7 @@
         // 视口 [740,1440]：首行 1 → 页区间 [row_page_start[1]=2, row_page_start[2]−1=2] = (2,2)。
         assert_eq!(paged_visible_pages(&l, -740.0, 700.0, 3), Some((2, 2)));
         // 听 0 页文档（rows=0）：first_visible_row → None → 函数 None。
-        let empty = paged_layout(&[], 1000.0, 700.0, 1, PAGED_GAP_X, PAGED_GAP_Y, 20.0);
+        let empty = paged_layout(&[], 1000.0, 700.0, 1, PAGED_GAP_X, PAGED_GAP_Y, 20.0, true);
         assert_eq!(paged_visible_pages(&empty, 0.0, 700.0, 0), None);
     }
 
@@ -2268,7 +2399,7 @@
             "深页扩窗应覆盖整窗往返"
         );
         // 空布局 → None（无可见行）。
-        let empty = paged_layout(&[], 1000.0, 700.0, 1, PAGED_GAP_X, PAGED_GAP_Y, 20.0);
+        let empty = paged_layout(&[], 1000.0, 700.0, 1, PAGED_GAP_X, PAGED_GAP_Y, 20.0, true);
         assert_eq!(paged_schedule_window(&empty, 0.0, 700.0, 0, 3), None);
     }
 
@@ -2284,6 +2415,7 @@
             PAGED_GAP_X,
             PAGED_GAP_Y,
             20.0,
+            false, // contain-fit：单列行高 700（深页行号定位依赖高度限幅档）
         );
         // 单列：rows=200（行 0..199）、row_height=700、row_top[r]=20+r×(700+6)=20+r×706。贴行 150：行顶 = 20+150×706。
         let p = 150usize;
@@ -2342,7 +2474,7 @@
     /// 空布局 / 已滚过末行 → None（无可见行）。
     #[test]
     fn paged_render_window_empty_returns_none() {
-        let empty = paged_layout(&[], 1000.0, 700.0, 1, PAGED_GAP_X, PAGED_GAP_Y, 20.0);
+        let empty = paged_layout(&[], 1000.0, 700.0, 1, PAGED_GAP_X, PAGED_GAP_Y, 20.0, true);
         assert_eq!(paged_render_window(&empty, 0.0, 700.0, 0, 1), None);
         let l = paged_a4_3();
         // 滚过内容底：视口完全在文档之下 → first_visible_row None → 窗 None。
@@ -2357,23 +2489,25 @@
     #[test]
     fn paged_fingerprint_tracks_all_layout_inputs() {
         let dims = vec![(793.0, 1123.0); 3];
-        let a = PagedFingerprint::of(&dims, 1000.0, 700.0, 2);
+        let a = PagedFingerprint::of(&dims, 1000.0, 700.0, 2, true);
         // 相同输入 → 恒等指纹（Eq 幂等）。
-        assert_eq!(a, PagedFingerprint::of(&dims, 1000.0, 700.0, 2));
+        assert_eq!(a, PagedFingerprint::of(&dims, 1000.0, 700.0, 2, true));
         // 视口任一变 → 指纹变。
-        assert_ne!(a, PagedFingerprint::of(&dims, 1001.0, 700.0, 2));
-        assert_ne!(a, PagedFingerprint::of(&dims, 1000.0, 701.0, 2));
+        assert_ne!(a, PagedFingerprint::of(&dims, 1001.0, 700.0, 2, true));
+        assert_ne!(a, PagedFingerprint::of(&dims, 1000.0, 701.0, 2, true));
         // 列数变 → 指纹变。
-        assert_ne!(a, PagedFingerprint::of(&dims, 1000.0, 700.0, 1));
+        assert_ne!(a, PagedFingerprint::of(&dims, 1000.0, 700.0, 1, true));
+        // 宽度语义变（fit-width ↔ contain）→ 指纹变（防旧布局快照残留）。
+        assert_ne!(a, PagedFingerprint::of(&dims, 1000.0, 700.0, 2, false));
         // 页内容变（同页数异尺寸）→ 指纹变（reload 后布局必须重建）。
         let mut dims2 = dims.clone();
         dims2[1] = (900.0, 1200.0);
-        assert_ne!(a, PagedFingerprint::of(&dims2, 1000.0, 700.0, 2));
+        assert_ne!(a, PagedFingerprint::of(&dims2, 1000.0, 700.0, 2, true));
         // 页内容变（页数变）→ 指纹变。
         assert_ne!(
             a,
-            PagedFingerprint::of(&vec![(793.0, 1123.0); 4], 1000.0, 700.0, 2)
+            PagedFingerprint::of(&vec![(793.0, 1123.0); 4], 1000.0, 700.0, 2, true)
         );
         // 空文档指纹与有页文档必不同（空分支不建快照）。
-        assert_ne!(a, PagedFingerprint::of(&[], 1000.0, 700.0, 2));
+        assert_ne!(a, PagedFingerprint::of(&[], 1000.0, 700.0, 2, true));
     }

@@ -93,7 +93,10 @@ impl PdfViewer {
             let (pvw, pvh) = self.paged_viewport(window);
             // Single 单页模式已删：分页态只剩 Facing（恒 2 列），死支移除。
             let cols = 2;
-            let fp = PagedFingerprint::of(&self.dims, pvw, pvh, cols);
+            // fit-width（自适应宽度，默认开）：Facing cell_w = cap_w、spread 恰满内容宽；
+            // env / 用户偏好关闭 → contain-fit（整页入屏、高度优先，dormant 回退）。
+            let fit_width = fit_width_enabled();
+            let fp = PagedFingerprint::of(&self.dims, pvw, pvh, cols, fit_width);
             if self.paged_fingerprint != Some(fp) {
                 *self.paged_layout_cell.borrow_mut() = Some(paged_layout(
                     &self.dims,
@@ -103,6 +106,7 @@ impl PdfViewer {
                     PAGED_GAP_X, // 水平页间距：同行左页↔右页之间（1px）
                     PAGED_GAP_Y, // 垂直行间距：上页↔下页之间（6px）
                     PAGE_PAD_X,  // 四周外白（X/Y 取齐 = PAGE_PAD_X，防分页几何不对称）
+                    fit_width,
                 ));
                 self.paged_fingerprint = Some(fp);
                 self.obs.paged_layout_rebuilds += 1;
@@ -135,15 +139,17 @@ impl PdfViewer {
             self.ensure_window_grid(window, cx);
             return;
         }
-        // **整页入屏**（contain-fit）：页宽基线 = min(内容宽, 视口高 × 全文档最小纵横比
-        // `doc_min_ar`)——与双页（Facing）模式同 fit 口径（Facing 行内 `fit_w =
-        // viewport_h·min_ar`）→ 同一缩放值（状态栏 zoom%）下两模式页视觉大小一致（用户
-        // 明选「连续也改为整页入屏」方向）。内容宽 = 可视宽 − 两侧页边距（容器首帧未布局
-        // 宽为 0 → 回退窗口宽；侧边栏/分屏使可视区窄于窗口时按容器实宽，页列不相对可视区
-        // 偏）；视口高读滚动容器真实高（首帧 0 回退窗口高，同 [`Self::paged_viewport`] 兜底
-        // 口径）。窗口/侧边栏拉宽拉窄 → 基线变 → 重排页列布局（页面随窗口缩放），瓦片按
-        // 新密度由 `schedule_tiles` 惰性重渲；Ctrl+滚轮在基线上再乘 `zoom`（`adjust_zoom`
-        // 重排）。
+        // **自适应宽度**（fit-width，默认）：连续模式页宽基线 = 内容宽 = 可视宽 − 两侧
+        // 页边距（页列铺满内容宽，窗口/侧边栏拉宽拉窄 → 页面随宽度重新适应）。
+        // env `VUICK_PDF_FIT_WIDTH=0` / 用户偏好关闭 → 回落 **contain-fit**（整页入屏、
+        // 高度优先，dormant 回退路径）：`base_w = min(content_w, view_h·doc_min_ar)`——
+        // 与双页（Facing）模式同 fit 口径（Facing 行内 `fit_w = viewport_h·min_ar`），同一
+        // 缩放值（状态栏 zoom%）下两模式页视觉大小一致。内容宽 = 可视宽 − 两侧页边距
+        // （容器首帧未布局宽为 0 → 回退窗口宽；侧边栏/分屏使可视区窄于窗口时按容器实宽，
+        // 页列不相对可视区偏）；视口高读滚动容器真实高（首帧 0 回退窗口高，同
+        // [`Self::paged_viewport`] 兜底口径）。窗口/侧边栏拉宽拉窄 → 基线变 → 重排页列布局
+        // （页面随窗口缩放），瓦片按新密度由 `schedule_tiles` 惰性重渲；Ctrl+滚轮在基线上
+        // 再乘 `zoom`（`adjust_zoom` 重排）。
         let container_w = f32::from(self.scroll.bounds().size.width);
         let view_w = if container_w > 0.0 {
             container_w
@@ -157,16 +163,46 @@ impl PdfViewer {
             window.bounds().size.height.as_f32()
         };
         let content_w = (view_w - 2.0 * PAGE_PAD_X).max(1.0);
-        let new_base = content_w.min(view_h * self.doc_min_ar).max(1.0);
+        let fit_width = fit_width_enabled();
+        let new_base = if fit_width {
+            content_w
+        } else {
+            content_w.min(view_h * self.doc_min_ar).max(1.0)
+        };
         if (new_base - self.base_w).abs() > 1e-4 {
+            // R2 resize 重锚（连续分支）：重算 tops/total 前先取旧 tops、记录当前 scroll、
+            // 旧页宽；用纯函数 `zoom_rescroll_anchor`（锚点页 K = 旧布局 first_visible_page）
+            // 保持「当前页 + 页内相对比例」，clamp(0, total−view_h)。首次 open 时 sy_old=0 →
+            // 结果负/零 → clamp 回 0（start 页顶）；`restore_pending`（阅读进度恢复）在本块后
+            // `apply_restore_pending` 覆写（恢复锚优先）；morph 切换期 base_w 稳定 → 本分支
+            // 不触发（我给 refit 为 no-op，勿破坏）。
+            let old_pw = self.page_width();
+            let old_tops = std::mem::take(&mut self.page_tops);
+            let sy_old = f32::from(-self.scroll.offset().y);
             self.base_w = new_base;
             let pw = self.page_width();
             let (tops, total) = compute_layout(&self.dims, pw);
+            if !old_tops.is_empty() && sy_old > 0.0 {
+                let ratio = if old_pw > 0.0 { pw / old_pw } else { 1.0 };
+                let new_sy = zoom_rescroll_anchor(&self.dims, &old_tops, &tops, old_pw, ratio, sy_old)
+                    .clamp(0.0, (total - view_h).max(0.0));
+                if (new_sy - sy_old).abs() > 1e-3 {
+                    // 保留横向偏移（放大平移态），只重锚纵向。
+                    let x_off = self.scroll.offset().x;
+                    self.scroll.set_offset(gpui::point(x_off, px(-new_sy)));
+                }
+            }
             self.page_tops = tops;
             self.total_height = total;
+            // K215 判别计数：本次 refit 真走了哪条宽度分支（防 env 门/覆写槽失效假绿）。
+            if fit_width {
+                FIT_WIDTH_REFIT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                CONTAIN_REFIT_HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
             if timing_view() {
                 eprintln!(
-                    "[{:.1}ms] [VIEW-REFIT] base_w={:.0} page_width={:.0} view_w={:.0} view_h={:.0} min_ar={:.4} zoom={:.2}",
+                    "[{:.1}ms] [VIEW-REFIT] base_w={:.0} page_width={:.0} view_w={:.0} view_h={:.0} min_ar={:.4} zoom={:.2} fit={fit_width}",
                     crate::pdf::timing_ms(),
                     self.base_w,
                     pw,
@@ -507,6 +543,12 @@ impl PdfViewer {
             // Z2 收口前置：释放缩放中间档的在途预算（cover/tile/preview 旧档条目直接移除，
             // 且 `collect_cover_results` 的 armed 守卫会在已渲染到达层丢弃中间档封面）。
             self.drop_stale_scale_pending(page_width, scale_factor);
+            // D2 高倍过渡活基收割（Folio 对齐核心）：armed 首帧把高倍可见页的**上一档真密度
+            // 瓦片**挪进 `zoom_base` 作屏显底（马赛克，比 cap 4.0 糊封面拉伸更锐 → 消除「先糊
+            // →整组原子换」的「先糊」段）。在 `evict_tiles` **之前**调用：挪空后同帧 evict 不再
+            // 误逐它们（它们是屏显底、非可逐出缓存）。幂等：首帧挪空后 `zoom_base_scale>0` 直接
+            // 跳过；低倍/首屏不收割 → zoom_base 恒空、零开销。
+            self.harvest_zoom_base(start, end, scale_factor, page_width);
             // ⚠️ 第 4 轮真机实证：armed 期**不派任何满密 cover**（撤 #3 中心满密 cover 派发）
             // ——否则每档中间档满密封面经 collect 写入 prev_cover 桥 → 屏显底图每档换密度 →
             // 每档一次整页栅格重排（「松手瞬间跳一下、整页一起动」）。手势期零满密换底：
@@ -622,6 +664,18 @@ impl PdfViewer {
         // 32MB/页 双驻留 + 边隙透雾的旧密度整页图 → 回收；评审 BLOCK③ 后按可见矩形对账，
         // 未铺满可见区不回收）。
         self.retire_high_scale_covers(
+            start,
+            end,
+            scroll_y,
+            viewport_h,
+            page_width,
+            scale_factor,
+            window,
+        );
+        // D2 settle 收口清基：新全密瓦片对可见带**整组到位** → 清该页 `zoom_base`（Arc 入
+        // pending_drops 下线），屏显原子切到新全密（马赛克不再显示）。armed 期无新瓦片 → 天然
+        // 不清（屏显仍由 zoom_base 供底）；低倍页恒空直接跳过。
+        self.clear_zoom_bases_when_group_complete(
             start,
             end,
             scroll_y,

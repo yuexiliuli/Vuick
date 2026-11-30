@@ -591,8 +591,10 @@ async fn restore_pdf_page_and_frac_same_zoom(cx: &mut TestAppContext) {
     assert!((restored.2 - szoom).abs() < 1e-3, "R2：zoom 恢复到保存档");
 }
 
-/// R3：PDF 跨 zoom——恢复后存档 zoom 生效；换档后页内**显示比例**保持（防 frac 分母用
-/// pt 高的退化——同档往返测不出，必须跨档断言）。
+/// R3：PDF 跨 zoom——重开 zoom 重置为 1.0（P2，fit-width 基准）后仅恢复位置；随后**换档**
+/// 到 2.5，页内**显示比例**（frac）仍保持（防 frac 分母用 pt 高的退化——同档往返测不出，
+/// 必须跨档断言：存档 1.5 → 重开重置 1.0 → 换档 2.5，三段显示分母各不相同）。
+/// P2 下重开不再恢复保存 zoom（旧的「恢复 1.5」断言已删除：那是 P2 明确翻转的旧语义）。
 #[gpui::test]
 async fn restore_pdf_frac_survives_zoom_switch(cx: &mut TestAppContext) {
     if pdf::test_util::missing_pdf_fixture() {
@@ -632,7 +634,8 @@ async fn restore_pdf_frac_survives_zoom_switch(cx: &mut TestAppContext) {
     let saved = cx.update(|_, cx| pv.read(cx).reading_progress().unwrap());
     assert!((saved.2 - 1.5).abs() < 1e-3, "保存档应为 1.5（saved.zoom={}", saved.2);
 
-    // 关 tab → 保存；重开 → 自动恢复（应把 zoom 恢复回 1.5 + 按该档布局恢复位置）。
+    // 关 tab → 保存；重开 → 自动恢复（P2：zoom **不**恢复回 1.5，而是重置为 1.0 fit-width，
+    // 只恢复页 + 页内比例）。
     cx.update(|window, cx| {
         app.update(cx, |app, cx| app.remove_tab(idx, window, cx));
     });
@@ -652,9 +655,11 @@ async fn restore_pdf_frac_survives_zoom_switch(cx: &mut TestAppContext) {
         .update(|_w, cx| tab_pdf(&app.read(cx).model.borrow().tabs[idx2]).unwrap().clone());
     settle_frames(cx, 6);
     let restored = cx.update(|_, cx| pv2.read(cx).reading_progress().unwrap_or((0, 0.0, 0.0)));
+    // P2：重开 PDF zoom 重置为 1.0（fit-width 适配宽基准），不再恢复保存档（存档 1.5 被忽略；
+    // 恢复位置照旧，见下两条断言）。
     assert!(
-        (restored.2 - 1.5).abs() < 1e-3,
-        "R3：重开应恢复保存档 zoom=1.5（restored.zoom={}", restored.2
+        (restored.2 - 1.0).abs() < 1e-3,
+        "P2：重开 zoom 应重置为 1.0（fit-width），restored.zoom={}", restored.2
     );
     let (rpage, rfrac) = (restored.0, restored.1);
     assert_eq!(rpage, saved.0, "R3：重开页下标一致");
@@ -666,6 +671,7 @@ async fn restore_pdf_frac_survives_zoom_switch(cx: &mut TestAppContext) {
 
     // 档 B = 2.5：程序换档（gpui 缩放重锚保持**页内显示比例**，已由 layout 单测锁契约）；
     // 若恢复公式/读数用 pt 高当分母，换档后该比例会以 `pw/pt_w` 因子漂移 → 跳出容差。
+    // 本用例现经三段显示分母验证：存档 1.5 → 重开重置 1.0（上条 rfrac 断言）→ 换档 2.5。
     cx.update(|_, cx| {
         pv2.update(cx, |v, _| v.set_zoom(2.5));
     });

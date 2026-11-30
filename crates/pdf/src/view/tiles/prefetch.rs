@@ -192,7 +192,12 @@ impl PdfViewer {
             // churn；仅「全无底」的空页（真正 placeholder）才由新 preview 填一次（拍板：
             // 与 dispatch 侧 `maybe_dispatch_zoom_preview` 的 armed「有底不派」守卫对称）。
             if self.zoom_armed
-                && (s.cover.is_some() || s.prev_cover.is_some() || s.prefetch_cover.is_some())
+                && (s.cover.is_some()
+                    || s.prev_cover.is_some()
+                    || s.prefetch_cover.is_some()
+                    // **D2 高倍过渡活基**：`zoom_base` 在供的页已有真密度底，新 preview 到
+                    // 只会被链挡住/徒增逐档换密 churn（与 dispatch 侧守卫对称）。
+                    || !s.zoom_base.is_empty())
             {
                 continue;
             }
@@ -423,7 +428,13 @@ impl PdfViewer {
             // churn；仅「全无底」的空页（真正 placeholder）才派一次垫底。与 collect 侧
             // `collect_prefetch_cover_results` 的 armed「有底不换」守卫对称（一面不派、一面
             // 不写，手势期 low-dens 底稳定）。
-            if slot.cover.is_some() || slot.prev_cover.is_some() || slot.prefetch_cover.is_some() {
+            if slot.cover.is_some()
+                || slot.prev_cover.is_some()
+                || slot.prefetch_cover.is_some()
+                // **D2 高倍过渡活基**：`zoom_base`（上一档真密度瓦片马赛克）在供的页已是该档
+                // 最锐底图（比 0.5 预览高 2× 密度），不派新档 preview（防逐档换密 churn）。
+                || !slot.zoom_base.is_empty()
+            {
                 continue;
             }
             // 当前密度守卫：满密 cover 已是当前档 → 页已锐利无需 preview；当前档 preview

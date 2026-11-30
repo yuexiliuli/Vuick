@@ -80,6 +80,9 @@ impl PdfViewer {
             if let Some(arc) = slot.prev_cover.take() {
                 drops.push(arc);
             }
+            // D2 高倍过渡活基随 R8 门控翻转一并回收（旧格式马赛克不得混新格式重栅，K14）。
+            slot.zoom_base.drain(..).for_each(|ts| drops.push(ts.image));
+            slot.zoom_base_scale = 0.0;
             if let Some(arc) = slot.thumb.take() {
                 drops.push(arc);
             }

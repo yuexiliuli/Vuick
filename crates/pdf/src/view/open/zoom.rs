@@ -4,6 +4,36 @@
 
 use super::super::*;
 
+/// 非溢出档缩放「视口中心锚」（P1，Folio-Flow 语义）：缩放前后**视口中心对应的文档 y
+/// 保持不变**（页未超过窗口时不随鼠标 y 平移）。
+///
+/// 连续页列：页宽随缩放线性、但 `PAGE_PAD_Y`/`PAGE_GAP` 常量不缩放 → 不能「整段 ×ratio」，
+/// 须锚「视口中心所在页 K」的页内相对位置：`top_new[K] + frac × (h_old × ratio) − vh/2`
+/// （与 [`zoom_rescroll_anchor`] 同构，仅把锚点从「视口顶」换成「视口中心」；`frac` 由
+/// 缩放前视口中心的页内位置定，缩放回原档无漂移，合约见 zoom_rescroll_anchor 注释）。
+/// 分页页拍是均匀缩放（display = 布局×zoom，含 paddings）→ 中心映射线性 `cy×ratio`，
+/// 在 `zoom_target_impl` 内直接给出，不走本函数。
+fn zoom_viewport_center_anchor(
+    dims: &[(f32, f32)],
+    tops_old: &[f32],
+    tops_new: &[f32],
+    page_width_old: f32,
+    ratio: f32,
+    scroll_y: f32,
+    viewport_h: f32,
+) -> f32 {
+    let cy = scroll_y + viewport_h / 2.0;
+    if tops_old.is_empty() && tops_new.is_empty() {
+        return scroll_y * ratio;
+    }
+    let k = first_visible_page(dims, tops_old, page_width_old, cy);
+    let top_old = tops_old.get(k).copied().unwrap_or(0.0);
+    let top_new = tops_new.get(k).copied().unwrap_or(top_old * ratio);
+    let h_old = display_height(dims[k], page_width_old).max(f32::EPSILON);
+    let frac = ((cy - top_old) / h_old).clamp(0.0, 1.0);
+    top_new + frac * (h_old * ratio) - viewport_h / 2.0
+}
+
 impl PdfViewer {
     /// 程序化设置**阅读缩放**倍数（clamp 到 [ZOOM_MIN, ZOOM_MAX]），并按
     /// [`layout::zoom_rescroll_anchor`] 把当前滚动重锚到**页内显示比例不变**（页顶线性缩放 +
@@ -146,6 +176,27 @@ impl PdfViewer {
         self.total_height = total;
         // 分页锚存在性提前探（paged_anchor 随后被 move 进 if-let）。
         let has_paged_anchor = paged_anchor.is_some();
+        // 视口宽高 + **横向内容宽 / 溢出判据**（提前求，供纵向锚「溢出=鼠标锚 vs 非溢出=视口
+        // 中心锚」分派）。内容宽 = 可视宽与内容更宽者的较大者。**分页页拍的容器内容宽 =
+        // `spread_max × zoom`**（渲染容器 `.w(spread_max*zoom)`，见 render_pdf_pages_paged）——
+        // 若按连续的 `page_width + 2·PAD` 算会把横向量程算小（分页双页 + gap 常远超单页宽）→
+        // 分页横向缩放锚被错误早钳（鼠标 x 失守，且 `new_x` clamp 与 DOM 实测范围不符）。
+        // `overflow = 内容宽 > 视口`（可横向平移）→ 鼠标锚；否则非溢出 → 视口中心锚（P1）。
+        let viewport_w = f32::from(self.scroll.bounds().size.width);
+        let viewport_h = f32::from(self.scroll.bounds().size.height);
+        let content_w = if self.paged_mode_active() {
+            let spread = self
+                .paged_layout_cell
+                .borrow()
+                .as_ref()
+                .map(|l| l.spread_max * self.zoom.max(0.01))
+                .unwrap_or_else(|| new_w + 2.0 * PAGE_PAD_X);
+            viewport_w.max(spread)
+        } else {
+            viewport_w.max(new_w + 2.0 * PAGE_PAD_X)
+        };
+        let max_sx = (content_w - viewport_w).max(0.0);
+        let overflow = max_sx > 1e-3;
         // **鼠标焦点锚**（缩放目标 = 鼠标所指页面点，连续 / Facing 两模式同式）：缩放前
         // `window_to_pt` 已把鼠标定位到页内 PDF 点 `focus`。缩放后先求该点在「新布局 +
         // 旧滚动」下的窗口位 `after`（[`super::view::input::PdfViewer::pt_to_window`]，与
@@ -186,8 +237,31 @@ impl PdfViewer {
                 _ => (None, None),
             },
         };
+        // 纵向锚三态分派（P1）：
+        // - 顶锚（无任何页内焦点，`mouse_y == None`）→ 既有 Z1/分页重锚（不变，含沟槽顶锚测）；
+        // - **溢出档**（页内容宽 > 视口）→ 鼠标 y 锚（原样，K192 语义：页超窗以鼠标为焦点）；
+        // - **非溢出档**（P1，Folio）→ 以**视口中心**为锚：缩放前后视口中心对应的文档 y 保持
+        //   不变（页未超窗时不随鼠标 y 平移；横向另行居中、见下方非溢出分派）。
+        // 分页非溢出 = 均匀缩放（display = 布局×zoom，含 paddings）→ 中心映射线性 `cy×ratio`；
+        // 连续非溢出 = 锚「视口中心所在页 K」的页内相对位置（页顶线性缩放 + 页内偏移同比，
+        // PAD/GAP 常量不缩放，与 zoom_rescroll_anchor 同构，仅锚点从视口顶换到视口中心）。
         let new_y = match mouse_y {
-            Some(ny) => ny,
+            Some(ny) if overflow => ny,
+            Some(_) => {
+                if self.paged_mode_active() {
+                    (sy + viewport_h / 2.0) * ratio - viewport_h / 2.0
+                } else {
+                    zoom_viewport_center_anchor(
+                        &self.dims,
+                        &old_tops,
+                        &self.page_tops,
+                        old_w,
+                        ratio,
+                        sy,
+                        viewport_h,
+                    )
+                }
+            }
             None => {
                 if let Some((r0, sy_old, pl_fit)) = paged_anchor {
                     // 分页精确锚：pl_old/pl_new = pl_fit × 旧/新 zoom（显示口径），
@@ -207,7 +281,6 @@ impl PdfViewer {
         // 这里按新布局量程先 clamp，并把 `last_scroll_y` 回写为 clamp 后值（防 S1 假速度），
         // 横向量程同款（内容宽 = 可视宽与页宽+边距的较大者，`zoom==1` 适配宽时恒 0）。
         // 分页页拍的纵向量程按 PagedLayout 总高 × zoom（分页滚动范围 ≠ 连续 total_height）。
-        let viewport_h = f32::from(self.scroll.bounds().size.height);
         let max_sy = if has_paged_anchor {
             self.paged_layout_cell
                 .borrow()
@@ -218,23 +291,6 @@ impl PdfViewer {
             (self.total_height - viewport_h).max(0.0)
         };
         let new_y = new_y.clamp(0.0, max_sy);
-        let viewport_w = f32::from(self.scroll.bounds().size.width);
-        // 横向内容宽 = 可视宽与内容更宽者的较大者。**分页页拍的容器内容宽 = `spread_max ×
-        // zoom`**（渲染容器 `.w(spread_max*zoom)`，见 render_pdf_pages_paged）——若按连续
-        // 的 `page_width + 2·PAD` 算会把横向量程算小（分页双页 + gap 常远超单页宽）→ 分页
-        // 横向缩放锚被错误早钳（鼠标 x 失守，且 `new_x` clamp 与 DOM 实测范围不符）。
-        let content_w = if self.paged_mode_active() {
-            let spread = self
-                .paged_layout_cell
-                .borrow()
-                .as_ref()
-                .map(|l| l.spread_max * self.zoom.max(0.01))
-                .unwrap_or_else(|| new_w + 2.0 * PAGE_PAD_X);
-            viewport_w.max(spread)
-        } else {
-            viewport_w.max(new_w + 2.0 * PAGE_PAD_X)
-        };
-        let max_sx = (content_w - viewport_w).max(0.0);
         // **横向量程通道统一结算**（渲染 / 命中 / 横向量程三处同口径，K153；D2：跨档不跳）：
         // 屏幕 x 恒等式 `m = 容器原点 + column_left + xoff − sx`；要 `column_left(w1)+lx1 +
         // new_xoff − new_sx = m` ⇒ `new_xoff − new_sx = (old_xoff − old_sx) − delta`（delta =
@@ -251,7 +307,7 @@ impl PdfViewer {
         let old_xoff = self.x_zoom_offset;
         let x_top = mouse_y.is_none(); // 顶锚（无任何页内焦点）
         let x_keep = !x_top && x_delta.is_none(); // 沟槽兜底：维持既有通道值
-        if max_sx > 1e-3 {
+        if overflow {
             // 横向溢出：横向锚走既有滚动量程 `[0, max_sx]`，偏移恒 0。
             self.x_zoom_offset = 0.0;
             self.last_mouse_focus = None;
@@ -264,15 +320,11 @@ impl PdfViewer {
             };
             self.scroll.set_offset(gpui::point(px(-new_x), px(-new_y)));
         } else {
-            // 非溢出：横向滚动恒 0，横向由 `x_zoom_offset` 承担（居中 = 0，正值 = 页列右移）。
-            let max_xoff = self.nonoverflow_max_xoff(new_w);
-            self.x_zoom_offset = if let Some(delta) = x_delta {
-                (old_xoff - sx - delta).clamp(-max_xoff, max_xoff)
-            } else if x_keep {
-                old_xoff
-            } else {
-                0.0
-            };
+            // 非溢出（P1：页内容宽 ≤ 视口）：横向以**视口中心**为锚——`x_zoom_offset` 恒 0
+            // （页列居中，不再随鼠标 x 平移；普通滚动 `reset_x_zoom` 亦归 0，语义一致）；
+            // 纵向已在上面按「视口中心锚」（有鼠标焦点）或「顶锚」（无焦点）给出。横向滚动
+            // 恒 0（非溢出无横向量程）。
+            self.x_zoom_offset = 0.0;
             self.scroll.set_offset(gpui::point(px(0.), px(-new_y)));
         }
         // S1 缩放源头治理：重锚把 scroll offset 同比缩放后，滚动速度「账面」与滚动锚点立即
