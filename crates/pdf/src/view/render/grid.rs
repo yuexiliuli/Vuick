@@ -3,8 +3,8 @@
 //! 升 `pub(super)`；其余（覆盖层 / 插入线 / 卡构建）仅本模块内用，保持私有。
 
 use super::super::*;
-use gpui::prelude::FluentBuilder as _;
 use gpui::StyledImage as _;
+use gpui::prelude::FluentBuilder as _;
 
 impl PdfViewer {
     /// 已加载正文的**网格视图**（`grid_mode` 时）：顶部一条 wave5 工具栏（全选/清空/退出 +
@@ -18,7 +18,11 @@ impl PdfViewer {
     /// 见 `build_grid_cards`）；普通单击卡 → 切换该页选中态（**留在网格**）、双击 →
     /// 退出网格 + `scroll_to_page(该页)`（wave3 跳页语义迁到双击）。滚动偏移、缩略图槽
     /// 均独立于单列状态，切模式互不干扰。
-    pub(super) fn render_pdf_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_pdf_grid(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let canvas = self.bg.unwrap_or_else(|| Self::default_canvas(cx));
         let (page_bg, page_border) = Self::page_card_colors(cx);
         let (vw, vh) = self.grid_viewport(window);
@@ -64,6 +68,10 @@ impl PdfViewer {
         let offset = f32::from(-self.grid_scroll.offset().y);
         // 行带虚拟化：仅物化「可视行 ±1 行」的页卡，其余不建 DOM（对齐页列虚拟化口径）。
         // 观测探针（headless 断言虚拟化的确定性证据）：记录本帧实际物化区间与卡数。
+        // **body 恒渲染（Folio 忠实重构 2026-11-30）**：同阅读路径——morph 活跃期**不再抑制**
+        // 网格 body 卡，下层网格体照常物化渲染（缩略图由 `schedule_grid_thumbs` 常态调度预取，
+        // 揭示时已就绪），单影由不透明遮罩保证；`#pdf-grid` 容器宽=vw/高=total 占位不变、
+        // 滚动条量程不变。`grid_scroll` 风暴检测/缩略图调度照常。
         let mut cards: Vec<gpui::AnyElement> = match grid_visible_range(&layout, offset, vh) {
             Some((start, end)) => {
                 self.obs.grid_last_range.set((start, end));
@@ -102,6 +110,10 @@ impl PdfViewer {
             .children(cards);
         // 布局用毕（content 已建，后续不再读 layout）→ move 回缓存供下帧复用（命中下帧零分配）。
         *self.grid_layout_cache.borrow_mut() = Some((fp, layout));
+        // 模式切换动画 to_rects 解析挂点（网格分支补发）：本帧网格布局已就绪（grid_viewport
+        // 现算 vw/vh），进入网格（阅读 → 网格）时 `ensure_window_grid` 首帧无布局 → 此处补
+        // resolve；幂等（已 resolved 早退）。
+        self.resolve_mode_morph(window);
         div()
             .id("pdf-grid-root")
             .debug_selector(|| "pdf-grid-root".into())
@@ -112,6 +124,17 @@ impl PdfViewer {
             // wave6：网格根聚焦本视图焦点句柄 → 拖拽中 Esc 可达 `on_key_down` 取消拖拽。
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
+            // 网格区**任意**鼠标按下（背景/内容，含卡——卡挂点先跑记录 grid_press、本处兜底）
+            // = 用户直接操作 → 取消进行中的形态变换过渡（真单影抑制期网格卡不可点，点的是
+            // 背景/内容区；滚轮/滚动条已覆盖，此处在兜「空区点击」；morph 无 → no-op）。
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _ev, _window, cx| {
+                    if this.morph_running_resolved() {
+                        this.cancel_mode_morph(cx);
+                    }
+                }),
+            )
             // wave6 松手收尾：网格根任一松手（卡/内容/padding/工具条）都结算拖拽或单击；
             // 网格外松手（窗口外 / 根之外）→ 放弃（`on_mouse_up_out`）。
             .on_mouse_up(
@@ -303,7 +326,8 @@ impl PdfViewer {
                 None => {
                     // 完全无图（无当前桶、也无旧桶桥）才画占位——网格占位计数。与单列
                     // `loading_placeholder_hits` 对称但独立（单列计数不覆盖网格卡路径）。
-                    self.obs.grid_placeholder_hits
+                    self.obs
+                        .grid_placeholder_hits
                         .set(self.obs.grid_placeholder_hits.get() + 1);
                     // 批G1 跨模式底图复用（接缝最小）：可视带内页若已有**阅读缓存/槽位底图**
                     // （cover → mid → prefetch_cover → thumb 依次取可用者），以其作首屏底图
@@ -438,7 +462,14 @@ impl PdfViewer {
             card = card
                 .on_mouse_down(
                     MouseButton::Left,
-                    cx.listener(move |this, ev: &MouseDownEvent, _w, _cx| {
+                    cx.listener(move |this, ev: &MouseDownEvent, _w, cx| {
+                        // morph 活跃且已 resolve 时的网格卡单击 = 用户直接操作 → 取消过渡
+                        // （用新布局）；双击退网格链路仍受 pending guard 保护——`grid_click_commit`
+                        // 同栈先 `set_grid_mode(false)` 建**新** grid→reading 会话（pending 未
+                        // resolve），下方 `grid_drag_release`/`scroll_to_page` 不会误杀它。
+                        if this.morph_running_resolved() {
+                            this.cancel_mode_morph(cx);
+                        }
                         this.grid_press = Some(GridPress {
                             page: i,
                             modifiers: ev.modifiers,

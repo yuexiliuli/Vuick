@@ -12,8 +12,8 @@
 //! `` `pub(super)` ``（视图子树内可见）互调。
 
 use super::*;
-use crate::pdf::parser::grid_bucket_width;
 use crate::pdf::PdfTextChar;
+use crate::pdf::parser::grid_bucket_width;
 
 /// Windows 实时硬件态 Ctrl 探测：gpui 事件/window 修饰键在真机恒 false（GetKeyState
 /// 线程消息队列态带不出），以 `GetAsyncKeyState(VK_CONTROL)` 读实时硬件态兜底——
@@ -107,11 +107,15 @@ fn line_char_bounds(text: &PageText, ci: usize) -> (usize, usize) {
     let ci = ci.min(n - 1);
     let bucket = row_bucket_pt(text.rotation_quarters, &text.chars[ci]);
     let mut lo = ci;
-    while lo > 0 && (row_bucket_pt(text.rotation_quarters, &text.chars[lo - 1]) - bucket).abs() < 1e-3 {
+    while lo > 0
+        && (row_bucket_pt(text.rotation_quarters, &text.chars[lo - 1]) - bucket).abs() < 1e-3
+    {
         lo -= 1;
     }
     let mut hi = ci;
-    while hi + 1 < n && (row_bucket_pt(text.rotation_quarters, &text.chars[hi + 1]) - bucket).abs() < 1e-3 {
+    while hi + 1 < n
+        && (row_bucket_pt(text.rotation_quarters, &text.chars[hi + 1]) - bucket).abs() < 1e-3
+    {
         hi += 1;
     }
     (lo, hi)
@@ -129,6 +133,11 @@ impl PdfViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 滚轮（普通滚动 / Ctrl 缩放）任一都 = 用户直接操作 → 取消进行中的形态变换过渡
+        // （用新布局；`cancel_mode_morph` 在 start/zoom 前先立即可用新布局响应滚轮）。
+        if self.morph_running_resolved() {
+            self.cancel_mode_morph(cx);
+        }
         // 仅 Ctrl+滚轮缩放；普通滚轮不拦截（交给滚动容器）。
         //
         // Ctrl 判定 = 事件自带修饰键 ∪ 窗口侧当前修饰键 ∪ Windows 实时硬件键（三重并集）：
@@ -213,14 +222,14 @@ impl PdfViewer {
             // 捕获 `ZoomMouseFocus`（鼠标窗位 + 页内 PDF 点），缩放前后该内容点钉在鼠标
             // 屏幕位（连续/Facing 两模式同生）；命中空白（沟槽/留白/状态栏）→ `None` →
             // 与无焦点 `adjust_zoom` 完全一致（视口顶锚，既有 Z1 语义）。
-            let focus = self.window_to_pt(window, event.position).map(|(page, px, py)| {
-                ZoomMouseFocus {
+            let focus = self
+                .window_to_pt(window, event.position)
+                .map(|(page, px, py)| ZoomMouseFocus {
                     pos: event.position,
                     page,
                     px,
                     py,
-                }
-            });
+                });
             self.adjust_zoom_mouse(factor, focus, window, cx);
         }
         cx.stop_propagation();
@@ -278,7 +287,7 @@ impl PdfViewer {
     ///   时页宽基线随容器收敛，哪怕容器临时窄于页宽+边距（窗口回退基线未收敛的瞬时
     ///   ~46px 级溢出），也仍按「选中文本」处理——否则 shell b1 在打开头几帧即拖选会
     ///   被误切进平移（选中路径回归）。
-///
+    ///
     /// 溢出时左键拖拽语义从「选中文本」切换为「平移页面」（行为表见 [`Self::on_mouse_down`]）。
     pub(crate) fn horizontal_overflow(&self) -> bool {
         self.scroll.max_offset().x > px(1.) && self.zoom > 1.0 + 1e-4
@@ -481,6 +490,10 @@ impl PdfViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 鼠标点击 = 用户直接操作 → 取消进行中的形态变换过渡（用新布局）。
+        if self.morph_running_resolved() {
+            self.cancel_mode_morph(cx);
+        }
         self.focus_handle.focus(window, cx);
         self.sel_card = None;
         if event.button != MouseButton::Left {
@@ -554,6 +567,12 @@ impl PdfViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 鼠标移动：**仅主动交互**（按住平移 / 拖选）才取消形态变换——裸悬停（无按键）让
+        // 动画播完（Folio「点击/拖拽/滚动/缩放才取消」；评审 A-E/B-F 收敛）。真实滚动位移 /
+        // wheel / 滚动条漂移 / 键盘 / 程序化跳页缩放由各自挂点保留取消链。
+        if (self.panning || self.selecting) && self.morph_running_resolved() {
+            self.cancel_mode_morph(cx);
+        }
         if self.panning {
             let delta = window.mouse_position() - self.pan_origin;
             self.scroll.set_offset(self.pan_offset0 + delta);
@@ -592,6 +611,10 @@ impl PdfViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 鼠标松手 = 用户直接操作 → 取消进行中的形态变换过渡（用新布局；幂等）。
+        if self.morph_running_resolved() {
+            self.cancel_mode_morph(cx);
+        }
         // 平移模式松手：结束平移、不弹选中菜单。放最前（先于 `if !self.selecting`）。
         if self.panning {
             self.panning = false;
@@ -634,6 +657,10 @@ impl PdfViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 键盘 = 用户直接操作 → 取消进行中的形态变换过渡（用新布局；幂等）。
+        if self.morph_running_resolved() {
+            self.cancel_mode_morph(cx);
+        }
         let m = event.keystroke.modifiers;
         // P3：仅在实际状态变更分支置 changed（末尾据此 notify；未命中任何键不 notify）。
         let mut changed = false;
@@ -644,11 +671,7 @@ impl PdfViewer {
         // 旋转（切3）：Ctrl+R 顺旋 90°（quarter=+1）、Ctrl+Shift+R 逆旋 90°（quarter=−1），
         // 仅阅读态（非网格）对「旋转前当前页」（索引同页）生效；命中 → stop_propagation 不
         // 冒泡给全局（切3 已核实全仓 ctrl-r 无占用：base/actions.rs 的 ctrl-right 是方向键）。
-        if (m.control || m.platform)
-            && !m.alt
-            && event.keystroke.key == "r"
-            && !self.grid_mode
-        {
+        if (m.control || m.platform) && !m.alt && event.keystroke.key == "r" && !self.grid_mode {
             let q = if m.shift { -1 } else { 1 };
             if let Some((pg, _)) = self.current_page() {
                 self.rotate_pages(vec![pg.saturating_sub(1)], q, cx);
@@ -746,14 +769,15 @@ impl PdfViewer {
         // 分页页拍（R4）：页内容原点 = `paged_display_rect(page).origin`（唯一显示矩形源，
         // 水平按视口居中，与渲染定位同源），页内局部坐标加在其上、再加滚动偏移 → 窗口坐标。
         if self.paged_mode_active()
-            && let Some(rect) = self.paged_display_rect(page) {
-                let cx = rect.x + lx;
-                let cy = rect.y + ly;
-                return gpui::point(
-                    px(bounds.left().as_f32() + cx + off.x.as_f32()),
-                    px(bounds.top().as_f32() + cy + off.y.as_f32()),
-                );
-            }
+            && let Some(rect) = self.paged_display_rect(page)
+        {
+            let cx = rect.x + lx;
+            let cy = rect.y + ly;
+            return gpui::point(
+                px(bounds.left().as_f32() + cx + off.x.as_f32()),
+                px(bounds.top().as_f32() + cy + off.y.as_f32()),
+            );
+        }
         let page_width = self.page_width();
         let wrap_w = self.wrap_width(window, page_width);
         // 连续页列水平原点 = `column_left + x_zoom_offset`（非溢出鼠标缩放偏移，命中同口径）。

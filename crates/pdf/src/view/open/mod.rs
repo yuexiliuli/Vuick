@@ -241,6 +241,8 @@ impl PdfViewer {
             grid_rotate_anim: None,
             // 模式切换淡入沉降（slice3 简化版）：初始世代 0（新开无切换）。
             mode_switch_gen: 0,
+            morph: None,
+            last_grid_ui_scroll_y: 0.0,
             // wave5 网格多选：进入/退出网格时清空，见 `set_grid_mode`
             grid_selected: HashSet::new(),
             grid_anchor: None,
@@ -326,9 +328,7 @@ impl PdfViewer {
             // file_tree_ops 的「background spawn → 回主线程落地」范式。
             let outlines = cx
                 .background_executor()
-                .spawn(async move {
-                    worker.request_outlines(doc_id).recv().unwrap_or_default()
-                })
+                .spawn(async move { worker.request_outlines(doc_id).recv().unwrap_or_default() })
                 .await;
             let _ = weak.update(cx, |this, cx| {
                 // doc_id 守卫：仅当实体仍是同一文档（加载/重载未切走 doc_id）才写入——防
@@ -352,6 +352,10 @@ impl PdfViewer {
         outlines: Vec<PdfOutlineEntry>,
         cx: &mut Context<Self>,
     ) {
+        // 文档重载（页数/页面身份变化的装载分支）先清进行中的形态变换：morph 图经 body-shared
+        // 守卫入回收 + morph=None，防「重载恰在 320ms 过渡窗内 → 旧文档覆盖层残影 ≤470ms +
+        // 一帧重传闪」（评审 A-H）。槽/缩略图随后由本 fn 重置，故最先执行；不误伤正常完成路径。
+        self.cancel_mode_morph_quiet();
         // S1：稳定纵横比锚与旋转判别前置——`pending_rotation` 在 `rotate_pages` Ok 分支
         // 置位、此处消费（`take`）；`prev_len` 在 `dims` 被替换前定格（旋转不改页数则
         // 新 len == prev_len）。
@@ -488,6 +492,12 @@ impl PdfViewer {
         if page_index >= self.dims.len() {
             return;
         }
+        // 程序化跳页 = 直接操作 → 取消进行中的形态变换过渡（仅 resolved 且 running；
+        // pending 不取消——`grid_click_commit` 同栈先 `set_grid_mode(false)` 建新会话、
+        // 再 scroll_to_page，此时新会话未 resolve，不得误杀过渡目标）。
+        if self.morph_running_resolved() {
+            self.cancel_mode_morph_quiet();
+        }
         // 跳页 = 确定性锚事件：复位非溢出水平偏移/沟槽兜底锚（回中，见复位规则）。
         self.reset_x_zoom();
         if self.paged_mode_active()
@@ -525,6 +535,11 @@ impl PdfViewer {
         if page_index >= self.dims.len() {
             return;
         }
+        // 程序化跳页（状态栏页码输入框）= 直接操作 → 取消进行中的形态变换过渡（同
+        // `scroll_to_page` 口径：仅 resolved 且 running，pending 不取消）。
+        if self.morph_running_resolved() {
+            self.cancel_mode_morph_quiet();
+        }
         // 跳页 = 确定性锚事件：复位非溢出水平偏移/沟槽兜底锚（回中，同 scroll_to_page）。
         self.reset_x_zoom();
         if self.paged_mode_active()
@@ -543,8 +558,7 @@ impl PdfViewer {
             let vh = f32::from(self.scroll.bounds().size.height);
             let cell_h = layout.cell_h.get(page_index).copied().unwrap_or(0.0);
             let row_top_z = layout.row_top[r] * zoom;
-            let mag =
-                (row_top_z - (vh - cell_h * zoom) / 2.0).clamp(0.0, self.paged_max_scroll());
+            let mag = (row_top_z - (vh - cell_h * zoom) / 2.0).clamp(0.0, self.paged_max_scroll());
             self.scroll.set_offset(gpui::point(px(0.), px(-mag)));
             return;
         }
@@ -747,11 +761,17 @@ impl PdfViewer {
         if self.page_mode == mode && !self.grid_mode {
             return;
         }
+        // 模式切换动画（2026-11-30）：翻转前按当前模式可见带捕捉 from_rects + 源位图建会话。
+        // 网格互斥路径（grid 中选新页拍）先经本处捕捉（from = 网格），随后
+        // `set_grid_mode(false)` 再用网格带重建会话——后建覆盖先建，语义 = 「网格 → 阅读」。
+        self.begin_mode_morph(cx);
         // 真实阅读模式翻转（非网格态）：翻转前捕获，供页对应重锚。
         let real_flip = self.page_mode != mode;
-        // 模式切换淡入沉降（slice3 简化版）：真实翻转 → 世代 +1（render 用它键控 with_animation
-        // 重启 opacity 淡入）。不改布局几何，仅视觉淡入。
-        if real_flip && !self.grid_mode {
+        // 模式切换淡入沉降（slice3 简化版）：真实翻转**且未建 morph 会话** → 世代 +1
+        // （render 用它键控 with_animation 重启 0.7→1 opacity 淡入）。morph 流程由不透明
+        // 覆盖层承担视觉、根层恒 1.0 —— 世代只在「无 morph 的兜底切换」步进，防 morph 结束
+        // 重挂同 id 的 with_animation 重放淡入 = 完成骤暗闪烁（Folio 深研钉死根因）。
+        if real_flip && !self.grid_mode && self.morph.is_none() {
             self.mode_switch_gen += 1;
         }
         // 模式切换 = 非「鼠标缩放」水平位移 → 复位非溢出水平偏移（回中，见复位规则）。

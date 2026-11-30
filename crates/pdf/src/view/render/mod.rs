@@ -91,6 +91,13 @@ impl Render for PdfViewer {
         };
         // Phase B1：选中弹卡（独立 deferred 浮层，随滚动/重选/点外/Esc 关闭）。
         let sel_overlay = self.sel_card_element(window, cx);
+        // 模式切换动画覆盖层（2026-11-30 本线）：活跃时叠加三模式逐页形态变换（每帧
+        // 插值矩形 + 缓存位图拉伸）；结束/取消后 `self.morph` 为 None → 不生成（回落新布局
+        // body 呈现最终态）。**真单影**：morph 活跃期 body**恒渲染**（三路页卡照常物化，见
+        // 各渲染路径的「body 恒渲染」注释——不抑制，base/瓦片常态预取），单影语义由本覆盖层
+        // 的**不透明遮罩**（主题 canvas 底 + 飞行页图）保证 → 背景均匀、无「底图透窗」闪烁
+        // （视觉契约 = Folio-Flow 不透明白底）。
+        let morph_overlay = self.morph_overlay_element(canvas);
 
         // 外层：PDF 主体铺满画布。目录已统一由侧边栏提供，此处不再有内部目录面板。
         let root = div()
@@ -144,12 +151,21 @@ impl Render for PdfViewer {
                             }),
                     ),
             )
-            .when_some(sel_overlay, |this, o| this.child(o));
-        // 模式切换淡入沉降（slice3 简化版）：根层 opacity 0.7→1 淡入 ~200ms ease-out。
-        // id 含 `mode_switch_gen`——每次切换 gen+1 → 动画重启；reduce_motion 由 `with_animation`
-        // 自动跳终态（oneshot 落 opacity=1、不调度帧，K12）。**仅 opacity，不改布局几何**
-        // （根层尺寸不变、AnimationElement 布局透明，不影响 rect/命中/滚动）；div 无 transform，
-        // 故「沉降」以淡入替代（无白框/越界）。
+            .when_some(sel_overlay, |this, o| this.child(o))
+            // 模式切换动画覆盖层置顶（在三路 body 与滚动条之上）；零监听 → 事件透传。
+            .when_some(morph_overlay, |this, m| this.child(m));
+        // 模式切换淡入沉降（slice3 简化版，2026-11-30 Folio 重构成 axios）：根层 opacity
+        // 0.7→1 轻淡入 ~200ms ease-out，**仅非 morph 兜底切换**触发（`mode_switch_gen` 只在
+        // 无 morph 会话的切换时自增，见 open/mod.rs/grid.rs）——morph 流程由不透明覆盖层承担
+        // 视觉、根层恒 1.0。
+        // ⚠️ 必须**全程挂载**（不能 `morph.is_none()` 时才挂 `else` 裸 root）：gpui
+        // `AnimationElement` 状态只结转本帧访问者（vendor window.rs:1196-1203），morph 期
+        // 该元素不在树、morph 结束重挂同 id → 全新 `AnimationState{start:now}`（vendor
+        // animation.rs:392-396）→ opacity 骤 0.7 再淡回 = **完成瞬间整根骤暗闪烁**（Folio
+        // 深研钉死根因）。全程挂载 + id 稳定（morph 切换不自增 gen）→ 状态停在 1.0、零重启。
+        // 仅 opacity，不改布局几何（根层尺寸不变、AnimationElement 布局透明，不影响
+        // rect/命中/滚动）；with_animation 自动尊重 reduce_motion（K12）；morph 活跃期根层
+        // opacity 亦恒 1（gen 未自增 → 动画不重启，覆盖层不被叠加变暗）。
         use gpui::AnimationExt as _;
         root.with_animation(
             format!("pdf-mode-fade-{}", self.mode_switch_gen),
@@ -157,6 +173,7 @@ impl Render for PdfViewer {
                 .with_easing(|t: f32| 1.0 - (1.0 - t).powi(3)),
             |el, v| el.opacity(0.7 + 0.3 * v),
         )
+        .into_any_element()
     }
 }
 
@@ -168,6 +185,64 @@ impl PdfViewer {
         ui::centered_placeholder(text)
             .color(page_border)
             .into_any_element()
+    }
+
+    /// 模式切换动画**根覆盖层**（三模式逐页形态变换）：`div#pdf-morph`（absolute inset_0
+    /// overflow_hidden，root 覆盖层坐标）内逐页 `div#pdf-morph-page-{i}`（absolute
+    /// left/top/w/h = 本帧插值矩形）+ `img(ImageSource::Render)` 显式 w/h 拉伸（允许轻微
+    /// 模糊，结束变清晰）。透明三态（双可见 1 / 离场 1−e / 进场 e）全程单调。
+    /// 覆盖层零监听 → 事件透传（K15）。id 前缀不与底层 `pdf-page-{i}` 祖先链冲突
+    /// （GlobalElementId 不同），无需 namespace。无会话 / 空页 → `None`（不生成）。
+    ///
+    /// **不透明遮罩**（2026-11-30 Folio 忠实重构）：body **从不抑制**（三路渲染恒常，见
+    /// 三路页卡），本覆盖层是**不透明底 + 飞行页图** 的不透明遮罩，把下层 body 盖住 =
+    /// 单影语义（非抑制）。背景 `.bg(canvas)` 恒不透明（画布色与根层 `pdf-viewer` 同源）——
+    /// 过渡期靠它不透光，防「下层透露出残影/闪烁」。
+    /// 揭幕重绑：几何完成后 overlay 各页 `img` 由 pump 重绑为 body 同一位图 Arc（同源同对象），
+    /// 摘下瞬间 overlay 末帧 == body 首帧像素 → 零质量 pop。
+    fn morph_overlay_element(&self, canvas: Hsla) -> Option<gpui::AnyElement> {
+        let morph = self.morph.as_ref()?;
+        if morph.pages.is_empty() {
+            return None;
+        }
+        // T4 GPU 重着色通道：源位图可能为 raw 原图（着色在 GPU 绘制时），覆盖层同携带
+        // 重着色参数防动画帧闪回未着色。CPU 路径直传最终着色图（recolor 参数为 None 无效果）。
+        let gpu_params = if self.gpu_recolor {
+            self.recolor.map(crate::recolor::to_image_recolor)
+        } else {
+            None
+        };
+        let mut container = div()
+            .id("pdf-morph")
+            .debug_selector(|| "pdf-morph".into())
+            .absolute()
+            .inset_0()
+            .overflow_hidden()
+            .bg(canvas);
+        for pg in &morph.pages {
+            let r = pg.rect;
+            let opacity = pg.opacity;
+            container = container.child(
+                div()
+                    .id(SharedString::from(format!("pdf-morph-page-{}", pg.page)))
+                    .debug_selector(move || format!("pdf-morph-page-{}", pg.page))
+                    .absolute()
+                    .left(px(r.x))
+                    .top(px(r.y))
+                    .w(px(r.w))
+                    .h(px(r.h))
+                    .opacity(opacity)
+                    .overflow_hidden()
+                    .child(
+                        img(ImageSource::Render(pg.img.clone()))
+                            .w(px(r.w))
+                            .h(px(r.h))
+                            .object_fit(ObjectFit::Fill)
+                            .recolor(gpu_params),
+                    ),
+            );
+        }
+        Some(container.into_any_element())
     }
 }
 

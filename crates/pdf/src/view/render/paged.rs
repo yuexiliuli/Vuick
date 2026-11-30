@@ -3,7 +3,9 @@
 //! 调用，升 `pub(super)`。
 
 use super::super::*;
-use super::overlays::{image_select_frame_color, search_active_color, search_hit_color, selection_color};
+use super::overlays::{
+    image_select_frame_color, search_active_color, search_hit_color, selection_color,
+};
 use gpui::prelude::FluentBuilder as _;
 
 impl PdfViewer {
@@ -43,6 +45,9 @@ impl PdfViewer {
         let vh_fit = viewport_h / zoom;
 
         let mut cards: Vec<gpui::AnyElement> = Vec::new();
+        // **body 恒渲染（Folio 忠实重构 2026-11-30）**：同连续路径——morph 活跃期**不再抑制**
+        // 分页 body 卡，下层最终布局照常物化渲染（base/瓦片由常态调度预取，揭示时已就绪），
+        // 单影由不透明遮罩保证；`#pdf-pages` 宽=spread/高=total 占位不变、滚动条量程不变。
         if layout.rows > 0 {
             // 连续自由滚动语义：视口相交的**全可见行**（行中位压到的下一行也算）± 1 行缓冲
             // 全部物化。行中停位可同时看到上下两行——旧的「只渲首行 r0、绝不露下一行」观感
@@ -55,41 +60,40 @@ impl PdfViewer {
                 vh_fit,
                 self.dims.len(),
                 RENDER_BUF_ROWS,
-            )
-                && start <= end
+            ) && start <= end
             {
-                    // 预取可见页文本层/图片盒（与连续阅读同节奏懒加载）。
-                    if !self.prev_fast {
-                        self.prefetch_texts(start, end);
-                        self.prefetch_images(start, end);
-                    }
-                    // P2 选区 / P3 检索 / 图片描框：与连续阅读同口径（本切片命中/视觉
-                    // 对齐随 S5b 再精修到 cell_rect_zoom；位图密度暂用既有 page_width）。
-                    let selection = self.selection();
-                    let sel_color = selection_color(cx);
-                    let hit_color = search_hit_color(cx);
-                    let active_color = search_active_color();
-                    let searching = !self.search_query.trim().is_empty();
-                    let img_color = image_select_frame_color(cx);
-                    let scale_factor = window.scale_factor();
-                    cards = self.build_visible_page_cards(
-                        start,
-                        end,
-                        page_width,
-                        scale_factor,
-                        viewport_h,
-                        self.wrap_width(window, page_width),
-                        selection,
-                        sel_color,
-                        searching,
-                        hit_color,
-                        active_color,
-                        img_color,
-                        page_bg,
-                        page_border,
-                        Some(&layout),
-                    );
+                // 预取可见页文本层/图片盒（与连续阅读同节奏懒加载）。
+                if !self.prev_fast {
+                    self.prefetch_texts(start, end);
+                    self.prefetch_images(start, end);
                 }
+                // P2 选区 / P3 检索 / 图片描框：与连续阅读同口径（本切片命中/视觉
+                // 对齐随 S5b 再精修到 cell_rect_zoom；位图密度暂用既有 page_width）。
+                let selection = self.selection();
+                let sel_color = selection_color(cx);
+                let hit_color = search_hit_color(cx);
+                let active_color = search_active_color();
+                let searching = !self.search_query.trim().is_empty();
+                let img_color = image_select_frame_color(cx);
+                let scale_factor = window.scale_factor();
+                cards = self.build_visible_page_cards(
+                    start,
+                    end,
+                    page_width,
+                    scale_factor,
+                    viewport_h,
+                    self.wrap_width(window, page_width),
+                    selection,
+                    sel_color,
+                    searching,
+                    hit_color,
+                    active_color,
+                    img_color,
+                    page_bg,
+                    page_border,
+                    Some(&layout),
+                );
+            }
         }
 
         let content = div()

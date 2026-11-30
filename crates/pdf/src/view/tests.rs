@@ -8,6 +8,9 @@
     use std::cell::RefCell;
     use std::rc::Rc;
 
+    // 模式切换逐页形态变换动画测试（独立子模块，见 tests/morph_tests.rs）。
+    mod morph_tests;
+
     /// 纯逻辑复现 minimal `PdfViewer`（**不触碰 pdfium**：不走 [`Self::new`]，无真实 PDF）。
     /// 只喂一页占位 dims + 初始滚动偏移，验证 `adjust_zoom` 的四件事：
     /// 1) 一档 = `1 + ZOOM_STEP`；2) 上下钳到 [`ZOOM_MIN`] / [`ZOOM_MAX`]（config::pdf 区间）；
@@ -134,6 +137,8 @@
                     paged_fingerprint: None,
                     grid_hold_on_reload: false,
             mode_switch_gen: 0,
+            morph: None,
+            last_grid_ui_scroll_y: 0.0,
                 };
                 // 先滚到文档中段（纵向负偏移），作为缩放重锚的基准。⚠️ 须落在新布局
                 // max_offset 内（600 < 放大一档后的 `total_new−viewport` ≈ 1249）——越界
@@ -396,6 +401,8 @@
                     paged_fingerprint: None,
                     grid_hold_on_reload: false,
             mode_switch_gen: 0,
+            morph: None,
+            last_grid_ui_scroll_y: 0.0,
                 }
             })
         });
@@ -563,6 +570,8 @@
                     paged_fingerprint: None,
                     grid_hold_on_reload: false,
             mode_switch_gen: 0,
+            morph: None,
+            last_grid_ui_scroll_y: 0.0,
                 };
                 // 先给出「静置已确认」状态，验证变更会复位它（触发一帧收集重着色结果并重绘），
                 // 而**不**清缓存/不停泵（切档不重栅：泵里在途瓦片结果仍有效、须继续收集）。
@@ -729,6 +738,8 @@
             paged_fingerprint: None,
             grid_hold_on_reload: false,
             mode_switch_gen: 0,
+            morph: None,
+            last_grid_ui_scroll_y: 0.0,
         }
     }
 
@@ -1755,21 +1766,26 @@
         }
     }
 
-    /// 网格测试公共开窗 + 等待加载（含 pdfium 串行锁守卫约定由调用方先取）。
-    /// 随后进入网格并渲染足够帧使 `grid_last_range`/`grid_last_drawn` 探针落地。
-    fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTestContext) {
-        cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
-                v.set_grid_mode(true, cx);
-            });
+/// 网格测试公共开窗 + 等待加载（含 pdfium 串行锁守卫约定由调用方先取）。
+/// 随后进入网格并渲染足够帧使 `grid_last_range`/`grid_last_drawn` 探针落地。
+fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTestContext) {
+    cx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            v.set_grid_mode(true, cx);
         });
-        // 网格 mode 切换后需真实渲染帧（render 内布 `grid_last_*` 探针）；refresh 无条件
-        // 要求重绘 + run_until_parked 推进虚拟帧（对齐既有静态帧驱动姿势）。
-        for _ in 0..5 {
-            let _ = cx.refresh();
-            cx.run_until_parked();
-        }
+    });
+    // **不再推进假时钟推 morph**（2026-11-30 Folio 重构回退）：body 恒渲染（不透明遮罩盖住
+    // 单影），进网格后网格卡照常在 DOM 物化、缩略图由调度按测试时钟自然落位；若推进 470ms
+    // 会把网格 idle「低清铺满 → 全清升级」在 warmup 内提前完成 → 低清首屏/风暴/滚动类测试
+    // 观测不到低清档（批G1 判别红）。morph 由自己的 on_next_frame 泵随测试推进自然收尾（overlay
+    // 零监听，事件透传卡交互不受影响）。
+    // 网格 mode 切换后需真实渲染帧（render 内布 `grid_last_*` 探针）；refresh 无条件
+    // 要求重绘 + run_until_parked 推进虚拟帧（对齐既有静态帧驱动姿势）。
+    for _ in 0..7 {
+        let _ = cx.refresh();
+        cx.run_until_parked();
     }
+}
 
     /// 进入网格后，按「渲染同口径」（网格滚动容器真实 bounds + 同套常量/纯函数）手算
     /// 期望物化区间与卡数，供断言对表（期望源自真实几何推导，K177）。
@@ -8774,9 +8790,13 @@
 
     // ---- 模式切换淡入沉降（slice3 简化版）：世代触发 ----
 
-    /// 模式切换淡入沉降 **世代触发**：`set_page_mode` 真实翻转 / `set_grid_mode` 切换 →
-    /// `mode_switch_gen` +1（render 用它键控 `with_animation` 重启淡入）；reduce_motion 下
-    /// 切换不崩（`with_animation` 自动跳终态）。判别式：撤 gen 自增 = 红。
+    /// 模式切换淡入沉降 **世代触发**（Folio 重构后语义 = 「仅无 morph 会话的兜底切换才
+    /// `mode_switch_gen` +1」——render 用它键控 `with_animation` 重启根淡入；morph 流程由
+    /// 不透明覆盖层承担视觉、根层恒 1.0，gen 不动）。本测试用 `open_paged_host`（无封面/
+    /// 无形态位图 → `begin_mode_morph` 不建会话）→「真实翻转 / `set_grid_mode` / reduce_motion
+    /// 兜底」都是无 morph 切换 → 均 +1，恰好锁新语义的「非 morph 分支仍自增」半面（有 morph
+    /// 半边由 `morph_root_no_dim_flash_after_complete` 锁：morph 翻转/结束 gen 恒定）。reduce_motion
+    /// 下切换不崩（`with_animation` 自动跳终态）。判别式：撤「仅兜底自增」门槛 = 红。
     #[gpui::test]
     async fn mode_switch_gen_bumps_on_mode_and_grid_switch(cx: &mut TestAppContext) {
         let (holder, cx) = open_paged_host(cx);
@@ -8787,7 +8807,7 @@
                 "初始世代应为 0"
             );
         });
-        // set_page_mode 真实翻转（Continuous→Facing）→ gen+1。
+        // set_page_mode 真实翻转（Continuous→Facing）→ 未建 morph 会话 → gen+1。
         cx.update(|_w, cx| {
             holder
                 .borrow()
@@ -8799,10 +8819,10 @@
             assert_eq!(
                 holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen,
                 1,
-                "set_page_mode 翻转应 gen+1（撤自增 = 红）"
+                "无 morph 的 set_page_mode 翻转应 gen+1（撤兜底自增 = 红）"
             );
         });
-        // set_grid_mode 切换 → gen+1。
+        // set_grid_mode 切换 → 未建 morph 会话 → gen+1。
         cx.update(|_w, cx| {
             holder
                 .borrow()

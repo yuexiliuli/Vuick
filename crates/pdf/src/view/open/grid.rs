@@ -195,8 +195,16 @@ impl PdfViewer {
         if self.grid_mode == enabled {
             return;
         }
-        // 模式切换淡入沉降：进出网格也触发（世代 +1 → render with_animation 重启淡入）。
-        self.mode_switch_gen += 1;
+        // 模式切换动画（2026-11-30）：翻转前按当前模式可见带捕捉 from_rects + 源位图建会话。
+        // 进入（enabled=true）from = 当前阅读；退出（enabled=false）from = 当前网格（双击
+        // 跳页路径也经本入口，`grid_thumbs` 此刻仍完整 → 能拿到选中格旧图）。
+        self.begin_mode_morph(cx);
+        // 模式切换淡入沉降（slice3 简化版）：**未建 morph 会话**才世代 +1（morph 流程由
+        // 不透明覆盖层承担视觉、根层恒 1.0；世代只在兜底切换步进，防 morph 结束重放淡入 =
+        // 完成骤暗闪烁，Folio 深研钉死根因）。
+        if self.morph.is_none() {
+            self.mode_switch_gen += 1;
+        }
         // 进出网格 = 非「鼠标缩放」水平位移 → 复位非溢出水平偏移（回中，见复位规则）。
         self.reset_x_zoom();
         self.grid_mode = enabled;
@@ -214,6 +222,11 @@ impl PdfViewer {
             self.push_grid_prewarm(None);
         } else {
             self.clear_grid_resources();
+            // 退出网格 = `clear_grid_resources` 把 `grid_thumbs` drain 进 pending_drops；若
+            // morph 正在用这些 thumb Arc，须从 pending_drops 剔出（防覆盖层画到一半纹理被
+            // drop_image 后再自动重传——gpui paint_image get_or_insert_with 会重传但有一帧
+            // 开销/可能闪烁）。morph 收尾/取消时再统一入回收路径。
+            self.prune_morph_images_from_pending_drops();
         }
         // wave5：选中集 = **一次网格会话语义**——进入清空（上一会话残留不串场）、退出清空
         // （本会话选中作废）都在模式翻转时复位，Shift 锚点一并清（点卡跳页经

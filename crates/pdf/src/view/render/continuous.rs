@@ -5,8 +5,8 @@
 use super::super::*;
 use super::overlays::*;
 use super::{page_base_image, tiles_layer_allowed};
-use gpui::prelude::FluentBuilder as _;
 use gpui::StyledImage as _;
+use gpui::prelude::FluentBuilder as _;
 
 impl PdfViewer {
     /// 把「可视窗口内 [start, end] 的页」逐个铺成**绝对定位**的页卡片列表
@@ -184,7 +184,8 @@ impl PdfViewer {
                 // 观测探针：本帧实际挂入卡片 DOM 的瓦片 img 元素数（S-series 原子换回归断言，
                 // 区分「旧底图 img」与「新瓦片 img」：修复前部分瓦片即 element 落树）。
                 // pass 级累加（见函数首清零），多页窗 = 各页之和。
-                self.obs.last_frame_tiles_drawn
+                self.obs
+                    .last_frame_tiles_drawn
                     .set(self.obs.last_frame_tiles_drawn.get() + tiles.len());
             }
             let mut overlays = selection_overlays_for_page(
@@ -320,7 +321,8 @@ impl PdfViewer {
                 // F4 观测：此处是「第 N 页 加载中…」唯一来源（底图链 cover→prev_cover→
                 // 廊封面→mid→thumb 全空）。自增计数器供回归断言「常态主路径不再让可见页
                 // 长时间落加载态」（仅剩 worker 未回的第一帧可短暂命中）。
-                self.obs.loading_placeholder_hits
+                self.obs
+                    .loading_placeholder_hits
                     .set(self.obs.loading_placeholder_hits.get() + 1);
                 div()
                     .size_full()
@@ -383,7 +385,12 @@ impl PdfViewer {
         let img_color = image_select_frame_color(cx);
         let scale_factor = window.scale_factor();
 
-        let cards = self.build_visible_page_cards(
+        // **body 恒渲染（Folio 忠实重构 2026-11-30）**：morph 活跃期**不再抑制**页卡——下层
+        // 最终布局照常物化渲染（其 base/瓦片由常态调度持续预取 = Folio sync 前移，揭示时已
+        // 就绪），单影语义由**不透明遮罩**（`#pdf-morph` inset_0 全盖 + 不透明白底 + 飞行页图）
+        // 保证。几何/调度照常（to_rects/resolve/seal 不依赖卡 DOM）；`#pdf-pages` 容器高度/
+        // 滚动条量程不变。事件仍经滚动容器冒泡触发取消（overlay 零监听透传）。
+        let cards: Vec<gpui::AnyElement> = self.build_visible_page_cards(
             start,
             end,
             page_width,
