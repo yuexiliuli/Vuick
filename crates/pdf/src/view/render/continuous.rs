@@ -467,11 +467,11 @@ impl PdfViewer {
         let img_color = image_select_frame_color(cx);
         let scale_factor = window.scale_factor();
 
-        // **body 恒渲染（Folio 忠实重构 2026-11-30）**：morph 活跃期**不再抑制**页卡——下层
-        // 最终布局照常物化渲染（其 base/瓦片由常态调度持续预取 = Folio sync 前移，揭示时已
-        // 就绪），单影语义由**不透明遮罩**（`#pdf-morph` inset_0 全盖 + 不透明白底 + 飞行页图）
-        // 保证。几何/调度照常（to_rects/resolve/seal 不依赖卡 DOM）；`#pdf-pages` 容器高度/
-        // 滚动条量程不变。事件仍经滚动容器冒泡触发取消（overlay 零监听透传）。
+        // **body 恒渲染（Folio 忠实重构 2026-11-30）**：页卡**永不抑制**——下层最终布局照常
+        // 物化渲染（其 base/瓦片由常态调度持续预取 = Folio sync 前移，切换覆盖层揭示时已
+        // 就绪），单影语义由**不透明覆盖层**（切换轻过渡 `#pdf-switch-overlay` inset_0 全盖 +
+        // 画布底 + 快照页图）保证。几何/调度照常；`#pdf-pages` 容器高度/滚动条量程不变。
+        // 事件仍经滚动容器照常冒泡（覆盖层零监听透传）。
         let cards: Vec<gpui::AnyElement> = self.build_visible_page_cards(
             start,
             end,

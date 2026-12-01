@@ -397,12 +397,16 @@ where
 // 保持视图子树内可见，公共 API / 可见性语义不变，见各模块头部文档）。
 mod ensure;
 mod input;
-mod morph;
 mod open;
 mod ops;
 mod render;
 mod search;
+mod switch;
 mod tiles;
+
+// 模式切换轻过渡覆盖层（B1, 2026-12-01）：字段/渲染元素类型经子模块 `switch` 定义，
+// 在此随用随见（`view.rs` 与 `ensure`/`render` 直接读写 `self.switch_overlay`）。
+pub(crate) use switch::{SWITCH_HOLD_MS, SwitchOverlay, SwitchPage};
 
 /// R1-R3 动态瓦片预算与钉住集的**本帧快照**（由 `update_tile_budget_and_degrade` 计算、
 /// `evict_tiles` 消费——同一帧两处共用同一几何，杜绝「预算算一套、淘汰用另一套」漂移）：
@@ -723,93 +727,6 @@ pub(crate) struct GridRotateAnim {
     pub(crate) started: std::time::Instant,
 }
 
-// ---- 模式切换动画（2026-11-30 本线）：三模式逐页形态变换的覆盖层快照插值 + 时间泵 ----
-
-/// 模式切换逐页形态变换动画**总时长**（ms）。Folio 忠实重构（2026-11-30 深研定稿）：单一
-/// 几何阶段（**无交叉淡化**——Folio 无任何交叉淡化，柔混是发虚根因），smoothstep 缓入缓出
-/// （无回弹/无交错/无旋转）；几何走完后在 **sealed to_rect** 上做「重绑同一位图 + 硬摘」：
-/// overlay 末帧与 body 首帧同 Arc 同像素 → 揭示零 pop。揭示 = 几何完成（本线 C 用户拍
-/// 板「几何完成即揭罩」，见 [`MORPH_AUTO_REVEAL_MS`]；几何完成瞬间带内全就绪与否只决定
-/// 揭幕帧按满密/按 base 重绑，不改变揭罩时刻）
-/// → body 恒渲染 + 不透明遮罩 → 完成瞬间零闪烁（Folio 三件套）。
-pub(crate) const MODE_MORPH_MS: f32 = 320.0;
-/// 揭示上限（ms）= 几何完成时长 [`MODE_MORPH_MS`]：**几何完成即揭罩**（本线 C，用户拍板）——
-/// 到点不再等带内满密（Folio 到点整层揭罩语义）：未填卡在可见 body 上继续级联填充（以
-/// 「第 N 页」占位兜底，用户已接受）；揭罩帧对每页用 `morph_body_base_bitmap` 同一位图
-/// Arc 重绑（既有 cap 路径，K224 零 pop）。因 cap == 几何完成时长，「带内全就绪」不再
-/// 提前几何完成揭罩（用户拍板几何完成即揭罩）：`morph_reveal_ready()` 只在几何完成瞬间
-/// 决定按满密/按 base 重绑，不改变揭罩时刻。
-pub(crate) const MORPH_AUTO_REVEAL_MS: f32 = MODE_MORPH_MS;
-
-/// 模式切换动画的**目标模式**（to_rects 解析时按本枚举折算 root 覆盖层坐标）。
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum MorphMode {
-    /// 单列连续阅读（`page_mode == Continuous`）。
-    Continuous,
-    /// 双页对开阅读（`page_mode == Facing`）。
-    Facing,
-    /// 网格总览。
-    Grid,
-}
-
-/// 模式切换动画**单页**：从旧模式矩形非均匀缩放+位移到新模式矩形的形态变换目标。
-/// `from_rect` 捕捉时（翻转前）按旧模式 + 旧滚动折算；`to_rect` 在首新帧
-/// `resolve_mode_morph`（`restore_pending` 之后、Facing 重建与 refit 之后）按新模式 +
-/// 最终滚动折算。`rect` 为**本帧插值矩形**（`pump_mode_morph` 每帧覆写，渲染读取）。
-#[derive(Debug, Clone)]
-pub(crate) struct MorphPage {
-    /// 页下标（原页序；三种模式共享同一文档页编号）。
-    pub(crate) page: usize,
-    /// 旧模式矩形（root 覆盖层坐标；含旧滚动位移+设备网格 snap，与旧渲染同口径）。
-    pub(crate) from_rect: crate::pdf::layout::Rect,
-    /// 新模式矩形（root 覆盖层坐标；`None` = 尚未 resolve）。
-    pub(crate) to_rect: Option<crate::pdf::layout::Rect>,
-    /// 本帧插值矩形（捕捉时 = from_rect；pump 每帧覆写；终态零采样落 to_rect）。
-    pub(crate) rect: crate::pdf::layout::Rect,
-    /// 该页是否在**旧模式可见带**（捕捉带；恒 true，进场页为 false）。
-    pub(crate) from_visible: bool,
-    /// 该页是否在**新模式可见带**（resolve 时写入；未知前暂按 from_visible）。
-    pub(crate) to_visible: bool,
-    /// 本帧透明度（三态单调：双可见 → 1、离场 from_visible 1−e、进场 to_visible e）。
-    pub(crate) opacity: f32,
-    /// 形态变换的源位图（reading = `page_base_image` 底图链；网格 = `grid_thumbs[i].image`）。
-    /// 过渡期缓存位图按插值矩形拉伸（允许轻微模糊），结束变清晰。
-    /// 2026-12-01：改为 `Option`——`None` = 该页当前无任何位图的**占位条目**
-    /// （`resolve_mode_morph` 补进 to 可见带的无图页）。飞行期 overlay **逐帧重读 body 链**
-    /// （不依赖本字段），本字段只作捕捉快照 / 摘罩帧对齐 body 的最后兜底（pump 重绑）。
-    pub(crate) img: Option<Arc<RenderImage>>,
-}
-
-/// mode morph overlay 单页内容的**逐帧决策结果**（2026-12-01）。
-/// `morph_overlay_element` 每帧对每页调 [`PdfViewer::morph_overlay_page_content`]：
-/// 满密就绪 → 画满密内容（边飞边填、逐页变彩）；未就绪 → 浅色占位白卡。
-pub(crate) enum MorphOverlayContent {
-    /// 满密内容（阅读 = cover_now；网格 = grid thumb 或读侧 base 链，同
-    /// `morph_body_current_density_cover`）；或**摘罩帧**（`reveal_pending`）回落的 body 同源图。
-    Image(Arc<RenderImage>),
-    /// 浅色占位白卡（该页无满密内容且非摘罩帧；**绝不画低清缩略图当过渡内容**——T3 判别）。
-    Placeholder,
-}
-
-/// 模式切换逐页形态变换动画会话：一次模式翻转（`set_page_mode` / `set_grid_mode`）
-/// 触发的全部被变换页。`resolved` = to_rects 已在首新帧算齐（期间 rect 保持 from）。
-/// 快速重切换 → 新 `begin_mode_morph` 直接替换本会话（旧图入回收路径，且新 from 沿用旧
-/// 会话**实时插值几何**续接，Folio transition.rs 语义）。
-/// 揭示（2026-11-30 Folio 忠实重构）：几何完成后 overlay 各页持续**重绑为 body 同一位图
-/// Arc**（`reveal` 一帧重绑态后 `reveal_pending` 摘除）→ 摘下瞬间 overlay 末帧 == body
-/// 首帧像素、零 pop；body 恒渲染被不透明遮罩盖住（不抑制）。
-pub(crate) struct ModeMorph {
-    /// 本次变换的全部页（捕捉的旧可视带页 + resolve 补的进场带内页）。
-    pub(crate) pages: Vec<MorphPage>,
-    /// 动画起点时刻（fake 时钟可控，`cx.background_executor().now()`）。
-    pub(crate) started: std::time::Instant,
-    /// to_rects 是否已解析（首新帧 `resolve_mode_morph` 置位；置位后才开始插值几何）。
-    pub(crate) resolved: bool,
-    /// 是否已进入揭幕：几何完成 + resolve + 位图就绪（或追尾上限）→ 该帧已把 overlay 各页
-    /// **重绑为 body 同 Arc**（overlay 末帧 = body 首帧像素）；下一帧摘除会话。
-    pub(crate) reveal_pending: bool,
-}
-
 /// 阅读页排模式（状态层打桩：本切片**只存状态**，渲染三路分派/滚动锚点恢复由后续切片接）：
 /// - [`Continuous`]：连续滚动（单列全文，默认）
 /// - [`Facing`]：双页对开（一次两页）
@@ -874,7 +791,7 @@ pub(crate) struct ObsCounters {
     pub(crate) grid_last_drawn: std::cell::Cell<usize>,
     /// 网格占位命中计数（卡完全无缩略图才画占位时自增）。
     pub(crate) grid_placeholder_hits: std::cell::Cell<u64>,
-    /// 渲染层观测：最近一帧任一占位分支（连续 / 网格 / morph）**实际使用**的占位底色
+    /// 渲染层观测：最近一帧任一占位分支（连续 / 网格 / 切换覆盖层）**实际使用**的占位底色
     /// （`placeholder_paper_bg` 的输出；每帧每占位分支覆写；`None` = 尚未渲染过占位）。
     /// 供「占位随重着色」连线红测（D2）——断言渲染层真实值、非镜像 getter（K153 防假绿）。
     pub(crate) last_placeholder_paper: std::cell::Cell<Option<Hsla>>,
@@ -1265,14 +1182,11 @@ pub struct PdfViewer {
     /// 以此为节流基准：几何或跨桶或**风暴翻转**变化才重推（滚动在**同行内**中心页不变 → 不每帧
     /// 刷 worker；跨行/跨桶/起手·停滚风暴翻转才推），幂等跳过同一窗口的重复推送。`None` = 尚未推。
     pub(crate) grid_prewarm_pushed: Option<(usize, (usize, usize), (usize, usize), u32, bool)>,
-    /// **网格欠密缩略图 latch**（2026-12-01「网格滚动加载空白」修复）：风暴期**显示过**的欠密
-    /// QUICK 页下标集。风暴滚动中 `build_grid_cards` 把「缓存有图」的欠密 QUICK 上屏（防滚动
-    /// 空白）并记入本集——此后该页**永续上屏**（`grid_thumb_displayable` = 足密门 ∨ latch），
-    /// 直到 FULL 满密升级替换（`collect_grid_results` 落 FULL 桶）、逐出保留窗
-    /// （`evict_grid_thumbs`）、或会话/跨桶重置（`clear_grid_resources` /
-    /// `reset_grid_dispatch_for_zoom_bucket` / `set_grid_mode(true)`）时移除。子集 ⊆
-    /// `grid_thumbs` ⊇ 保留窗，天然有界。
-    pub(crate) grid_thumb_latched: HashSet<usize>,
+    // （B2a，2026-12-01）`grid_thumb_latched`（风暴期「显示过」欠密 QUICK 页的永续上屏集）
+    // 已**整格退役（dormancy）**：展示层改为「凡有图即上屏」（`grid_thumb_displayable` =
+    // `grid_thumbs.contains_key`，Folio organizer 语义）——QUICK 低清本就常驻上屏、FULL 就位
+    // 自然替换，旧「足密 ∨ latch」永续位与风暴置位/读侧桥 latch 判定全部失去消费者，字段/
+    // 置位/清/collect 全删（open/grid.rs、render/grid.rs、tiles/thumbs.rs 各处同步移除）。
     /// **进入网格的待定位目标页**（本线 A）：`set_grid_mode(true)` 记当前阅读页
     /// （`reading_progress().0`，Continuous/Facing 均已正确处理），`ensure_window_grid` 在
     /// 网格滚动容器布局就绪（`grid_scroll.bounds().h > 0`）后首帧消费为「居中该页所在行」的
@@ -1290,22 +1204,13 @@ pub struct PdfViewer {
     /// 仅**有旧图的可视带内被转页**进入（无旧图页走 S1 占位从一开始）；新栅格替换逐页
     /// 摘除，全摘除后整会话移除。见 [`Self::prepare_grid_rotate`]/[`Self::pump_grid_rotate_anim`]。
     pub(crate) grid_rotate_anim: Option<GridRotateAnim>,
-    // ---- 模式切换淡入沉降（slice3 简化版）：内容层 opacity 0.7→1 淡入，~200ms ----
-    /// 模式切换世代：`set_page_mode` 真实翻转 / `set_grid_mode` 切换时 `+1`，render 用它键控
-    /// `with_animation` 的 id（每次 gen 变 → 动画重启）。仅驱动 opacity 淡入，**不改布局几何**
-    /// （不影响 rect/命中/滚动）。reduce_motion 由 `with_animation` 自动跳终态（K12）。
-    pub(crate) mode_switch_gen: u64,
-    // ---- 模式切换动画（2026-11-30 本线）：三模式逐页形态变换会话 ----
-    /// 三模式逐页形态变换动画会话（`Some` = 过渡中；`None` = 无过渡，回落 root 淡入）。
-    /// 由 `begin_mode_morph`（`set_page_mode`/`set_grid_mode` 翻转前）建会话、首新帧
-    /// `resolve_mode_morph` 解析 to_rects、每帧 `pump_mode_morph` 插值、结束/交互取消清空。
-    /// 交互挂点（input.rs 鼠标/滚轮/键盘、ensure.rs 滚动条漂移、scroll_to_page/set_zoom/
-    /// search 跳页）在「已 resolve 且 running」时 `cancel_mode_morph` 取消过渡用新布局。
-    pub(crate) morph: Option<ModeMorph>,
-    /// 网格滚动偏移漂移快照：每帧比对 `grid_scroll.offset().y`，变化超过阈值 → 网格滚动条
-    /// thumb 拖拽（不经 `on_scroll_wheel`，且网格无横向溢出只追 y）判为直接操作、取消 morph。
-    /// 与 read 侧 `last_ui_scroll` 对称（morph 线 #3，2026-11-30）。
-    pub(crate) last_grid_ui_scroll_y: f32,
+    // ---- 模式切换轻过渡覆盖层（B1, 2026-12-01）：Continuous↔Facing 直切防白 ----
+    /// 阅读模式切换（非网格 real_flip）的轻过渡覆盖层会话（`Some` = 过渡中；`None` = 直切）。
+    /// 由 `begin_switch_overlay`（`set_page_mode` 翻转前）建会话、`ensure_window` 顶部
+    /// `pump_switch_overlay` 每帧检查「目标带就绪早退 ∨ `SWITCH_HOLD_MS` cap」后摘除；
+    /// reduce_motion / 网格切换 / 加载中 → 不建（直切）。内容恒为读侧 `page_base_image`
+    /// 链位图（宁糊不白），全 None 才回纸白兜底（与 body 占位同源同色）。
+    pub(crate) switch_overlay: Option<SwitchOverlay>,
     // ---- 网格多选（wave5）：选中集模型 + Shift 范围锚点 ----
     /// 当前网格**选中页下标集**（`HashSet` 提供 O(1) 存在查询；页数为千级时全选集内存
     /// ~几十 KB，量级可接受）。**一次网格会话语义**：进入网格、退出网格（含点卡跳页、
@@ -1429,45 +1334,24 @@ impl PdfViewer {
         }
     }
 
-    /// 模式切换动画**测试访问器**：读第 `page` 页**当前插值矩形**（root 覆盖层坐标）。
-    /// 供 morph 头测试锁**真实对位量**（K138/K177：含 zoom=1/0.5 参数化）与 t=1 封口断言
-    /// （overlay 矩形 vs 渲染几何逐位一致，分离两路径防分叉）。无动画会话/该页不在会话 → `None`。
+    /// 模式切换轻过渡覆盖层**测试访问器**：当前是否有覆盖层会话（`Some` = 切换过渡中）。
     #[cfg(test)]
-    pub(crate) fn morph_page_rect(&self, page: usize) -> Option<crate::pdf::layout::Rect> {
-        self.morph
-            .as_ref()
-            .and_then(|m| m.pages.iter().find(|p| p.page == page))
-            .map(|p| p.rect)
+    pub(crate) fn switch_overlay_active(&self) -> bool {
+        self.switch_overlay.is_some()
     }
 
-    /// 模式切换动画**测试访问器**：读第 `page` 页的**终态 to_rect**（新模式矩形，resolve 后
-    /// 就位），供封闭断言「to_rect 与翻转后渲染几何逐位一致」用（防两路径分叉）。未 resolve /
-    /// 不在会话 → `None`。
+    /// 模式切换轻过渡覆盖层**测试访问器**：读第 `page` 页 overlay 当前**源位图 Arc**
+    /// ——判别式用：有底图页 overlay 内容必须为 Image（读侧 `page_base_image` 链同 Arc，
+    /// 宁糊不白），非白卡占位。
     #[cfg(test)]
-    pub(crate) fn morph_page_to_rect(&self, page: usize) -> Option<crate::pdf::layout::Rect> {
-        self.morph
+    pub(crate) fn switch_overlay_page_image(
+        &self,
+        page: usize,
+    ) -> Option<std::sync::Arc<RenderImage>> {
+        self.switch_overlay
             .as_ref()
-            .and_then(|m| m.pages.iter().find(|p| p.page == page))
-            .and_then(|p| p.to_rect)
-    }
-
-    /// 模式切换动画**测试访问器**：读第 `page` 页 overlay 当前**源位图 Arc**——揭示判别式用：
-    /// 揭幕帧重绑后应 == body 当前页 `page_base_image`/`grid thumbs` 同一 Arc（`Arc::ptr_eq`），
-    /// 摘下瞬间 overlay 末帧 == body 首帧像素、零 pop。
-    #[cfg(test)]
-    pub(crate) fn morph_page_image(&self, page: usize) -> Option<std::sync::Arc<RenderImage>> {
-        self.morph
-            .as_ref()
-            .and_then(|m| m.pages.iter().find(|p| p.page == page))
+            .and_then(|ov| ov.pages.iter().find(|p| p.page == page))
             .and_then(|p| p.img.clone())
-    }
-
-    /// 模式切换动画**测试访问器**：揭幕是否已重绑（`reveal_pending` 置位 = 本帧起 overlay
-    /// 已与 body 同源，下一帧摘除）——供 `morph_reveal_rebinds_same_bitmap_no_pop` 在摘除前
-    /// 一帧读重绑态。
-    #[cfg(test)]
-    pub(crate) fn morph_reveal_pending(&self) -> bool {
-        self.morph.as_ref().is_some_and(|m| m.reveal_pending)
     }
 
     /// A1 收敛十字门辅助（仅测试）：逐可见页返回 `(page, missing, total)`……

@@ -772,8 +772,8 @@
                 !cover_serves_scale(capped, render_s),
                 "高倍 render_scale={render_s:.2}：cap 截断 cover={capped:.2} 非同密度（派发侧已转 1:1 瓦片）"
             );
-            // 渲染门 cover_now 判定（`view/render/continuous.rs` slot_cover / morph 揭幕门已
-            // 在 D1 与派发侧**同源**调用 cover_serves_scale）：worker 按 `cover_scale(...)` 渲染
+            // 渲染门 cover_now 判定（`view/render/continuous.rs` slot_cover / 切换覆盖层底图门在
+            // D1 均与派发侧**同源**调用 cover_serves_scale）：worker 按 `cover_scale(...)` 渲染
             // 储值 slot.cover_scale（高倍被 cap 截断为 4.0）、`slot.cover_scale != render_scale`
             // （1:1 瓦片密度未截断）→ 两式不再同被 cap 截断 → 高倍恒判「非同密度」= false；
             // 撤 D1 修复（渲染门回「`|slot.cover_scale − cover_scale(...)| ≤ 1e-4` 即 cover_now」的

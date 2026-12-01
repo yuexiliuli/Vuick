@@ -211,6 +211,30 @@ impl PdfViewer {
             self.last_grid_viewport_w.max(1.0)
         }
     }
+    /// 该页读侧底图桥（Folio「backed by viewer real thumbnails」，B2a 强化）：`slots[i]`
+    /// 缓存里**最先可用的底图**（cover → mid → prefetch_cover → thumb 依次取，与
+    /// `render/grid.rs` `build_grid_cards` None 分支同一优先级链、K153 防两路分叉）。
+    /// 供 `grid_thumb_displayable`（凡有图即上屏判据）与网格卡桥显示共用。
+    pub(crate) fn grid_slot_base(&self, page: usize) -> Option<Arc<RenderImage>> {
+        self.slots.get(page).and_then(|s| {
+            s.cover
+                .as_ref()
+                .or(s.mid.as_ref())
+                .or(s.prefetch_cover.as_ref())
+                .or(s.thumb.as_ref())
+                .cloned()
+        })
+    }
+    /// 网格卡「此页可否上屏」**统一判据**（B2a，Folio organizer 语义「凡有图即上屏」；body
+    /// build 网格卡 `build_grid_cards` 唯一消费——K153 防两路分叉）：`grid_thumbs` 缓存有该页
+    /// 缩略图（QUICK 低清或 FULL 满密皆可）**或**读侧 `slots[i]` 底图桥任档有图，即**恒上屏**——
+    /// **宁糊不白**，低清可见、后续 FULL 就位自然替换；两者全空才白纸占位。旧「足密才上屏 +
+    /// storm/latch」分层（`grid_thumb_sharp_for_page` / `grid_thumb_display_need`）随 latch
+    /// 一并退役（dormancy：B2a 删 latch，见 `view.rs` `grid_thumb_latched` 退役注）。
+    /// `pub(crate)`：`render/grid.rs` 卡构建与 `view::tests` 共用。
+    pub(crate) fn grid_thumb_displayable(&self, page: usize) -> bool {
+        self.grid_thumbs.contains_key(&page) || self.grid_slot_base(page).is_some()
+    }
     /// 是否处于网格模式（页卡缩略图视图；shell 状态栏/粘贴面板与测试消费）。
     pub fn grid_mode(&self) -> bool {
         self.grid_mode
@@ -227,16 +251,6 @@ impl PdfViewer {
         if self.grid_mode == enabled {
             return;
         }
-        // 模式切换动画（2026-11-30）：翻转前按当前模式可见带捕捉 from_rects + 源位图建会话。
-        // 进入（enabled=true）from = 当前阅读；退出（enabled=false）from = 当前网格（双击
-        // 跳页路径也经本入口，`grid_thumbs` 此刻仍完整 → 能拿到选中格旧图）。
-        self.begin_mode_morph(cx);
-        // 模式切换淡入沉降（slice3 简化版）：**未建 morph 会话**才世代 +1（morph 流程由
-        // 不透明覆盖层承担视觉、根层恒 1.0；世代只在兜底切换步进，防 morph 结束重放淡入 =
-        // 完成骤暗闪烁，Folio 深研钉死根因）。
-        if self.morph.is_none() {
-            self.mode_switch_gen += 1;
-        }
         // 进出网格 = 非「鼠标缩放」水平位移 → 复位非溢出水平偏移（回中，见复位规则）。
         self.reset_x_zoom();
         self.grid_mode = enabled;
@@ -245,17 +259,16 @@ impl PdfViewer {
             // （当前阅读页；Continuous/Facing 的 `reading_progress` 均已正确给出，见
             // `view/open/mod.rs` 的 reading_progress），由 `ensure_window_grid` 在网格滚动容器
             // 布局就绪（bounds.h > 0）后首帧消费为「居中该页所在行」的偏移。首帧 `grid_scroll.
-            // bounds()` 为 0、window 未就绪（morph 的 `grid_viewport_opt` 也拒窗口回退），此刻
+            // bounds()` 为 0、window 未就绪，此刻
             // 直接滚只会落在顶部带。`reading_progress()` 无值（空档/未布局）→ pending = None →
             // 回落既有归零行为（顶部开始）。
             self.grid_pending_entry_page = self.reading_progress().map(|p| p.0);
             // S2：进入网格 = 全新网格会话 → 清「旋转待启动」与动画（阅读态/其它会话残留
             // 的旋转动画不跨界续跑；本帧起按当前网格会话从头调度）。
             self.clear_grid_rotate_anim();
-            // 2026-12-01 修复：进入网格 = 全新会话 → 清 storm latch（新会话入口优先清晰，
-            // 上一会话滚动期显示过的欠密 QUICK 不再引用）。
-            self.grid_thumb_latched.clear();
-            self.grid_prewarm_pushed = None; // 进入新会话：确保下帧/下推用新几何开启带宽预熟
+            // B2a：进入网格 = 全新会话 → `grid_thumb_latched` 已整格退役（凡有图即上屏，
+            // 低清无需永续位），仅需重置带宽预熟节流 key，确保下帧/下推用新几何开启预熟。
+            self.grid_prewarm_pushed = None;
             // 本批「带宽预熟」杠杆：进入网格即通知 worker 以**全清 + 低清两档**目标宽 +
             // 带宽几何开启当前文档的中心带宽预熟（worker 只在四桶全空时空闲补渲近/中带缓存，
             // 优先级最低、任何真实消息到达即抢占，绝不耽误阅读模式——见
@@ -271,11 +284,6 @@ impl PdfViewer {
             self.clear_grid_resources();
             // 本线 A：退出网格清 pending（未消费的待定位目标不再延时生效）。
             self.grid_pending_entry_page = None;
-            // 退出网格 = `clear_grid_resources` 把 `grid_thumbs` drain 进 pending_drops；若
-            // morph 正在用这些 thumb Arc，须从 pending_drops 剔出（防覆盖层画到一半纹理被
-            // drop_image 后再自动重传——gpui paint_image get_or_insert_with 会重传但有一帧
-            // 开销/可能闪烁）。morph 收尾/取消时再统一入回收路径。
-            self.prune_morph_images_from_pending_drops();
         }
         // wave5：选中集 = **一次网格会话语义**——进入清空（上一会话残留不串场）、退出清空
         // （本会话选中作废）都在模式翻转时复位，Shift 锚点一并清（点卡跳页经

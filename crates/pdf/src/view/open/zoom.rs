@@ -45,10 +45,6 @@ impl PdfViewer {
         if self.dims.is_empty() {
             return;
         }
-        // 程序化缩放 = 直接操作 → 取消进行中的形态变换过渡（仅 resolved 且 running）。
-        if self.morph_running_resolved() {
-            self.cancel_mode_morph_quiet();
-        }
         let zoom = zoom.clamp(ZOOM_MIN, ZOOM_MAX);
         if (self.zoom - zoom).abs() < 1e-4 {
             return;
@@ -113,11 +109,6 @@ impl PdfViewer {
     ) {
         if self.dims.is_empty() {
             return;
-        }
-        // 缩放 = 直接操作 → 取消进行中的形态变换过渡（仅 resolved 且 running；Ctrl+滚轮
-        // 缩放、滑条缩放、程序化都经本共享实现，一处取消全链覆盖）。
-        if self.morph_running_resolved() {
-            self.cancel_mode_morph(cx);
         }
         let old_w = self.page_width();
         let target = target.clamp(ZOOM_MIN, ZOOM_MAX);

@@ -10,10 +10,10 @@ impl PdfViewer {
     /// 每帧：回收在途结果、估速、刷盘、按视口调度瓦片（常态）/占位（快速拖动）、
     /// 淘汰超预算瓦片。
     pub(super) fn ensure_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 模式切换动画泵（2026-11-30）：挂在 ensure_window **顶部**——阅读 + 网格两分支（网格
-        // 早退在 `ensure_window_grid` 之后）都经过本处。每帧 `on_next_frame` 登记续拍帧需求
-        // 直到会话结束（u≥1 摘除）；终帧图入 pending_drops 由本帧下方循环 drop_image 下线。
-        self.pump_mode_morph(window, cx);
+        // 模式切换轻过渡覆盖层泵（B1, 2026-12-01）：挂在 ensure_window **顶部**——阅读 +
+        // 网格两分支（网格早退在 `ensure_window_grid` 之后）都经过本处。overlay 活跃期每帧
+        // `on_next_frame` 登记续拍帧需求（K222，静止窗也要调度）直到会话摘除（cap / 就绪）。
+        self.pump_switch_overlay(window, cx);
         // 每帧刷新窗口缩放密度：`page_width()` 的 1:1 量化用它（必须在下方 refit/调度
         // 消费 page_width 之前写入，保证本帧布局/位图/显示全用同一 sf）。
         self.scale_factor = window.scale_factor();
@@ -53,32 +53,9 @@ impl PdfViewer {
             f32::from(self.scroll.offset().y),
         );
         if cur != self.last_ui_scroll {
-            let prev = self.last_ui_scroll;
-            let drift = (cur.0 - prev.0).abs().max((cur.1 - prev.1).abs());
             self.last_ui_scroll = cur;
             if !self.zoom_armed {
                 self.reset_x_zoom();
-            }
-            // 滚动条拖拽 / 键盘滚动等**非缩放滚动**漂移 → 正在进行的形态变换过渡被判定为
-            // 用户直接操作 → 取消（用新布局）。恢复动画 `restore_pending` 的大段滚动已在
-            // 早块同步进 `last_ui_scroll`；这里只拦**超过 1.0px** 的真实漂移——形态变换
-            // 自身恢复滚动被 gpui 按设备像素网格量化（如 −2.039→−2.0）产生的 <1px 亚像素
-            // 变化不是用户操作，吸收即可（防两帧后误取消，2026-11-30 morph 线实证）。
-            if self.morph_running_resolved() && drift > config::pdf::MORPH_DRIFT_CANCEL_MIN_PX {
-                self.cancel_mode_morph(cx);
-            }
-        }
-        // 网格滚动条 thumb 拖拽漂移（morph 线 #3）：网格走独立 `grid_scroll` 且 thumb 拖拽不
-        // 经 `on_scroll_wheel` → 这里对称 read 侧快照比对 `grid_scroll.offset().y`（网格无横向
-        // 溢出，只追 y），变化超过阈值 → grid 内运行的 morph 判为直接操作取消。进入网格的
-        // `grid_scroll.set_offset(0)` 复位发生在前、morph 未 resolve（`grid_scroll.bounds` 未
-        // 布局 → resolve 下帧重试）→ 不受本取消波及；阈值吸收设备级亚像素（同 `last_ui_scroll`）。
-        let gcur_y = f32::from(self.grid_scroll.offset().y);
-        if gcur_y != self.last_grid_ui_scroll_y {
-            let gdrift = (gcur_y - self.last_grid_ui_scroll_y).abs();
-            self.last_grid_ui_scroll_y = gcur_y;
-            if self.morph_running_resolved() && gdrift > config::pdf::MORPH_DRIFT_CANCEL_MIN_PX {
-                self.cancel_mode_morph(cx);
             }
         }
         // 分页页排（Facing）布局快照：以 zoom=1（fit）口径、**真实阅读视口**算
@@ -116,19 +93,6 @@ impl PdfViewer {
             // 不读它；指纹清空保证再进分页时首帧重建而非误用旧几何）。
             *self.paged_layout_cell.borrow_mut() = None;
             self.paged_fingerprint = None;
-        }
-        // 模式切换动画 to_rects 解析**早块**（2026-11-30 本线）：放在 `worker.is_none()`
-        // 守卫**之前**，让合成测试（paged_viewer worker=None，不走完整阅读管线）也能
-        // resolve；生产路径（worker Some）同样先在这里按 `restore_pending` 施加读侧滚动
-        // 再 resolve——模式切换场景 base_w 稳定（refit 为 no-op），先于 refit 无碍。
-        // 只对 morph 会话生效（`morph.is_some()`）；非 morph 的 open 恢复仍走下方常规路径。
-        if self.morph.is_some() && f32::from(self.scroll.bounds().size.width) > 0.0 {
-            self.apply_restore_pending();
-            self.last_ui_scroll = (
-                f32::from(self.scroll.offset().x),
-                f32::from(self.scroll.offset().y),
-            );
-            self.resolve_mode_morph(window);
         }
         if self.dims.is_empty() || self.worker.is_none() {
             return;
@@ -174,8 +138,8 @@ impl PdfViewer {
             // 旧页宽；用纯函数 `zoom_rescroll_anchor`（锚点页 K = 旧布局 first_visible_page）
             // 保持「当前页 + 页内相对比例」，clamp(0, total−view_h)。首次 open 时 sy_old=0 →
             // 结果负/零 → clamp 回 0（start 页顶）；`restore_pending`（阅读进度恢复）在本块后
-            // `apply_restore_pending` 覆写（恢复锚优先）；morph 切换期 base_w 稳定 → 本分支
-            // 不触发（我给 refit 为 no-op，勿破坏）。
+            // `apply_restore_pending` 覆写（恢复锚优先）；模式切换期 base_w 稳定 → 本分支
+            // 不触发（refit 为 no-op，勿破坏）。
             let old_pw = self.page_width();
             let old_tops = std::mem::take(&mut self.page_tops);
             let sy_old = f32::from(-self.scroll.offset().y);
@@ -226,21 +190,8 @@ impl PdfViewer {
         // 布局值——按保存的 `(页, 页内比例)` 逆公式滚回（分母用**显示高**，与 `reading_progress()`
         // 保存侧互逆）。首帧 `scroll.bounds()` 宽为 0 → 容器宽回退窗口宽（base_w 非真实
         // 可视宽）→ 此时**不施加**（保持待落地），下一帧容器宽就位后再按真实布局滚。
-        // 汇聚到 [`Self::apply_restore_pending`]（morph 早块与常规路径共用同一份）。
         if container_w > 0.0 {
             self.apply_restore_pending();
-            // 模式切换动画 to_rects 解析挂点（阅读分支常规路径）：此时 Facing 布局已重建、
-            // refit 已落、最终滚动已施加（翻转后真实几何），读最终 scroll 现算 to_rects。
-            // morph 场景已由 ensure 顶部的早块 resolve（No-op），此处主要兜底非 morph 的
-            // open 恢复路径。恢复动画自身滚动会改变 offset，需把 `last_ui_scroll` 同步到新值，
-            // 防下一帧被「滚动条漂移检测」误判为用户拖滚动条而取消过渡（morph is_some 时）。
-            if self.morph.is_some() {
-                self.last_ui_scroll = (
-                    f32::from(self.scroll.offset().x),
-                    f32::from(self.scroll.offset().y),
-                );
-            }
-            self.resolve_mode_morph(window);
         }
         let scale_factor = window.scale_factor();
         let page_width = self.page_width();
@@ -704,8 +655,8 @@ impl PdfViewer {
     }
 
     /// 应用「阅读进度恢复待落地滚动」`restore_pending`（若有）：分页/连续两分支与原 ensure
-    /// 内联逻辑逐字一致，抽离供 morph 早块（`ensure_window` 顶部，worker=None 合成测试也要
-    /// resolve）与常规路径（refit 后）共用同一份——避免两处拷贝分叉（K32）。
+    /// 内联逻辑逐字一致，抽离供 open 恢复与模式重锚（`set_page_mode` 的页对应重锚共用同一份）
+    /// 常规路径（refit 后）使用——避免两处拷贝分叉（K32）。
     fn apply_restore_pending(&mut self) {
         let Some((page, frac)) = self.restore_pending.take() else {
             return;
@@ -844,7 +795,7 @@ impl PdfViewer {
                 // 改推**区间化风暴窗**（可视 ±[`GRID_ROW_BUFFER`] + 方向 [`GRID_STORM_AHEAD_ROWS`]
                 // 行，与派发带同源 [`grid_storm_window_range`]）：worker 出队 Grid 只 drop「页出窗」
                 // 的滚走旧带请求，窗内新带请求照常渲染落地 → 风暴滚动中缓存有图的欠密 QUICK
-                // 持续上屏（配合显示侧 `grid_thumb_displayable` latch，两测均翻绿）。
+                // 持续上屏（显示侧「凡有图即上屏」（B2a），两测均翻绿）。
                 // 风暴**入口**（`grid_storm_last_center` 由前 idle 帧置 None）：一次
                 // `grid_step_gen` 清 idle 期在途（风暴前遗留的「已有图页」全清升级请求属陈旧持有
                 // ——风暴只派无图页 QUICK；入口清积压恢复「风暴清 stale 在途」语义，不逐帧杀 →
@@ -913,10 +864,6 @@ impl PdfViewer {
         if self.collect_grid_results() {
             cx.notify();
         }
-        // 模式切换动画 to_rects 解析挂点（网格分支）：进入网格（阅读 → 网格）的 resolve
-        // 走这里（`mode_visible_band` 在 `grid_scroll.bounds()` 未布局时 defer，render_pdf_grid
-        // 里布局就绪后会再补一次）。
-        self.resolve_mode_morph(window);
         // 本线 A：pending 未消费帧跳过可视化带派发（顶部带浪费派发），消费后下一帧正常。
         if !skip_entry_band {
             self.schedule_grid_thumbs(window);

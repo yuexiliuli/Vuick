@@ -8,8 +8,7 @@
     use std::cell::RefCell;
     use std::rc::Rc;
 
-    // 模式切换逐页形态变换动画测试（独立子模块，见 tests/morph_tests.rs）。
-    mod morph_tests;
+    // 模式切换轻过渡覆盖层测试见 tests.rs 本文件的 D-switch 判别式（switch_* 前缀）。
 
     /// 纯逻辑复现 minimal `PdfViewer`（**不触碰 pdfium**：不走 [`Self::new`]，无真实 PDF）。
     /// 只喂一页占位 dims + 初始滚动偏移，验证 `adjust_zoom` 的四件事：
@@ -127,7 +126,6 @@
                     grid_gen: 0,
                     grid_bytes: 0,
                     grid_prewarm_pushed: None,
-                    grid_thumb_latched: HashSet::new(),
                     grid_pending_entry_page: None,
                     grid_selected: HashSet::new(),
                     grid_anchor: None,
@@ -138,9 +136,8 @@
                     paged_layout_cell: std::cell::RefCell::new(None),
                     paged_fingerprint: None,
                     grid_hold_on_reload: false,
-            mode_switch_gen: 0,
-            morph: None,
-            last_grid_ui_scroll_y: 0.0,
+            // 模式切换轻过渡覆盖层：初始无会话（直切）。
+            switch_overlay: None,
                 };
                 // 先滚到文档中段（纵向负偏移），作为缩放重锚的基准。⚠️ 须落在新布局
                 // max_offset 内（600 < 放大一档后的 `total_new−viewport` ≈ 1249）——越界
@@ -393,7 +390,6 @@
                     grid_gen: 0,
                     grid_bytes: 0,
                     grid_prewarm_pushed: None,
-                    grid_thumb_latched: HashSet::new(),
                     grid_pending_entry_page: None,
                     grid_selected: HashSet::new(),
                     grid_anchor: None,
@@ -404,9 +400,8 @@
                     paged_layout_cell: std::cell::RefCell::new(None),
                     paged_fingerprint: None,
                     grid_hold_on_reload: false,
-            mode_switch_gen: 0,
-            morph: None,
-            last_grid_ui_scroll_y: 0.0,
+            // 模式切换轻过渡覆盖层：初始无会话（直切）。
+            switch_overlay: None,
                 }
             })
         });
@@ -564,7 +559,6 @@
                     grid_gen: 0,
                     grid_bytes: 0,
                     grid_prewarm_pushed: None,
-                    grid_thumb_latched: HashSet::new(),
                     grid_pending_entry_page: None,
                     grid_selected: HashSet::new(),
                     grid_anchor: None,
@@ -575,9 +569,8 @@
                     paged_layout_cell: std::cell::RefCell::new(None),
                     paged_fingerprint: None,
                     grid_hold_on_reload: false,
-            mode_switch_gen: 0,
-            morph: None,
-            last_grid_ui_scroll_y: 0.0,
+            // 模式切换轻过渡覆盖层：初始无会话（直切）。
+            switch_overlay: None,
                 };
                 // 先给出「静置已确认」状态，验证变更会复位它（触发一帧收集重着色结果并重绘），
                 // 而**不**清缓存/不停泵（切档不重栅：泵里在途瓦片结果仍有效、须继续收集）。
@@ -734,7 +727,6 @@
             grid_gen: 0,
             grid_bytes: 0,
             grid_prewarm_pushed: None,
-            grid_thumb_latched: HashSet::new(),
             grid_pending_entry_page: None,
             grid_selected: HashSet::new(),
             grid_anchor: None,
@@ -745,9 +737,8 @@
             paged_layout_cell: std::cell::RefCell::new(None),
             paged_fingerprint: None,
             grid_hold_on_reload: false,
-            mode_switch_gen: 0,
-            morph: None,
-            last_grid_ui_scroll_y: 0.0,
+            // 模式切换轻过渡覆盖层：初始无会话（直切）。
+            switch_overlay: None,
         }
     }
 
@@ -1782,11 +1773,10 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
             v.set_grid_mode(true, cx);
         });
     });
-    // **不再推进假时钟推 morph**（2026-11-30 Folio 重构回退）：body 恒渲染（不透明遮罩盖住
-    // 单影），进网格后网格卡照常在 DOM 物化、缩略图由调度按测试时钟自然落位；若推进 ≥320ms
-    // 会把网格 idle「低清铺满 → 全清升级」在 warmup 内提前完成 → 低清首屏/风暴/滚动类测试
-    // 观测不到低清档（批G1 判别红）。morph 由自己的 on_next_frame 泵随测试推进自然收尾（overlay
-    // 零监听，事件透传卡交互不受影响）。
+    // **不再推进假时钟推过渡/动画收尾**（2026-11-30 Folio 重构回退）：body 恒渲染（不透明
+    // 覆盖层盖住单影），进网格后网格卡照常在 DOM 物化、缩略图由调度按测试时钟自然落位；
+    // 若推进 ≥320ms 会把网格 idle「低清铺满 → 全清升级」在 warmup 内提前完成 → 低清首屏/
+    // 风暴/滚动类测试观测不到低清档（批G1 判别红）。
     // 网格 mode 切换后需真实渲染帧（render 内布 `grid_last_*` 探针）；refresh 无条件
     // 要求重绘 + run_until_parked 推进虚拟帧（对齐既有静态帧驱动姿势）。
     for _ in 0..7 {
@@ -5122,7 +5112,7 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
         let _guard = test_util::lock().lock().unwrap();
         let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
         let (_root, cx) = open_reading_fixture(&holder, cx, 1);
-        // 禁用动画（morph 不建会话 → 无 on_next_frame 续拍帧干扰直接调度观测）。
+        // 禁用动画/覆盖层（reduce_motion → 切换覆盖层不建；无 on_next_frame 续拍帧干扰直接调度观测）。
         cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().update(cx, |_v, vcx| {
                 vcx.set_reduce_motion(true);
@@ -8702,12 +8692,12 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
         );
     }
 
-    /// **T-G-L 判别（2026-12-01 用户「切网格先糊后清」→ 始终清晰）**：注入**欠密度** grid
-    /// 缩略图（10×10 ≪ 卡 140×140）→ `pdf-grid-thumb-N` **不得上屏**（欠密放大上屏 = 发糊），
-    /// 改走**白纸面占位** `pdf-grid-ph-N`（复用 None 分支占位视觉、与 None 分支同一 helper）。
-    /// 判别 = 撤显示门 → 欠密 thumb 上屏（thumb-N 在场）→ 红（K201/K173：断言锁定真上屏证据）。
+    /// **T-G-L 判别（B2a，Folio organizer 语义「凡有图即上屏」；原先 2026-12-01「欠密不上屏
+    /// 恒锐」→ 现**宁糊不白**）**：注入**欠密度** grid 缩略图（10×10 ≪ 卡 140×140）→
+    /// `pdf-grid-thumb-N` **必须上屏**（任意密度有图即显示，放大上屏 = 低清可见、FULL 就位
+    /// 替换；撤「凡图即上屏」门 → thumb-N 缺席走纸占位 → 红，K201/K173 判别）。
     #[gpui::test]
-    async fn grid_low_density_thumb_not_shown_white_placeholder(cx: &mut TestAppContext) {
+    async fn grid_low_density_thumb_shown_on_screen(cx: &mut TestAppContext) {
         let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
         cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
@@ -8729,18 +8719,156 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
             cx.run_until_parked();
         }
         assert!(
-            cx.debug_bounds("pdf-grid-thumb-0").is_none(),
-            "欠密(10×10 < 卡 140×140)缩略图不得上屏（始终清晰；撤门=红）"
+            cx.debug_bounds("pdf-grid-thumb-0").is_some(),
+            "欠密(10×10 < 卡 140×140)缩略图也应上屏（凡有图即上屏；撤门=红）"
         );
         assert!(
-            cx.debug_bounds("pdf-grid-ph-0").is_some(),
-            "欠密页应显示白纸面占位（待满密才见内容）"
+            cx.debug_bounds("pdf-grid-ph-0").is_none(),
+            "欠密页不应显示白纸占位（有图恒上屏，宁糊不白）"
         );
     }
 
-    /// **T-G-H 判别（2026-12-01，防欠密门误伤 FULL）**：注入**足密** grid 缩略图（300×300 ≥
-    /// 卡 140×140，代表 FULL 满密）→ `pdf-grid-thumb-N` 在场、白占位不在场。判别 = 门过严
-    /// 误伤 FULL → thumb-N 缺席 → 红。
+    /// **T-G-QUICK-ON 判别（B2a 新增，K173）**：真实 QUICK 低清桶缩略图（64×64 =
+    /// `grid_bucket_width(grid_quick_target_px(140))`，与风暴/idle 派发同桶）在缓存即**上屏**，
+    /// 非风暴 idle 亦如此（凡有图即上屏，与旧 storm-latch 正交）。判别 = 撤「凡图即上屏」
+    /// → QUICK 退纸占位 `pdf-grid-ph-0` → 红。
+    #[gpui::test]
+    async fn grid_quick_thumbnail_shown_not_paper(cx: &mut TestAppContext) {
+        let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
+        cx.update(|w, _| w.set_scale_factor(1.0));
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_grid_mode(true, cx);
+                let img =
+                    render_image_from_bgra(vec![0x6F; 4 * 64 * 64], 64, 64).expect("测试位图");
+                v.grid_thumbs.insert(
+                    0,
+                    GridThumb {
+                        bucket: grid_bucket_width(grid_quick_target_px(140.0)),
+                        image: img,
+                        bytes: 64 * 64 * 4,
+                    },
+                );
+            });
+        });
+        for _ in 0..5 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        assert!(
+            cx.debug_bounds("pdf-grid-thumb-0").is_some(),
+            "QUICK 低清(64 在缓存)应上屏显示内容——现状退纸白=「凡图即上屏」被撤(红)"
+        );
+        assert!(
+            cx.debug_bounds("pdf-grid-ph-0").is_none(),
+            "QUICK 在缓存可见页不应显示纸白占位"
+        );
+    }
+
+    /// **T-G-DISPLAYABLE 判别（B2a 统一判据直锁，K153 防镜像 getter 假绿）**：
+    /// `grid_thumb_displayable(p)` 是「凡有图即上屏」的唯一判据（body build 网格卡消费）：
+    /// ①`grid_thumbs` 有 QUICK/FULL 条目 → true；②`grid_thumbs` 无但读侧 `slots` 底图桥任一档
+    /// 有图 → true（Folio「backed by viewer real thumbnails」）；③两者全空 → false。
+    #[gpui::test]
+    async fn grid_thumbnail_displayable_any_image_true(cx: &mut TestAppContext) {
+        let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
+        cx.update(|w, _| w.set_scale_factor(1.0));
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_grid_mode(true, cx);
+                // ③ 前置：全空 → false。
+                assert!(!v.grid_thumb_displayable(0), "无任何图 → 不上屏（纸占位）");
+                assert!(!v.grid_thumb_displayable(3), "无任何图 → 不上屏");
+                // ① grid_thumbs 条目（QUICK 低清桶）→ true。
+                let quick =
+                    render_image_from_bgra(vec![0x6F; 4 * 64 * 64], 64, 64).expect("测试位图");
+                v.grid_thumbs.insert(
+                    0,
+                    GridThumb {
+                        bucket: grid_bucket_width(grid_quick_target_px(140.0)),
+                        image: quick,
+                        bytes: 64 * 64 * 4,
+                    },
+                );
+                assert!(v.grid_thumb_displayable(0), "grid_thumbs 有 QUICK → 上屏");
+                // ② grid_thumbs 缺席但读侧 slots 底图桥有图 → true（页 3 注入 thumb）。
+                let thumb = render_image_from_bgra(vec![0x70; 4 * 96 * 96], 96, 96)
+                    .expect("测试位图");
+                if let Some(slot) = v.slots.get_mut(3) {
+                    slot.thumb = Some(thumb);
+                }
+                assert!(v.grid_thumb_displayable(3), "读侧底图桥有图 → 上屏");
+            });
+        });
+    }
+
+    /// **T-G-BRIDGE 判别（B2a NIT 封口，K173 防 K153 假绿）**：`grid_thumb_displayable` 判据层已由
+    /// `grid_thumbnail_displayable_any_image_true` ②锁「判据含读侧桥」；本测试补**渲染面真实走桥**：
+    /// 注入可视页读侧 `slots[0].thumb`（不可动 `grid_thumbs`，纯桥路径）→ 刷新 → 断言纸占位
+    /// `pdf-grid-ph-0` **缺席**（桥显示，render/grid.rs `build_grid_cards` None 分支）。
+    /// 注意：渲染桥分支的 `img` **无独立 debug selector**（仅 `Some(thumb)` 分支有
+    /// `pdf-grid-thumb-N`），故判别量取**负锁** `pdf-grid-ph-0` 缺席 + 控制前置（占位可观测性
+    /// 先证成立）——非字面判「thumb-N 在场」（那会误锁桥分支并强改生产，越「只补测试」边界）。
+    /// 判别（K201）：撤读侧桥（None 桥分支改回纸占位 / `grid_thumb_displayable` 的 slots 桥
+    /// 回落 false）→ `pdf-grid-ph-0` 重新在场 → 红。
+    #[gpui::test]
+    async fn grid_render_uses_slot_bridge_for_visible_page(cx: &mut TestAppContext) {
+        let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_grid_mode(true, cx);
+            });
+        });
+        for _ in 0..5 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        // 控制-前置（证明本测试的可观测路径真实存在、非空跑假绿）：合成宿主无任何图 →
+        // 可视页 0 应画纸占位 `pdf-grid-ph-0`。
+        assert!(
+            cx.debug_bounds("pdf-grid-ph-0").is_some(),
+            "控制-前置：无可显示图时可视页应画纸占位（占位可观测性须成立）"
+        );
+        // 注入读侧底图桥（纯桥路径）：只落 slots[0].thumb，grid_thumbs 缺席。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                assert!(
+                    v.grid_thumbs.get(&0).is_none(),
+                    "前置：合成宿主 grid_thumbs 缺席该页（纯读侧桥路径）"
+                );
+                assert!(
+                    !v.grid_thumb_displayable(0),
+                    "前置：注入桥前上屏判据为假（桥是唯一新增来源）"
+                );
+                let bridge = render_image_from_bgra(vec![0x71; 4 * 96 * 96], 96, 96)
+                    .expect("测试位图");
+                v.slots.get_mut(0).expect("可视页 slot 在场").thumb = Some(bridge);
+                cx.notify();
+                assert!(
+                    v.grid_thumbs.get(&0).is_none(),
+                    "注入桥不落 grid_thumbs（保持纯桥路径）"
+                );
+                assert!(
+                    v.grid_thumb_displayable(0),
+                    "读侧底图桥有图 → 上屏判据 = true（判据含桥）"
+                );
+            });
+        });
+        for _ in 0..5 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        // 判别（红）：纯桥路径下渲染必须真走 `build_grid_cards` None 桥分支——`pdf-grid-ph-0`
+        // 只在 else（无任何图）分支画。撤读侧桥 → 纸占位重新在场 → 红。
+        assert!(
+            cx.debug_bounds("pdf-grid-ph-0").is_none(),
+            "纯读侧桥路径下可视页不应画纸白占位——渲染未真走读侧桥（撤桥=红）"
+        );
+    }
+
+    /// **T-G-H 判别（2026-12-01，防欠密门误伤 FULL；B2a 统一为「任一密度有图即上屏」后保持）**：
+    /// 注入**足密** grid 缩略图（300×300 ≥ 卡 140×140，代表 FULL 满密）→ `pdf-grid-thumb-N`
+    /// 在场、白占位不在场。判别 = 门过严误伤 FULL → thumb-N 缺席 → 红。
     #[gpui::test]
     async fn grid_full_density_thumb_shown(cx: &mut TestAppContext) {
         let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
@@ -8773,13 +8901,15 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
         );
     }
 
-    /// **T-G-BUCKET 判别（2026-12-01 分桶对齐口径修复，防欠密门误伤 FULL 真桶）**：注入**FULL
-    /// 分桶满密** grid 缩略图（**128**×172 = `grid_bucket_width(卡140)=128` 宽、高按页比
+    /// **T-G-BUCKET 判别（2026-12-01 分桶对齐口径修复，防欠密门误伤 FULL 真桶；B2a 统一为
+    /// 「任一密度有图即上屏」后保持——防 FULL 显示回归）**：注入**FULL 分桶满密** grid 缩略图
+    /// （**128**×172 = `grid_bucket_width(卡140)=128` 宽、高按页比
     /// round(128×188/140)=172），显示 **contain** 宽 = 139.9（卡 140×188 竖页，
     /// k = min(140/128, 188/172) = 1.09302 → 128×1.09302=139.9，K177 几何推导）——128 **<** 显示
     /// 精确 139.9（1.8% 上采样），但 128 **==** 分桶量化 `grid_bucket_width(139.9)==128`。
-    /// 判别 = 门退回「native ≥ 显示精确值」→ FULL 真桶被 128<139.9 误拒 → thumb-N 缺席 → 红
-    /// （真机「网格缩略图永久全白」回归映射；T-G-H 的 300×300 在旧精确门下也过，锁不住此缺陷）。
+    /// 判别 = 若「上屏」误按「native ≥ 显示精确值」实现 → FULL 真桶被 128<139.9 误拒 → thumb-N
+    /// 缺席 → 红（真机「网格缩略图永久全白」回归映射；T-G-H 的 300×300 在精确门下也过，
+    /// 锁不住此缺陷）。
     /// 显示级断言 = `pdf-grid-thumb-0` 在场（image 分支真上屏；`grid_visible_all_textured`
     /// 系 `contains_key` 缓存口径，看不到显示）。
     #[gpui::test]
@@ -8863,8 +8993,8 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
             let _ = cx.refresh();
             cx.run_until_parked();
         }
-        // 预检：仍处风暴态（本测试锁「风暴显示路径」；idle 欠密不上屏由既有
-        // `grid_low_density_thumb_not_shown_white_placeholder` 锁，二者正交）。
+        // 预检：仍处风暴态（本测试锁「风暴显示路径」；idle 非风暴的 QUICK 上屏由
+        // `grid_quick_thumbnail_shown_not_paper` 锁，二者互补）。
         let still_storm = cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().read(cx).grid_storm
         });
@@ -8981,68 +9111,6 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
         );
     }
 
-    /// **T-G-SEAL 封口（2026-12-01 修复，K153）**：网格卡**显示层**（`build_grid_cards` 经渲染
-    /// 物化 `pdf-grid-thumb-{i}`/`pdf-grid-ph-{i}` 二选一）与 **morph body 基线**
-    /// （[`PdfViewer::morph_grid_body_base`]）必须**一一同源**——两者共用 `grid_thumb_displayable`
-    /// （足密 ∨ storm latch，K153 防「body 仍走自家内联门、morph 走 sharp 门」的两路分叉假绿）。
-    /// 风暴关闭（`storm=false`，latch 空）时：足密(FULL 300×300) 组页 → 两处都「上屏/有图」；
-    /// 欠密(QUICK 10×10) 组页 → 两处都「白占位/None」。判别 = 任一侧换成自家判据 → 本测试红。
-    #[gpui::test]
-    async fn grid_display_morph_base_same_source(cx: &mut TestAppContext) {
-        // 合成宿主 4 页 100×100（格盒 140×140）：无 worker、无读侧槽图（`paged_viewer` 槽位空
-        // → morph 槽位链回落 None 与 body「白占位」前提一致）。storm=false（默认）+ latch 空。
-        let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
-        cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
-                v.set_grid_mode(true, cx);
-                // 0,1 = 足密 FULL（300×300 ≥ 卡显示设备像素）→ 应上屏；2,3 = 欠密 QUICK（10×10）
-                // → 应付白占位（idle 欠密不上屏，`pdf-grid-ph-{i}`）。
-                let sharp =
-                    render_image_from_bgra(vec![0x7f; 4 * 300 * 300], 300, 300).expect("测试位图");
-                for i in 0..2 {
-                    v.grid_thumbs.insert(
-                        i,
-                        GridThumb {
-                            bucket: config::pdf::GRID_BUCKET_PX,
-                            image: sharp.clone(),
-                            bytes: 300 * 300 * 4,
-                        },
-                    );
-                }
-                let low = render_image_from_bgra(vec![0x60; 4 * 10 * 10], 10, 10).expect("测试位图");
-                for i in 2..4 {
-                    v.grid_thumbs.insert(
-                        i,
-                        GridThumb {
-                            bucket: config::pdf::GRID_BUCKET_PX,
-                            image: low.clone(),
-                            bytes: 10 * 10 * 4,
-                        },
-                    );
-                }
-            });
-        });
-        for _ in 0..5 {
-            let _ = cx.refresh();
-            cx.run_until_parked();
-        }
-        for i in 0..4 {
-            // 显示层（`debug_bounds` 锁真实对位量，K138）：thumb/占位二选一互斥。
-            let t: &'static str = Box::leak(format!("pdf-grid-thumb-{i}").into_boxed_str());
-            let p: &'static str = Box::leak(format!("pdf-grid-ph-{i}").into_boxed_str());
-            let body_shown = cx.debug_bounds(t).is_some() && cx.debug_bounds(p).is_none();
-            // morph 基线（封口读取点）：同一判据下是否返回底图。
-            let morph_base = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).morph_grid_body_base(i)
-            });
-            assert!(
-                body_shown == morph_base.is_some(),
-                "风暴关：body 显示层(i={i}) = {body_shown} 应与 morph_grid_body_base({i}).is_some() = {} 同源一致（K153 防两路分叉）",
-                morph_base.is_some(),
-            );
-        }
-    }
-
     /// **T-G-RECOLOR（2026-12-01「夜间+网格→页红」RED 复现 + K201 判别）**：Night+GPU 下网格
     /// 缩略图被编码成 R8 单通道 luma（recolor `luma_gate_active`），若 `build_grid_cards` 的
     /// 缩略图 `img` 不挂 `.recolor(gpu_params)`，gpui 走 `PolychromeSprite` 片元把 R8 当 RGBA
@@ -9076,7 +9144,7 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
         crate::recolor::set_gpu_recolor_gate_for_test(true);
         crate::recolor::set_recolor_curve_for_test(crate::recolor::RecolorCurve::FullBand);
 
-        // 合成宿主 4 页 100×100（无 worker → 不触碰 pdfium，同 grid_display_morph_base_same_source）。
+        // 合成宿主 4 页 100×100（无 worker → 不触碰 pdfium；同其它合成网格测试姿势）。
         let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
         cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
@@ -9084,8 +9152,8 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
                 // `PdfViewer::new` 的 `gpu_recolor: gpu_recolor_gate()`（open/mod.rs:181）读门控。
                 v.gpu_recolor = crate::recolor::gpu_recolor_gate();
                 v.set_grid_mode(true, cx);
-                // R8 单通道 luma 位图（300×300 ≥ 格盒显示设备像素 → `grid_thumb_displayable` 恒
-                // 上屏；bytes 按 1BPP 计账）。
+                // R8 单通道 luma 位图（300×300 在缓存 → B2a `grid_thumb_displayable` 恒上屏；
+                // bytes 按 1BPP 计账）。
                 let luma = crate::render_image_from_luma(vec![0x80; 300 * 300], 300, 300)
                     .expect("测试 R8 luma 位图");
                 for i in 0..2 {
@@ -9739,26 +9807,27 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
         );
     }
 
-    // ---- 模式切换淡入沉降（slice3 简化版）：世代触发 ----
+    // ---- 模式切换轻过渡覆盖层（B1, 2026-12-01）：Continuous↔Facing 直切防白 ----
 
-    /// 模式切换淡入沉降 **世代触发**（Folio 重构后语义 = 「仅无 morph 会话的兜底切换才
-    /// `mode_switch_gen` +1」——render 用它键控 `with_animation` 重启根淡入；morph 流程由
-    /// 不透明覆盖层承担视觉、根层恒 1.0，gen 不动）。本测试用 `open_paged_host`（无封面/
-    /// 无形态位图 → `begin_mode_morph` 不建会话）→「真实翻转 / `set_grid_mode` / reduce_motion
-    /// 兜底」都是无 morph 切换 → 均 +1，恰好锁新语义的「非 morph 分支仍自增」半面（有 morph
-    /// 半边由 `morph_root_no_dim_flash_after_complete` 锁：morph 翻转/结束 gen 恒定）。reduce_motion
-    /// 下切换不崩（`with_animation` 自动跳终态）。判别式：撤「仅兜底自增」门槛 = 红。
+    /// **判别 D-switch（K173）：切换覆盖层内容恒为图（宁糊不白）而非白卡占位**。翻转
+    /// Continuous→Facing 时（真实 flip 非网格、无 reduce_motion），覆盖层在 SwitchHold 窗口
+    /// 在场，有读侧底图的页必须画 Image（`pdf-switch-page-{i}`）而非纸白占位
+    /// （`pdf-switch-ph-{i}` 缺席）；`SWITCH_HOLD_MS` cap 到点后覆盖层自动摘除。
+    /// 判别 = 把覆盖层渲染改回「始终白卡占位」（或跳过 page_base_image 兜底）→ 页 0
+    /// 出现 `pdf-switch-ph-0` → 红。
     #[gpui::test]
-    async fn mode_switch_gen_bumps_on_mode_and_grid_switch(cx: &mut TestAppContext) {
-        let (holder, cx) = open_paged_host(cx);
+    async fn switch_overlay_shows_image_not_paper_and_auto_removes(cx: &mut TestAppContext) {
+        // 4 页 100×100：连续窗内全可见（from 带 = 0..4）。仅页 0 注入读侧低清缩略图
+        // （宁糊不白：低清 > 白卡）；面向带行 0 = 页 0,1，页 1 无图 → 目标带未全就绪 → 覆盖层
+        // hold 到 cap（供断言「覆盖层在场 + 页 0 为 Image」）。撤 page_base_image 兜底 = 红。
+        let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
         cx.update(|_w, cx| {
-            assert_eq!(
-                holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen,
-                0,
-                "初始世代应为 0"
-            );
+            holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+                v.slots[0].thumb =
+                    Some(render_image_from_bgra(vec![0x31; 4 * 8 * 8], 8, 8).expect("测试位图"));
+            });
         });
-        // set_page_mode 真实翻转（Continuous→Facing）→ 未建 morph 会话 → gen+1。
+        // 真实翻转（Continuous→Facing）：应先建轻过渡覆盖层会话。
         cx.update(|_w, cx| {
             holder
                 .borrow()
@@ -9766,42 +9835,82 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
                 .unwrap()
                 .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
         });
-        cx.update(|_w, cx| {
-            assert_eq!(
-                holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen,
-                1,
-                "无 morph 的 set_page_mode 翻转应 gen+1（撤兜底自增 = 红）"
-            );
+        let active = cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().read(cx).switch_overlay_active()
         });
-        // set_grid_mode 切换 → 未建 morph 会话 → gen+1。
-        cx.update(|_w, cx| {
+        assert!(active, "连续→双页真实翻转应建轻过渡覆盖层（撤 begin_switch_overlay = 红）");
+        let p0_img = cx.update(|_w, cx| {
             holder
                 .borrow()
                 .as_ref()
                 .unwrap()
-                .update(cx, |v, vcx| v.set_grid_mode(true, vcx));
+                .read(cx)
+                .switch_overlay_page_image(0)
         });
-        cx.update(|_w, cx| {
-            assert_eq!(
-                holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen,
-                2,
-                "set_grid_mode 切换应 gen+1"
-            );
-        });
-        // reduce_motion 下切模式不崩（with_animation 自动跳终态）。
+        assert!(
+            p0_img.is_some(),
+            "页 0 有读侧缩略图 → 覆盖层内容必须为 Image（宁糊不白，非白卡）——撤 page_base_image 兜底 = 红"
+        );
+        // 渲染首帧：覆盖层在场、页 0 为 Image（无 ph-0 白卡占位）——外部页 1 无图 legit 纸白除外。
+        let _ = cx.refresh();
+        cx.run_until_parked();
+        assert!(
+            cx.debug_bounds("pdf-switch-overlay").is_some(),
+            "SwitchHold 窗口覆盖层应在场"
+        );
+        assert!(
+            cx.debug_bounds("pdf-switch-page-0").is_some(),
+            "页 0 覆盖层页元素应在场"
+        );
+        assert!(
+            cx.debug_bounds("pdf-switch-ph-0").is_none(),
+            "页 0 有底图必须画 Image 而非白卡占位（宁糊不白语义翻转）——若改回白卡 = 红"
+        );
+        // 推过 SWITCH_HOLD_MS(96ms) → 覆盖层自动摘除（cap 到点，无输入也收敛）。
+        // 隐含校验：headless 「refresh 排的帧有时不跑」→ 循环推进直到某帧真跑了（此刻状态
+        // 已移除、且该帧 render 顶部 pump 先摘除 → 同帧 DOM 无覆盖层，debug_bounds 必 None）。
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        let mut removed = false;
+        for _ in 0..8 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+            removed = !cx.update(|_w, cx| {
+                holder.borrow().as_ref().unwrap().read(cx).switch_overlay_active()
+            });
+            if removed {
+                break;
+            }
+        }
+        assert!(
+            removed,
+            "SWITCH_HOLD_MS cap 到点覆盖层应自动摘除（撤 cap/泵续拍 = 红）"
+        );
+        assert!(
+            cx.debug_bounds("pdf-switch-overlay").is_none(),
+            "覆盖层元素随会话摘除（移除帧同帧重绘，无残留遮罩）"
+        );
+    }
+
+    /// **判别 D-switch-reduce-motion：reduce_motion 下不建覆盖层（直切）**——`begin_switch_overlay`
+    /// 首查 `cx.reduce_motion()`，与 slider/键盘直切语义一致（无覆盖层、无 on_next_frame 续拍）。
+    /// 判别 = 撤 reduce_motion 门 → 翻转后覆盖层在场（活跃）→ 红。
+    #[gpui::test]
+    async fn switch_reduce_motion_skips_overlay(cx: &mut TestAppContext) {
+        let (holder, cx) = open_paged_host(cx);
         cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
                 vcx.set_reduce_motion(true);
-                v.set_grid_mode(false, vcx); // 退网格 → gen+1
-                v.set_page_mode(PageMode::Continuous, vcx); // 翻回 → gen+1
+                v.set_page_mode(PageMode::Facing, vcx);
             });
         });
-        cx.update(|_w, cx| {
-            assert!(
-                holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen >= 3,
-                "reduce_motion 下切换仍 gen+1 且不崩"
-            );
+        let active = cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().read(cx).switch_overlay_active()
         });
+        assert!(
+            !active,
+            "reduce_motion 下切换应直切（不建覆盖层）——撤 reduce_motion 门 = 红"
+        );
     }
 
     /// S2 T5c（真实夹具端到端，补 T5b 合成直驱的接线盲区）：「rotate → `apply_loaded`
@@ -11121,6 +11230,279 @@ async fn pdf_scroll_storm_waste(cx: &mut TestAppContext) {
         "DIAG_STORM_WASTE|SUMMARY_G grid_settle_ms={:.0} visible_needed={} consumed={} storm_frames={}/{}",
         out_g.0, out_g.1, out_g.2, out_g.3, out_g.4
     );
+}
+
+/// **B2 单密度决策探针（K199 受理门，断言-free）**：只探 worker `request_grid` API 的
+/// 延迟/带宽属性，不跑 view 调度器（几何走纯函数、请求直发 worker，零生产代码改动）——
+/// 主 agent 按数字裁决「纯单密度 / 双档 / 超帧降密度」。四段 + 基线：
+///  - S1 串行延迟表：T_full（=grid_card_width×sf）/ T_512 / T_640（ms/卡，远页冷，3 轮中位）；
+///  - S2 并行带填 floor：`grid_visible_range` 全带页**同时**发 640 请求、recv 全部；
+///  - S3 预算逐帧结算：模拟单密度调度器每帧放 B 个 640 请求（16ms/帧），统计带 100% 填满帧数/墙钟；
+///  - S4 QUICK 温解码三查：同页 T_640冷 vs T_quick vs T_640温（复用解码缓存否）；
+///  - 基线：同场景 `run_grid_storm_pass`（现双档）→ settle_dual_ms/needed/consumed。
+/// 先进性：进网格 → 清尾到「可视带全员在场 + 视图在途空」→ **空几何沉默 worker 带宽预熟**
+/// 再探测（防入口调度 backlog / 预熟后台栅格污染）；sf=1/2 各自独立跑、同一构建（K94）。
+///
+/// ```text
+/// cargo test -p pdf grid_single_density_settle_probe --release -- --ignored --nocapture --test-threads=1
+/// （前置：VUICK_PDFIUM=<dist\bin\pdf\pdfium-154.0.8035.0.dll>；夹具 target/pdf测试长.pdf，缺则回退 pdf测试2.pdf）
+/// ```
+#[gpui::test]
+#[ignore]
+async fn grid_single_density_settle_probe(cx: &mut TestAppContext) {
+    if test_util::missing_pdf_fixture() {
+        eprintln!("SKIP: missing target/pdf测试*.pdf（夹具不入库）");
+        return;
+    }
+    let _guard = test_util::lock().lock().unwrap();
+    use std::time::{Duration, Instant};
+
+    // 夹具：优先长档 242p（真实极值 16MB）；缺则回退 pdf测试2.pdf（87p，口径弱一档）。
+    let paths = test_util::test_pdf_paths();
+    let long = paths[0].parent().expect("夹具父目录").join("pdf测试长.pdf");
+    let path = if long.exists() {
+        long
+    } else {
+        eprintln!("NOTE: pdf测试长.pdf 缺失 → 回退 pdf测试2.pdf（87p，密度口径偏弱）");
+        paths[0].clone()
+    };
+
+    let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
+    let (_root, vcx) = cx.add_window_view(|_window, cx| {
+        let pdf = cx.new(|cx| PdfViewer::new(path.clone(), cx));
+        holder.borrow_mut().replace(pdf.clone());
+        StormHost { pdf }
+    });
+    vcx.simulate_resize(gpui::size(px(1500.), px(900.)));
+    let mut loaded = false;
+    for _ in 0..800 {
+        vcx.executor().advance_clock(Duration::from_millis(16));
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(2));
+        let ok = vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        if ok {
+            loaded = true;
+            break;
+        }
+    }
+    assert!(loaded, "长档加载应在 800 帧内完成");
+    // 清尾停稳（首屏落图、无在途），排除首开阶段噪声。
+    for _ in 0..120 {
+        storm_pump_frame(vcx);
+    }
+
+    for &sf in &[1.0f32, 2.0] {
+        // sf 覆写走既有测试钩子：窗口 scale_factor（`ensure_window` 每帧重写 `v.scale_factor`）。
+        vcx.update(|w, _| w.set_scale_factor(sf));
+        for _ in 0..3 {
+            let _ = vcx.refresh();
+            vcx.run_until_parked();
+        }
+        // 进入网格取真实滚动容器几何（sf 不改逻辑布局，只改 worker 目标设备 px）。
+        enter_grid(&holder, vcx);
+        let (worker, doc_id, vw, vh, dims, grid_card) = vcx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let b = v.grid_scroll.bounds();
+            (
+                v.worker.clone().expect("应已连 worker"),
+                v.doc_id,
+                b.size.width.as_f32(),
+                b.size.height.as_f32(),
+                v.dims.clone(),
+                v.grid_card_width(),
+            )
+        });
+        // 清尾：待可视带全员在场 + 视图在途空（入口调度 backlog 真清空），再开始探测。
+        let layout = grid_layout(&dims, GRID_CARD_WIDTH, GRID_GAP, GRID_PADDING, vw);
+        let ok_band = grid_visible_range(&layout, 0.0, vh);
+        let Some((b0, b1)) = ok_band else {
+            eprintln!("DIAG_GRID_SINGLE|sf={sf:.0}|NO_VIS_BAND vw={vw:.0} vh={vh:.0}");
+            continue;
+        };
+        for _ in 0..1500 {
+            storm_pump_frame(vcx);
+            let (pg, textured) = vcx.update(|_w, cx| {
+                let v = holder.borrow().as_ref().unwrap().read(cx);
+                (
+                    v.pending_grid.len(),
+                    (b0..=b1).all(|p| v.grid_thumbs.contains_key(&p)),
+                )
+            });
+            if pg == 0 && textured {
+                break;
+            }
+        }
+        // 空几何沉默 worker 带宽预熟（近/中带空 → 不再后台逐页栅格，防污染探测窗）。
+        let quick_target = grid_quick_target_px(grid_card * sf);
+        worker.set_grid_prewarm(
+            doc_id,
+            grid_card,
+            quick_target / sf,
+            sf,
+            crate::pdf::parser::GridPrewarmGeom {
+                center_page: 0,
+                window: (0, 0),
+                near: (0, 0),
+                storm: false,
+            },
+        );
+        for _ in 0..5 {
+            storm_pump_frame(vcx);
+        }
+
+        // 清残留 view 风暴窗状态：探针模拟**单密度调度**，不继承上一 sf 的突发窗（worker
+        // 出队 Grid 若页出 `grid_storm_window_mirror` 直接 drop → 返 None）。世代用合成
+        // `u64::MAX`：只测纯 worker 延迟/带宽，禁被 view 调度器镜像世代 drop 污染（K94）。
+        worker.set_grid_storm_window(doc_id, None);
+
+        // S1 冷区：每次 sf 用上一 sf 未碰过的区域 + 桶，防 grid 缓存 LRU 残留污染。
+        //  sf=1 用 3/4 区；sf=2 用尾区（sf=1 已把 0..62/141..171/181..195/末页 渲进 640 桶）。
+        let s1_base = if sf == 1.0 {
+            dims.len() * 3 / 4
+        } else {
+            dims.len().saturating_sub(16)
+        };
+        let card640 = 640.0f32 / sf;
+        let wait = |rx: std::sync::mpsc::Receiver<Option<RenderResult>>| {
+            rx.recv_timeout(Duration::from_secs(120)).ok().flatten()
+        };
+        // 诊断（sf=None 根因排查，最终修为合成世代）：worker 存活 / 缓存态 / 首请求 recv 判别。
+        {
+            let cache_len = worker.grid_cache_len(doc_id);
+            let probe = worker.request_grid(doc_id, s1_base, card640, sf, u64::MAX, u64::MAX);
+            let disc = match probe.recv_timeout(Duration::from_secs(10)) {
+                Ok(Some(r)) => format!("Ok(Some {}x{})", r.width, r.height),
+                Ok(None) => "Ok(None)".to_string(),
+                Err(e) => format!("Err({e:?})"),
+            };
+            eprintln!(
+                "DIAG_GRID_SINGLE|sf={sf:.0}|doc_id={doc_id} pages={} cache_len={cache_len} card640={card640:.1} probe_rx={disc}",
+                dims.len()
+            );
+        }
+
+        // ---- S1 串行延迟表（远页冷；3 轮 × 5 页不相交，逐 target 中位）----
+        let mut t_full = 0.0f64;
+        let mut t_512 = 0.0f64;
+        let mut t_640 = 0.0f64;
+        for (name, target_px) in [
+            ("full", grid_card * sf),
+            ("512", 512.0f32),
+            ("640", 640.0f32),
+        ] {
+            let card = target_px / sf;
+            let mut rounds = [0.0f64; 3];
+            for r in 0..3 {
+                let t0 = Instant::now();
+                for k in 0..5 {
+                    let rx = worker.request_grid(doc_id, s1_base + r * 5 + k, card, sf, u64::MAX, u64::MAX);
+                    let _ = wait(rx);
+                }
+                rounds[r] = t0.elapsed().as_secs_f64() * 1e3 / 5.0;
+            }
+            rounds.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            match name {
+                "full" => t_full = rounds[1],
+                "512" => t_512 = rounds[1],
+                _ => t_640 = rounds[1],
+            }
+        }
+
+        // ---- S2 并行带填 floor（全带同发 640、recv 全部）----
+        let cards = b1 - b0 + 1;
+        let t0 = Instant::now();
+        let rxs: Vec<_> = (b0..=b1)
+            .map(|p| worker.request_grid(doc_id, p, card640, sf, u64::MAX, u64::MAX))
+            .collect();
+        let mut got = 0usize;
+        for rx in rxs {
+            if wait(rx).is_some() {
+                got += 1;
+            }
+        }
+        let fill_640_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        // ---- S3 预算逐帧结算（快滚占位填满延迟，B=4/8/12/16；70% 档冷区）----
+        // 注意：同一 sf 内各 B 用同一 640 桶 → B4 为「本轮首次冷填」（render 受带宽限），
+        // B8+ 命中 B4 已缓存 → 测「已温带 release-bound 上限」——两者一起构成快滚填满全相
+        // （冷首曝 render-bound ≈ cards×T_640；回看/后续带 warm ≈ ceil(cards/B) 帧）。
+        let off3 = (layout.total_height - vh).max(0.0) * 0.7;
+        let Some((c0, c1)) = grid_visible_range(&layout, off3, vh) else {
+            eprintln!("DIAG_GRID_SINGLE|sf={sf:.0}|NO_BAND3 off3={off3:.0}");
+            continue;
+        };
+        let mut settle = String::new();
+        for b in [4usize, 8, 12, 16] {
+            let mut pending: std::collections::VecDeque<usize> = (c0..=c1).collect();
+            let mut inflight: Vec<(usize, std::sync::mpsc::Receiver<Option<RenderResult>>)> =
+                Vec::new();
+            let mut frames = 0usize;
+            let mut done = 0usize;
+            let t0 = Instant::now();
+            while !pending.is_empty() || !inflight.is_empty() {
+                frames += 1;
+                for _ in 0..b {
+                    if let Some(p) = pending.pop_front() {
+                        inflight
+                            .push((p, worker.request_grid(doc_id, p, card640, sf, u64::MAX, u64::MAX)));
+                    } else {
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(16));
+                let mut i = 0;
+                while i < inflight.len() {
+                    match inflight[i].1.try_recv() {
+                        Ok(Some(_)) => {
+                            done += 1;
+                            inflight.remove(i);
+                        }
+                        Ok(None) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            inflight.remove(i);
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+            settle.push_str(&format!(
+                " B{b}={frames}f/{:.0}ms(done={done})",
+                t0.elapsed().as_secs_f64() * 1e3
+            ));
+        }
+
+        // ---- S4 QUICK 温解码三查（同页：640冷 → quick → 640温）----
+        let p4 = dims.len() - 1;
+        let t0 = Instant::now();
+        let _ = wait(worker.request_grid(doc_id, p4, card640, sf, u64::MAX, u64::MAX));
+        let t_640_cold = t0.elapsed().as_secs_f64() * 1e3;
+        let t0 = Instant::now();
+        let _ = wait(worker.request_grid(doc_id, p4, quick_target / sf, sf, u64::MAX, u64::MAX));
+        let t_quick = t0.elapsed().as_secs_f64() * 1e3;
+        let t0 = Instant::now();
+        let _ = wait(worker.request_grid(doc_id, p4, card640, sf, u64::MAX, u64::MAX));
+        let t_640_warm = t0.elapsed().as_secs_f64() * 1e3;
+
+        // ---- 基线：现双档 `run_grid_storm_pass`（同场景；风暴首帧中心变 → 恢复真实预熟）----
+        let out_g = run_grid_storm_pass(&holder, vcx);
+
+        eprintln!(
+            "DIAG_GRID_SINGLE|sf={sf:.0}|T_full/T_512/T_640={t_full:.1}/{t_512:.1}/{t_640:.1}ms/card|cards={cards} fill_640_ms={fill_640_ms:.0} got={got}/{cards}|settle:{settle}|640warm_vs_cold={t_640_warm:.1}/{t_640_cold:.1} quick={t_quick:.1}|settle_dual={:.0}ms needed={} consumed={} storm={}/{}|grid_card={grid_card:.0} quick_px={quick_target:.0}",
+            out_g.0, out_g.1, out_g.2, out_g.3, out_g.4
+        );
+
+        // 退出网格（清 view 网格资源），供下一 sf 重新进入。
+        vcx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_grid_mode(false, cx);
+            });
+        });
+        for _ in 0..10 {
+            storm_pump_frame(vcx);
+        }
+    }
 }
 
 /// 批S1 **判别式回归**：阅读模式 Fast 带滚动风暴「never-start」——已滚走页封面不派发/

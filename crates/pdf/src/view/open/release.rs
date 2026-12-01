@@ -6,10 +6,10 @@ use super::super::*;
 impl PdfViewer {
     /// 释放所有已上传的 GPU 纹理（关闭标签页 / 丢弃视图时调用），关闭 worker 侧文档。
     pub fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 文档关闭/释放 → 先清进行中的形态变换（morph 图经 body-shared 守卫入回收 +
-        // morph=None），防关闭瞬间旧覆盖层残影/重传闪（评审 A-H）。槽位于下方整批 take，
-        // 故最先执行（守卫需读未析构的槽位/网格态）。
-        self.cancel_mode_morph_quiet();
+        // 文档关闭/释放 → 先清进行中的切换轻过渡覆盖层（其图来自将被 drain 的槽位 Arc，
+        // 随下方整批 take 转 pending_drops 下线，防覆盖层画到已 drop 的纹理）。槽位于下方
+        // 整批 take，故最先执行。
+        self.switch_overlay = None;
         let mut drops = std::mem::take(&mut self.pending_drops);
         for slot in self.slots.iter_mut() {
             if let Some(arc) = slot.cover.take() {

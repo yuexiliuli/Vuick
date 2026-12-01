@@ -271,11 +271,6 @@ impl PdfViewer {
                     self.grid_bytes = self.grid_bytes.saturating_sub(old.bytes);
                 }
                 self.grid_bytes = self.grid_bytes.saturating_add(bytes);
-                // 2026-12-01 修复：**FULL 满密桶替换该页 → 该页脱离 latch**（latch 只保欠密
-                // QUICK 的永续上屏位；满密已足密恒上屏、无需永续位）。
-                if bucket == grid_bucket_width(self.grid_card_width()) {
-                    self.grid_thumb_latched.remove(&i);
-                }
                 any = true;
             }
         }
@@ -359,9 +354,6 @@ impl PdfViewer {
                 }
             }
         }
-        // 2026-12-01 修复：latch ⊆ `grid_thumbs`（保留窗内驻留）。逐出/字节闸移除卡图后同步
-        // 剔 latch——滚走的页不再占用永续位；latch 天然有界。
-        self.grid_thumb_latched.retain(|p| self.grid_thumbs.contains_key(p));
     }
 
     /// 网格**跨桶缩放**专用：**保桶清在途**——`grid_thumbs` 旧桶卡图（全清/低清/旧桶桥）
@@ -373,9 +365,8 @@ impl PdfViewer {
     /// 无记忆涌涨。
     pub(crate) fn reset_grid_dispatch_for_zoom_bucket(&mut self) {
         self.pending_grid.clear();
-        // 2026-12-01 修复：跨桶新会话 → 清 storm latch（新桶优先清晰，旧桶桥回归普通欠密
-        // 上屏门）+ 通知 worker 移除风暴窗（旧窗区间对新分桶/新卡宽不再成立，防误丢派发）。
-        self.grid_thumb_latched.clear();
+        // 2026-12-01 修复：跨桶新会话 → 通知 worker 移除风暴窗（旧窗区间对新分桶/新卡宽不再
+        // 成立，防误丢派发）。
         if let Some(w) = self.worker.clone() {
             w.set_grid_storm_window(self.doc_id, None);
         }
@@ -393,7 +384,6 @@ impl PdfViewer {
         }
         self.pending_grid.clear();
         self.grid_bytes = 0;
-        self.grid_thumb_latched.clear();
         // 2026-12-01 修复：退出网格 = 新会话 → 通知 worker 移除风暴窗（旧窗区间在下次进入
         // 网格/再风暴前不成立，防新派发被旧窗误 drop）。
         if let Some(w) = self.worker.clone() {

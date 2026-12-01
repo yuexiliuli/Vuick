@@ -45,9 +45,9 @@ impl PdfViewer {
         let vh_fit = viewport_h / zoom;
 
         let mut cards: Vec<gpui::AnyElement> = Vec::new();
-        // **body 恒渲染（Folio 忠实重构 2026-11-30）**：同连续路径——morph 活跃期**不再抑制**
-        // 分页 body 卡，下层最终布局照常物化渲染（base/瓦片由常态调度预取，揭示时已就绪），
-        // 单影由不透明遮罩保证；`#pdf-pages` 宽=spread/高=total 占位不变、滚动条量程不变。
+        // **body 恒渲染（Folio 忠实重构 2026-11-30）**：同连续路径——分页 body 卡**永不抑制**，
+        // 下层最终布局照常物化渲染（base/瓦片由常态调度预取，切换覆盖层揭示时已就绪），
+        // 单影由不透明覆盖层保证；`#pdf-pages` 宽=spread/高=total 占位不变、滚动条量程不变。
         if layout.rows > 0 {
             // 连续自由滚动语义：视口相交的**全可见行**（行中位压到的下一行也算）± 1 行缓冲
             // 全部物化。行中停位可同时看到上下两行——旧的「只渲首行 r0、绝不露下一行」观感

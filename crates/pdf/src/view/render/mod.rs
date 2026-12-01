@@ -51,16 +51,16 @@ pub(crate) fn tiles_layer_allowed(cover_now: bool, base: bool, group_complete: b
 /// [`crate::pdf::layout::cover_serves_scale`]（cap 刀刃稳健化的唯一纯函数），与瓦片派发侧
 /// （`tiles/schedule.rs` `plan_tiles_in_window` 的 `cover_serves_tile_density`）**同一判据**。
 ///
-/// 用意：渲染门 `cover_now`（`slot_cover` / morph 揭幕门）必须与派发侧对同一截断封面的
+/// 用意：渲染门 `cover_now`（`slot_cover` / 切换覆盖层底图门）必须与派发侧对同一截断封面的
 /// 密度结论**同相**——高倍（`render_scale > COVER_DENSITY_EPS_ZOOM`）下 cap 截断的 4.0
 /// 糊封面**不得再被当 cover_now**，否则 `tiles_layer_allowed` 的「cover_now → 同密度 →
 /// 允许部分瓦片上屏」豁免失效 → 新密度锐瓦片逐帧涌出盖在糊底上 = 每步缩放「糊（cap 底
 /// 拉伸）→ 闪（锐瓦片密度跳变）→ 清晰」；改用本函数后 cap 糊封面被按旧底对待（宁糊不混
 /// 组闸生效），只有整组瓦片到位才**整组原子换**。
 ///
-/// morph.rs 揭幕门（`morph_body_base_bitmap` / `morph_body_current_density_cover`）与
-/// continuous.rs `slot_cover` 全部走本函数，防 K153 两路分叉。低倍（`coverscale==scale`）
-/// 与 cap 刀刃区（`(4.0, 4.06]`）行为与既有 `cover_scale` 等值判定逐值一致。
+/// 切换覆盖层底图门（`view/switch.rs` `switch_body_base`）与 continuous.rs `slot_cover`
+/// 全部走本函数，防 K153 两路分叉。低倍（`coverscale==scale`）与 cap 刀刃区（`(4.0, 4.06]`）
+/// 行为与既有 `cover_scale` 等值判定逐值一致。
 #[inline]
 pub(crate) fn cover_serves_current_density(slot_cover_scale: f32, scale: f32) -> bool {
     crate::pdf::layout::cover_serves_scale(slot_cover_scale, scale)
@@ -102,9 +102,9 @@ pub(crate) fn placeholder_paper_bg(recolor: Option<crate::recolor::RecolorParams
 }
 
 /// 未就绪页占位元素：**纯纸色底 + 无任何文字/子元素**（2026-12-01 与 Folio 一致——Folio
-/// 空瓦片即纯白纸、无「第 N 页 加载中」）。三处占位（continuous / grid / morph 白卡）共用
-/// 同一 no-text 构造 = 单一来源，防一处改观感他处忘改（K153）；id / 定位由调用方挂
-/// （网格 `pdf-grid-ph-{i}`、morph `pdf-morph-ph-{page}`）。
+/// 空瓦片即纯白纸、无「第 N 页 加载中」）。三处占位（continuous / grid / 切换覆盖层兜底）
+/// 共用同一 no-text 构造 = 单一来源，防一处改观感他处忘改（K153）；id / 定位由调用方挂
+/// （网格 `pdf-grid-ph-{i}`、切换 `pdf-switch-ph-{page}`）。
 pub(crate) fn placeholder_bg_element(paper: Hsla) -> gpui::Div {
     div().size_full().bg(paper)
 }
@@ -131,13 +131,10 @@ impl Render for PdfViewer {
         };
         // Phase B1：选中弹卡（独立 deferred 浮层，随滚动/重选/点外/Esc 关闭）。
         let sel_overlay = self.sel_card_element(window, cx);
-        // 模式切换动画覆盖层（2026-11-30 本线）：活跃时叠加三模式逐页形态变换（每帧
-        // 插值矩形 + 缓存位图拉伸）；结束/取消后 `self.morph` 为 None → 不生成（回落新布局
-        // body 呈现最终态）。**真单影**：morph 活跃期 body**恒渲染**（三路页卡照常物化，见
-        // 各渲染路径的「body 恒渲染」注释——不抑制，base/瓦片常态预取），单影语义由本覆盖层
-        // 的**不透明遮罩**（主题 canvas 底 + 飞行页图）保证 → 背景均匀、无「底图透窗」闪烁
-        // （视觉契约 = Folio-Flow 不透明白底）。
-        let morph_overlay = self.morph_overlay_element(cx, canvas);
+        // 模式切换轻过渡覆盖层（B1, 2026-12-01）：非网格真实翻转时叠加「内容恒为图」的
+        // 静态快照覆盖层（读侧 page_base_image 链，宁糊不白）；目标带就绪 / `SWITCH_HOLD_MS`
+        // cap 到点后整层摘除（body 恒渲染，单影语义 = 本覆盖层的不透明画布底保证）。
+        let switch_overlay = self.switch_overlay_element(cx, canvas);
 
         // 外层：PDF 主体铺满画布。目录已统一由侧边栏提供，此处不再有内部目录面板。
         let root = div()
@@ -192,28 +189,10 @@ impl Render for PdfViewer {
                     ),
             )
             .when_some(sel_overlay, |this, o| this.child(o))
-            // 模式切换动画覆盖层置顶（在三路 body 与滚动条之上）；零监听 → 事件透传。
-            .when_some(morph_overlay, |this, m| this.child(m));
-        // 模式切换淡入沉降（slice3 简化版，2026-11-30 Folio 重构成 axios）：根层 opacity
-        // 0.7→1 轻淡入 ~200ms ease-out，**仅非 morph 兜底切换**触发（`mode_switch_gen` 只在
-        // 无 morph 会话的切换时自增，见 open/mod.rs/grid.rs）——morph 流程由不透明覆盖层承担
-        // 视觉、根层恒 1.0。
-        // ⚠️ 必须**全程挂载**（不能 `morph.is_none()` 时才挂 `else` 裸 root）：gpui
-        // `AnimationElement` 状态只结转本帧访问者（vendor window.rs:1196-1203），morph 期
-        // 该元素不在树、morph 结束重挂同 id → 全新 `AnimationState{start:now}`（vendor
-        // animation.rs:392-396）→ opacity 骤 0.7 再淡回 = **完成瞬间整根骤暗闪烁**（Folio
-        // 深研钉死根因）。全程挂载 + id 稳定（morph 切换不自增 gen）→ 状态停在 1.0、零重启。
-        // 仅 opacity，不改布局几何（根层尺寸不变、AnimationElement 布局透明，不影响
-        // rect/命中/滚动）；with_animation 自动尊重 reduce_motion（K12）；morph 活跃期根层
-        // opacity 亦恒 1（gen 未自增 → 动画不重启，覆盖层不被叠加变暗）。
-        use gpui::AnimationExt as _;
-        root.with_animation(
-            format!("pdf-mode-fade-{}", self.mode_switch_gen),
-            gpui::Animation::new(std::time::Duration::from_millis(200))
-                .with_easing(|t: f32| 1.0 - (1.0 - t).powi(3)),
-            |el, v| el.opacity(0.7 + 0.3 * v),
-        )
-        .into_any_element()
+            // 切换轻过渡覆盖层置顶（在三路 body 与滚动条之上）；零监听 → 事件透传。
+            .when_some(switch_overlay, |this, m| this.child(m))
+            .into_any_element();
+        root
     }
 }
 
@@ -227,86 +206,70 @@ impl PdfViewer {
             .into_any_element()
     }
 
-    /// 模式切换动画**根覆盖层**（三模式逐页形态变换）：`div#pdf-morph`（absolute inset_0
-    /// overflow_hidden，root 覆盖层坐标）内逐页 `div#pdf-morph-page-{i}`（absolute
-    /// left/top/w/h = 本帧插值矩形）+ 内容（`img(ImageSource::Render)`，`object-fit: contain`
-    /// ——等比居中，对齐 body 页卡/网格缩略图 letterbox、摘罩同位零 snap；缩放允许轻微
-    /// 模糊，结束变清晰；或**浅色占位白卡** `div#pdf-morph-ph-{i}`）。
-    /// 透明三态（双可见 1 / 离场 1−e / 进场 e）全程单调。
-    /// 覆盖层零监听 → 事件透传（K15）。id 前缀不与底层 `pdf-page-{i}` 祖先链冲突
-    /// （GlobalElementId 不同），无需 namespace。无会话 / 空页 → `None`（不生成）。
+    /// 模式切换轻过渡**根覆盖层**：`div#pdf-switch-overlay`（absolute inset_0 overflow_hidden，
+    /// root 覆盖层坐标）内逐页 `div#pdf-switch-page-{i}`（absolute left/top/w/h = **静态捕捉
+    /// from-rect**——无飞行/无插值，切换瞬间钉住旧内容）+ 内容（`img(ImageSource::Render)`，
+    /// `object-fit: contain` 等比居中 + 重着色参数；或**纸白兜底** `div#pdf-switch-ph-{i}`）。
     ///
-    /// **不透明遮罩**（2026-11-30 Folio 忠实重构）：body **从不抑制**（三路渲染恒常，见
-    /// 三路页卡），本覆盖层是**不透明底 + 飞行页图** 的不透明遮罩，把下层 body 盖住 =
-    /// 单影语义（非抑制）。背景 `.bg(canvas)` 恒不透明（画布色与根层 `pdf-viewer` 同源）——
-    /// 过渡期靠它不透光，防「下层透露出残影/闪烁」。
+    /// **内容恒为图（宁糊不白，Folio 语义翻转）**：每页内容 = 切换时读侧 `page_base_image`
+    /// 链位图（cover→prev_cover→prefetch→mid→thumb，**低清 > 白卡**，任何档有图即画）；
+    /// 仅当该页任何档都无图（首开/极速新页）才回 `placeholder_paper_bg`（= 与 body 占位同源
+    /// 同色，非新增白卡——旧 morph 的「img=None 白卡占位条目」是败笔，已退役）。
     ///
-    /// **白卡流水线**（2026-12-01 本线）：每帧对每页调 [`PdfViewer::morph_overlay_page_content`]
-    /// **重读当前 body 同源内容**到当前插值矩形——满密就绪画满密（边飞边填、逐页变彩）、
-    /// 未就绪画浅色占位白卡（绝不画低清缩略图当过渡内容）；占位→内容切换几何不跳（T4）。
-    /// 摘罩重绑：几何完成后 pump 把各页 `pg.img` 重绑为 body 同一位图 Arc，overlay 末帧
-    /// == body 首帧像素 → 零质量 pop。
-    fn morph_overlay_element(&self, _cx: &App, canvas: Hsla) -> Option<gpui::AnyElement> {
-        let morph = self.morph.as_ref()?;
-        if morph.pages.is_empty() {
+    /// **不透明遮罩（单影）**：body 恒渲染（从不抑制），本覆盖层 = 不透明画布底 + 快照页图，
+    /// 把重排中的 body 盖住；目标带 body 同链重绑后（或 `SWITCH_HOLD_MS` cap 到点）整层硬摘。
+    /// 覆盖层零监听 → 事件透传（K15）。id 前缀不与底层 `pdf-page-{i}` 祖先链冲突。无会话 /
+    /// 空页 → `None`（不生成）。
+    fn switch_overlay_element(&self, _cx: &App, canvas: Hsla) -> Option<gpui::AnyElement> {
+        let ov = self.switch_overlay.as_ref()?;
+        if ov.pages.is_empty() {
             return None;
         }
-        // T4 GPU 重着色通道：源位图可能为 raw 原图（着色在 GPU 绘制时），覆盖层同携带
-        // 重着色参数防动画帧闪回未着色。CPU 路径直传最终着色图（recolor 参数为 None 无效果）。
+        // GPU 重着色通道：源位图可能为 raw 原图（着色在 GPU 绘制时），覆盖层同携带
+        // 重着色参数防切换帧闪回未着色。CPU 路径直传最终着色图（recolor 参数为 None 无效果）。
         let gpu_params = if self.gpu_recolor {
             self.recolor.map(crate::recolor::to_image_recolor)
         } else {
             None
         };
         let mut container = div()
-            .id("pdf-morph")
-            .debug_selector(|| "pdf-morph".into())
+            .id("pdf-switch-overlay")
+            .debug_selector(|| "pdf-switch-overlay".into())
             .absolute()
             .inset_0()
             .overflow_hidden()
             .bg(canvas);
-        for pg in &morph.pages {
+        for pg in &ov.pages {
             let r = pg.rect;
-            let opacity = pg.opacity;
-            let content: gpui::AnyElement =
-                match self.morph_overlay_page_content(pg, morph.reveal_pending) {
-                    // `object-fit: contain`（2026-12-01 评审 K224 同位修复）：等比缩放居中 ==
-                    // body 页卡/网格缩略图 contain 放置——阅读页（rect 纵横比==cover 纵横比）
-                    // 任何插值帧 contain==fill（零影响）；网格旋转页 thumb 纵横比 ≠ 锚格盒 →
-                    // body letterbox，overlay 同 letterbox 对齐，摘罩帧同位零 snap（原 Fill
-                    // 强行拉伸整格盒 = 旋转页摘罩单帧跳）。
-                    MorphOverlayContent::Image(image) => img(ImageSource::Render(image))
-                        .w(px(r.w))
-                        .h(px(r.h))
-                        .object_fit(ObjectFit::Contain)
-                        .recolor(gpu_params)
-                        .into_any_element(),
-                    // 未就绪占位（2026-12-01 用户反馈 1，本线）：底色 = 重着色后纸色（与就绪
-                    // 内容零亮度跳变）、**无文字**（Folio 空瓦片纯纸）。该页满密内容就绪后下一
-                    // 帧起被 Image 分支接管（T3 判别）；几何沿用同一插值矩形（不跳，T4）。
-                    // id `pdf-morph-ph-{page}` 保留（morph 判别测试用 debug_bounds 断言存在）。
-                    MorphOverlayContent::Placeholder => {
-                        self.obs
-                            .last_placeholder_paper
-                            .set(Some(placeholder_paper_bg(self.recolor)));
-                        div()
-                            .id(SharedString::from(format!("pdf-morph-ph-{}", pg.page)))
-                            .debug_selector(move || format!("pdf-morph-ph-{}", pg.page))
-                            .size_full()
-                            .child(placeholder_bg_element(placeholder_paper_bg(self.recolor)))
-                            .into_any_element()
-                    }
-                };
+            let content: gpui::AnyElement = match &pg.img {
+                Some(image) => img(ImageSource::Render(image.clone()))
+                    .w(px(r.w))
+                    .h(px(r.h))
+                    .object_fit(ObjectFit::Contain)
+                    .recolor(gpu_params)
+                    .into_any_element(),
+                // 该页任何档都无图 → 纸白兜底（与 body 占位同源同色、无文字，非新增白卡）。
+                None => {
+                    self.obs
+                        .last_placeholder_paper
+                        .set(Some(placeholder_paper_bg(self.recolor)));
+                    div()
+                        .id(SharedString::from(format!("pdf-switch-ph-{}", pg.page)))
+                        .debug_selector(move || format!("pdf-switch-ph-{}", pg.page))
+                        .size_full()
+                        .child(placeholder_bg_element(placeholder_paper_bg(self.recolor)))
+                        .into_any_element()
+                }
+            };
             container = container.child(
                 div()
-                    .id(SharedString::from(format!("pdf-morph-page-{}", pg.page)))
-                    .debug_selector(move || format!("pdf-morph-page-{}", pg.page))
+                    .id(SharedString::from(format!("pdf-switch-page-{}", pg.page)))
+                    .debug_selector(move || format!("pdf-switch-page-{}", pg.page))
                     .absolute()
                     .left(px(r.x))
                     .top(px(r.y))
                     .w(px(r.w))
                     .h(px(r.h))
-                    .opacity(opacity)
                     .overflow_hidden()
                     .child(content),
             );
