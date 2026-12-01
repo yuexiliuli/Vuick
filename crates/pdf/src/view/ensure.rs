@@ -536,12 +536,13 @@ impl PdfViewer {
         // 档间间隙不误收口。
         if self.zoom_armed {
             // S2/S4 前置（评审 BLOCK②）：armed 推进首帧把可见窗内 stale cover 迁入
-            // prev_cover（cover=None）——手势前那张高密位图转存为唯一平滑底图基（GPU 拉伸），
-            // 手势期**不再置换**（下方 collect 框架 + preview 不换底共同守住；撤 #3）。
+            // prev_cover（cover=None）作单档桥——缩放档间旧密度位图转存为平滑底（GPU 拉伸），
+            // 新合同下 armed 仍每档按当前 cscale 满密重派（下方 Idle/Slow/Fast 默认走
+            // `schedule_tiles`），新旧之间由 collect 入槽/S4 桥衔接（见 collect.rs）。
             let reloc = self.relocate_stale_zoomed_covers(start, end, page_width, scale_factor);
             self.pending_drops.extend(reloc);
-            // Z2 收口前置：释放缩放中间档的在途预算（cover/tile/preview 旧档条目直接移除，
-            // 且 `collect_cover_results` 的 armed 守卫会在已渲染到达层丢弃中间档封面）。
+            // Z2 收口前置：释放缩放中间档的在途预算（cover/tile/preview 旧档条目直接移除），
+            // 让预算立刻让给「当前 cscale」的新满密派发。
             self.drop_stale_scale_pending(page_width, scale_factor);
             // D2 高倍过渡活基收割（Folio 对齐核心）：armed 首帧把高倍可见页的**上一档真密度
             // 瓦片**挪进 `zoom_base` 作屏显底（马赛克，比 cap 4.0 糊封面拉伸更锐 → 消除「先糊
@@ -549,10 +550,6 @@ impl PdfViewer {
             // 误逐它们（它们是屏显底、非可逐出缓存）。幂等：首帧挪空后 `zoom_base_scale>0` 直接
             // 跳过；低倍/首屏不收割 → zoom_base 恒空、零开销。
             self.harvest_zoom_base(start, end, scale_factor, page_width);
-            // ⚠️ 第 4 轮真机实证：armed 期**不派任何满密 cover**（撤 #3 中心满密 cover 派发）
-            // ——否则每档中间档满密封面经 collect 写入 prev_cover 桥 → 屏显底图每档换密度 →
-            // 每档一次整页栅格重排（「松手瞬间跳一下、整页一起动」）。手势期零满密换底：
-            // 屏显维持手势前那张高密位图（prev_cover 拉伸），settle 一次性按最终档收口。
             self.zoom_idle_frames += 1;
             if self.zoom_idle_frames >= config::pdf::ZOOM_DEBOUNCE_FRAMES {
                 self.zoom_armed = false;
@@ -579,12 +576,10 @@ impl PdfViewer {
         }
         match self.speed_state {
             SpeedState::Idle | SpeedState::Slow => {
-                if self.zoom_armed {
-                    // S2 缩放手势防抖窗内（本应落常态调度的 Idle/Slow 帧）：不派满密
-                    // cover/tile——每档 cscale 都在变，满密渲染 ~30ms 大概率被下一档弃掉
-                    // = 逐档抢渲空转；只按当前 cscale 派 ≤PRE_FETCH_COVER_INFLIGHT 枚
-                    // 0.5 密度 preview 顶显示。防抖到期由上方清 `zoom_armed` → 下一帧
-                    // 落回本分支的 `schedule_tiles` 满密收口。
+                if self.zoom_armed && !config::pdf::zoom_full_dispatch_enabled() {
+                    // [VUICK_PDF_ZOOM_FULL_DISPATCH=0] 回落 preview-only 旧行为（运行时 A/B
+                    // 与回退）：armed 期只派 ≤PRE_FETCH_COVER_INFLIGHT 枚 0.5 密度 preview 顶
+                    // 显示，防抖到期由上方清 `zoom_armed` 后再落本分支的 `schedule_tiles` 满密收口。
                     self.maybe_dispatch_zoom_preview(
                         start,
                         end,
@@ -595,12 +590,14 @@ impl PdfViewer {
                         window,
                     );
                 } else {
+                    // 默认（Folio 同款）：armed 期也按**当前 cscale** 满密派发（走既有
+                    // schedule.rs 可见窗/预算/世代 stamp）——缩放全程重栅、屏显每档贴近目标密度；
+                    // VeryFast+armed 才保留 preview（高速纯平移零满密）。防抖收口语义不变。
                     self.schedule_tiles(window, start, end, page_width, scale_factor, scroll_y);
                 }
             }
             SpeedState::Fast => {
-                if self.zoom_armed {
-                    // 缩放 + 中速拖拽复合：满密封面同样逐档抢派 → preview 顶住。
+                if self.zoom_armed && !config::pdf::zoom_full_dispatch_enabled() {
                     self.maybe_dispatch_zoom_preview(
                         start,
                         end,
@@ -611,15 +608,21 @@ impl PdfViewer {
                         window,
                     );
                 } else {
-                    self.schedule_fast_covers(
-                        window,
-                        start,
-                        end,
-                        scroll_y,
-                        viewport_h,
-                        page_width,
-                        scale_factor,
-                    );
+                    // armed+中速拖拽复合：默认满密派发（与 Idle/Slow 同一 schedule_tiles）；
+                    // 非 armed 仍走 `schedule_fast_covers`（既有 F3 中速带封面优先语义）。
+                    if self.zoom_armed {
+                        self.schedule_tiles(window, start, end, page_width, scale_factor, scroll_y);
+                    } else {
+                        self.schedule_fast_covers(
+                            window,
+                            start,
+                            end,
+                            scroll_y,
+                            viewport_h,
+                            page_width,
+                            scale_factor,
+                        );
+                    }
                 }
             }
             SpeedState::VeryFast => {

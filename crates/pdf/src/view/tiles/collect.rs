@@ -146,15 +146,19 @@ impl PdfViewer {
             if !self.gpu_recolor && res.recolor_epoch != self.recolor_epoch {
                 continue;
             }
-            // **手势期零满密换底（第 4 轮真机根因，本批人格分界）**：`zoom_armed` 期间到达的
-            // 封面**一律丢弃**——不写 prev_cover 桥、不入 slot.cover。手势前那张高密位图
-            // （armed 首帧 `relocate_stale_zoomed_covers` 已迁入 prev_cover）保持为唯一平滑底
-            // 基（GPU 拉伸），中间档整页栅格到此为止、不再置换底图 → 无每档整页栅格重排
-            // （「松手瞬间跳一下、整页一起动」的根治）。与 Z2 的分工：Z2 在 worker **出队时**
-            // 对「stamp 超前」才弃，出队恰新的中间档照样渲完到达——本守卫是「已渲染到达」
-            // 层的最后一道闸；settle（armed 清）后走原逻辑（最终档 cover 入 slot、prev_cover
-            // take 归位）。
-            if self.zoom_armed {
+            // **缩放全程清晰（Folio 同款）：armed 期到达的满密封面不再丢弃**——当前 cscale
+            // 的封面经下方 want 分支入 `slot.cover`（到即上屏，缩放期屏显每档贴近目标密度）；
+            // 被「下一档超车」的中间档封面走下方 S4 桥进 `prev_cover`（1/1.12≈0.89 密度比
+            // 拉伸兜底），屏显恒为「接近目标密度的满密位图」——无 0.5 preview 糊底、无
+            // 「松手才满密骤跳」的墙。旧「armed 一律丢弃」守卫（手势期零满密换底，第 4 轮
+            // 单点根因修法）已删——那是「只 pin 手势前那张、不动中间档」的旧合同；本线改为
+            // 「每档当前 cscale 满密重栅、前后档走桥桥接」的新合同（判别式：恢复该守卫 →
+            // 满密永远到不了槽 → T2/zoom_armed_current_scale_cover_lands_in_slot 红）。
+            // **gate-off 纯净对照**：`VUICK_PDF_ZOOM_FULL_DISPATCH=0` 时 armed 期仍保持旧
+            // 「一律丢弃」——与 dispatch 侧回落 preview-only（ensure.rs）完全对称，让回退
+            // 模式逐字节等价于本线改动前；默认 on 时（`!enabled()==false`）本守卫不命中，
+            // 照常走下方 want/!want → 到即上屏 / S4 桥，默认路径不受影响。
+            if self.zoom_armed && !config::pdf::zoom_full_dispatch_enabled() {
                 continue; // 移除了 pending（非封面失败，不计数）
             }
             if !want(req_scale) {

@@ -946,8 +946,11 @@ pub struct PdfViewer {
     /// 否则清零；达 [`config::pdf::STOP_DETECT_FRAMES`] 即直落 Slow 绕过 EMA 衰减）。
     pub(crate) stop_small_frames: u32,
     /// S1/S3：缩放派发已武装（Ctrl+滚轮 [`super::view::input::PdfViewer::adjust_zoom_mouse`] 置位）。
-    /// 为 true 期间（缩放防抖窗内）调度只按**当前 cscale** 派 ≤[`config::pdf::PRE_FETCH_COVER_INFLIGHT`]
-    /// 枚 0.5 密度 preview（绝不满密 cover/tile 逐档抢渲被弃空转）；连续
+    /// 为 true 期间（缩放防抖窗内）调度 Idle/Slow/Fast 默认按**当前 cscale** 满密派发
+    /// （`schedule_tiles`，见 ensure.rs；缩放全程清晰 Folio 同款）——每档满密 cover 到即上屏、
+    /// 被下一档超车的走 S4 桥进 prev_cover；仅 VeryFast+armed 保留 0.5 preview（高速纯平移
+    /// 零满密）作无底冷页兜底。env `VUICK_PDF_ZOOM_FULL_DISPATCH=0` 回落旧行为（armed 只派
+    /// ≤[`config::pdf::PRE_FETCH_COVER_INFLIGHT`] 枚 0.5 preview）。连续
     /// [`config::pdf::ZOOM_DEBOUNCE_FRAMES`] 帧无新缩放事件后清零，落常态满密收口。
     /// 与 `jump_armed` 各自独立、互不覆盖（缩放 + 大跳复合时大跳优先）。
     pub(crate) zoom_armed: bool,

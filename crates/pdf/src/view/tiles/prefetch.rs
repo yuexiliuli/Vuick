@@ -366,11 +366,15 @@ impl PdfViewer {
         }
     }
 
-    /// S2 **缩放防抖 preview**：`zoom_armed` 期间对**可见窗**按当前 cscale 派 ≤
-    /// [`config::pdf::PRE_FETCH_COVER_INFLIGHT`] 枚 0.5 密度 RenderPreview（复用走廊
-    /// `request_render_preview`：不入 raw 缓存、不参与重着色刷新、受 40MB 走廊预算 evict
-    /// 兜底），每帧至多 2 枚、绝不派满密 cover/tile——杜绝「每档 cscale 变、满密 ~30ms
-    /// 渲染大概率被下一档弃」的逐档抢渲空转。
+    /// S2 **缩放防抖 preview（已被 armed 满密派发取代，降级为「仅无底冷页」兜底）**：
+    /// `zoom_armed` 期间 Idle/Slow/Fast 分支默认改走 `schedule_tiles` 满密派发
+    /// （[`config::pdf::ZOOM_FULL_DISPATCH_DEFAULT`]）；本函数只在 **VeryFast+armed**
+    /// （高速纯平移零满密）与 env `VUICK_PDF_ZOOM_FULL_DISPATCH=0` 回退态被调用——对可见窗
+    /// 按当前 cscale 派 ≤ [`config::pdf::PRE_FETCH_COVER_INFLIGHT`] 枚 0.5 密度 RenderPreview
+    /// （复用走廊 `request_render_preview`：不入 raw 缓存、不参与重着色刷新、受 40MB 走廊
+    /// 预算 evict 兜底），**每帧至多 2 枚、绝不派满密 cover/tile**。其内部「有底不派」守卫
+    /// （cover/prev_cover/prefetch_cover/zoom_base 任一在供即跳过）天然把它限制为「仅全无底
+    /// 冷页」的垫底兜底（空页不落「加载中」），与 collect 侧 armed「有底不换」守卫对称。
     ///
     /// 与跳变 preview（`dispatch_jump_preview_base`）的区别：**按当前密度去重**——缩放后
     /// 旧封面由 `relocate_stale_zoomed_covers` 迁入 `prev_cover`（单档桥），显式底图为

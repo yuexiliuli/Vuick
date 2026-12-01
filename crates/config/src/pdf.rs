@@ -288,6 +288,39 @@ pub const STOP_DETECT_PX: f32 = 2.0;
 /// 同时「松手后 ~50ms 内重新锐利」（3×16ms）贴合目标可观测行为；太小则缩放中某档间
 /// 间隙也会误收口抢派满密（复利雾），太大会让松手后的收口延迟在体感之上（回到「加载中」）。
 pub const ZOOM_DEBOUNCE_FRAMES: u32 = 3;
+/// 缩放全程清晰（Folio 同款）**调度侧 master 开关**：`zoom_armed` 期间 Idle/Slow/Fast 分支
+/// 按**当前 cscale** 满密派发（走 `schedule_tiles`，见 ensure.rs）而非只派 0.5 preview——
+/// 缩放期屏显恒为「接近目标密度的满密位图」：每档满密 cover 到即上屏（`collect_cover_results`
+/// 的 armed 守卫已删）、被下一档超车的走 S4 桥进 `prev_cover`（1/1.12≈0.89 密度比拉伸），
+/// 撤销「0.5 preview 糊底」与「松手才满密、骤跳清晰」的墙。VeryFast+armed 仍走 preview
+/// （高速纯平移零满密）+ 仅无底冷页兜底。
+/// env `VUICK_PDF_ZOOM_FULL_DISPATCH` 显式存在时**优先于**本默认：`0`/`off` → armed 期回落
+/// preview-only 旧行为（运行时 A/B 与回退，K93 姿势）；显式 `1` 仍可强制全量派发（K215）。
+pub const ZOOM_FULL_DISPATCH_DEFAULT: bool = true;
+
+/// [`ZOOM_FULL_DISPATCH_DEFAULT`] 的 env **解析纯函数**（K215：判别只锁解析源头值）：
+/// 未设置 → `None`（回落默认常量）；设置 `0` / `off`（大小写不敏感）→ `Some(false)`；
+/// 其它任意值（含 `1` / `on` / 杂串）→ `Some(true)`（显式开）。
+pub fn zoom_full_dispatch_from_env_value(v: Option<&std::ffi::OsStr>) -> Option<bool> {
+    let v = v?.to_str()?.trim();
+    if v == "0" || v.eq_ignore_ascii_case("off") {
+        Some(false)
+    } else {
+        Some(true)
+    }
+}
+
+/// armed 期是否走满密派发（默认 on）：env `VUICK_PDF_ZOOM_FULL_DISPATCH` 存在时优先，
+/// 未设置回落 [`ZOOM_FULL_DISPATCH_DEFAULT`]。进程内 OnceLock 缓存（只读 env 一次）。
+pub fn zoom_full_dispatch_enabled() -> bool {
+    let from_env = *ZOOM_FULL_DISPATCH_ENV_CACHE.get_or_init(|| {
+        zoom_full_dispatch_from_env_value(std::env::var_os("VUICK_PDF_ZOOM_FULL_DISPATCH").as_deref())
+    });
+    from_env.unwrap_or(ZOOM_FULL_DISPATCH_DEFAULT)
+}
+
+/// [`zoom_full_dispatch_enabled`] 的 env 结果缓存（OnceLock）：进程内只读 env 一次。
+static ZOOM_FULL_DISPATCH_ENV_CACHE: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
 /// 缩放收口瓦片**一次性出清**预算（S5/E）：防抖到期收口帧对 `cur>4` 页（cap 截断、纯瓦片
 /// 供给）把单一 [`TILE_INFLIGHT`]=6 临时抬到本值，可见瓦片一次入队 → 高倍收口不再
 /// 3-6 帧逐片雾窗。只抬**在途**不增驻留（`TILE_CACHE_BYTES` 不变，worker 串行渲染仍为
