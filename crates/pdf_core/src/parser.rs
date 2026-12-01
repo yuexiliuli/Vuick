@@ -328,6 +328,13 @@ enum WorkerMsg {
     /// drop 掉，不再 FIFO 逐条渲成浪费 + 延迟落底带）。与 Navigate 同路径：sweep 应用、单通道
     /// FIFO 保证先行于同批 Grid 出队。按文档键控（同 Navigate）。
     SetGridGen(DocId, u64),
+    /// **网格风暴窗**（按文档，2026-12-01「网格滚动加载空白」修复）：view 在网格**风暴**期
+    /// 每帧中心变时推送**区间化 never-start 窗**=`Some((ws,we))`——worker 出队 Grid 时若页
+    /// `∉ [ws,we]` 直接 **drop 不渲**（滚走的旧带在出队侧被窗拦下，代替逐帧 `grid_step_gen`
+    /// 世代杀；窗 = 派发带超集 → 窗内请求永不误杀）。**停滚/退出网格/跨桶**时推 `None` 移除窗
+    /// （全放行，idle 升级不受限）。与 SetGridGen 同路径：sweep 应用、单通道 FIFO 保证先行于
+    /// 同批 Grid 出队。按文档键控（同 Navigate）。
+    SetGridStormWindow(DocId, Option<(usize, usize)>),
     /// **缩放世代步进（按文档，Z2）**：view 每次缩放（`adjust_zoom` 新档）`zoom_epoch++` 并推送
     /// 本消息告知 worker——worker 侧只**采纳**（`max(当前, 消息)`）为文档级 `zoom_epoch_mirror`
     /// 镜像（view 是唯一真源）。worker 出队 render 类消息时，该消息发送时携带的 enqueue-zoom
@@ -616,6 +623,15 @@ impl PdfWorker {
         let _ = self
             .tx
             .send((0, 0, WorkerMsg::SetGridGen(doc_id, grid_gen)));
+    }
+
+    /// **网格风暴窗**（2026-12-01 修复）：view 在风暴期中心变时推 `Some((ws,we))`（worker 出队
+    /// Grid 时页出窗即 drop 不渲），停滚/退出/跨桶推 `None` 移除窗（全放行）。worker 侧按文档
+    /// 直接采用（非 max——窗是**当前有效区间**覆盖语义，后到覆盖先到）。
+    pub fn set_grid_storm_window(&self, doc_id: DocId, window: Option<(usize, usize)>) {
+        let _ = self
+            .tx
+            .send((0, 0, WorkerMsg::SetGridStormWindow(doc_id, window)));
     }
 
     /// **缩放世代步进（Z2）**：view 每次缩放（新档）`zoom_epoch++` 后推送本消息。worker 侧按
@@ -1055,6 +1071,12 @@ impl PdfWorker {
         // 延迟静止后落底带的供给）。与 navigate_gen 相互独立：阅读侧 `Navigate` 只影响 Render 类
         // 家系，网格只对 grid 世代比对（读侧 nav_gen 跳高不误杀网格在途、反之亦然）。
         let mut grid_gen_mirror: HashMap<DocId, u64> = HashMap::new();
+        // **网格风暴窗镜像**（按文档，2026-12-01 修复）：view 是**唯一真源**（风暴期每帧中心
+        // 变时推送当前窗、停滚/退出/跨桶推 None），worker 侧**直接采用**（`insert` 覆盖 /
+        // `remove` 移除，非 max——窗是「当前有效区间」覆盖语义，后到覆盖先到，与世代 `max`
+        // 采纳不同）。出队 Grid 消息时若页 `∉` 当前窗 → 直接 drop 不渲（滚走的旧带在出队侧被
+        // 窗拦下，代替逐帧 `grid_step_gen` 世代杀，风暴滚动不再 0 落地）。缺失 = 无窗 = 全放行。
+        let mut grid_storm_window_mirror: HashMap<DocId, (usize, usize)> = HashMap::new();
         // **缩放世代**（按文档，Z2）：view 是**唯一真源**（每次缩放新档 `zoom_epoch++` 时经
         // [`WorkerMsg::SetZoomEpoch`] 推送），worker 只**采纳**（`max(当前, 消息)`）为镜像、绝不
         // 自行递增。出队 render 类消息时若 `enqueue-zoom < zoom_epoch_mirror[doc]` → 直接 drop
@@ -1200,6 +1222,18 @@ impl PdfWorker {
                         // 不自行递增；`max` 兜底消息乱序（单通道 FIFO 下本不会发生）。
                         let cur = grid_gen_mirror.get(&doc_id).copied().unwrap_or(0);
                         grid_gen_mirror.insert(doc_id, cur.max(g));
+                    }
+                    WorkerMsg::SetGridStormWindow(doc_id, win) => {
+                        // 2026-12-01 修复：storm 窗**直接采用**（覆盖语义，后到覆盖先到），
+                        // `None` 移除（全放行）——与世代 `max` 采纳不同，窗是当前有效区间。
+                        match win {
+                            Some(w) => {
+                                grid_storm_window_mirror.insert(doc_id, w);
+                            }
+                            None => {
+                                grid_storm_window_mirror.remove(&doc_id);
+                            }
+                        }
                     }
                     WorkerMsg::SetZoomEpoch(doc_id, zoom) => {
                         // Z2：worker 采纳 view 消息携带的缩放世代（view 唯一真源），
@@ -1519,6 +1553,9 @@ impl PdfWorker {
                         // 批S2：网格导航世代 map 随文档清理（同 navigate_gen 防残留键增长、
                         // 防 doc_id 复用读到旧世代把新 Grid 请求全部误 drop）。
                         grid_gen_mirror.remove(&doc_id);
+                        // 2026-12-01 修复：风暴窗 map 随文档清理（同 grid_gen_mirror 防残留键
+                        // 把新文档 Grid 请求误 drop）。
+                        grid_storm_window_mirror.remove(&doc_id);
                         last_refreshed.remove(&doc_id);
                         // 未着色原图缓存随文档一起清理（释放 CPU 内存，防跨文档残留）。
                         raw_cache.remove(&doc_id);
@@ -1916,6 +1953,15 @@ impl PdfWorker {
                     if z_gen < zcur {
                         continue;
                     }
+                    // 2026-12-01 修复：**风暴窗 never-start**——页出当前风暴窗 ([ws,we]) → 直接
+                    // drop 不渲（滚走的旧带在出队侧被窗拦下，代替逐帧 `grid_step_gen` 世代杀；
+                    // 窗 = 派发带超集 → 窗内请求永不误杀、idle 升级不受限）。缺失 = 无窗 = 全放行。
+                    if let Some((ws, we)) = grid_storm_window_mirror.get(&d)
+                        && let WorkerMsg::Grid(_, page, ..) = &msg
+                        && (*page < *ws || *page > *we)
+                    {
+                        continue;
+                    }
                 }
                 match msg {
                     WorkerMsg::Grid(doc_id, page, card_width, scale_factor, tx) => {
@@ -2237,6 +2283,18 @@ impl PdfWorker {
                     // 批S2：与上方 sweep 同一「采纳 view 网格导航世代」语义（view 唯一真源）。
                     let cur = grid_gen_mirror.get(&doc_id).copied().unwrap_or(0);
                     grid_gen_mirror.insert(doc_id, cur.max(g));
+                }
+                Ok((_gen, _z, WorkerMsg::SetGridStormWindow(doc_id, win))) => {
+                    // 2026-12-01 修复：与上方 sweep 同一「直接采用 storm 窗」语义（view 唯一
+                    // 真源）；`None` 移除（全放行）。
+                    match win {
+                        Some(w) => {
+                            grid_storm_window_mirror.insert(doc_id, w);
+                        }
+                        None => {
+                            grid_storm_window_mirror.remove(&doc_id);
+                        }
+                    }
                 }
                 Ok((_gen, _z, WorkerMsg::SetZoomEpoch(doc_id, zoom))) => {
                     // Z2：与上方 sweep 同一「采纳 view 缩放世代」语义（view 唯一真源）。

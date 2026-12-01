@@ -12211,6 +12211,199 @@
         );
     }
 
+    /// **D2（2026-12-01 用户反馈 1）渲染层连线红测「占位随重着色」**：Facing 深跳远页停稳后，
+    /// 把目标页底图源全部清空（`cover/prev_cover/prefetch_cover/mid/thumb/zoom_base` —— 模拟
+    /// 就绪内容到达前的**新进页**）再刷新帧 → 渲染层必然走占位分支（`loading_placeholder_hits`
+    /// 增 ≥1），断言产线渲染**实际使用**的占位底色 = `placeholder_paper_bg`：`set_recolor(Night)`
+    /// → `#202020`（重着色纸色，深档与就绪内容零亮度跳变）；随后 `set_recolor(None)` → 清底
+    /// 再刷新 → 白纸（Folio 一致）。判别/先红后绿：把 `placeholder_paper_bg` 锁回恒白
+    /// `PDF_PAPER_BG_LIGHT` → Night 段红（K153/K173：断言渲染层观测 `obs.last_placeholder_paper`、
+    /// 非镜像 getter；撤「占位随重着色」= 红）。
+    #[gpui::test]
+    async fn paged_placeholder_bg_follows_recolor_night_then_white(cx: &mut gpui::TestAppContext) {
+        skip_if_missing_pdf_fixture!();
+        use gpui::{AppContext, Entity, IntoElement, ParentElement, Render, Styled};
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        cx.update(crate::test_support::bind_local_keymaps);
+        let pdf_path = pdf_path_of();
+        assert!(pdf_path.exists(), "测试 PDF 应存在");
+
+        struct PageProbe {
+            pdf: Entity<crate::pdf::PdfViewer>,
+        }
+        impl Render for PageProbe {
+            fn render(
+                &mut self,
+                _window: &mut gpui::Window,
+                _cx: &mut gpui::Context<Self>,
+            ) -> impl IntoElement {
+                gpui::div().size_full().child(self.pdf.clone())
+            }
+        }
+
+        let holder: Rc<RefCell<Option<Entity<crate::pdf::PdfViewer>>>> = Rc::default();
+        let (_root, cx) = cx.add_window_view(|_window, cx| {
+            let pdf = cx.new(|cx| crate::pdf::PdfViewer::new(pdf_path.clone(), cx));
+            *holder.borrow_mut() = Some(pdf.clone());
+            PageProbe { pdf }
+        });
+        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
+        let mut loaded = false;
+        for _ in 0..400 {
+            cx.run_until_parked();
+            loaded = cx.update(|_w, cx| {
+                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+            });
+            if loaded {
+                break;
+            }
+        }
+        assert!(loaded, "应加载完成");
+        for _ in 0..60 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(3));
+        }
+        // 夹具页数自适应（本机 target/pdf测试2.pdf 87 页、深档假设 259 页——按 page_count 取
+        // 冷页，两尺寸通用，K194）。
+        let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).page_count());
+        assert!(n >= 40, "测试文档应足够深跳，实际 {n} 页");
+        // 先定重着色档（Night）再进 Facing：占位色随视图 `self.recolor` 直接消费（同步生效，
+        // 不依赖 worker 回传）。占位底色 = 重着色纸色（与就绪内容零亮度跳变）。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+                v.set_recolor(
+                    Some(crate::recolor::RecolorParams {
+                        bg: [0x20, 0x20, 0x20],
+                        ink: Some([0xD8, 0xD8, 0xD8]),
+                    }),
+                    vcx,
+                );
+            });
+        });
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+                v.set_page_mode(crate::pdf::view::PageMode::Facing, vcx);
+            });
+        });
+        paged_settle(cx, &holder);
+
+        // 观测量：最近一帧任一占位分支实际使用的占位底色（None = 从未渲染过占位）。
+        let read_ph = |cx: &mut gpui::VisualTestContext| -> Option<gpui::Hsla> {
+            cx.update(|_w, cx| {
+                holder
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .obs
+                    .last_placeholder_paper
+                    .get()
+            })
+        };
+        let read_hits = |cx: &mut gpui::VisualTestContext| -> u64 {
+            cx.update(|_w, cx| {
+                holder
+                    .borrow()
+                    .as_ref()
+                    .unwrap()
+                    .read(cx)
+                    .obs
+                    .loading_placeholder_hits
+                    .get()
+            })
+        };
+        let jump = |cx: &mut gpui::VisualTestContext, page: usize| {
+            cx.update(|_w, cx| {
+                holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+                    v.scroll_to_page(page);
+                    vcx.notify();
+                });
+            });
+        };
+        // 清空指定页槽的全部底图源（模拟「就绪内容尚未到达」的新进页 → 必然走占位分支）。
+        let clear_bases = |holder: &Rc<RefCell<Option<Entity<crate::pdf::PdfViewer>>>>,
+                           cx: &mut gpui::VisualTestContext,
+                           pages: std::ops::Range<usize>| {
+            cx.update(|_w, cx| {
+                holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                    for p in pages {
+                        if let Some(s) = v.slots.get_mut(p) {
+                            s.cover = None;
+                            s.prev_cover = None;
+                            s.prefetch_cover = None;
+                            s.mid = None;
+                            s.thumb = None;
+                            s.zoom_base.clear();
+                        }
+                    }
+                });
+            });
+        };
+        // 刷新若干帧，直到占位分支命中 ≥1（清底 + notify → 下一帧必走占位）。
+        let refresh_until_ph_hit = |holder: &Rc<RefCell<Option<Entity<crate::pdf::PdfViewer>>>>,
+                                    cx: &mut gpui::VisualTestContext,
+                                    target: u64| {
+            cx.update(|_w, cx| {
+                holder.borrow().as_ref().unwrap().update(cx, |_v, vcx| vcx.notify());
+            });
+            let mut latched = 0u64;
+            for _ in 0..120 {
+                let _ = cx.refresh();
+                cx.run_until_parked();
+                latched = cx.update(|_w, cx| {
+                    holder
+                        .borrow()
+                        .as_ref()
+                        .unwrap()
+                        .read(cx)
+                        .obs
+                        .loading_placeholder_hits
+                        .get()
+                });
+                if latched >= target {
+                    break;
+                }
+            }
+            latched
+        };
+
+        // 深跳冷页（末页带）→ 停稳（目标页已就绪内容/瓦片）。
+        let last = n.saturating_sub(2);
+        jump(&mut *cx, last);
+        paged_settle(cx, &holder);
+        // 清空冷页底图源 + 刷新 → 占位分支必命中，渲染层底色必须 = Night 纸色。
+        let h_pre = read_hits(cx);
+        clear_bases(&holder, &mut *cx, last..n.min(last + 4));
+        let hits_night = refresh_until_ph_hit(&holder, &mut *cx, h_pre + 1);
+        assert!(hits_night > h_pre, "清底后布局占位分支应命中（新进页占位渲染）");
+        assert_eq!(
+            read_ph(cx),
+            Some(<gpui::Hsla>::from(gpui::rgb(0x202020))),
+            "Night 重着色下渲染层占位底色必须 = 重着色纸色 #202020（撤重着色跳变 = 红）"
+        );
+        // 关重着色 → 再清冷页底图源 + 刷新 → 占位底色回落白纸（Folio 一致）。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+                v.set_recolor(None, vcx);
+            });
+        });
+        paged_settle(cx, &holder);
+        let h2 = read_hits(cx);
+        clear_bases(&holder, &mut *cx, last..n.min(last + 4));
+        let hits_white = refresh_until_ph_hit(&holder, &mut *cx, h2 + 1);
+        assert!(hits_white > h2, "关重着色后清底仍应命占位分支");
+        assert_eq!(
+            read_ph(cx),
+            Some(<gpui::Hsla>::from(gpui::white())),
+            "无重着色下渲染层占位底色必须 = 白纸（Folio 一致）"
+        );
+    }
+
     /// T2（B 线红绿）：分页 Facing 模式停稳在页 200 后，封面密度 = 分页卡宽口径
     /// `cover_scale(dims[200], page_cell_width(200), sf)`（不再按连续 page_width ~2.1× 过采样）。
     /// 演算：zoom_c=(636.4/840).max(1)=1、cap=min(1.5×1×2,16)=3.0、

@@ -828,26 +828,66 @@ impl PdfViewer {
                 }
             }
         }
-        // 批S2 **风暴期网格世代步进**：风暴中每帧计算当前可视带中心页，与上次步进时不同
-        // （滚动把中心推向新行/新页）→ [`PdfViewer::grid_step_gen`] 推进**网格专用世代**
-        // （与读侧 `nav_gen` 独立、不污染阅读在途）——worker 出队时把「已滚走旧中心/旧带」
-        // 的网格请求 `n_gen < grid_gen_mirror[doc]` 直接 drop（不渲），消除「风暴 FIFO 逐条渲
-        // 0→150 页已滚走带」的浪费 + 「落底带被旧积压延迟整结算窗」的双重负资产（探针
-        // `pdf_scroll_storm_waste` GRID 场景基线 started≈152、落底带 consumed 0/22）。只在
-        // 风暴态步进；停滚（`grid_storm=false`）后中心静止 → 不再步进，最终带的请求以当前
-        // 世代稳定渲染（settle ≤1s）。步进本身在调度前，本帧风暴派发用新世代打戳 → 正在滚的
-        // 当前带也可能被下一帧步进 drop（快滚期看不到卡是预期，代价是零 pdfium 浪费；停滚
-        // 10 帧 drain 期中心未变不步进 → 落底带立即渲）。
+        // 批S2 **风暴期网格窗口调度**（2026-12-01 规格反转，取代旧「逐帧世代步进」）：风暴中
+        // 每帧计算当前可视带中心页，与上次步进时不同（滚动把中心推向新行/新页）→ **改推
+        // 区间化风暴窗** [`grid_storm_window_range`]（worker 出队 Grid 只 drop「页出窗」的滚走
+        // 旧带请求，窗内照常渲；旧逐帧 `grid_step_gen` 世代杀在途是「网格滚动加载空白」滚期
+        // 0 落地根因）。**入口/出口各一次** `grid_step_gen`：入口清 idle 期「已有图页」升级在途、
+        // 出口清风暴积压让位 idle 升级；风暴期中心变化不再逐帧步进（窗口负责 worker 侧
+        // never-start，探针 `pdf_scroll_storm_waste` GRID 场景基线 started≈152、落底带
+        // consumed 0/22 整结算窗不可达 → 修复后落底带及时供给）。
         if self.grid_storm {
             let center = prewarm_geom.map(|g| g.center_page);
             if center.is_some() && center != self.grid_storm_last_center {
-                self.grid_step_gen();
+                // 2026-12-01 修复：风暴期**不再逐帧 `grid_step_gen` 世代杀在途**（滚期 0 落地的
+                // 根因——每帧中心变即步进，worker 出队 `n_gen < mirror` 逐帧 drop 全部网格请求）。
+                // 改推**区间化风暴窗**（可视 ±[`GRID_ROW_BUFFER`] + 方向 [`GRID_STORM_AHEAD_ROWS`]
+                // 行，与派发带同源 [`grid_storm_window_range`]）：worker 出队 Grid 只 drop「页出窗」
+                // 的滚走旧带请求，窗内新带请求照常渲染落地 → 风暴滚动中缓存有图的欠密 QUICK
+                // 持续上屏（配合显示侧 `grid_thumb_displayable` latch，两测均翻绿）。
+                // 风暴**入口**（`grid_storm_last_center` 由前 idle 帧置 None）：一次
+                // `grid_step_gen` 清 idle 期在途（风暴前遗留的「已有图页」全清升级请求属陈旧持有
+                // ——风暴只派无图页 QUICK；入口清积压恢复「风暴清 stale 在途」语义，不逐帧杀 →
+                // 滚期新带仍能落地，grid_scroll_small_round_trip 回看零重载契约不违约）。后续
+                // 同风暴帧 last_center 已置 Some → 不再步进（窗口负责 worker 侧 never-start）。
+                if self.grid_storm_last_center.is_none() {
+                    self.grid_step_gen();
+                }
+                if let Some(w) = self.worker.clone() {
+                    let (vw, vh) = self.grid_viewport(window);
+                    let layout = grid_layout(
+                        self.grid_layout_dims(),
+                        self.grid_card_width(),
+                        GRID_GAP,
+                        GRID_PADDING,
+                        vw,
+                    );
+                    let off = f32::from(-self.grid_scroll.offset().y);
+                    let win =
+                        grid_storm_window_range(&layout, off, vh, self.grid_scroll_dir, self.dims.len());
+                    // 评审 REQUEST-CHANGES（2026-12-01）：**镜像 worker 窗外 drop**——worker 丢单
+                    // 不通知 view → view `pending_grid` 窗外条目滞留成幽灵，回看/方向反转回滚到
+                    // 这些页时 schedule 误判「在途」不再重派 → 白屏直至风暴退出（破坏 keep-window
+                    // 内回看零重载契约）。推窗**同一时刻**同步剔窗外在途（同窗同公式 → 与 worker
+                    // drop 逐条一致：被丢页回到「未派发」态，风暴期回看即重新可派）。
+                    if let Some((ws, we)) = win {
+                        self.pending_grid.retain(|&p, _| p >= ws && p <= we);
+                    }
+                    w.set_grid_storm_window(self.doc_id, win);
+                }
                 self.grid_storm_last_center = center;
             } else if center.is_none() {
                 self.grid_storm_last_center = None;
             }
-        } else {
+        } else if self.grid_storm_last_center.is_some() {
+            // 停滚边界：解除风暴窗（None = 全放行，idle 升级不受限）+ **一次** `grid_step_gen`
+            // 杀风暴积压（落底带 QUICK 已在 `grid_thumbs` 保活；在途旧请求扔掉让位 idle 新派发，
+            // 防 FIFO 陈旧请求延迟结算窗）——旧实现逐帧步进只在风暴态；此处保留风暴出口一次。
             self.grid_storm_last_center = None;
+            if let Some(w) = self.worker.clone() {
+                w.set_grid_storm_window(self.doc_id, None);
+            }
+            self.grid_step_gen();
         }
         // 泵保真：风暴期低清请求排空后渲染不再变化、无事件触发下一次重绘 → 强制 notify
         // 保泵，防「低清排空后缺帧升级全清」的停滞（对齐瓦片自刷新泵的静态帧驱动姿势）。

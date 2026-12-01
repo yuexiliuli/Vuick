@@ -252,6 +252,9 @@ impl PdfViewer {
             // S2：进入网格 = 全新网格会话 → 清「旋转待启动」与动画（阅读态/其它会话残留
             // 的旋转动画不跨界续跑；本帧起按当前网格会话从头调度）。
             self.clear_grid_rotate_anim();
+            // 2026-12-01 修复：进入网格 = 全新会话 → 清 storm latch（新会话入口优先清晰，
+            // 上一会话滚动期显示过的欠密 QUICK 不再引用）。
+            self.grid_thumb_latched.clear();
             self.grid_prewarm_pushed = None; // 进入新会话：确保下帧/下推用新几何开启带宽预熟
             // 本批「带宽预熟」杠杆：进入网格即通知 worker 以**全清 + 低清两档**目标宽 +
             // 带宽几何开启当前文档的中心带宽预熟（worker 只在四桶全空时空闲补渲近/中带缓存，

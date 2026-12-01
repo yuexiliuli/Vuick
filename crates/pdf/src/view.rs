@@ -513,6 +513,37 @@ fn grid_visible_range(layout: &GridLayout, offset: f32, viewport_h: f32) -> Opti
     Some((start, end))
 }
 
+/// 网格**风暴窗**页区间（纯函数，2026-12-01 修复）：在 [`grid_visible_range`]（可视 ±
+/// [`GRID_ROW_BUFFER`] 行，与 `schedule_grid_thumbs` 派发带**同源同一公式**）基础上，再沿滚动
+/// 方向外扩 [`GRID_STORM_AHEAD_ROWS`] 行（`dir>0` 向下扩 end、`dir<0` 向上扩 start、`dir==0`
+/// 双向各扩——前者仅重排派发序、后者补方向未知的安全裕度）。worker 出队 Grid 据此区间化
+/// never-start：页出窗 → drop 不渲（滚走的旧带不烧 pdfium）。窗恒为**派发带超集**：
+/// `schedule_grid_thumbs` 只派带内页 ⊆ 窗 → 窗内请求永不误杀、不饿死。
+fn grid_storm_window_range(
+    layout: &GridLayout,
+    offset: f32,
+    viewport_h: f32,
+    dir: i8,
+    n: usize,
+) -> Option<(usize, usize)> {
+    let (start, end) = grid_visible_range(layout, offset, viewport_h)?;
+    let stride = layout.cols.saturating_mul(GRID_STORM_AHEAD_ROWS);
+    let last = n.saturating_sub(1);
+    if dir > 0 {
+        Some((
+            start,
+            end.saturating_add(stride).min(last),
+        ))
+    } else if dir < 0 {
+        Some((start.saturating_sub(stride), end))
+    } else {
+        Some((
+            start.saturating_sub(stride),
+            end.saturating_add(stride).min(last),
+        ))
+    }
+}
+
 /// 网格**淘汰保活窗**页区间（纯函数，供 `evict_grid_thumbs` 用）：与 [`grid_visible_range`]
 /// 完全同构的行带 → 页区间映射，但外扩行数取保留窗阈值 `GRID_ROW_BUFFER + GRID_KEEP_ROWS`
 /// （渲染/调度带外再各留 [`GRID_KEEP_ROWS`] 行）——带外已就绪卡在保留窗内**不逐出**（滚动
@@ -843,6 +874,15 @@ pub(crate) struct ObsCounters {
     pub(crate) grid_last_drawn: std::cell::Cell<usize>,
     /// 网格占位命中计数（卡完全无缩略图才画占位时自增）。
     pub(crate) grid_placeholder_hits: std::cell::Cell<u64>,
+    /// 渲染层观测：最近一帧任一占位分支（连续 / 网格 / morph）**实际使用**的占位底色
+    /// （`placeholder_paper_bg` 的输出；每帧每占位分支覆写；`None` = 尚未渲染过占位）。
+    /// 供「占位随重着色」连线红测（D2）——断言渲染层真实值、非镜像 getter（K153 防假绿）。
+    pub(crate) last_placeholder_paper: std::cell::Cell<Option<Hsla>>,
+    /// 渲染层观测：最近一帧任一网格缩略图 `img` 分支**真实挂上 R8 luma 重着色参数**与否
+    /// （= `gpu_params.is_some() ∧ luma_gate_active(recolor, gpu)`：GPU + Night(ink) 档才为
+    /// true；CPU 回退 / 浅色档(ink=None→BGRA，R8 不激活) 均为 false）。供「网格缩略图随重着色」
+    /// 红测断言渲染层真实值，防镜像 getter 假绿（K153）。
+    pub(crate) last_grid_thumb_recolor: std::cell::Cell<bool>,
     /// 网格滚动风暴检测：上一帧的内容滚动偏移 y（px）。
     pub(crate) grid_last_offset: f32,
     /// 网格本帧实际派发页序（方向预取可观测性；每帧覆盖写、非累积）。
@@ -1225,6 +1265,14 @@ pub struct PdfViewer {
     /// 以此为节流基准：几何或跨桶或**风暴翻转**变化才重推（滚动在**同行内**中心页不变 → 不每帧
     /// 刷 worker；跨行/跨桶/起手·停滚风暴翻转才推），幂等跳过同一窗口的重复推送。`None` = 尚未推。
     pub(crate) grid_prewarm_pushed: Option<(usize, (usize, usize), (usize, usize), u32, bool)>,
+    /// **网格欠密缩略图 latch**（2026-12-01「网格滚动加载空白」修复）：风暴期**显示过**的欠密
+    /// QUICK 页下标集。风暴滚动中 `build_grid_cards` 把「缓存有图」的欠密 QUICK 上屏（防滚动
+    /// 空白）并记入本集——此后该页**永续上屏**（`grid_thumb_displayable` = 足密门 ∨ latch），
+    /// 直到 FULL 满密升级替换（`collect_grid_results` 落 FULL 桶）、逐出保留窗
+    /// （`evict_grid_thumbs`）、或会话/跨桶重置（`clear_grid_resources` /
+    /// `reset_grid_dispatch_for_zoom_bucket` / `set_grid_mode(true)`）时移除。子集 ⊆
+    /// `grid_thumbs` ⊇ 保留窗，天然有界。
+    pub(crate) grid_thumb_latched: HashSet<usize>,
     /// **进入网格的待定位目标页**（本线 A）：`set_grid_mode(true)` 记当前阅读页
     /// （`reading_progress().0`，Continuous/Facing 均已正确处理），`ensure_window_grid` 在
     /// 网格滚动容器布局就绪（`grid_scroll.bounds().h > 0`）后首帧消费为「居中该页所在行」的

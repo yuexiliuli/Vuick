@@ -264,12 +264,15 @@ impl PdfViewer {
     }
 
     /// 批S2：**网格世代步进**（`grid_gen++` + worker 镜像 + 清旧世代网格在途）——网格风暴
-    /// 专用、与读侧 [`Self::step_nav_gen`] 相互独立（风暴期滚动把中心推向新行时由
-    /// `ensure_window_grid` 调用）。worker 出队 Grid 时 `n_gen < grid_gen_mirror[doc]` 直接
-    /// drop（不渲「已滚走旧带」的积压请求——探针基线里 0→150 页全滚走却逐条被渲染成浪费、
-    /// 且 FIFO 延迟落底带整结算窗）。只清 `pending_grid`（按新 grid 世代 retain），**不碰**
-    /// 读侧 pending/预算（网格风暴与阅读互不污染，grid 生命周期由退出网格
-    /// `clear_grid_resources` 收口）。
+    /// 专用、与读侧 [`Self::step_nav_gen`] 相互独立。**2026-12-01 起只在风暴入口与出口各一次**
+    /// （`ensure_window_grid` 调用）：风暴入口（由前 idle 帧 `grid_storm_last_center` 置 None
+    /// 判别）清 idle 期遗留「已有图页」全清升级在途；风暴出口（停滚边界）清风暴积压让位 idle
+    /// 新派发。**风暴期中心变化不再逐帧步进**——滚期逐帧世代杀把在途全 drop 致 0 落地（网格
+    /// 滚动加载空白根因）；worker 侧 never-start 改由 [`super::ensure_window`] 推送的风暴窗
+    /// （[`WorkerMsg::SetGridStormWindow`]）区间化承担：出队时页出窗直接 drop（不渲「已滚走旧
+    /// 带」积压——探针基线里 0→150 页全滚走却逐条被渲染成浪费、且 FIFO 延迟落底带整结算窗）。
+    /// 只清 `pending_grid`（按新 grid 世代 retain），**不碰**读侧 pending/预算（网格风暴与阅读
+    /// 互不污染，grid 生命周期由退出网格 `clear_grid_resources` 收口）。
     pub(crate) fn grid_step_gen(&mut self) {
         self.grid_gen = self.grid_gen.saturating_add(1);
         if let Some(w) = self.worker.as_ref() {

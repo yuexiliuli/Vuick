@@ -2040,3 +2040,526 @@ async fn morph_t7_grid_low_thumb_only_within_native_size(cx: &mut TestAppContext
         "T7 后半：绘制矩形 200×200 > thumb 原生（放大上屏=发糊）→ 不得显示低清 thumb（随尺寸翻转）"
     );
 }
+
+// ****************************************************************************
+// 2026-12-01 只读诊断判别批：单页(Continuous)→双页(Facing)切换「白/黑闪一下、每次必闪」。
+// 只加判别断言、不改生产代码。三个候选瞬态逐条 headless 判定 + Δ(未提交网格修复)不可达 A/B。
+// ****************************************************************************
+
+/// overlay 每页「当前内容决策」是否为白卡占位（K153：与渲染走同一条
+/// `morph_overlay_page_content` 纯函数，非镜像 getter）。返回白卡页下标串（升序）。
+fn overlay_white_pages(holder: &Holder, cx: &mut VisualTestContext) -> Vec<String> {
+    cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let Some(m) = v.morph.as_ref() else {
+            return Vec::new();
+        };
+        let mut w: Vec<String> = m
+            .pages
+            .iter()
+            .filter(|pg| {
+                matches!(
+                    v.morph_overlay_page_content(pg, m.reveal_pending),
+                    MorphOverlayContent::Placeholder
+                )
+            })
+            .map(|pg| format!("p{}", pg.page))
+            .collect();
+        w.sort();
+        w
+    })
+}
+
+/// 清掉指定页的封面（模拟「该页无任何缓存位图」——从切面看 = 真·新进页）。
+fn clear_slot_cover(holder: &Holder, cx: &mut VisualTestContext, page: usize) {
+    cx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            if let Some(s) = v.slots.get_mut(page) {
+                s.cover = None;
+            }
+        });
+    });
+}
+
+/// **Δ(未提交网格修复) 不可达 A/B 恒等判别（2026-12-01，任务第 2 项）**：
+/// 直连 Continuous→Facing 全程 `grid_mode=false`，救援批 Δ（`grid_thumb_latched` 风暴 latch /
+/// `grid_storm` / grid thumb 上屏判据）全在网格门内。同一真夹具同一相位两次快照：
+/// A = 空 latch / 无风暴；B = 预注满 `grid_thumb_latched={0..n}` + `grid_storm=true` +
+/// `grid_scroll_dir=1`（把 Δ 判据推到极值——若读侧任何函数误读 latch，`grid_thumb_displayable`
+/// 对全页即刻命中）。快照须**逐元素恒等**：morph 在场 / 根淡入世代 / 会话页集 / 每页 to_rect +
+/// 当前 rect + opacity + overlay 图 Arc 存在性 + from/to_visible。判别 = Δ 判据泄漏到读侧
+/// （`morph_source_image`/`mode_page_rect`/`morph_overlay_page_content` 意外读 latch/stage）
+/// → B ≠ A → 红。
+#[gpui::test]
+async fn morph_direct_switch_immune_to_grid_latch_storm(cx: &mut TestAppContext) {
+    let dims = vec![(793.0, 1123.0); 4];
+    let (holder, mut cx) = open_paged_host_pages(cx, dims);
+    prime_slot_covers(&holder, &mut cx, 4, 40, 57);
+
+    // 直连切换 → 中段（dt=160）同相位快照：逐元素字符串表。**快照前归一化起跑位**（先回
+    // 连续 + 滚到页 0 顶 + settle），保证 A/B 两次快照的滚动起点逐位一致（否则 roundtrip
+    // 余留的亚行幅滚动偏移会让插值矩形差 10px → 假不等，与 Δ 无关）。
+    fn snapshot(
+        holder: &Holder,
+        cx: &mut VisualTestContext,
+        n: usize,
+    ) -> Vec<String> {
+        // 归一化：不管当前在哪个模式/滚动位，先回连续、滚到页 0 顶、settle 掉在途 morph。
+        cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
+        });
+        frame(holder, cx, 0);
+        mark_covers_current_density(holder, cx, n);
+        frame(holder, cx, 160);
+        frame(holder, cx, 160);
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                v.scroll_to_page(0);
+            });
+        });
+        frame(holder, cx, 0);
+        // 翻转 → 首帧 resolve → 中段快照。
+        cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        });
+        frame(holder, cx, 0);
+        mark_covers_current_density(holder, cx, n);
+        frame(holder, cx, 160);
+        cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let mut out = vec![
+                format!("morph={}", v.morph.is_some()),
+                format!("gen={}", v.mode_switch_gen),
+            ];
+            let mut pages: Vec<&MorphPage> = v
+                .morph
+                .as_ref()
+                .map(|m| m.pages.iter().collect())
+                .unwrap_or_default();
+            pages.sort_by_key(|p| p.page);
+            out.push(format!("page_count={}", pages.len()));
+            for p in pages {
+                let to = p
+                    .to_rect
+                    .map(|r| format!("{:.2},{:.2},{:.2},{:.2}", r.x, r.y, r.w, r.h))
+                    .unwrap_or_else(|| "-".into());
+                let rc = format!("{:.2},{:.2},{:.2},{:.2}", p.rect.x, p.rect.y, p.rect.w, p.rect.h);
+                out.push(format!(
+                    "p{} to=[{}] rect=[{}] img={} fv={} tv={} op={:.2}",
+                    p.page, to, rc, p.img.is_some(), p.from_visible, p.to_visible, p.opacity
+                ));
+            }
+            out
+        })
+    }
+
+    // A：空 latch / 无风暴。
+    let a = snapshot(&holder, &mut cx, 4);
+    assert!(
+        a.iter().any(|l| l.starts_with("morph=true")),
+        "A 前置：已加载+位图齐的直连切换应有 morph 会话"
+    );
+    // 切换全程状态断言（A 侧）：grid_storm 未被读侧路径置位、latch 未被消费。
+    let (storm_a, latch_a) = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        (v.grid_storm, v.grid_thumb_latched.len())
+    });
+    assert!(!storm_a, "直连切换不应进入网格风暴态");
+    assert_eq!(latch_a, 0, "直连切换不应产生网格 latch");
+
+    // B：注入 Δ 判据满集（极值推送）。snapshot 内自带归一化（回连续 settle），注入态全程保留。
+    cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, _| {
+                v.grid_thumb_latched = (0..4).collect();
+                v.grid_storm = true;
+                v.grid_scroll_dir = 1;
+            });
+    });
+    let b = snapshot(&holder, &mut cx, 4);
+    assert_eq!(
+        a, b,
+        "直连 Continuous→Facing 的 overlay 输出必须与 Δ（grid latch/风暴）注入逐元素恒等——\
+         Δ 判据泄漏到读侧路径 = 红"
+    );
+    // Δ 状态不被直连切换消费/清空（硬证：只管保留注入态，读侧从未触碰）。
+    let (storm_b, latch_b) = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        (v.grid_storm, v.grid_thumb_latched.len())
+    });
+    assert!(storm_b, "直连切换不得复位 grid_storm（Δ 不可达）");
+    assert_eq!(latch_b, 4, "直连切换不得消费/清空 grid_thumb_latched（Δ 不可达）");
+}
+
+/// **候选①（根层 0.7→1 骤暗淡入，`mode_switch_gen` 重挂 with_animation）触发率量化**
+/// （任务 3a）：根淡入只在「morph 捕捉回退」时步进 = 非常态。逐回退条件断言 gen 必步进
+/// （不建会话 → 根层骤暗淡闪）：① 连续可见带全页无位图（begin 建空会话）② 加载中
+/// ③ reduce_motion。反向臂：已加载 + 位图齐 → 正常 morph，gen 全程恒定（morph 由不透明
+/// 覆盖层承担视觉、根层恒 1.0）。判别 = 正常切换误步进 gen（morph 结束重放 0.7 骤暗）→ 红；
+/// 或兜底切换不步进（根淡入永不触发）→ 红。
+#[gpui::test]
+async fn morph_candidate1_root_fade_triggers_only_on_capture_fallback(cx: &mut TestAppContext) {
+    let dims = vec![(793.0, 1123.0); 2];
+    let (holder, mut cx) = open_paged_host_pages(cx, dims);
+    let read2 = |h: &Holder, c: &mut VisualTestContext| -> (bool, u64) {
+        c.update(|_w, cx| {
+            let v = h.borrow().as_ref().unwrap().read(cx);
+            (v.morph.is_some(), v.mode_switch_gen)
+        })
+    };
+
+    // ① 兜底：无位图（可见带全页无图 → begin 空会话 → 不建 morph → 根淡入）→ gen 步进。
+    let (_, g0) = read2(&holder, &mut cx);
+    cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+    });
+    let (p1, g1) = read2(&holder, &mut cx);
+    assert!(!p1, "① 无位图兜底：不应建 morph 会话");
+    assert!(g1 > g0, "① 无位图兜底切换 → mode_switch_gen 步进（根 0.7 淡入重放）");
+    // 回连续（同为兜底，gen 继续步进——无碍）。
+    cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
+    });
+
+    // ② 兜底：加载中（`should_run_morph` 的 loading 门）→ 不建 morph → gen 步进。
+    cx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            v.state.loading = true;
+        });
+    });
+    let (_, g2) = read2(&holder, &mut cx);
+    cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+    });
+    let (p2, g3) = read2(&holder, &mut cx);
+    assert!(!p2, "② 加载中兜底：不应建 morph 会话");
+    assert!(g3 > g2, "② 加载中兜底切换 → gen 步进（根淡入）");
+    cx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            v.state.loading = false;
+        });
+    });
+    cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
+    });
+
+    // ③ 兜底：reduce_motion → 不建 morph → gen 步进。
+    cx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+            vcx.set_reduce_motion(true);
+            v.set_page_mode(PageMode::Facing, vcx);
+        });
+    });
+    let (p3, g4) = read2(&holder, &mut cx);
+    assert!(!p3, "③ reduce_motion 兜底：不应建 morph 会话");
+    assert!(g4 > g3, "③ reduce_motion 兜底切换 → gen 步进（根淡入保留）");
+    cx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+            vcx.set_reduce_motion(false);
+            v.set_page_mode(PageMode::Continuous, vcx);
+        });
+    });
+
+    // ④ 反向臂（正常切换）：已加载 + 位图齐 → morph 会话建立，gen 全程恒定（root 恒 1.0）。
+    prime_slot_covers(&holder, &mut cx, 2, 40, 57);
+    let (_, g5) = read2(&holder, &mut cx);
+    cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+    });
+    let (p4, g6) = read2(&holder, &mut cx);
+    assert!(p4, "④ 前置：正常切换应建 morph 会话");
+    assert_eq!(g6, g5, "④ 正常切换不得步进 gen（根层恒 1.0、morph 承担视觉）");
+    frame(&holder, &mut cx, 0);
+    mark_covers_current_density(&holder, &mut cx, 2);
+    frame(&holder, &mut cx, 160);
+    frame(&holder, &mut cx, 160);
+    assert!(!morph_present(&holder, &mut cx), "④ 正常 morph 应收尾");
+    let (_, g7) = read2(&holder, &mut cx);
+    assert_eq!(
+        g7, g5,
+        "④ morph 全程+结束后 gen 恒定（根部 0.7 骤暗不得重放）——撤「仅兜底自增」 = 红"
+    );
+}
+
+/// **候选②（to 带新进页白卡淡入 → cover 到达 pop）量化（任务 3b）**：`resolve_mode_morph`
+/// （morph.rs 416-442）对「不在捕捉带 / 捕捉时无位图」的 Facing 带页**必建 `img=None` 占位
+/// 条目**（`from_visible=false`、opacity 0→e 淡入）；overlay 每帧对该页决策 =
+/// `Placeholder`（render/mod.rs 263-282 浅色纸面占位）直到当前密度 cover_now 就绪。
+/// ① 持久臂（零注入）：解析起**每一帧**白卡页集非空、白卡持续到 320ms cap 揭罩的 **overlay
+///   终帧仍白卡**（body 首帧同为「第 N 页」占位 → 白闪靠调度延迟结算而非捻灭）；
+/// ② 替换臂：中途注入 cover_now → **下一帧**全部弃白卡改画满密（T3 同判别）。
+/// 判别 = 撤 resolve 补条（改回跳过无位图页）→ 会话页数变少 / 白卡页缺席 / 白卡计数恒 0 → 红。
+#[gpui::test]
+async fn morph_candidate2_new_band_white_timeline_and_replace(cx: &mut TestAppContext) {
+    // 短页 20 页（793×300 → Facing 行高 ~182px、视口 ~700 显示约 4 行）→ Facing 带 ~8 页 ≫
+    // 连续带。只给页 2/3 铺封面（页 0/1 清掉）→ 新带页 0,1,4..7 全部无位图 = 白卡源。
+    let dims = vec![(793.0, 300.0); 20];
+    let (holder, mut cx) = open_paged_host_pages(cx, dims);
+    prime_slot_covers(&holder, &mut cx, 4, 40, 16); // 页 0..3 铺
+    clear_slot_cover(&holder, &mut cx, 0); // 页 0/1 清掉 → 只 2/3 有封面
+    clear_slot_cover(&holder, &mut cx, 1);
+
+    // ---- ① 持久臂（零注入）----
+    cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+    });
+    frame(&holder, &mut cx, 0); // resolve（Facing 布局/目标 mode 就绪）
+    mark_covers_current_density(&holder, &mut cx, 4);
+    assert!(morph_present(&holder, &mut cx), "前置：Facing morph 应在跑");
+    let w0 = overlay_white_pages(&holder, &mut cx);
+    assert!(
+        !w0.is_empty(),
+        "resolve 后 Facing 新带无位图页必须建白卡占位条目（morph.rs 416-442）——撤补条 = 红"
+    );
+    let count0 = morph_page_count(&holder, &mut cx);
+    eprintln!(
+        "DIAG_CAND2|arm1 resolve dt=0 session={count0} white={w0:?}"
+    );
+    // 逐 16ms 步进采样：白卡页集持续非空、且与 w0 相同（无注入 → 无 cover 到达）。
+    let mut dt = 0u32;
+    let mut seen_min = usize::MAX;
+    for _ in 0..19 {
+        frame(&holder, &mut cx, 16);
+        dt += 16;
+        let w = overlay_white_pages(&holder, &mut cx);
+        if w.is_empty() {
+            break;
+        }
+        seen_min = seen_min.min(w.len());
+        if dt >= 304 {
+            break;
+        }
+    }
+    assert!(
+        seen_min >= w0.len(),
+        "零注入下白卡页集不得缩小（无 cover 到达 → 保持白卡）——持久臂前置自洽"
+    );
+    eprintln!(
+        "DIAG_CAND2|arm1 持续至 dt={dt}ms white_count>={} → 白卡自 resolve 一直存在",
+        w0.len()
+    );
+    // 320ms cap 揭罩：单 pump（不双泵）观察**overlay 终帧**——未就绪页决策仍白卡。
+    cx.executor().advance_clock(std::time::Duration::from_millis(160));
+    cx.update(|window, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.pump_mode_morph(window, vcx));
+    });
+    assert!(
+        morph_reveal_pending(&holder, &mut cx),
+        "320ms cap 到点应揭罩（几何完成即揭罩）"
+    );
+    let white_terminal = overlay_white_pages(&holder, &mut cx);
+    assert!(
+        !white_terminal.is_empty(),
+        "overlay 终帧（揭罩帧）未就绪页仍是白卡——白卡持续到 morph 尽头的硬证"
+    );
+    eprintln!(
+        "DIAG_CAND2|arm1 overlay 终帧(reveal) 仍白卡 {white_terminal:?} → 白闪不被几何捻灭、靠调度延迟结算"
+    );
+    frame(&holder, &mut cx, 1); // 摘除帧收尾（body 以「第 N 页」占位继续级联填充）
+    assert!(!morph_present(&holder, &mut cx), "揭罩后应收尾");
+
+    // ---- ② 替换臂（同夹具再来一次，中途注入 cover_now）----
+    cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
+    });
+    frame(&holder, &mut cx, 0);
+    mark_covers_current_density(&holder, &mut cx, 4);
+    frame(&holder, &mut cx, 160);
+    frame(&holder, &mut cx, 160);
+    assert!(!morph_present(&holder, &mut cx), "回连续应收尾");
+    cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+    });
+    frame(&holder, &mut cx, 0);
+    mark_covers_current_density(&holder, &mut cx, 4);
+    frame(&holder, &mut cx, 160); // 中段：白卡淡入
+    let w2 = overlay_white_pages(&holder, &mut cx);
+    assert!(!w2.is_empty(), "替换臂前置：二次切换同样有白卡");
+    assert!(
+        cx.debug_bounds("pdf-morph-ph-0").is_some(),
+        "白卡页 0 在 overlay 应有浅色占位卡元素（render/mod.rs 263-282）"
+    );
+    // 注入全部 Facing 带页的当前密度 cover_now → 下一帧全部弃白改满密（T3 同判别）。
+    prime_slot_covers(&holder, &mut cx, 8, 40, 16);
+    mark_covers_current_density(&holder, &mut cx, 8);
+    frame(&holder, &mut cx, 16); // 下一帧：overlay 逐帧重读 body 链 → 满密内容
+    let after = overlay_white_pages(&holder, &mut cx);
+    assert!(
+        after.is_empty(),
+        "cover_now 就绪后 Facing 带全部页应弃白卡改画满密——撤 T3 逐帧重读 = 红：剩 {after:?}"
+    );
+    assert!(
+        morph_present(&holder, &mut cx),
+        "仍在过渡期（替换发生在揭幕前，T3 语义）"
+    );
+    frame(&holder, &mut cx, 160);
+    frame(&holder, &mut cx, 160); // 累计 320ms → 揭罩收尾
+    assert!(!morph_present(&holder, &mut cx), "替换臂应收尾");
+}
+
+/// **候选③（揭罩帧 overlay 缺帧）判别（任务 3c）**：pump 揭罩摘 morph（morph.rs 470-488）
+/// 只在 `reveal_pending` 置位后的**下一帧**发生——自翻转起每一帧 overlay 都在（无「覆盖层
+/// 零帧」窗口）；揭罩帧 overlay 在、画重绑后同源图；**下一帧**才整会话摘除 = body 首帧。
+/// ① 16ms 步进采样：morph 在场连续无中断直至摘除；首个 morph 缺席帧仍 #pdf-morph 在 DOM
+///   （该帧就是 overlay 终帧），再下一帧才 DOM 缺席（body 首帧）——交接无空帧；
+/// ② 单 pump 揭罩态：320ms 时 reveal_pending=true 且 morph 仍在、每页 overlay 图 == body 同
+///   一块 Arc（overlay 终帧像素 == body 首帧像素 → 交接帧零阶跃，无密度步进白/黑）。
+/// 判别 = 摘除提前一帧 / overlay 中途缺席任一帧 / 揭罩帧不与 body 同源 → 红。
+#[gpui::test]
+async fn morph_candidate3_no_overlay_gap_and_terminal_matches_body(cx: &mut TestAppContext) {
+    let dims = vec![(793.0, 1123.0); 2];
+    let (holder, mut cx) = open_paged_host_pages(cx, dims);
+    prime_slot_covers(&holder, &mut cx, 2, 40, 57);
+    cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+    });
+    frame(&holder, &mut cx, 0);
+    mark_covers_current_density(&holder, &mut cx, 2);
+    assert!(morph_present(&holder, &mut cx), "前置：morph 应在跑");
+
+    // ① 16ms 步进：overlay 全程在场直至摘除，首个缺席 morph 帧仍渲染 overlay 终帧。
+    let mut seq: Vec<(u32, bool, bool)> = Vec::new(); // (dt, morph_present, overlay in DOM)
+    let mut dt = 0u32;
+    loop {
+        frame(&holder, &mut cx, 16);
+        dt += 16;
+        let present = morph_present(&holder, &mut cx);
+        let dom = cx.debug_bounds("pdf-morph").is_some();
+        seq.push((dt, present, dom));
+        if !present {
+            break;
+        }
+    }
+    assert!(
+        seq.len() >= 3,
+        "应至少跨过 dt=0..320 多帧（got {:?}）——采样未推进", seq
+    );
+    let (dt_none, _, _) = *seq.last().expect("首个缺席帧");
+    assert!(
+        dt_none >= 320,
+        "morph 只能在几何完成（320ms cap）后摘除，不得提前：dt={dt_none}"
+    );
+    // 缺席帧之前的**每一帧**都 morph 在场 + overlay 在 DOM（零「覆盖层缺帧」窗口）。
+    for &(d, present, dom) in seq.iter().take(seq.len() - 1) {
+        assert!(
+            present && dom,
+            "candidate③：dt={d} morph 在场时 overlay 必须在 DOM——揭罩前不得缺帧（红）"
+        );
+    }
+    // 恰好一次 在场→缺席 翻转（无中途放弃/重建闪烁）。
+    let flips = seq.windows(2).filter(|w| w[0].1 && !w[1].1).count();
+    assert_eq!(
+        flips, 1,
+        "morph 在场→缺席应恰好一次（单一揭罩交接），got {}——中途弃掉/闪烁 = 红", flips
+    );
+    eprintln!(
+        "DIAG_CAND3|seq len={} dt={dt_none} 全在场帧 overlay 在 DOM、单一交接",
+        seq.len()
+    );
+
+    // ② 单 pump 揭罩态：320ms 时 reveal_pending=true、morph 仍在、overlay 页图 == body 同源。
+    //   用另一新会话（当前会话已摘）重跑全景，到 320ms 单 pump 采样揭罩终帧。
+    cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
+    });
+    frame(&holder, &mut cx, 0);
+    mark_covers_current_density(&holder, &mut cx, 2);
+    frame(&holder, &mut cx, 160);
+    frame(&holder, &mut cx, 160);
+    assert!(!morph_present(&holder, &mut cx), "回连续应收尾");
+    cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+    });
+    frame(&holder, &mut cx, 0);
+    mark_covers_current_density(&holder, &mut cx, 2);
+    cx.executor().advance_clock(std::time::Duration::from_millis(320));
+    cx.update(|window, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.pump_mode_morph(window, vcx));
+    });
+    assert!(morph_present(&holder, &mut cx), "揭罩帧 morph 必须在场（单 pump，未摘除）");
+    assert!(
+        morph_reveal_pending(&holder, &mut cx),
+        "几何完成 + 位图就绪 → 揭罩帧应置 reveal_pending"
+    );
+    assert!(
+        cx.debug_bounds("pdf-morph").is_some(),
+        "揭罩帧 overlay 在 DOM（终帧渲染）——摘除只发生在下一帧"
+    );
+    // 终帧 overlay 页 0 图 == body 槽位 cover 同一 Arc（交接像素一致，零密度阶跃）。
+    let same = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let Some(ov) = v.morph_page_image(0) else {
+            return false;
+        };
+        let Some(body) = v.slots[0].cover.clone() else {
+            return false;
+        };
+        std::ptr::eq(Arc::as_ptr(&ov), Arc::as_ptr(&body))
+    });
+    assert!(same, "揭罩终帧 overlay 页图必须 == body 同一位图 Arc（交接零 pop）");
+    frame(&holder, &mut cx, 1); // 摘除帧收尾
+    assert!(!morph_present(&holder, &mut cx), "揭罩后应收尾");
+}

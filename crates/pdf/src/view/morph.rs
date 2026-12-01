@@ -273,10 +273,10 @@ impl PdfViewer {
     fn morph_source_image(&self, page: usize, mode: MorphMode) -> Option<Arc<RenderImage>> {
         match mode {
             MorphMode::Grid => {
-                // 欠密门（2026-12-01 与 body grid 卡同一判据）：grid thumb 原生设备像素 ≥
-                // 目标格盒显示设备像素才可作 morph 源；欠密（QUICK 0.5× 待满密）→ `None`
-                // （该页以占位条目进会话，不把低清放大画进覆盖层——与 body 白占位一致）。
-                if self.grid_thumb_sharp_for_page(page) {
+                // 上屏判据（2026-12-01 与 body grid 卡同一 `grid_thumb_displayable`）：足密恒上屏、
+                // 风暴期 latch 过的欠密 QUICK 也上屏；纯低清未显示过 → `None`（该页以占位条目进
+                // 会话，不把低清放大画进覆盖层——与 body 白占位一致）。
+                if self.grid_thumb_displayable(page) {
                     self.grid_thumbs.get(&page).map(|t| t.image.clone())
                 } else {
                     None
@@ -728,13 +728,14 @@ impl PdfViewer {
         }
     }
 
-    /// 网格 body 此刻显示底图（**同一欠密门**，2026-12-01）：grid thumb **原生设备像素 ≥
-    /// 网格目标格盒显示设备像素**才作 body 显示底图返回；欠密（QUICK 0.5× 待满密）→ 继续
-    /// 槽位链（cover → mid → prefetch_cover → thumb）——与 body `build_grid_cards`
-    /// （grid.rs:295 欠密门）同一判据，防摘罩 overlay==body 不一致/pop（overlay 欠密页也画
-    /// 白占位）。`morph_body_base_bitmap` / `morph_body_current_density_cover` 网格分支共用。
-    fn morph_grid_body_base(&self, page: usize) -> Option<Arc<RenderImage>> {
-        if self.grid_thumb_sharp_for_page(page)
+    /// 网格 body 此刻显示底图（**同一上屏判据**，2026-12-01）：grid thumb 满足
+    /// [`Self::grid_thumb_displayable`]（足密 ∨ 风暴 latch）才作 body 显示底图返回；欠密未显示
+    /// 过（QUICK 0.5× 待满密）→ 继续槽位链（cover → mid → prefetch_cover → thumb）——与 body
+    /// `build_grid_cards`（grid.rs 欠密门）同一判据，防摘罩 overlay==body 不一致/pop。
+    /// `pub(super)`：`morph base == body build` 同源封口测试（`grid_display_morph_base_same_source`）
+    /// 经此读取 morph 侧判据结果与 body 显示层对拍。
+    pub(super) fn morph_grid_body_base(&self, page: usize) -> Option<Arc<RenderImage>> {
+        if self.grid_thumb_displayable(page)
             && let Some(t) = self.grid_thumbs.get(&page)
         {
             return Some(t.image.clone());
@@ -788,6 +789,14 @@ impl PdfViewer {
             need_w,
             need_h,
         )
+    }
+
+    /// 网格卡「此缩略图可否上屏」**统一判据**（2026-12-01 修复；body build 与 morph 基线同源，
+    /// 防两路再分叉，K153 封口）：足密恒上屏；已被 latch 的欠密 QUICK（风暴期显示过，见
+    /// [`PdfViewer::grid_thumb_latched`]）也上屏；纯低清未显示过 → 白占位。`pub(super)`：
+    /// `render/grid.rs` 卡构建与 `view::tests` 封口测试共用。
+    pub(super) fn grid_thumb_displayable(&self, page: usize) -> bool {
+        self.grid_thumb_sharp_for_page(page) || self.grid_thumb_latched.contains(&page)
     }
 
     /// 网格低清缩略图「不放大」门（T6/T7 判别）：绘制矩形（`pg.rect`，root 覆盖层逻辑 px ×

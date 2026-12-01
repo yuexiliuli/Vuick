@@ -4,7 +4,7 @@
 
 use super::super::*;
 use super::overlays::*;
-use super::{page_base_image, tiles_layer_allowed};
+use super::{page_base_image, placeholder_bg_element, placeholder_paper_bg, tiles_layer_allowed};
 use gpui::StyledImage as _;
 use gpui::prelude::FluentBuilder as _;
 
@@ -367,22 +367,18 @@ impl PdfViewer {
                 self.obs
                     .loading_placeholder_hits
                     .set(self.obs.loading_placeholder_hits.get() + 1);
+                // D2 渲染层观测：记录本帧占位实际使用的底色（= `placeholder_paper_bg`，
+                // 随重着色），供「占位随重着色」连线红测（K153 防镜像 getter 假绿）。
+                self.obs
+                    .last_placeholder_paper
+                    .set(Some(placeholder_paper_bg(self.recolor)));
                 div()
                     .size_full()
                     .relative()
-                    // 2026-12-01 用户反馈 1：页未加载占位改**纸白底**（PDF 内容本体恒白，白占位
-                    // 与内容过渡零跳变；深/亮主题一律白，暗主题不再黑底）。文字用固定中灰
-                    // （白底上 `page_border` 亮档过浅不可读）。
-                    .bg(ui::content_colors::PDF_PAPER_BG_LIGHT)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(ui::content_colors::PDF_PLACEHOLDER_TEXT)
-                            .child(format!("第 {} 页 加载中…", i + 1)),
-                    )
+                    // 2026-12-01 用户反馈 1（本线）：单列/Facing 滚动新进页占位 = 重着色后纸色
+                    // （与就绪内容零亮度跳变、深档不再白块「闪」）+ **无文字**（Folio 纯纸）。
+                    // 撤重着色跳变 → 判定测试红（D2 判别）。
+                    .child(placeholder_bg_element(placeholder_paper_bg(self.recolor)))
                     .into_any_element()
             };
             // 外挂定位祖先：给选区/检索高亮提供以卡片左上角为原点的坐标系。

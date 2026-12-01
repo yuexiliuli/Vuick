@@ -3,6 +3,7 @@
 //! 升 `pub(super)`；其余（覆盖层 / 插入线 / 卡构建）仅本模块内用，保持私有。
 
 use super::super::*;
+use super::{placeholder_bg_element, placeholder_paper_bg};
 use gpui::StyledImage as _;
 use gpui::prelude::FluentBuilder as _;
 
@@ -272,7 +273,7 @@ impl PdfViewer {
     /// 与拖拽经位移阈值互斥）；整卡可 `on_drag` 拖拽重组。
     #[allow(clippy::too_many_arguments)]
     fn build_grid_cards(
-        &self,
+        &mut self,
         cx: &mut Context<Self>,
         layout: &GridLayout,
         start: usize,
@@ -287,6 +288,25 @@ impl PdfViewer {
         let bg: gpui::Hsla = colors.bg.into();
         let selected_count = self.grid_selected_count();
         let mut cards = Vec::with_capacity(end - start + 1);
+        // T4 GPU 重着色通道（与 continuous.rs/morph 同构，K221 忠实机制 diff）：门控开启且设了
+        // 重着色时，网格卡缩略图显示图（`grid_thumbs` 分支 / 读侧底图复用分支）同样携带重着色
+        // 参数——**Night+GPU 下网格缩略图是 R8 单通道 luma**（recolor.rs luma_gate_active），
+        // 若 img 不挂 `.recolor(...)` 会走 `PolychromeSprite` 片元把 R8 当 RGBA 采样显红
+        //（2026-12-01「夜间+网格→页红」修复）。CPU 回退（gpu 关）与浅色档（ink=None→BGRA）
+        // 下挂上亦无害/None 跳过，行为不变。
+        let gpu_params = if self.gpu_recolor {
+            self.recolor.map(|rc| {
+                crate::recolor::diag_view_recolor(rc.bg, rc.ink);
+                crate::recolor::to_image_recolor(rc)
+            })
+        } else {
+            None
+        };
+        // 渲染层观测值：R8 luma 缩略图重着色是否真实接线（GPU + Night(ink) 且已挂参才 true——
+        // 与 `gpu_params.is_some()` 分开记录，浅色档 ink=None 虽挂参数但位图是 BGRA 不触发 R8
+        // 显红，观测为 false；CPU 回退同样 false）。
+        let thumb_recolor_active =
+            gpu_params.is_some() && crate::recolor::luma_gate_active(self.recolor, self.gpu_recolor);
         for i in start..=end {
             let Some((x, y, w, h)) = layout.cell_rect(i) else {
                 continue;
@@ -309,12 +329,22 @@ impl PdfViewer {
                         (s.width.0 as f32, s.height.0 as f32)
                     };
                     let rc = contain_rect((0.0, 0.0, w, h), iw, ih);
-                    // 欠密门（2026-12-01 用户「切网格先糊后清」→ 始终清晰）：缩略图**原生
-                    // 设备像素 ≥ 卡显示设备像素（`rc` 宽/高 × scale_factor）**才显示——FULL
-                    // 满密恒满足、QUICK 0.5× 恒拒；欠密放大上屏 = 发糊，改走白占位（复用
-                    // None 分支占位视觉、计数不变——图在缓存、待满密升级替换）。
-                    let sf = self.scale_factor.max(1.0);
-                    if crate::pdf::layout::image_sharp_for_display(iw, ih, rc.2 * sf, rc.3 * sf) {
+                    // 上屏判据（2026-12-01 修复，与 morph 基线同源 `grid_thumb_displayable`，
+                    // 防 body↔morph 两路分叉）：足密恒上屏；已被 latch（风暴期显示过）的欠密
+                    // QUICK 也上屏；**风暴期**缓存有图的欠密 QUICK 一并上屏并记入 latch 永续；
+                    // 仅纯低清未显示过（idle 欠密待满密）→ 白纸占位（欠密放大上屏 = 发糊，
+                    // 复用 None 分支占位视觉、计数不变——图在缓存、待满密升级替换）。
+                    let show = self.grid_thumb_displayable(i) || self.grid_storm;
+                    if show {
+                        // 风暴期新建 latch（滚动期显示过→本会话永续，见复位规则：
+                        // `collect_grid_results` FULL 桶替换 / `evict_grid_thumbs` 逐出 / 会话重置）。
+                        if self.grid_storm {
+                            self.grid_thumb_latched.insert(i);
+                        }
+                        // 渲染层观测：缩略图 img 分支真实挂上的 R8 重着色（K153 防镜像假绿）。
+                        self.obs
+                            .last_grid_thumb_recolor
+                            .set(thumb_recolor_active);
                         div()
                             .debug_selector(move || format!("pdf-grid-thumb-{i}"))
                             .absolute()
@@ -325,7 +355,8 @@ impl PdfViewer {
                             .child(
                                 img(ImageSource::Render(thumb_img.clone()))
                                     .object_fit(ObjectFit::Fill)
-                                    .size_full(),
+                                    .size_full()
+                                    .recolor(gpu_params),
                             )
                             .into_any_element()
                     } else {
@@ -356,6 +387,8 @@ impl PdfViewer {
                         // 批G1 复用图**同样过欠密门**：仅原生设备像素 ≥ 格盒显示设备像素
                         // （`w`/`h` × scale_factor）才可作首屏底图拉伸铺满——欠密复用图也
                         // 禁止放大上屏（同一「欠密→白占位」门；真实读侧封面通常 ≫ 格盒）。
+                        // 2026-12-01 修复：**并入 storm latch**——该页风暴期已上屏过（显示过），
+                        // 读侧底图也复用上屏（与 `grid_thumb_displayable` 同一 latch 口径）。
                         let s = base.size(0);
                         let sf = self.scale_factor.max(1.0);
                         if crate::pdf::layout::image_sharp_for_display(
@@ -363,10 +396,17 @@ impl PdfViewer {
                             s.height.0 as f32,
                             w * sf,
                             h * sf,
-                        ) {
+                        ) || self.grid_thumb_latched.contains(&i)
+                        {
+                            // 渲染层观测：读侧底图 img 分支真实挂上的 R8 重着色（K153 防镜像假绿；
+                            // CPU 回退 / 浅色档 None 亦如实记录为 false）。
+                            self.obs
+                                .last_grid_thumb_recolor
+                                .set(thumb_recolor_active);
                             img(ImageSource::Render(base))
                                 .w(px(w))
                                 .h(px(h))
+                                .recolor(gpu_params)
                                 .into_any_element()
                         } else {
                             // 复用图欠密 → 白纸面占位（不放大低清）。
@@ -501,31 +541,23 @@ impl PdfViewer {
         cards
     }
 
-    /// 网格卡缺图/欠密时的**白纸面占位**（2026-12-01 用户反馈 1 + 2 共用）：纸白底 + 「第 N
-    /// 页」固定中灰文本（用户反馈 1：未加载占位改白，与 PDF 恒白内容零跳变、深主题也白）。
-    /// 风暴期（快滚）占位**弱化**：只画中性底、不画「第 N 页」文本（快滚满屏页码文本闪烁
-    /// 干扰观感）；idle 期保留既有提示语义。计数语义：`grid_placeholder_hits` 只在**真无图**
-    /// （`grid_thumbs` 无条目）的 None 分支计——欠密 thumb（图在缓存待满密）走本占位**不
-    /// 计数**（回归断言口径「纹理落地后计数停止」保持）。
+    /// 网格卡缺图/欠密时的**纯纸占位**（2026-12-01 用户反馈 1 + 2）：纸面底 + **无文字**。
+    /// 底色 = [`placeholder_paper_bg`]（随重着色：重着色后=纸色，无重着色=白纸，与就绪内容
+    /// 零亮度跳变）。风暴/闲时视觉合一为纯纸（不再区分风暴弱化——无文本可弱化）。计数语义：
+    /// `grid_placeholder_hits` 只在**真无图**（`grid_thumbs` 无条目）的 None 分支计——欠密
+    /// thumb（图在缓存待满密）走本占位**不计数**（回归断言口径「纹理落地后计数停止」保持）。
     fn render_grid_placeholder(&self, i: usize) -> gpui::AnyElement {
-        let body = div()
+        // D2 渲染层观测：记录本帧占位实际使用的底色（随重着色），供「占位随重着色」连线红测。
+        self.obs
+            .last_placeholder_paper
+            .set(Some(placeholder_paper_bg(self.recolor)));
+        div()
             .id(SharedString::from(format!("pdf-grid-ph-{i}")))
             .debug_selector(move || format!("pdf-grid-ph-{i}"))
             .size_full()
-            .bg(ui::content_colors::PDF_PAPER_BG_LIGHT)
-            .flex()
-            .items_center()
-            .justify_center();
-        if self.grid_storm {
-            body.into_any_element()
-        } else {
-            body.child(
-                div()
-                    .text_size(px(12.))
-                    .text_color(ui::content_colors::PDF_PLACEHOLDER_TEXT)
-                    .child(format!("第 {} 页", i + 1)),
-            )
+            // 2026-12-01 用户反馈 1（本线）：网格占位 = 重着色后纸色 + 无文字。id 保留供网格
+            // 占位判别（grid_low_density_thumb_not_shown_white_placeholder / grid_storm_*）。
+            .child(placeholder_bg_element(placeholder_paper_bg(self.recolor)))
             .into_any_element()
-        }
     }
 }

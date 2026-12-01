@@ -236,6 +236,8 @@ impl PdfViewer {
             grid_gen: 0,
             grid_bytes: 0,
             grid_prewarm_pushed: None,
+            // 2026-12-01 修复：网格欠密缩略图 latch（风暴期显示过 → 永续上屏）初值空集。
+            grid_thumb_latched: HashSet::new(),
             // 进入网格「以当前阅读页为焦点」（本线 A）：初值 None = 新开无待定位目标。
             grid_pending_entry_page: None,
             // S2 网格旋转动画：无待启动标记、无动画会话（磁盘新开 = 全新会话）。

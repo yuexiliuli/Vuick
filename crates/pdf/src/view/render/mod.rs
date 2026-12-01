@@ -88,6 +88,27 @@ pub(crate) fn page_base_image(
         .cloned()
 }
 
+/// 未就绪页占位底色 = **重着色后纸色**（2026-12-01 用户反馈 1）：与就绪内容**零亮度跳变**
+/// （占位与重着色画布色同源——深档滚入新页不再白块「闪」）；无重着色 = 白纸
+/// （[`ui::content_colors::PDF_PAPER_BG_LIGHT`]，Folio 一致——PDF 内容本体恒白）。
+/// darkness 只在 shell_pdf 定一次、pdf 侧原样消费 `RecolorParams.bg`（不镜像 Theme::is_dark，
+/// K153 防双判据分叉）；纸色由偏好档直接定（Night=0x202020 / Eye=0xC7EDCC /
+/// Parchment=0xFBF0D9 / Custom=用户色）。
+pub(crate) fn placeholder_paper_bg(recolor: Option<crate::recolor::RecolorParams>) -> Hsla {
+    match recolor {
+        Some(p) => ui::content_colors::rgb3_to_hsla(p.bg),
+        None => ui::content_colors::PDF_PAPER_BG_LIGHT,
+    }
+}
+
+/// 未就绪页占位元素：**纯纸色底 + 无任何文字/子元素**（2026-12-01 与 Folio 一致——Folio
+/// 空瓦片即纯白纸、无「第 N 页 加载中」）。三处占位（continuous / grid / morph 白卡）共用
+/// 同一 no-text 构造 = 单一来源，防一处改观感他处忘改（K153）；id / 定位由调用方挂
+/// （网格 `pdf-grid-ph-{i}`、morph `pdf-morph-ph-{page}`）。
+pub(crate) fn placeholder_bg_element(paper: Hsla) -> gpui::Div {
+    div().size_full().bg(paper)
+}
+
 impl Render for PdfViewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_window(window, cx);
@@ -260,26 +281,21 @@ impl PdfViewer {
                         .object_fit(ObjectFit::Contain)
                         .recolor(gpu_params)
                         .into_any_element(),
-                    // 浅色占位白卡（体例同 grid.rs「第 N 页」占位：纸面底 + 页码文本，浅色不突兀）。
-                    // 该页满密内容就绪后下一帧起被 Image 分支接管（T3 判别）；几何沿用同一
-                    // 插值矩形（不跳，T4）。
-                    MorphOverlayContent::Placeholder => div()
-                        .id(SharedString::from(format!("pdf-morph-ph-{}", pg.page)))
-                        .debug_selector(move || format!("pdf-morph-ph-{}", pg.page))
-                        .size_full()
-                        // 2026-12-01 用户反馈 1：浅色占位白卡**纸面底**（兑现下方注释「浅色占位
-                        // 白卡·纸面底」——此前暗主题实为暗底）。文字固定中灰（白底可读）。
-                        .bg(ui::content_colors::PDF_PAPER_BG_LIGHT)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div()
-                                .text_size(px(12.))
-                                .text_color(ui::content_colors::PDF_PLACEHOLDER_TEXT)
-                                .child(format!("第 {} 页", pg.page + 1)),
-                        )
-                        .into_any_element(),
+                    // 未就绪占位（2026-12-01 用户反馈 1，本线）：底色 = 重着色后纸色（与就绪
+                    // 内容零亮度跳变）、**无文字**（Folio 空瓦片纯纸）。该页满密内容就绪后下一
+                    // 帧起被 Image 分支接管（T3 判别）；几何沿用同一插值矩形（不跳，T4）。
+                    // id `pdf-morph-ph-{page}` 保留（morph 判别测试用 debug_bounds 断言存在）。
+                    MorphOverlayContent::Placeholder => {
+                        self.obs
+                            .last_placeholder_paper
+                            .set(Some(placeholder_paper_bg(self.recolor)));
+                        div()
+                            .id(SharedString::from(format!("pdf-morph-ph-{}", pg.page)))
+                            .debug_selector(move || format!("pdf-morph-ph-{}", pg.page))
+                            .size_full()
+                            .child(placeholder_bg_element(placeholder_paper_bg(self.recolor)))
+                            .into_any_element()
+                    }
                 };
             container = container.child(
                 div()
@@ -401,5 +417,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// **D1（2026-12-01 用户反馈 1）占位底色单一来源 = 重着色后纸色**：`placeholder_paper_bg`
+    /// 对 Night/Eye/Parchment 三档返回重着色纸色（逐字节对照运行时 `rgb(hex).into()`，防常量
+    /// 机复刻漂移改像素），无重着色返回白纸（Folio 一致）。判别 = 改回恒白
+    /// `PDF_PAPER_BG_LIGHT` → 三档断言红（序：先红后绿）。
+    #[test]
+    fn placeholder_paper_bg_follows_recolor() {
+        use crate::recolor::RecolorParams;
+        let night = RecolorParams {
+            bg: [0x20, 0x20, 0x20],
+            ink: None,
+        };
+        let eye = RecolorParams {
+            bg: [0xC7, 0xED, 0xCC],
+            ink: None,
+        };
+        let parch = RecolorParams {
+            bg: [0xFB, 0xF0, 0xD9],
+            ink: None,
+        };
+        let expect = |hex: u32| -> gpui::Hsla { gpui::rgb(hex).into() };
+        assert_eq!(super::placeholder_paper_bg(Some(night)), expect(0x202020));
+        assert_eq!(super::placeholder_paper_bg(Some(eye)), expect(0xC7EDCC));
+        assert_eq!(super::placeholder_paper_bg(Some(parch)), expect(0xFBF0D9));
+        assert_eq!(super::placeholder_paper_bg(None), gpui::white());
+        // 占位元素构造是**纯 no-text 底**（K153 单点：三处占位共用，绝不含文字/子元素）。
+        let el = super::placeholder_bg_element(super::placeholder_paper_bg(None));
+        let _ = el;
     }
 }

@@ -51,6 +51,15 @@ const fn rgb_to_hsla(hex: u32) -> Hsla {
     float_to_hsla(bytes[1] as f32 / 255.0, bytes[2] as f32 / 255.0, bytes[3] as f32 / 255.0, 1.0)
 }
 
+/// RGB 三字节 `[r,g,b]`（画布预设字节，如 [`RecolorParams::bg`]）→ Hsla：复用 [`rgb_to_hsla`]
+/// 同一常量机器（把高字节=0 的三字节打包成 `(r<<16)|(g<<8)|b` 后走 `to_be_bytes` 跳最高字节
+/// 读 1/2/3），与 `gpui::rgb((r<<16)|(g<<8)|b).into()` 逐 bit 一致。供 pdf 侧
+/// `placeholder_paper_bg` 消费（占位底色 = 重着色后纸色）。
+pub const fn rgb3_to_hsla(rgb: [u8; 3]) -> Hsla {
+    let [r, g, b] = rgb;
+    rgb_to_hsla(((r as u32) << 16) | ((g as u32) << 8) | b as u32)
+}
+
 // ============================ PDF 阅读器（crates/pdf） ============================
 
 /// PDF 检索命中（非激活）高亮蓝：暗档 `rgba(0x60a5fab0)`。
@@ -185,5 +194,14 @@ mod tests {
         assert_eq!(CANVAS_PRESET_EYE, [0xC7, 0xED, 0xCC]);
         assert_eq!(CANVAS_PRESET_PARCHMENT, [0xFB, 0xF0, 0xD9]);
         assert_eq!(CANVAS_DARK_INK, [0xD8, 0xD8, 0xD8]);
+    }
+
+    #[test]
+    fn rgb3_to_hsla_matches_rgb_expect() {
+        // `rgb3_to_hsla` 是画布预设字节 → Hsla 的唯一通道（`placeholder_paper_bg` 直用）；
+        // 逐字节对照运行时 `rgb(hex).into()`，防常量机复刻漂移改像素。
+        assert_eq!(rgb3_to_hsla(CANVAS_PRESET_NIGHT), rgb_expect(0x202020));
+        assert_eq!(rgb3_to_hsla(CANVAS_PRESET_EYE), rgb_expect(0xC7EDCC));
+        assert_eq!(rgb3_to_hsla(CANVAS_PRESET_PARCHMENT), rgb_expect(0xFBF0D9));
     }
 }
