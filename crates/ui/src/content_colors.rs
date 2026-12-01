@@ -83,6 +83,10 @@ pub const PDF_PAPER_BORDER_DARK: Hsla = rgb_to_hsla(0x484848);
 pub const PDF_PAPER_BG_LIGHT: Hsla = gpui::white();
 /// PDF 页卡纸边框：亮档 `rgb(0xe0e0e0)`。
 pub const PDF_PAPER_BORDER_LIGHT: Hsla = rgb_to_hsla(0xe0e0e0);
+/// 页占位白卡的**固定中灰文字**（`hsla(0,0,0.42,1)` ≈ 0x6b6b6b；2026-12-01：页占位底色改
+/// 纸白后，深/亮两主题白底皆可读的固定灰——与 `page_border` 解耦，亮主题浅 border 在白底
+/// 上过浅不可读）。
+pub const PDF_PLACEHOLDER_TEXT: Hsla = gpui::hsla(0., 0., 0.42, 1.);
 
 // ===================== WYSIWYG 引擎（crates/markdown_wysiwyg_engine） =====================
 
@@ -155,6 +159,7 @@ mod tests {
         assert_eq!(PDF_PAPER_BORDER_DARK, rgb_expect(0x484848));
         assert_eq!(PDF_PAPER_BG_LIGHT, gpui::white());
         assert_eq!(PDF_PAPER_BORDER_LIGHT, rgb_expect(0xe0e0e0));
+        assert_eq!(PDF_PLACEHOLDER_TEXT, gpui::hsla(0., 0., 0.42, 1.));
     }
 
     #[test]

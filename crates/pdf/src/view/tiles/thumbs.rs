@@ -48,9 +48,10 @@ impl PdfViewer {
             self.obs.grid_dispatch_order.clear();
             return;
         };
-        // A′ 中心优先派发：带内页按「距可视中心行距离」由近及远（次 key 页下标升序）——
-        // 正在看的那几行先出图；仍受各档每帧预算限量、仅带内（[`grid_visible_range`] 同一
-        // 几何）。镜像阅读侧 `schedule_tiles` 的 `center = (start + end) / 2` + 距中心排序。
+        // A′ 本线 B：idle 路径 = **页升序（自上而下、行内左→右）排队列**——配合 worker 单
+        // 线程 FIFO（pdf_core/parser.rs pop_front）与 `collect_grid_results` 到即上屏 → 网格
+        // 卡按页序级联填充波（Folio 有序入场对齐）；`start..=end` 本就升序，直接 min 排序即
+        // 原序。仍受各档每帧预算限量、仅带内（[`grid_visible_range`] 同一几何）。
         // 风暴期额外叠加**方向感知超前**（本批杠杆）：派发中心沿滚动方向外移
         // [`GRID_STORM_AHEAD_ROWS`] 行——下滚（[`PdfViewer::grid_scroll_dir`]=+1）先补下方
         // 前向大行号页、上滚先补上方前向小行号页，同方向内仍距超前中心近优先；落后方向
@@ -65,7 +66,9 @@ impl PdfViewer {
             .clamp(0, n - 1) as usize;
             band_pages.sort_by_key(|&i| (i.abs_diff(ahead_center), i));
         } else {
-            band_pages.sort_by_key(|&i| (i.abs_diff(center), i));
+            // 本线 B：页升序（= 自上而下、行内左→右）确定性级联——风暴外的入场/静止路径
+            // 一律按页序排（原「距可视中心优先」排序不再用于 idle 路径；风暴分支单列在上）。
+            band_pages.sort_unstable();
         }
         self.obs.grid_dispatch_order.clear();
         // 全清/低清两档的 view 侧分桶统一沿用既有口径 `grid_bucket_width(请求卡宽)`（逻辑

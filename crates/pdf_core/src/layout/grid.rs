@@ -158,6 +158,27 @@ pub fn contain_rect(cell: (f32, f32, f32, f32), img_w: f32, img_h: f32) -> (f32,
     (x + (cw - pw) / 2.0, y + (ch - ph) / 2.0, pw, ph)
 }
 
+/// 位图「欠密不上屏」门（纯函数，2026-12-01 用户「网格先糊后清」）：原生设备像素
+/// `(native_w, native_h)` 满足显示设备像素 `(disp_w, disp_h)` 的**分桶密度要求**才允许上屏——
+/// 欠密放大上屏 = 发糊（用户要求未到满密只显示白占位，到满密才见内容）。调用方把显示矩
+/// （逻辑 px）× `scale_factor` 归一为设备 px 再传入。
+///
+/// **分桶对齐口径（2026-12-01 修复，真机回归「网格缩略图永久全白」）**：
+/// - **宽**：`native_w ≥ grid_bucket_width(disp_w)`——worker 渲染网格 FULL 桶本就按
+///   [`grid_bucket_width`](crate::parser::grid_bucket_width)（GRID_BUCKET_PX=32 round）分桶
+///   （`render_grid` 以 `target_px` 分桶），显示宽 ≤ 卡宽 × sf、量化单调 ⇒ FULL 恒过
+///   （卡 140 → native 128 == 量化(显示 139.9)=128）；QUICK 0.5× 恒拒（64/96 < 128）。
+/// - **高**：`native_h + 一桶容量差 ≥ disp_h`——worker 只分桶**宽**、高按页纵横比派生
+///   （`round(桶宽 × 页比)`，非整数桶），显示 contain 高随同页比；逐轴 `≥ grid_bucket_width(高)`
+///   会把竖页高（172/181 vs 量化 188→192）误判欠密 → 高轴按「≤ 一桶容量差」容忍。
+///
+/// 单位口径（K177：先注释演算再落值）：`image.size(0)` 为设备 px；显示矩逻辑 px × sf 归
+/// 一设备 px（sf 恒 ≥1，测试 1.0）。网格 FULL 满密恒满足、QUICK 0.5× 恒拒。
+pub fn image_sharp_for_display(native_w: f32, native_h: f32, disp_w: f32, disp_h: f32) -> bool {
+    let tol = config::pdf::GRID_BUCKET_PX.max(1) as f32;
+    native_w >= crate::parser::grid_bucket_width(disp_w) as f32 && native_h + tol >= disp_h
+}
+
 /// 网格缩放**列数钳制**：返回使列数恒在 `[least_cols, most_cols]` 内的缩放区间
 /// `(z_min, z_max)`（`z_min` = 缩小端下限、`z_max` = 放大端上限；任意
 /// `zoom ∈ [z_min, z_max]` ⇒ `least_cols ≤ cols(zoom) ≤ most_cols`）。

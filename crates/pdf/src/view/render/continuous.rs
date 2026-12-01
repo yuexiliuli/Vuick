@@ -36,7 +36,7 @@ impl PdfViewer {
         hit_color: Hsla,
         active_color: Hsla,
         img_color: Hsla,
-        page_bg: Hsla,
+        _page_bg: Hsla,
         page_border: Hsla,
         paged: Option<&PagedLayout>,
     ) -> Vec<gpui::AnyElement> {
@@ -370,14 +370,17 @@ impl PdfViewer {
                 div()
                     .size_full()
                     .relative()
-                    .bg(page_bg)
+                    // 2026-12-01 用户反馈 1：页未加载占位改**纸白底**（PDF 内容本体恒白，白占位
+                    // 与内容过渡零跳变；深/亮主题一律白，暗主题不再黑底）。文字用固定中灰
+                    // （白底上 `page_border` 亮档过浅不可读）。
+                    .bg(ui::content_colors::PDF_PAPER_BG_LIGHT)
                     .flex()
                     .items_center()
                     .justify_center()
                     .child(
                         div()
                             .text_size(px(13.))
-                            .text_color(page_border)
+                            .text_color(ui::content_colors::PDF_PLACEHOLDER_TEXT)
                             .child(format!("第 {} 页 加载中…", i + 1)),
                     )
                     .into_any_element()

@@ -309,19 +309,29 @@ impl PdfViewer {
                         (s.width.0 as f32, s.height.0 as f32)
                     };
                     let rc = contain_rect((0.0, 0.0, w, h), iw, ih);
-                    div()
-                        .debug_selector(move || format!("pdf-grid-thumb-{i}"))
-                        .absolute()
-                        .left(px(rc.0))
-                        .top(px(rc.1))
-                        .w(px(rc.2))
-                        .h(px(rc.3))
-                        .child(
-                            img(ImageSource::Render(thumb_img.clone()))
-                                .object_fit(ObjectFit::Fill)
-                                .size_full(),
-                        )
-                        .into_any_element()
+                    // 欠密门（2026-12-01 用户「切网格先糊后清」→ 始终清晰）：缩略图**原生
+                    // 设备像素 ≥ 卡显示设备像素（`rc` 宽/高 × scale_factor）**才显示——FULL
+                    // 满密恒满足、QUICK 0.5× 恒拒；欠密放大上屏 = 发糊，改走白占位（复用
+                    // None 分支占位视觉、计数不变——图在缓存、待满密升级替换）。
+                    let sf = self.scale_factor.max(1.0);
+                    if crate::pdf::layout::image_sharp_for_display(iw, ih, rc.2 * sf, rc.3 * sf) {
+                        div()
+                            .debug_selector(move || format!("pdf-grid-thumb-{i}"))
+                            .absolute()
+                            .left(px(rc.0))
+                            .top(px(rc.1))
+                            .w(px(rc.2))
+                            .h(px(rc.3))
+                            .child(
+                                img(ImageSource::Render(thumb_img.clone()))
+                                    .object_fit(ObjectFit::Fill)
+                                    .size_full(),
+                            )
+                            .into_any_element()
+                    } else {
+                        // 欠密度待满密：只画白纸面占位（不放大低清上屏）。
+                        self.render_grid_placeholder(i)
+                    }
                 }
                 None => {
                     // 完全无图（无当前桶、也无旧桶桥）才画占位——网格占位计数。与单列
@@ -343,31 +353,27 @@ impl PdfViewer {
                             .or(s.thumb.as_ref())
                             .cloned()
                     }) {
-                        img(ImageSource::Render(base))
-                            .w(px(w))
-                            .h(px(h))
-                            .into_any_element()
-                    } else {
-                        // 风暴期（快滚）占位**弱化**：只画中性底色、不画「第 N 页」文本（快滚
-                        // 满屏页码文本闪烁干扰观感、高对比更刺眼）；idle 期保留既有提示语义。
-                        // 计数不变（回归断言口径保持）：仅视觉降噪，不改卡盒布局/颜色来源。
-                        let body = div()
-                            .size_full()
-                            .bg(page_bg)
-                            .flex()
-                            .items_center()
-                            .justify_center();
-                        if self.grid_storm {
-                            body.into_any_element()
+                        // 批G1 复用图**同样过欠密门**：仅原生设备像素 ≥ 格盒显示设备像素
+                        // （`w`/`h` × scale_factor）才可作首屏底图拉伸铺满——欠密复用图也
+                        // 禁止放大上屏（同一「欠密→白占位」门；真实读侧封面通常 ≫ 格盒）。
+                        let s = base.size(0);
+                        let sf = self.scale_factor.max(1.0);
+                        if crate::pdf::layout::image_sharp_for_display(
+                            s.width.0 as f32,
+                            s.height.0 as f32,
+                            w * sf,
+                            h * sf,
+                        ) {
+                            img(ImageSource::Render(base))
+                                .w(px(w))
+                                .h(px(h))
+                                .into_any_element()
                         } else {
-                            body.child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(page_border)
-                                    .child(format!("第 {} 页", i + 1)),
-                            )
-                            .into_any_element()
+                            // 复用图欠密 → 白纸面占位（不放大低清）。
+                            self.render_grid_placeholder(i)
                         }
+                    } else {
+                        self.render_grid_placeholder(i)
                     }
                 }
             };
@@ -493,5 +499,33 @@ impl PdfViewer {
             cards.push(card.into_any_element());
         }
         cards
+    }
+
+    /// 网格卡缺图/欠密时的**白纸面占位**（2026-12-01 用户反馈 1 + 2 共用）：纸白底 + 「第 N
+    /// 页」固定中灰文本（用户反馈 1：未加载占位改白，与 PDF 恒白内容零跳变、深主题也白）。
+    /// 风暴期（快滚）占位**弱化**：只画中性底、不画「第 N 页」文本（快滚满屏页码文本闪烁
+    /// 干扰观感）；idle 期保留既有提示语义。计数语义：`grid_placeholder_hits` 只在**真无图**
+    /// （`grid_thumbs` 无条目）的 None 分支计——欠密 thumb（图在缓存待满密）走本占位**不
+    /// 计数**（回归断言口径「纹理落地后计数停止」保持）。
+    fn render_grid_placeholder(&self, i: usize) -> gpui::AnyElement {
+        let body = div()
+            .id(SharedString::from(format!("pdf-grid-ph-{i}")))
+            .debug_selector(move || format!("pdf-grid-ph-{i}"))
+            .size_full()
+            .bg(ui::content_colors::PDF_PAPER_BG_LIGHT)
+            .flex()
+            .items_center()
+            .justify_center();
+        if self.grid_storm {
+            body.into_any_element()
+        } else {
+            body.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(ui::content_colors::PDF_PLACEHOLDER_TEXT)
+                    .child(format!("第 {} 页", i + 1)),
+            )
+            .into_any_element()
+        }
     }
 }

@@ -236,6 +236,8 @@ impl PdfViewer {
             grid_gen: 0,
             grid_bytes: 0,
             grid_prewarm_pushed: None,
+            // 进入网格「以当前阅读页为焦点」（本线 A）：初值 None = 新开无待定位目标。
+            grid_pending_entry_page: None,
             // S2 网格旋转动画：无待启动标记、无动画会话（磁盘新开 = 全新会话）。
             grid_rotate_pending: None,
             grid_rotate_anim: None,
@@ -353,8 +355,8 @@ impl PdfViewer {
         cx: &mut Context<Self>,
     ) {
         // 文档重载（页数/页面身份变化的装载分支）先清进行中的形态变换：morph 图经 body-shared
-        // 守卫入回收 + morph=None，防「重载恰在 320ms 过渡窗内 → 旧文档覆盖层残影 ≤470ms +
-        // 一帧重传闪」（评审 A-H）。槽/缩略图随后由本 fn 重置，故最先执行；不误伤正常完成路径。
+        // 守卫入回收 + morph=None，防「重载恰在 320ms 过渡窗内 → 旧文档覆盖层残影 + 一帧重传
+        // 闪」（评审 A-H）。槽/缩略图随后由本 fn 重置，故最先执行；不误伤正常完成路径。
         self.cancel_mode_morph_quiet();
         // S1：稳定纵横比锚与旋转判别前置——`pending_rotation` 在 `rotate_pages` Ok 分支
         // 置位、此处消费（`take`）；`prev_len` 在 `dims` 被替换前定格（旋转不改页数则
@@ -855,11 +857,15 @@ impl PdfViewer {
     /// 消耗方在分页模式必须喂本值（命中几何 `pt_to_local`/`local_to_pt` 用该页真实宽，
     /// 否则页内坐标换算失真）。**瓦片/封面位图密度暂仍按 [`Self::page_width`]**
     /// （render.rs 的三路分发对 tile_ok/cover 密度用连续 page_width 硬核对，S5b 再精修）。
+    /// **设备网格量化（Facing 清晰线）**：与 [`Self::page_width`]/[`crate::pdf::layout::
+    /// snap_to_device`] 同款——显示矩形绘制按设备像素取整、位图宽按 ceil，卡宽不量化时
+    /// `page_cell_width·sf` 带分数 → 位图/显示 0/1px 下采样交替（糊）；量化后与
+    /// [`Self::paged_display_rect`] 的卡宽逐值一致（命中/密度/渲染同一口径）。
     pub(crate) fn page_cell_width(&self, page: usize) -> f32 {
         if let Some(layout) = self.paged_layout_cell.borrow().as_ref() {
             let r = page / layout.cols;
             if let Some(&w) = layout.cell_w_per_row.get(r) {
-                return w * self.zoom.max(0.01);
+                return crate::pdf::layout::snap_to_device(w * self.zoom.max(0.01), self.scale_factor);
             }
         }
         self.page_width()
@@ -935,6 +941,7 @@ impl PdfViewer {
             self.zoom.max(0.01),
             self.x_zoom_offset,
             viewport_w,
+            self.scale_factor,
         )
     }
     /// (**B 线密度真源**) 页卡显示尺寸 `(w, h)`（CSS px）：分页 = `paged_display_rect(page)`
@@ -985,6 +992,14 @@ impl PdfViewer {
 /// 分页显示矩形纯变换（[`PdfViewer::paged_display_rect`] 与模式切换动画 to 矩形共用）：
 /// 把 zoom=1 fit 口径的 `layout.cell_rect(page)` 换算到当前 `zoom` 的显示矩形。
 /// - 尺寸随 zoom 缩放：`cw = r.w·z`、`ch = r.h·z`。
+/// - **卡宽设备网格量化**（Facing 缩放文字清晰根治，与连续 `page_width()` 同款）：显示矩形
+///   在 GPUI 绘制时被 `snap_bounds` 取整到设备像素网格、worker 位图宽 = ceil，未量化的
+///   `r.w·z` 令 `card_w·sf` 带分数 → 位图宽(ceil) 与显示宽(round) 差 0/1px，fraction<0.5 时
+///   round<ceil 下采样 1px = 糊、≥0.5 时 1:1 = 锐，随缩放各档不同 fraction 清晰↔模糊周期
+///   交替（与连续 mod-4 同因，Facing 漏修）。这里把卡宽按当前 DPI 量化
+///   （`round(cw·sf)/sf`）→ `card_w·sf` 恒整数 → 位图-显示逐纹素 1:1，文字稳定锐利；
+///   **密度（render_scale/cover_scale）、位图宽、绘制宽、派发全部沿用本量化后宽度**
+///   （消耗方一律经 `paged_display_rect`/`page_card_display_w` 取，全链一个口径）。
 /// - 水平按视口重算居中：`spread = cols·cw + (cols−1)·gap·z`；`left_pad = max(0,
 ///   (viewport_w − spread)/2)`；`x = left_pad + x_off + c·(cw + gap·z)`（`viewport_w ≤ 0`
 ///   回退「恰容纳整行 + 两侧 padding」）。
@@ -995,9 +1010,10 @@ fn paged_rect_from_layout(
     z: f32,
     x_off: f32,
     viewport_w_in: f32,
+    scale_factor: f32,
 ) -> Option<crate::pdf::layout::Rect> {
     let r = layout.cell_rect(page)?;
-    let cw = r.w * z;
+    let cw = crate::pdf::layout::snap_to_device(r.w * z, scale_factor);
     let ch = r.h * z;
     let cols = layout.cols as f32;
     let gap = layout.h_gap * z;

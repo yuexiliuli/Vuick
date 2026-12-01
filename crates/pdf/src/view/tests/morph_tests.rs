@@ -505,7 +505,9 @@ async fn morph_reading_to_grid_contain_and_toolbar_offset(cx: &mut TestAppContex
     let dims = vec![(100.0, 100.0); 4];
     let (holder, mut cx) = open_paged_host_pages(cx, dims);
     prime_slot_covers(&holder, &mut cx, 4, 10, 10);
-    prime_grid_thumbs(&holder, &mut cx, 4, 10, 10);
+    // 网格缩略图按**足密**注入（2026-12-01 欠密门重基线：10×10 < 卡密度 → 白占位不显示，
+    // 此处代表 FULL 满密 300×300 ≥ 卡 140×140 → `pdf-grid-thumb-0` 在场，to 对拍成立）。
+    prime_grid_thumbs(&holder, &mut cx, 4, 300, 300);
     let pre_card0 = cx.debug_bounds("pdf-page-0").expect("阅读卡 0 在场");
     cx.update(|_w, cx| {
         holder
@@ -549,11 +551,11 @@ async fn morph_reading_to_grid_contain_and_toolbar_offset(cx: &mut TestAppContex
     );
 }
 
-/// **网格揭示 cover 回退**（评审 B-D，行为判别式）：读→网格时**未预铺网格缩略图**，揭示位图
-/// 必须回退读侧槽位 cover 链（`morph_body_current_density_cover` 网格分支 grid_thumbs 缺失 →
-/// cover/mid/prefetch/thumb，与 `build_grid_cards` 批G1 跨模式底图复用同口径）→ `morph_reveal_ready`
-/// 立即满足 → **320ms 即揭幕**（无 470ms hold 暗谷）。判别 = 撤 cover 回退（网格分支仅读
-/// grid_thumbs）→ ready 恒 false → 320ms 时 morph 仍在 hold → 红。
+/// **网格揭示位图回退 cover 链（1:1）**（本线 C 下判别改造，K201/K173）：读→网格时**未预铺
+/// 网格缩略图**，揭罩位图必须回退读侧槽位 cover 链（`morph_body_base_bitmap` 网格分支
+/// grid_thumbs 缺失 → cover/mid/prefetch/thumb，与 `build_grid_cards` 批G1 跨模式底图复用
+/// 同口径）。cap=320 到点揭罩时，该页绑定图 Arc == slot.cover（1:1，非白卡/非低档）。
+/// 判别 = 撤 cover 回退（网格分支仅读 grid_thumbs）→ 揭罩帧绑定 None → 白卡 → 红。
 #[gpui::test]
 async fn morph_grid_reveal_fallback_cover_when_thumbs_missing(cx: &mut TestAppContext) {
     let dims = vec![(100.0, 100.0); 4];
@@ -571,24 +573,50 @@ async fn morph_grid_reveal_fallback_cover_when_thumbs_missing(cx: &mut TestAppCo
         frame(&holder, &mut cx, 0); // 网格布局 + resolve 落位（dt=0）
     }
     assert!(morph_present(&holder, &mut cx), "读→网格 morph 应在跑");
-    // 推进到 320ms：缩略图缺失但 cover 在位 → 揭示位图回退 cover → 揭幕即完成（无 470 hold）。
-    frame(&holder, &mut cx, 160);
-    frame(&holder, &mut cx, 160); // 累计 320ms：几何完成 + 揭幕重绑（cover 同源）→ 摘除
+    // 推进到 320ms（单 pump 观察揭罩态）：cap 到点揭罩，缩略图缺失但 cover 在位 →
+    // 绑定图 Arc == slot.cover（1:1 回退，无 470 hold 暗谷）。
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(320));
+    cx.update(|window, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.pump_mode_morph(window, vcx));
+    });
     assert!(
-        !morph_present(&holder, &mut cx),
-        "网格缩略图未预铺时须以 cover 回退于 320ms 揭幕（无 470ms 暗谷 hold）——撤 cover 回退 = 红"
+        morph_reveal_pending(&holder, &mut cx),
+        "320ms 到点应揭罩（网格 cover 回退）——撤 cap = 红"
     );
+    let cover0 = cx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().read(cx).slots[0]
+            .cover
+            .clone()
+            .expect("读侧 cover 应在")
+    });
+    let bound = morph_page_image(&holder, &mut cx, 0).expect("overlay 页 0 图");
+    assert!(
+        std::ptr::eq(Arc::as_ptr(&bound), Arc::as_ptr(&cover0)),
+        "网格揭罩须以 cover 回退绑定 1:1（撤 cover 回退 → None 白卡 → 红）"
+    );
+    // 摘除帧收尾。
+    frame(&holder, &mut cx, 1);
+    assert!(!morph_present(&holder, &mut cx), "读→网格 morph 应收尾");
 }
 
-/// 网格 contain 放置的判别：非方正位图在格盒内 letterbox（宽度尽量填满 / 高度按纵横比），
-/// `to_rect.h` < 格盒高；与独立 `contain_rect` 演算一致（撤 contain=整格盒 → 红）。
+/// **T4 判别（2026-12-01）：网格 to_rect 按 dims 纵横比、不依赖位图（占位→内容切换不跳）。**
+/// 原 `morph_grid_contain_letterboxes_non_square`（按**位图纵横比** contain）已随白卡流水线
+/// 改造：网格卡几何**恒按页原始纵横比**（格盒即保持页纵横比 → contain === 整格盒），与该页
+/// 有无位图 / 位图纵横比无关——占位白卡与满密内容共享同一 to_rect（T4）。
+/// 判别 = 读出图用**竖幅**（纵横比 ≠ dims 宽页）→ 若 mode_page_rect 改回位图纵横比 →
+/// to_rect 竖幅 letterbox ≠ 网格 body thumb（按 dims）→ 对不上/摘罩跳 → 红。
 #[gpui::test]
-async fn morph_grid_contain_letterboxes_non_square(cx: &mut TestAppContext) {
-    let dims = vec![(100.0, 100.0); 2];
+async fn morph_t4_grid_to_rect_dims_based_no_content_switch_jump(cx: &mut TestAppContext) {
+    let dims = vec![(100.0, 40.0); 2]; // 宽页 2.5:1（网格卡保持此纵横比）
     let (holder, mut cx) = open_paged_host_pages(cx, dims);
-    // 阅读图 60×20（宽幅）→ 网格内向 to 的 contain：宽填满格盒、高按纵横比 1/3 居中。
-    prime_slot_covers(&holder, &mut cx, 2, 60, 20);
-    prime_grid_thumbs(&holder, &mut cx, 2, 60, 20);
+    // 读出图为竖幅（纵横比 ≠ dims）——若网格 to_rect 按位图纵横比 contain → 竖幅 letterbox；
+    // 正确实现按 dims 纵横比 → 整格盒（与 body grid-thumb 对齐）。
+    prime_slot_covers(&holder, &mut cx, 2, 40, 100);
     cx.update(|_w, cx| {
         holder
             .borrow()
@@ -597,40 +625,28 @@ async fn morph_grid_contain_letterboxes_non_square(cx: &mut TestAppContext) {
             .update(cx, |v, vcx| v.set_grid_mode(true, vcx));
     });
     for _ in 0..12 {
-        frame(&holder, &mut cx, 0);
+        frame(&holder, &mut cx, 0); // 网格布局 + resolve
     }
     let to0 = morph_to(&holder, &mut cx, 0).expect("网格 to_rect");
-    // 独立演算：cell_rect（grid_layout 纯几何）+ contain_rect((0,0,cell_w,cell_h), 60, 20)。
-    let (expected_x, expected_y, expected_w, expected_h) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
-        let vw = f32::from(v.grid_scroll.bounds().size.width);
-        let layout = grid_layout(
-            &[(100.0, 100.0); 2],
-            v.grid_card_width(),
-            GRID_GAP,
-            GRID_PADDING,
-            vw,
-        );
-        let (x, y, w, h) = layout.cell_rect(0).expect("格盒 0");
-        let (rx, ry, rw, rh) = crate::pdf::layout::contain_rect((0.0, 0.0, w, h), 60.0, 20.0);
-        // 网格卡 `border_1()`：内容盒原点 = 格盒原点 + 1px 边框（与 `mode_page_rect` 同口径）。
-        const GRID_CARD_BORDER: f32 = 1.0;
-        (
-            x + GRID_CARD_BORDER + rx + f32::from(v.grid_scroll.offset().x),
-            GRID_TOOLBAR_H + y + GRID_CARD_BORDER + ry + f32::from(v.grid_scroll.offset().y),
-            rw,
-            rh,
-        )
-    });
+    // 注入网格满密缩略图（纵横比 === dims，`100×40`→`300×120` 2.5:1 ≥ 卡密度；2026-12-01
+    // 欠密门重基线）。→ 满密就绪。
+    prime_grid_thumbs(&holder, &mut cx, 2, 300, 120);
+    // 推完（读→网格 morph 结束）→ body 网格缩略图恢复物化 → 对拍 to_rect。
+    frame(&holder, &mut cx, 160);
+    frame(&holder, &mut cx, 160); // 累计 320ms：几何完成 + 揭幕重绑 → 摘除（frame() 双泵同帧摘）
+    assert!(!morph_present(&holder, &mut cx), "读→网格 morph 应收尾");
+    let thumb0 = cx
+        .debug_bounds("pdf-grid-thumb-0")
+        .expect("网格缩略图 0 在场");
     assert!(
-        rect_close(to0, expected_x, expected_y, expected_w, expected_h),
-        "网格 to 应为 contain 放置（letterbox）：got {to0:?} want 演算 ({expected_x},{expected_y},{expected_w},{expected_h})——撤 contain=整格盒 = 红"
-    );
-    // 判别：宽幅位图 → 高度等比压缩（< 格盒高 ≈100）。
-    assert!(
-        to0.h < 100.0 - 1.0 && (to0.h - expected_h).abs() < 1.0,
-        "宽幅位图 contain 高应 < 格盒高（letterbox 判别）：got h={} expected_h={expected_h}",
-        to0.h
+        rect_close(
+            to0,
+            thumb0.origin.x.as_f32(),
+            thumb0.origin.y.as_f32(),
+            thumb0.size.width.as_f32(),
+            thumb0.size.height.as_f32(),
+        ),
+        "网格 to 应 == 网格 body 缩略图（按 dims 纵横比；改用位图纵横比 → 对不上/摘罩跳 = 红）：to {to0:?} want thumb0 {thumb0:?}"
     );
 }
 
@@ -642,7 +658,8 @@ async fn morph_grid_double_click_restores_clicked_page_and_guard(cx: &mut TestAp
     let dims = vec![(100.0, 100.0); 6];
     let (holder, mut cx) = open_paged_host_pages(cx, dims);
     prime_slot_covers(&holder, &mut cx, 6, 10, 10);
-    prime_grid_thumbs(&holder, &mut cx, 6, 10, 10);
+    // 足密注入（2026-12-01 欠密门重基线：grid→reading 捕捉源头须 ≥ 卡密度才进会话）。
+    prime_grid_thumbs(&holder, &mut cx, 6, 300, 300);
     cx.update(|_w, cx| {
         holder
             .borrow()
@@ -709,7 +726,7 @@ async fn morph_grid_double_click_restores_clicked_page_and_guard(cx: &mut TestAp
 }
 
 /// **网格 → 双页（Facing）退出页保持**（用户真机复现：连续 26 → 网格 → 切双页 → 85；
-/// 8 → 29）：网格态状态栏「双页」链路 `set_page_mode(Facing)`（内部双 begin：本处 + 
+/// 8 → 29）：网格态状态栏「双页」链路 `set_page_mode(Facing)`（内部双 begin：本处 +
 /// `set_grid_mode(false)`）。翻转前必须把当前阅读 `(页, 页内比例)` 挂进 `restore_pending`
 /// 跨网格锚到 Facing——**网格只是一时总览**，退出后读者应回到进入前的页。红测判别：当前代码
 /// 在网格态跳过捕获（`set_page_mode` 的 `!grid_mode` 守卫吞锚）→ 单列 scroll 保持连续偏移、
@@ -722,7 +739,9 @@ async fn morph_grid_to_facing_preserves_page(cx: &mut TestAppContext) {
     let dims = vec![(793.0, 1123.0); 60];
     let (holder, mut cx) = open_paged_host_pages(cx, dims);
     prime_slot_covers(&holder, &mut cx, 60, 40, 57);
-    prime_grid_thumbs(&holder, &mut cx, 60, 10, 14);
+    // 足密注入（2026-12-01 欠密门重基线：A4 卡 140×198、sf≤2 → ≥280×397 才足密；
+    // 300×425(≈A4 纵横比) ≥ 卡显示密度，grid→Facing 捕捉源头足密才进会话）。
+    prime_grid_thumbs(&holder, &mut cx, 60, 300, 425);
     // 起点：连续模式滚到第 26 页（0 基 25），记录 (page, frac)。
     cx.update(|_w, cx| {
         holder
@@ -998,13 +1017,17 @@ async fn morph_rapid_reswitch_rebuilds_session(cx: &mut TestAppContext) {
     assert!(!morph_present(&holder, &mut cx), "重切换应收尾");
 }
 
-/// 缺位图页跳过 + 空文档回退（fallback 淡入）。
+/// **T1 判别（2026-12-01 白卡流水线）：to 可见带全页（含无位图页）都进会话 + 空文档回退。**
+/// 只给页 0 注入位图 → 单→双（Facing）；短页（793×300 → Facing 两页同入 to 带，实测
+/// 页 0/1 在带、页 2 不在带——断言只锁真实带内页）。resolve 后会话必须含页 0（有图）与
+/// 页 1（无图占位条目）。
+/// 判别 = 改回 `morph_source_image(...).is_some()` 过滤（无图页跳过）→ 页 1 不在会话 → 红。
+/// 空文档（dims 空）仍不建会话回落淡入（判别保留：撤空档 gate = 红）。
 #[gpui::test]
-async fn morph_missing_bitmap_skips_and_empty_doc_falls_back(cx: &mut TestAppContext) {
-    let dims = vec![(793.0, 1123.0); 3];
+async fn morph_t1_to_band_all_pages_in_session_and_empty_fallback(cx: &mut TestAppContext) {
+    let dims = vec![(793.0, 300.0); 2];
     let (holder, mut cx) = open_paged_host_pages(cx, dims);
-    // 只给页 0 注入位图 → 页 1/2 缺图 → 会话只含页 0。
-    prime_slot_covers(&holder, &mut cx, 1, 40, 57);
+    prime_slot_covers(&holder, &mut cx, 1, 40, 16);
     cx.update(|_w, cx| {
         holder
             .borrow()
@@ -1012,15 +1035,21 @@ async fn morph_missing_bitmap_skips_and_empty_doc_falls_back(cx: &mut TestAppCon
             .unwrap()
             .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
-    frame(&holder, &mut cx, 0);
-    let count = morph_page_count(&holder, &mut cx);
+    frame(&holder, &mut cx, 0); // resolve（Facing 布局/目标 mode 就绪）
     assert!(
-        count >= 1 && morph_rect(&holder, &mut cx, 0).is_some(),
-        "有图页应进入会话（缺图页跳过），页数 {count}"
+        morph_present(&holder, &mut cx),
+        "有图页应建 morph 会话（前置）"
     );
-    assert!(
-        morph_rect(&holder, &mut cx, 1).is_none() && morph_rect(&holder, &mut cx, 2).is_none(),
-        "缺位图页 1/2 应被跳过（不在会话）——撤跳过 = 红"
+    for p in 0..2 {
+        assert!(
+            morph_rect(&holder, &mut cx, p).is_some(),
+            "to 带页 {p} 应在会话（含无位图页）——撤 is_some 过滤（改回跳过）= 红"
+        );
+    }
+    assert_eq!(
+        morph_page_count(&holder, &mut cx),
+        2,
+        "会话应为 to 带全页 2（含无位图占位）"
     );
     // 空文档（minimal viewer dims 清空）：会话不建（回退淡入）。
     let empty: Entity<PdfViewer> = cx.update(|_w, app| {
@@ -1038,6 +1067,71 @@ async fn morph_missing_bitmap_skips_and_empty_doc_falls_back(cx: &mut TestAppCon
     assert!(
         !empty_present,
         "空文档不应建 morph 会话（回退淡入）——撤空档 gate = 红"
+    );
+}
+
+/// **T2 判别（2026-12-01）：无位图进场页在 overlay 有占位白卡元素 id。**
+/// 同 T1 场景：页 1（无位图）进会话后，推进到过渡中段（overlay 物化 + 占位淡入），
+/// overlay 页 1 内必须有 `pdf-morph-ph-1` 浅色占位卡元素。判别 = 改回跳过（无图页不进
+/// 会）→ 占位元素缺席 → 红。
+#[gpui::test]
+async fn morph_t2_image_less_page_has_placeholder_element(cx: &mut TestAppContext) {
+    let dims = vec![(793.0, 300.0); 2];
+    let (holder, mut cx) = open_paged_host_pages(cx, dims);
+    prime_slot_covers(&holder, &mut cx, 1, 40, 16);
+    cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+    });
+    frame(&holder, &mut cx, 0); // resolve
+    frame(&holder, &mut cx, 160); // 中段：overlay 物化 + 占位淡入
+    assert!(
+        cx.debug_bounds("pdf-morph").is_some(),
+        "overlay 遮罩在场（前置）"
+    );
+    assert!(
+        cx.debug_bounds("pdf-morph-ph-1").is_some(),
+        "无位图页 1 overlay 应有占位白卡 id（pdf-morph-ph-1）——撤跳过 = 红"
+    );
+}
+
+/// **T3 判别（2026-12-01）：内容就绪帧 overlay 绘制源从占位变满密内容（逐帧重读 body 链）。**
+/// 单→双：页 1 无位图入会（占位白卡）；随后注入当前密度 cover_now（目标 Facing 卡宽校准）
+/// → 下一帧 overlay **重读 body 链**改画满密内容 → 占位白卡元素消失（仍在过渡期、未揭幕）。
+/// 判别 = 改回「resolve 一次性快照」（overlay 恒画 pg.img，占位页快照 = None → 恒占位）→
+/// 新到 cover 不反映、占位卡保留 → 红。
+#[gpui::test]
+async fn morph_t3_content_ready_switches_placeholder_to_full(cx: &mut TestAppContext) {
+    let dims = vec![(793.0, 300.0); 2];
+    let (holder, mut cx) = open_paged_host_pages(cx, dims);
+    prime_slot_covers(&holder, &mut cx, 1, 40, 16); // 只页 0 有位图
+    cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+    });
+    frame(&holder, &mut cx, 0); // resolve（页 1 无位图入会话为占位条目）
+    frame(&holder, &mut cx, 160); // 中段 overlay 物化：页 1 占位
+    assert!(
+        cx.debug_bounds("pdf-morph-ph-1").is_some(),
+        "前置：页 1 应先画占位白卡（满密未就绪）"
+    );
+    // 页 1 满密内容（当前密度 cover_now）就绪 → 下一帧 overlay 改画满密。
+    prime_slot_covers(&holder, &mut cx, 2, 40, 16);
+    mark_covers_current_density(&holder, &mut cx, 2);
+    frame(&holder, &mut cx, 16); // 下一帧：overlay 逐帧重读 body 链 → 满密内容
+    assert!(
+        cx.debug_bounds("pdf-morph-ph-1").is_none(),
+        "满密就绪后页 1 占位白卡应消失（overlay 改画满密内容）——改回 resolve 一次性快照 = 红"
+    );
+    assert!(
+        morph_present(&holder, &mut cx),
+        "仍在过渡期（占位→内容切换发生在揭幕前）——撤状态 = 红"
     );
 }
 
@@ -1184,7 +1278,9 @@ async fn morph_grid_to_rect_narrow_host_matches_render(cx: &mut TestAppContext) 
     let dims = vec![(100.0, 100.0); 6];
     let (holder, mut cx) = open_paged_host_pages_narrow(cx, dims);
     prime_slot_covers(&holder, &mut cx, 6, 10, 10);
-    prime_grid_thumbs(&holder, &mut cx, 6, 10, 10);
+    // 足密注入（2026-12-01 欠密门重基线）：窄宿主格盒仍 140×140（卡宽不变），300×300 足密
+    // → `pdf-grid-thumb-0` 在场、morph to 对拍成立。
+    prime_grid_thumbs(&holder, &mut cx, 6, 300, 300);
     cx.update(|_w, cx| {
         holder
             .borrow()
@@ -1251,7 +1347,8 @@ async fn morph_grid_to_single_auto_completes_no_input(cx: &mut TestAppContext) {
     let dims = vec![(100.0, 100.0); 4];
     let (holder, mut cx) = open_paged_host_pages(cx, dims);
     prime_slot_covers(&holder, &mut cx, 4, 10, 10);
-    prime_grid_thumbs(&holder, &mut cx, 4, 10, 10);
+    // 足密注入（2026-12-01 欠密门重基线）：网格完全加载（FULL 满密）→ 缩略图在场。
+    prime_grid_thumbs(&holder, &mut cx, 4, 300, 300);
     // 进网格：建读→网格会话 → 网格布局就位 + resolve + 推完（网格卡物化）。
     cx.update(|_w, cx| {
         holder
@@ -1345,7 +1442,10 @@ async fn morph_pump_requests_continuation_frame(cx: &mut TestAppContext) {
             .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     frame(&holder, &mut cx, 0); // u≈0：pump 一帧（未 done）→ 若实现正确已登记续拍回调
-    assert!(morph_present(&holder, &mut cx), "单→双 morph 应在跑（前置）");
+    assert!(
+        morph_present(&holder, &mut cx),
+        "单→双 morph 应在跑（前置）"
+    );
     // 直接投递已登记的「下一帧」回调（gpui 测试平台模拟平台按需求投递下一帧，镜像
     // shell/tests/epub.rs simulate_next_frame 姿势）。
     let ran = cx.update(|window, cx| {
@@ -1375,9 +1475,7 @@ async fn morph_root_no_dim_flash_after_complete(cx: &mut TestAppContext) {
     let dims = vec![(793.0, 1123.0); 2];
     let (holder, mut cx) = open_paged_host_pages(cx, dims);
     prime_slot_covers(&holder, &mut cx, 2, 40, 57);
-    let gen0 = cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen
-    });
+    let gen0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen);
     // morph 翻转（有会话）→ gen 不得步进（根淡入 id 稳定 → 完成不重放骤暗）。
     cx.update(|_w, cx| {
         holder
@@ -1387,9 +1485,7 @@ async fn morph_root_no_dim_flash_after_complete(cx: &mut TestAppContext) {
             .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     assert!(morph_present(&holder, &mut cx), "morph 会话应在跑（前置）");
-    let gen1 = cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen
-    });
+    let gen1 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen);
     assert_eq!(
         gen1, gen0,
         "morph 翻转不得步进 mode_switch_gen（根淡入 id 稳定、完成无骤暗重放）——撤「仅兜底自增」 = 红"
@@ -1401,27 +1497,19 @@ async fn morph_root_no_dim_flash_after_complete(cx: &mut TestAppContext) {
     frame(&holder, &mut cx, 160);
     frame(&holder, &mut cx, 160); // 累计 320ms → 揭幕重绑 + 摘除
     assert!(!morph_present(&holder, &mut cx), "morph 应收尾");
-    let gen2 = cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen
-    });
+    let gen2 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen);
     assert_eq!(
         gen2, gen0,
         "morph 全程 + 结束后 gen 恒定（根层 opacity 恒 1.0，无 0.7 骤暗重启帧）"
     );
     // 反向臂：非 morph 兜底切换（reduce_motion → 不建会话）→ gen 应步进（0.7→1 轻淡入保留）。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| {
-                vcx.set_reduce_motion(true);
-                v.set_page_mode(PageMode::Continuous, vcx);
-            });
+        holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+            vcx.set_reduce_motion(true);
+            v.set_page_mode(PageMode::Continuous, vcx);
+        });
     });
-    let gen3 = cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen
-    });
+    let gen3 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).mode_switch_gen);
     assert!(
         gen3 > gen0,
         "无 morph 的兜底切换（reduce_motion）应仍步进 gen（淡入沉降保留）"
@@ -1539,7 +1627,11 @@ async fn morph_rapid_reswitch_from_live_geometry(cx: &mut TestAppContext) {
 }
 
 /// 读第 `page` 页 overlay 当前源位图 Arc（逐帧采样判别用）。
-fn morph_page_image(holder: &Holder, cx: &mut VisualTestContext, page: usize) -> Option<Arc<RenderImage>> {
+fn morph_page_image(
+    holder: &Holder,
+    cx: &mut VisualTestContext,
+    page: usize,
+) -> Option<Arc<RenderImage>> {
     cx.update(|_w, cx| {
         holder
             .borrow()
@@ -1550,11 +1642,11 @@ fn morph_page_image(holder: &Holder, cx: &mut VisualTestContext, page: usize) ->
     })
 }
 
-/// **密度感知揭幕门：无 cover_now 必须 HOLD、补上则重绑摘除**（K201/K173 判别，2026-11-30）：
-/// 只铺 prefetch/mid 低档（无当前密度 cover）→ 320ms 几何完成仍 HOLD（morph 不摘除——
-/// 揭幕绝不绑低档，否则切双页后发糊）；补 cover_now（按目标卡宽校准）→ 下一帧逐页重绑
-/// == slot.cover 并置 reveal_pending → 摘除。判别 = 撤密度感知门（回旧 any-tier 揭幕）→
-/// 320ms 直接绑 prefetch 摘除 → 本测试在 320ms 断言 morph 仍 HOLD → 红。
+/// **几何完成即揭罩 + 就绪页 1:1 满密揭罩**（本线 C 重构，K201/K173 判别）：cap
+/// [`MORPH_AUTO_REVEAL_MS`] == 几何时长（320ms），到点不再等带内满密——即使无 cover_now
+/// 也强制揭罩；但**就绪页必须 1:1 绑当前密度 cover**（`morph_body_base_bitmap` 优先级链①
+/// cover_now），绝不因 cap 而绑低档。判别 = 撤 cover 优先（cap 路径直接绑 prefetch）→
+/// 就绪页揭罩绑低档 → 红。
 #[gpui::test]
 async fn morph_reveal_requires_current_density_cover(cx: &mut TestAppContext) {
     let dims = vec![(793.0, 1123.0); 2];
@@ -1570,20 +1662,18 @@ async fn morph_reveal_requires_current_density_cover(cx: &mut TestAppContext) {
     });
     frame(&holder, &mut cx, 0); // 首帧 resolve（Facing 布局/目标 mode 就绪）
     assert!(morph_present(&holder, &mut cx), "morph 应在跑（前置）");
-    // 推到几何完成 320ms（双泵两帧）：无 cover_now → 密度感知门 HOLD（不绑低档、不摘除）。
+    // 几何中段（dt=160）不得提前揭罩。
     frame(&holder, &mut cx, 160);
-    frame(&holder, &mut cx, 160);
-    assert!(
-        morph_present(&holder, &mut cx),
-        "无当前密度 cover → 320ms 应仍 HOLD（不得绑低档摘除）——撤密度感知门 = 红"
-    );
     assert!(
         !morph_reveal_pending(&holder, &mut cx),
-        "无当前密度 cover → 不得置 reveal_pending"
+        "几何中段不得提前置 reveal_pending"
     );
-    // 补 cover_now：铺 cover Arc + 按 Facing 目标卡宽校准密度 → 下一帧逐页重绑 == cover。
+    // 补 cover_now：铺 cover Arc + 按 Facing 目标卡宽校准密度（就绪页）。
     prime_slot_covers(&holder, &mut cx, 2, 40, 57);
     mark_covers_current_density(&holder, &mut cx, 2);
+    // 推进到 dt=320（单 pump 观察揭罩态）：cap 到点即揭罩，就绪页必须重绑 == cover（1:1）。
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(160));
     cx.update(|window, cx| {
         holder
             .borrow()
@@ -1593,27 +1683,17 @@ async fn morph_reveal_requires_current_density_cover(cx: &mut TestAppContext) {
     });
     assert!(
         morph_reveal_pending(&holder, &mut cx),
-        "补 cover_now 后应逐页重绑并置 reveal_pending"
+        "几何完成（320ms）即揭罩 → 置 reveal_pending"
     );
-    // 重绑 Arc == slot.cover（且 ≠ prefetch 低档）。
+    // 重绑 Arc == slot.cover（且 ≠ prefetch 低档）——就绪页 1:1 满密揭罩。
     let cover = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
-            .slots[0]
+        holder.borrow().as_ref().unwrap().read(cx).slots[0]
             .cover
             .clone()
             .expect("cover 应在")
     });
     let prefetch = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
-            .slots[0]
+        holder.borrow().as_ref().unwrap().read(cx).slots[0]
             .prefetch_cover
             .clone()
             .expect("prefetch 应在")
@@ -1621,28 +1701,28 @@ async fn morph_reveal_requires_current_density_cover(cx: &mut TestAppContext) {
     let bound = morph_page_image(&holder, &mut cx, 0).expect("overlay 页 0 图");
     assert!(
         std::ptr::eq(Arc::as_ptr(&bound), Arc::as_ptr(&cover)),
-        "重绑应为当前密度 cover（补 cover_now 后）——重绑 Arc ≠ cover = 红"
+        "就绪页揭罩须重绑为当前密度 cover（1:1）——撤 cover 优先 = 红"
     );
     assert!(
         !std::ptr::eq(Arc::as_ptr(&bound), Arc::as_ptr(&prefetch)),
-        "重绑 Arc ≠ prefetch（绝不绑低档）"
+        "就绪页揭罩不得绑低档 prefetch"
     );
     // 摘除帧 → 会话收尾。
     frame(&holder, &mut cx, 1);
-    assert!(!morph_present(&holder, &mut cx), "补 cover_now 后应收尾");
+    assert!(!morph_present(&holder, &mut cx), "揭罩后应收尾");
 }
 
-/// **逐页滚动揭幕**（2026-11-30 密度感知重构，评审反假绿补强）：page0 捕捉时**只铺低档**
-/// （from 图 = prefetch，非 cover——防「捕捉即 == cover」伪重合），flip 后再补 page0
-/// cover_now、page1 仍低档晚到——320ms 几何完成时 page0 已被**本帧单独重绑**（overlay 页图
-/// == 新 cover Arc）而 morph 仍在（page1 未就绪未重绑）；page1 cover_now 到位后下一帧全部
-/// 重绑 → 置 reveal_pending → 摘除。判别 = 撤滚动（回旧整批门：任一页未就绪则不重绑任何
-/// 页）→ page0 停留低档 from（≠ cover0）且不重绑 → 红。
+/// **混合就绪揭罩：就绪页 1:1、未就绪页绑本体底单位（零 pop）**（本线 C 重构）：page0 捕捉
+/// 时只铺低档（from = prefetch，判别关键）、flip 后再补 page0 cover_now、page1 仍低档晚到——
+/// **cap（320ms）到点即揭罩不再等 page1**（几何完成即揭罩，用户拍板）：揭罩重绑 page0 =
+/// 当前密度 cover（1:1 满密）、page1 = `morph_body_base_bitmap` 其此刻在位底图（prefetch，
+/// 与 body 同 Arc 零 pop）。判别 = 撤 cap（回 470/等全带）→ 320ms 时 page1 未就绪 → 不置
+/// reveal_pending → 红（同 T-G3 判别）。
 #[gpui::test]
 async fn morph_reveals_per_page_rolling(cx: &mut TestAppContext) {
     let dims = vec![(793.0, 1123.0); 2];
     let (holder, mut cx) = open_paged_host_pages(cx, dims);
-    // 两页捕捉时都只铺低档（from = prefetch，page0 不提前持 cover Arc——判别关键）。
+    // 两页捕捉时都只铺低档（from = prefetch，page0 不提前持 cover Arc）。
     prime_slot_low_tiers(&holder, &mut cx, 2, 40, 57);
     cx.update(|_w, cx| {
         holder
@@ -1656,57 +1736,12 @@ async fn morph_reveals_per_page_rolling(cx: &mut TestAppContext) {
         morph_page_count(&holder, &mut cx) >= 2,
         "两页都应在会话（前置：低档也在会话）"
     );
-    // flip 后 page0 补 cover_now（page1 仍无 cover_now → 晚到）：整批门下此页停留低档 from。
+    // flip 后 page0 补 cover_now（page1 仍无 cover_now → 晚到）。
     prime_slot_covers(&holder, &mut cx, 1, 40, 57);
     mark_covers_current_density(&holder, &mut cx, 1);
-    // 推到几何完成 320ms（双泵两帧）：page0 提前重绑、page1 未重绑、morph 仍在。
-    frame(&holder, &mut cx, 160);
-    frame(&holder, &mut cx, 160);
-    assert!(
-        morph_present(&holder, &mut cx),
-        "page1 未就绪 → 320ms 应仍在跑（逐页滚动）——撤密度感知 = 红"
-    );
-    assert!(
-        !morph_reveal_pending(&holder, &mut cx),
-        "page1 未重绑 → 不得置 reveal_pending"
-    );
-    let cover0 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
-            .slots[0]
-            .cover
-            .clone()
-            .expect("page0 cover 应在")
-    });
-    let p0 = morph_page_image(&holder, &mut cx, 0).expect("overlay 页 0 图");
-    assert!(
-        std::ptr::eq(Arc::as_ptr(&p0), Arc::as_ptr(&cover0)),
-        "page0 应已提前重绑为当前密度 cover（逐页滚动，捕捉低档 from 已被重绑覆盖）——撤滚动（回整批门）= 红"
-    );
-    let low1 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
-            .slots[1]
-            .prefetch_cover
-            .clone()
-            .expect("page1 prefetch 应在")
-    });
-    let p1 = morph_page_image(&holder, &mut cx, 1).expect("overlay 页 1 图");
-    assert!(
-        std::ptr::eq(Arc::as_ptr(&p1), Arc::as_ptr(&low1)),
-        "page1 未就绪 → 保持 from 图（未重绑）——撤逐页滚动 = 红"
-    );
-    // page1 cover_now 于 ~360ms 到位 → 下一帧全部重绑 + 置 reveal_pending。
-    prime_slot_covers(&holder, &mut cx, 2, 40, 57);
-    mark_covers_current_density(&holder, &mut cx, 2);
+    // 推进到 dt=320（单 pump 观察揭罩态）：cap 到点即揭罩（page1 未就绪不再等）。
     cx.executor()
-        .advance_clock(std::time::Duration::from_millis(40)); // dt=360
+        .advance_clock(std::time::Duration::from_millis(320));
     cx.update(|window, cx| {
         holder
             .borrow()
@@ -1716,42 +1751,42 @@ async fn morph_reveals_per_page_rolling(cx: &mut TestAppContext) {
     });
     assert!(
         morph_reveal_pending(&holder, &mut cx),
-        "page1 就绪后应全部重绑并置 reveal_pending"
+        "page1 未就绪 → 320ms cap 即揭罩（几何完成即揭罩）——撤 cap/等全带 = 红"
     );
-    let cover1 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
-            .slots[1]
+    let cover0 = cx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().read(cx).slots[0]
             .cover
             .clone()
-            .expect("page1 cover 应在")
+            .expect("page0 cover 应在")
     });
-    let p1b = morph_page_image(&holder, &mut cx, 1).expect("overlay 页 1 图");
+    let p0 = morph_page_image(&holder, &mut cx, 0).expect("overlay 页 0 图");
     assert!(
-        std::ptr::eq(Arc::as_ptr(&p1b), Arc::as_ptr(&cover1)),
-        "page1 就绪后应重绑为当前密度 cover"
+        std::ptr::eq(Arc::as_ptr(&p0), Arc::as_ptr(&cover0)),
+        "就绪页 page0 揭罩须重绑为当前密度 cover（1:1）——撤 cover 优先 = 红"
+    );
+    let low1 = cx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().read(cx).slots[1]
+            .prefetch_cover
+            .clone()
+            .expect("page1 prefetch 应在")
+    });
+    let p1 = morph_page_image(&holder, &mut cx, 1).expect("overlay 页 1 图");
+    assert!(
+        std::ptr::eq(Arc::as_ptr(&p1), Arc::as_ptr(&low1)),
+        "未就绪页 page1 揭罩绑本体底单位（prefetch，同 body Arc 零 pop）"
     );
     // 摘除帧 → 会话收尾。
     frame(&holder, &mut cx, 1);
-    assert!(!morph_present(&holder, &mut cx), "360ms 后应摘除");
+    assert!(!morph_present(&holder, &mut cx), "揭罩后应收尾");
 }
 
-/// **密度感知揭幕：cap 前窗口不绑低档 + cap 追尾有界兜底**（2026-11-30 评审反假绿补强，
-/// K173：让低绑路径真正被走到）。
-/// 场景 = 只铺 prefetch/mid/thumb 低档、永无 cover_now（满密封面永远未到），逐帧采样
-/// overlay 页图：
-/// - **cap 前窗口 [320, 470) 不绑低**：几何完成后揭幕门不得以「任一低档在位」判就绪 →
-///   320/400ms 两采样点 morph 仍 HOLD、不置 reveal_pending——揭幕绝不把低档当就绪摘下
-///   （切双页发糊根因）。判别 = 撤密度感知门（回旧 any-tier：任一档就绪即绑低摘除）→
-///   320ms 即被低档摘除 → 红。
-/// - **cap（470ms）追尾兜底正测（cap 语义的解）**：仍无 cover → 超上限后 cap 按设计**强制
-///   绑低档（body 此刻底图 = prefetch）并有界摘除**（宁瞬时低清也保零 pop + 覆盖层不卡死
-///   ——K12 无穷帧违例的退路）；判别 = 撤 cap 强制 → 永不置 reveal_pending、morph 永驻 → 红。
-/// 注：测试名「never binds low」的范围 = cap 前窗口（正常揭幕路径绝不绑低）；cap 自身按
-/// 设计允许绑低，由本测试第二段显式覆盖并命名为有界兜底（消除名×语义张力）。
+/// **几何完成即揭罩：带未全就绪也到点终结**（本线 C / T-G3 判别）：只铺 prefetch/mid/thumb
+/// 低档、永无 cover_now（满密封面永远未到）——cap [`MORPH_AUTO_REVEAL_MS`] == 几何时长
+/// （320ms）到点即强制揭罩：未就绪页以 `morph_body_base_bitmap`（任一档，与 body 此刻底图
+/// 同 Arc）有界重绑 → 置 reveal_pending → 下一帧整会话无痕摘除（morph 终结）。此后 body
+/// 以「第 N 页」占位 + 常态调度继续级联填充（用户已接受）。判别 = 撤 cap（回 470 / 等全带）
+/// → 320ms 时 morph 未终结 → 红；且 cap 是 K12 防「会话永驻 + 无限帧生成」的退路（撤 cap
+/// 强制 → 永不摘除 → 红）。
 #[gpui::test]
 async fn morph_reveal_never_binds_low_density(cx: &mut TestAppContext) {
     let dims = vec![(793.0, 1123.0); 2];
@@ -1775,26 +1810,16 @@ async fn morph_reveal_never_binds_low_density(cx: &mut TestAppContext) {
     });
     frame(&holder, &mut cx, 0); // 首帧 resolve（Facing 布局/目标 mode 就绪）
     assert!(morph_present(&holder, &mut cx), "morph 应在跑（前置）");
-    // **cap 前窗口 [320, 470) 不绑低**：几何完成后密度感知门 HOLD（不绑低、不摘除）。
+    // 几何中段（dt=320/2=160）不得提前揭罩。
     frame(&holder, &mut cx, 160);
-    frame(&holder, &mut cx, 160); // dt=320（几何完成）
-    assert!(
-        morph_present(&holder, &mut cx),
-        "cap 前窗口（320ms）无 cover_now → 应仍 HOLD（绝不绑低摘除）——撤密度感知门 = 红"
-    );
     assert!(
         !morph_reveal_pending(&holder, &mut cx),
-        "cap 前窗口不得置 reveal_pending"
+        "几何中段不得置 reveal_pending"
     );
-    frame(&holder, &mut cx, 80); // dt=400（仍在 cap 前）
-    assert!(
-        morph_present(&holder, &mut cx) && !morph_reveal_pending(&holder, &mut cx),
-        "cap 前窗口（400ms）仍应 HOLD（不绑低、不提前摘除）——撤密度感知门 = 红"
-    );
-    // **cap 追尾兜底正测**：仍无 cover → 超 470ms 上限 → cap 强制绑低档 + 置 reveal_pending
-    //（有界退路）。单 pump 观察强绑态。
+    // 推进到 dt=320：cap 到点（== 几何完成）强制揭罩——低档仅作 body 底图重绑，不因
+    // cover None 而 hold。单 pump 观察强绑态。
     cx.executor()
-        .advance_clock(std::time::Duration::from_millis(70)); // dt=470（cap 命中）
+        .advance_clock(std::time::Duration::from_millis(160)); // dt=320（cap 命中）
     cx.update(|window, cx| {
         holder
             .borrow()
@@ -1804,15 +1829,10 @@ async fn morph_reveal_never_binds_low_density(cx: &mut TestAppContext) {
     });
     assert!(
         morph_reveal_pending(&holder, &mut cx),
-        "cap 追尾上限应强制置 reveal_pending（有界退路）——撤 cap 强制 = 红"
+        "cap 到点（几何完成即揭罩）应强制置 reveal_pending——撤 cap（等全带/470）= 红"
     );
     let prefetch0 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
-            .slots[0]
+        holder.borrow().as_ref().unwrap().read(cx).slots[0]
             .prefetch_cover
             .clone()
             .expect("page0 prefetch 应在")
@@ -1820,13 +1840,203 @@ async fn morph_reveal_never_binds_low_density(cx: &mut TestAppContext) {
     let p0 = morph_page_image(&holder, &mut cx, 0).expect("cap 强制重绑后 overlay 页 0 图");
     assert!(
         std::ptr::eq(Arc::as_ptr(&p0), Arc::as_ptr(&prefetch0)),
-        "cap 兜底按设计绑低档（prefetch，body 此刻底图）保零 pop——有界退路"
+        "未就绪页揭罩按设计绑本体底单位（prefetch，与 body 同 Arc）保零 pop"
     );
-    // 摘除帧 → 会话收尾（覆盖层不卡死）。
+    // 下一帧整会话无痕摘除：morph 终结（T-G3 判别 = 撤回 cap → 320ms 时未终结 → 红）。
     frame(&holder, &mut cx, 1);
     assert!(
         !morph_present(&holder, &mut cx),
-        "cap 强制绑低后应收尾（覆盖层不卡死）——撤 cap 强制 = 红"
+        "几何完成即揭罩 → 320ms+1 帧 morph 已终结（撤 cap=470/等全带 → 320 时未终结 → 红）"
     );
 }
 
+// ---- 2026-12-01 两用户反馈回归的判别式测试（T5/T6/T7，K201：改回缺陷实现 = 红）----
+
+/// 构造 morph 决策函数夹具：`minimal_viewer`（scale_factor=1.0、单页默认 slot）+ 按需铺
+/// 低清网格缩略图（原生尺寸），直接对 `morph_overlay_page_content` 断言——纯函数式决策
+/// 测试，不再依赖完整翻转变换链。返回 `(viewer 实体, 测试页, 已铺位图 Arc 列表)`，
+/// 测试用 `Arc::ptr_eq` 锁位图身份（K173）；`pg.rect` 初值 200×200（放大档）。
+fn decision_fixture(
+    app: &mut gpui::App,
+    grid: bool,
+    thumb_native: Option<(u32, u32)>,
+) -> (Entity<PdfViewer>, MorphPage, Vec<Arc<RenderImage>>) {
+    let e = app.new(|cx| {
+        let mut v = minimal_viewer(cx);
+        v.grid_mode = grid;
+        if let Some((w, h)) = thumb_native {
+            let img = render_image_from_bgra(vec![0x60; (w * h * 4) as usize], w, h).unwrap();
+            v.grid_thumbs.insert(
+                0,
+                GridThumb {
+                    bucket: 1,
+                    image: img,
+                    bytes: (w * h * 4) as u64,
+                },
+            );
+        }
+        v
+    });
+    // 从实体回读全部位图 Arc（判身份用；闭包 new 与外部借用解耦）。
+    let arcs = e.read(app);
+    let mut out = Vec::new();
+    for img in [
+        arcs.slots[0].cover.clone(),
+        arcs.slots[0].prev_cover.clone(),
+        arcs.slots[0].prefetch_cover.clone(),
+        arcs.slots[0].mid.clone(),
+        arcs.slots[0].thumb.clone(),
+        arcs.grid_thumbs.get(&0).map(|t| t.image.clone()),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        out.push(img);
+    }
+    let _ = arcs;
+    let pg = MorphPage {
+        page: 0,
+        from_rect: Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 0.0,
+            h: 0.0,
+        },
+        to_rect: None,
+        rect: Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 200.0,
+        },
+        from_visible: true,
+        to_visible: true,
+        opacity: 1.0,
+        img: None,
+    };
+    (e, pg, out)
+}
+
+/// T5 判别（2026-12-01，闪屏回归，用户现场 1）：单页↔双页 / 网格→单/双页切换时目标密度
+/// 变化 → 缓存封面密度不匹配 → `cover_now` 为 `None`，但该页**原本有内容**（捕获快照
+/// `pg.img` 在位，本批前恒画）→ 非摘罩帧也不得闪白卡：必须回落 `pg.img`（Image）。
+/// 判别 = 改回「cover_now 无 → 白卡」→ 返回 `Placeholder` → 红。
+#[gpui::test]
+async fn morph_t5_cover_missing_falls_back_to_snapshot_no_white_flash(cx: &mut TestAppContext) {
+    let out = cx.update(|cx| {
+        // 读侧封面在位但**密度错位**（cover_scale=0 ≠ 目标 cover_scale(dim, card_w, sf)）
+        // → `morph_body_current_density_cover` 阅读分支判 None；`pg.img` 捕获快照在位。
+        let e = cx.new(|cx| {
+            let mut v = minimal_viewer(cx);
+            v.slots[0].cover =
+                Some(render_image_from_bgra(vec![0x20; 40 * 57 * 4], 40, 57).unwrap());
+            v.slots[0].cover_scale = 0.0; // ≠ 目标 → cover_now = None
+            v
+        });
+        let v = e.read(cx);
+        let pg = MorphPage {
+            page: 0,
+            from_rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 0.0,
+                h: 0.0,
+            },
+            to_rect: None,
+            rect: Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 300.0,
+                h: 400.0,
+            },
+            from_visible: true,
+            to_visible: true,
+            opacity: 1.0,
+            img: Some(render_image_from_bgra(vec![0x30; 40 * 57 * 4], 40, 57).unwrap()),
+        };
+        let snap = pg.img.clone().expect("快照在位");
+        let eq_snap = |c: &MorphOverlayContent| {
+            matches!(
+                c,
+                MorphOverlayContent::Image(i)
+                    if std::ptr::eq(Arc::as_ptr(i), Arc::as_ptr(&snap))
+            )
+        };
+        (
+            eq_snap(&v.morph_overlay_page_content(&pg, false)), // 非摘罩帧（飞行过渡期）
+            eq_snap(&v.morph_overlay_page_content(&pg, true)),  // 摘罩帧（回落同源）
+        )
+    });
+    assert!(
+        out.0,
+        "T5 红：cover_now=None + 捕获快照在位 → 非摘罩帧不得白卡（单/双切换闪屏回归），须 Image(pg.img)"
+    );
+    assert!(out.1, "T5 摘罩帧也应回落 pg.img（不闪白）");
+}
+
+/// T6 判别（2026-12-01，网格发糊回归，用户现场 2）：网格布局「真·新进页」（cover_now 无、
+/// 捕获快照无）仅有低清网格缩略图（原生 4×4 设备 px 明显 < 绘制矩形 200×200 → 放大上屏）
+/// → 欠密度**不变糊**：`morph_overlay_page_content` 必须返回 `Placeholder`（白卡等满密），
+/// **绝不**返回该低清 thumb。判别 = 改回「网格优先 thumb 恒上」→ 返回 `Image(thumb)`
+/// （0.5× 放大 = 发糊）→ 红。
+#[gpui::test]
+async fn morph_t6_grid_low_thumb_no_blur_when_magnified(cx: &mut TestAppContext) {
+    let out = cx.update(|cx| {
+        let (e, pg, arcs) = decision_fixture(cx, true, Some((4, 4)));
+        let thumb = arcs.last().cloned().expect("网格 thumb Arc 应在位");
+        let v = e.read(cx);
+        matches!(
+            v.morph_overlay_page_content(&pg, false),
+            MorphOverlayContent::Image(i)
+                if std::ptr::eq(Arc::as_ptr(&i), Arc::as_ptr(&thumb))
+        )
+    });
+    assert!(
+        !out,
+        "T6 红：绘制矩形 200×200 ≫ 低清 thumb 原生 4×4（放大上屏=发糊）→ 不得返回低清 thumb，须白卡等满密"
+    );
+}
+
+/// T7 判别（2026-12-01，网格近最终卡位才显低清 thumb）：同页低清 thumb 原生 4×4——
+/// 绘制矩形 ≤ 原生（2×2，downscale 锐利）→ 允许 `Image(thumb)`；绘制矩形 > 原生
+/// （200×200，放大）→ `Placeholder`。断言随尺寸「大→白卡 / 小→thumb」翻转。
+/// 判别 = 改回「网格优先 thumb 恒上」→ 大矩形也返回 thumb → 后半红。
+#[gpui::test]
+async fn morph_t7_grid_low_thumb_only_within_native_size(cx: &mut TestAppContext) {
+    let out = cx.update(|cx| {
+        let (e, mut pg, arcs) = decision_fixture(cx, true, Some((4, 4)));
+        let thumb = arcs.last().cloned().expect("网格 thumb Arc 应在位");
+        let v = e.read(cx);
+        pg.rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 2.0,
+            h: 2.0,
+        }; // ≤ native（near-final 卡位）
+        let small = matches!(
+            v.morph_overlay_page_content(&pg, false),
+            MorphOverlayContent::Image(i)
+                if std::ptr::eq(Arc::as_ptr(&i), Arc::as_ptr(&thumb))
+        );
+        pg.rect = Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 200.0,
+            h: 200.0,
+        }; // > native（放大）
+        let large = matches!(
+            v.morph_overlay_page_content(&pg, false),
+            MorphOverlayContent::Image(i)
+                if std::ptr::eq(Arc::as_ptr(&i), Arc::as_ptr(&thumb))
+        );
+        (small, large)
+    });
+    assert!(
+        out.0,
+        "T7 前半：绘制矩形 2×2 ≤ thumb 原生 4×4（downscale 锐利）→ 应显示低清 thumb"
+    );
+    assert!(
+        !out.1,
+        "T7 后半：绘制矩形 200×200 > thumb 原生（放大上屏=发糊）→ 不得显示低清 thumb（随尺寸翻转）"
+    );
+}

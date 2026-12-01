@@ -116,7 +116,7 @@ impl Render for PdfViewer {
         // 各渲染路径的「body 恒渲染」注释——不抑制，base/瓦片常态预取），单影语义由本覆盖层
         // 的**不透明遮罩**（主题 canvas 底 + 飞行页图）保证 → 背景均匀、无「底图透窗」闪烁
         // （视觉契约 = Folio-Flow 不透明白底）。
-        let morph_overlay = self.morph_overlay_element(canvas);
+        let morph_overlay = self.morph_overlay_element(cx, canvas);
 
         // 外层：PDF 主体铺满画布。目录已统一由侧边栏提供，此处不再有内部目录面板。
         let root = div()
@@ -208,8 +208,10 @@ impl PdfViewer {
 
     /// 模式切换动画**根覆盖层**（三模式逐页形态变换）：`div#pdf-morph`（absolute inset_0
     /// overflow_hidden，root 覆盖层坐标）内逐页 `div#pdf-morph-page-{i}`（absolute
-    /// left/top/w/h = 本帧插值矩形）+ `img(ImageSource::Render)` 显式 w/h 拉伸（允许轻微
-    /// 模糊，结束变清晰）。透明三态（双可见 1 / 离场 1−e / 进场 e）全程单调。
+    /// left/top/w/h = 本帧插值矩形）+ 内容（`img(ImageSource::Render)`，`object-fit: contain`
+    /// ——等比居中，对齐 body 页卡/网格缩略图 letterbox、摘罩同位零 snap；缩放允许轻微
+    /// 模糊，结束变清晰；或**浅色占位白卡** `div#pdf-morph-ph-{i}`）。
+    /// 透明三态（双可见 1 / 离场 1−e / 进场 e）全程单调。
     /// 覆盖层零监听 → 事件透传（K15）。id 前缀不与底层 `pdf-page-{i}` 祖先链冲突
     /// （GlobalElementId 不同），无需 namespace。无会话 / 空页 → `None`（不生成）。
     ///
@@ -217,9 +219,13 @@ impl PdfViewer {
     /// 三路页卡），本覆盖层是**不透明底 + 飞行页图** 的不透明遮罩，把下层 body 盖住 =
     /// 单影语义（非抑制）。背景 `.bg(canvas)` 恒不透明（画布色与根层 `pdf-viewer` 同源）——
     /// 过渡期靠它不透光，防「下层透露出残影/闪烁」。
-    /// 揭幕重绑：几何完成后 overlay 各页 `img` 由 pump 重绑为 body 同一位图 Arc（同源同对象），
-    /// 摘下瞬间 overlay 末帧 == body 首帧像素 → 零质量 pop。
-    fn morph_overlay_element(&self, canvas: Hsla) -> Option<gpui::AnyElement> {
+    ///
+    /// **白卡流水线**（2026-12-01 本线）：每帧对每页调 [`PdfViewer::morph_overlay_page_content`]
+    /// **重读当前 body 同源内容**到当前插值矩形——满密就绪画满密（边飞边填、逐页变彩）、
+    /// 未就绪画浅色占位白卡（绝不画低清缩略图当过渡内容）；占位→内容切换几何不跳（T4）。
+    /// 摘罩重绑：几何完成后 pump 把各页 `pg.img` 重绑为 body 同一位图 Arc，overlay 末帧
+    /// == body 首帧像素 → 零质量 pop。
+    fn morph_overlay_element(&self, _cx: &App, canvas: Hsla) -> Option<gpui::AnyElement> {
         let morph = self.morph.as_ref()?;
         if morph.pages.is_empty() {
             return None;
@@ -241,6 +247,40 @@ impl PdfViewer {
         for pg in &morph.pages {
             let r = pg.rect;
             let opacity = pg.opacity;
+            let content: gpui::AnyElement =
+                match self.morph_overlay_page_content(pg, morph.reveal_pending) {
+                    // `object-fit: contain`（2026-12-01 评审 K224 同位修复）：等比缩放居中 ==
+                    // body 页卡/网格缩略图 contain 放置——阅读页（rect 纵横比==cover 纵横比）
+                    // 任何插值帧 contain==fill（零影响）；网格旋转页 thumb 纵横比 ≠ 锚格盒 →
+                    // body letterbox，overlay 同 letterbox 对齐，摘罩帧同位零 snap（原 Fill
+                    // 强行拉伸整格盒 = 旋转页摘罩单帧跳）。
+                    MorphOverlayContent::Image(image) => img(ImageSource::Render(image))
+                        .w(px(r.w))
+                        .h(px(r.h))
+                        .object_fit(ObjectFit::Contain)
+                        .recolor(gpu_params)
+                        .into_any_element(),
+                    // 浅色占位白卡（体例同 grid.rs「第 N 页」占位：纸面底 + 页码文本，浅色不突兀）。
+                    // 该页满密内容就绪后下一帧起被 Image 分支接管（T3 判别）；几何沿用同一
+                    // 插值矩形（不跳，T4）。
+                    MorphOverlayContent::Placeholder => div()
+                        .id(SharedString::from(format!("pdf-morph-ph-{}", pg.page)))
+                        .debug_selector(move || format!("pdf-morph-ph-{}", pg.page))
+                        .size_full()
+                        // 2026-12-01 用户反馈 1：浅色占位白卡**纸面底**（兑现下方注释「浅色占位
+                        // 白卡·纸面底」——此前暗主题实为暗底）。文字固定中灰（白底可读）。
+                        .bg(ui::content_colors::PDF_PAPER_BG_LIGHT)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(ui::content_colors::PDF_PLACEHOLDER_TEXT)
+                                .child(format!("第 {} 页", pg.page + 1)),
+                        )
+                        .into_any_element(),
+                };
             container = container.child(
                 div()
                     .id(SharedString::from(format!("pdf-morph-page-{}", pg.page)))
@@ -252,13 +292,7 @@ impl PdfViewer {
                     .h(px(r.h))
                     .opacity(opacity)
                     .overflow_hidden()
-                    .child(
-                        img(ImageSource::Render(pg.img.clone()))
-                            .w(px(r.w))
-                            .h(px(r.h))
-                            .object_fit(ObjectFit::Fill)
-                            .recolor(gpu_params),
-                    ),
+                    .child(content),
             );
         }
         Some(container.into_any_element())
@@ -328,7 +362,10 @@ mod tests {
         let preview = mk(0x11);
         let base = super::page_base_image(None, None, Some(&preview), Some(&mid), Some(&thumb))
             .expect("无桥页 preview 兜底");
-        assert!(std::sync::Arc::ptr_eq(&base, &preview), "无桥页应回落到 preview 而非占位");
+        assert!(
+            std::sync::Arc::ptr_eq(&base, &preview),
+            "无桥页应回落到 preview 而非占位"
+        );
     }
 
     /// P2 判别式（缩放文字抖动消除线）：settle 收口整窗**同帧同密度**。多页可见窗逐页跑

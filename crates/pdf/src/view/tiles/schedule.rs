@@ -380,9 +380,14 @@ impl PdfViewer {
         if self.paged_mode_active() {
             let rect = self.paged_display_rect(page)?;
             let (card_left, card_top, card_w, card_h) = (rect.x, rect.y, rect.w, rect.h);
+            // **Facing 横向滚动补偿（对齐连续分支）**：分页高倍横向溢出（spread>视口，恒溢出）
+            // 时 `scroll.offset().x` 可 ≠0；若不扣 `−scroll.offset().x`，派发/组齐/S5 对账全按
+            // x=0 切片、与真实屏显切片错开 → 可见区 1:1 瓦片永不到 → 屏显在 mosaic/旧底与
+            // 「对错切片判组齐→清 mosaic→可见区露底」间横跳（>500% 闪烁根因之一）。
+            let off_x = f32::from(-self.scroll.offset().x);
             let viewport_w = f32::from(self.scroll.bounds().size.width);
-            let vx0 = (0.0 - card_left).clamp(0.0, card_w);
-            let vx1 = (viewport_w - card_left).clamp(0.0, card_w);
+            let vx0 = (off_x - card_left).clamp(0.0, card_w);
+            let vx1 = (off_x - card_left + viewport_w).clamp(0.0, card_w);
             let vy0 = (scroll_y - card_top).clamp(0.0, card_h);
             let vy1 = (scroll_y + viewport_h - card_top).clamp(0.0, card_h);
             if vx1 <= vx0 || vy1 <= vy0 {

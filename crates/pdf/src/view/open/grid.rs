@@ -22,6 +22,38 @@ impl PdfViewer {
         };
         (w.max(1.0), h.max(1.0))
     }
+    /// 本线 A：进入网格「以当前阅读页为焦点」的**目标滚动偏移**（内容 y，正向向下）——读
+    /// `grid_pending_entry_page` 所在行 `r = p / cols`，把「该行中心」对齐视口中心：
+    /// `off = (row_top[r] + 行高 / 2 − vh / 2).clamp(0, total − vh)`（行高 = 该行内最大卡高，
+    /// 与 [`grid_layout`] 同式；上界 `max(0)` 守卫防 total < vh 时 clamp 上界为负 → f32 panic，
+    /// 且整本都在视口内时 off 恒 0 = 不滚动）。与渲染/调度同一口径（[`grid_layout`] + 真实
+    /// 视口 [grid_viewport]）。由 `ensure_window_grid` 在网格滚动容器布局就绪后消费；空档/页
+    /// 越界 → `None`（消费方回落 0 = 顶部）。
+    pub(crate) fn grid_entry_scroll_off(&self, window: &Window) -> Option<f32> {
+        let page = self.grid_pending_entry_page?;
+        if self.dims.is_empty() {
+            return None;
+        }
+        let (vw, vh) = self.grid_viewport(window);
+        let layout = grid_layout(
+            self.grid_layout_dims(),
+            self.grid_card_width(),
+            GRID_GAP,
+            GRID_PADDING,
+            vw,
+        );
+        if layout.rows == 0 {
+            return None;
+        }
+        let r = (page / layout.cols).min(layout.rows.saturating_sub(1));
+        let row_top = layout.row_top[r];
+        let s = layout.row_page_start[r];
+        let e = layout.row_page_start[r + 1];
+        let row_h = layout.cell_h[s..e].iter().copied().fold(0.0f32, f32::max);
+        let off = (row_top + row_h / 2.0 - vh / 2.0)
+            .clamp(0.0, (layout.total_height - vh).max(0.0));
+        Some(off)
+    }
     /// 网格**请求卡宽**（逻辑 px）：由**独立网格缩放 `grid_zoom`** 派生（`GRID_CARD_WIDTH ×
     /// grid_zoom`），**独立于单列阅读缩放 `self.zoom`**——网格 Ctrl+滚轮只改 `grid_zoom`
     /// （卡宽/列数变化 + 缩略图按新分桶重取，view/input.rs `on_scroll_wheel` 网格臂），
@@ -209,7 +241,14 @@ impl PdfViewer {
         self.reset_x_zoom();
         self.grid_mode = enabled;
         if enabled {
-            self.grid_scroll.set_offset(gpui::point(px(0.), px(0.)));
+            // 本线 A：进入网格 =「以当前阅读页为焦点」——不再无条件滚顶，改记 pending 目标页
+            // （当前阅读页；Continuous/Facing 的 `reading_progress` 均已正确给出，见
+            // `view/open/mod.rs` 的 reading_progress），由 `ensure_window_grid` 在网格滚动容器
+            // 布局就绪（bounds.h > 0）后首帧消费为「居中该页所在行」的偏移。首帧 `grid_scroll.
+            // bounds()` 为 0、window 未就绪（morph 的 `grid_viewport_opt` 也拒窗口回退），此刻
+            // 直接滚只会落在顶部带。`reading_progress()` 无值（空档/未布局）→ pending = None →
+            // 回落既有归零行为（顶部开始）。
+            self.grid_pending_entry_page = self.reading_progress().map(|p| p.0);
             // S2：进入网格 = 全新网格会话 → 清「旋转待启动」与动画（阅读态/其它会话残留
             // 的旋转动画不跨界续跑；本帧起按当前网格会话从头调度）。
             self.clear_grid_rotate_anim();
@@ -219,9 +258,16 @@ impl PdfViewer {
             // 优先级最低、任何真实消息到达即抢占，绝不耽误阅读模式——见
             // `WorkerMsg::SetGridPrewarm`；近带两档都预熟才能让风暴低清 / idle 全清两个方向
             // 都命中缓存真零闪，中带仅低清、更远不预熟）。
-            self.push_grid_prewarm(None);
+            // 本线 A：有待定位目标页 → 不按旧 offset 先推顶部带宽预熟（顶部带会被浪费派发，
+            // 超 keep-range 请求会被 evict 丢弃）；`ensure_window_grid` 消费 pending 后首帧以
+            // 新几何推。无 pending（页 0 / 空档）→ 照旧顶部预熟。
+            if self.grid_pending_entry_page.is_none() {
+                self.push_grid_prewarm(None);
+            }
         } else {
             self.clear_grid_resources();
+            // 本线 A：退出网格清 pending（未消费的待定位目标不再延时生效）。
+            self.grid_pending_entry_page = None;
             // 退出网格 = `clear_grid_resources` 把 `grid_thumbs` drain 进 pending_drops；若
             // morph 正在用这些 thumb Arc，须从 pending_drops 剔出（防覆盖层画到一半纹理被
             // drop_image 后再自动重传——gpui paint_image get_or_insert_with 会重传但有一帧

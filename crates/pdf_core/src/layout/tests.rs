@@ -1622,8 +1622,7 @@
 
     /// S1 T2-pure：`contain_rect` contain 居中的 4 组比例表（纯函数；K177 期望值先演算）。
     #[test]
-    fn contain_rect_centers_preserving_aspect() {
-        // 组 1：竖格 (0,0,200,300) + 方形图 100×100 → k = min(2, 3) = 2、
+    fn contain_rect_centers_preserving_aspect() {        // 组 1：竖格 (0,0,200,300) + 方形图 100×100 → k = min(2, 3) = 2、
         //   placed = (200,200)；origin = (0+(200−200)/2, 0+(300−200)/2) = (0, 50)。
         let (x, y, w, h) = contain_rect((0.0, 0.0, 200.0, 300.0), 100.0, 100.0);
         assert!((x - 0.0).abs() < 1e-4 && (y - 50.0).abs() < 1e-4, "组1 origin (0,50): {x},{y}");
@@ -1657,6 +1656,31 @@
         let bad = contain_rect((4.0, 4.0, 100.0, 100.0), 0.0, 10.0);
         assert!(bad.2 == 0.0 && bad.3 == 0.0, "病态图 → 零宽高矩形: {bad:?}");
         assert!(bad.2.is_finite() && bad.3.is_finite(), "零宽高须有限（无 NaN）");
+    }
+
+    /// 欠密门纯函数（2026-12-01 用户「网格先糊后清」；同日分桶对齐口径修复）：**宽按网格分桶
+    /// 同款量化**（`grid_bucket_width`，GRID_BUCKET_PX=32 round）与原生比 + **高允许 ≤ 一桶容量差**
+    /// ——FULL 满密（含竖页高按页比随宽派生）恒过、QUICK 0.5× 恒拒；欠密放大上屏 = 发糊拒绝。
+    /// 期望值演算（K177）：宽 FULL native = `grid_bucket_width(140)=128`、显示 contain 宽 139.9；
+    ///   高 FULL 172 = round(128×188/140)、显示 contain 高 188。T=32。
+    #[test]
+    fn image_sharp_for_display_gate() {
+        use super::image_sharp_for_display;
+        // 原生 280×280 ≫ 卡显示 140×140（SF2 场景 rc×2）→ 超密放行（FULL 满密）。
+        assert!(image_sharp_for_display(280.0, 280.0, 140.0, 140.0), "超密应放行");
+        assert!(image_sharp_for_display(300.0, 300.0, 140.0, 197.0), "足密宽/高各自≥");
+        // FULL 分桶满密不误拒（真机回归「切网格全白」）：native 128（网格分桶宽）vs 显示
+        // contain 精确 139.9 —— 宽 128 == grid_bucket_width(139.9)==128；高 172+32 ≥ 188。
+        assert!(image_sharp_for_display(128.0, 172.0, 139.9, 188.0), "分桶满密应放行（128<139.9 误拒=红）");
+        // A4 竖页（页比 1.415）：high 随宽派生 181 = round(128×1.415) vs 显示高 198 —— 181+32 ≥ 198。
+        assert!(image_sharp_for_display(128.0, 181.0, 140.0, 198.0), "A4 竖页 FULL 应放行");
+        // QUICK 0.5×：宽 96/64 = grid_bucket_width(quick_px) < grid_bucket_width(显示宽)=128 → 恒拒。
+        assert!(!image_sharp_for_display(96.0, 129.0, 139.9, 188.0), "QUICK(96) 欠密应拒绝");
+        assert!(!image_sharp_for_display(64.0, 86.0, 96.0, 129.0), "QUICK(64) 小卡仍欠密应拒绝");
+        // 原生 10×10 ≪ 卡显示 140×140 → 欠密拒绝（宽 10 < 128）。
+        assert!(!image_sharp_for_display(10.0, 10.0, 140.0, 140.0), "欠密应拒绝");
+        // 单轴欠密（宽足密但高不足）也要拒——放大必糊 → 白占位（高 60+32 < 140）。
+        assert!(!image_sharp_for_display(300.0, 60.0, 140.0, 140.0), "单轴欠密应拒绝");
     }
 
     /// 用例 G（横向拉伸填满三态）：列间距由固定 `gap` 改为「余量摊进列间距 / 封顶居中 /

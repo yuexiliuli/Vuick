@@ -755,6 +755,19 @@ impl PdfViewer {
     /// 网格缩略图在途收集 → 可视化带派发（低清/全清双档，限各档每帧预算）→ 行带外回收**。
     /// 静态帧门控 / keep_window / 瓦片调度概不参与——网格自带独立滚动偏移与独立缩略图槽。
     pub(super) fn ensure_window_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // 本线 A：进入网格「以当前阅读页为焦点」消费点——放在 resolve / prewarm / schedule
+        // **之前**（偏移必须先于一切按 offset 的几何/调度落地，同一帧生效）。网格滚动容器
+        // 布局就绪（`grid_scroll.bounds().h > 0`）才可算几何；pending 未消费的那一帧跳过
+        // 下方 prewarm / schedule（防按旧 offset 派发顶部带浪费，`skip_entry_band`）。消费后
+        // 清 pending，下一帧按新几何正常调度。以页 0 进 → off≈0（与既有归零行为逐位一致）。
+        let skip_entry_band = self.grid_pending_entry_page.is_some();
+        if skip_entry_band && self.grid_scroll.bounds().size.height.as_f32() > 0.0 {
+            let off = self.grid_entry_scroll_off(window).unwrap_or(0.0);
+            self.grid_scroll.set_offset(gpui::point(px(0.), px(-off)));
+            self.grid_pending_entry_page = None;
+            // 消费后几何已变：旧 key 顶部带作废 → 下方以新几何重推带宽预熟。
+            self.grid_prewarm_pushed = None;
+        }
         // 滚动风暴检测（首行）：相邻帧滚动偏移差 ≥ GRID_STORM_CHANGE_PX → 风暴态（快滚期
         // 低清派发 + 占位弱化）；连续 GRID_STORM_IDLE_FRAMES 帧几乎静止 → 退出（idle 升级
         // 接管）。风暴标志本帧即被 schedule_grid_thumbs / build_grid_cards 同帧读取。
@@ -786,7 +799,11 @@ impl PdfViewer {
         // P3：几何一次算两处用——push 与下方风暴中心共用同一 `grid_prewarm_geom`，省一次
         // grid_layout 分配。内联 push_grid_prewarm 的推送体（逻辑与 grid.rs 逐字一致，仅复用
         // 已算 geom；grid.rs 版供 set_grid_mode/set_grid_zoom 的 None 路径继续用）。
-        let prewarm_geom = self.grid_prewarm_geom(Some(window));
+        let prewarm_geom = if skip_entry_band {
+            None // 本线 A：pending 未消费帧跳过带宽预熟（顶部带浪费派发）。
+        } else {
+            self.grid_prewarm_geom(Some(window))
+        };
         if let Some(geom) = prewarm_geom {
             if let Some(worker) = self.worker.clone() {
                 let scale = self.scale_factor.max(1.0);
@@ -860,7 +877,10 @@ impl PdfViewer {
         // 走这里（`mode_visible_band` 在 `grid_scroll.bounds()` 未布局时 defer，render_pdf_grid
         // 里布局就绪后会再补一次）。
         self.resolve_mode_morph(window);
-        self.schedule_grid_thumbs(window);
+        // 本线 A：pending 未消费帧跳过可视化带派发（顶部带浪费派发），消费后下一帧正常。
+        if !skip_entry_band {
+            self.schedule_grid_thumbs(window);
+        }
         self.evict_grid_thumbs(window);
         self.ensure_tile_pump(cx);
     }

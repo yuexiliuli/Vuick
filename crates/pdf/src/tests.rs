@@ -12535,6 +12535,314 @@
         );
     }
 
+    // ---- Facing 缩放清晰（设备量化 + 横滚补偿 + 高倍瓦片供给稳定）判别式三连（2026-12-01，K173 先红后绿）----
+
+    /// T-F1 判别式（Facing 缩放文字清晰，根因 A）：Facing 页卡显示宽须经**设备像素网格量化**
+    /// （与连续 `page_width()` 同款）——`paged_display_rect(page).w × sf` 恒整数，且位图宽
+    /// （`page_bitmap_size` = ceil）== 显示设备宽（round）逐纹素 1:1（零下采样）。
+    /// 撤量化（`paged_rect_from_layout` 改回 `cw=r.w·z`）→ 含 <0.5 设备分数档出现「位图宽 =
+    /// ceil > 显示宽 = round」的 1px 下采样 → 红（随缩放各档不同 fraction 清晰↔模糊周期交替，
+    /// 即用户反馈 2 与连续 mod-4 同因、Facing 漏修）。
+    /// K177 真实几何：`dev_w = page_card_display_w·sf` 断言整数、`bmp_w == dev_w.round()`；
+    /// K190 参数化多 zoom 档（含一个构造 <0.5 分数的档保判别力）；K185 真实宿主（真实 viewer +
+    /// Facing 布局快照）。判别式：撤本修复（cw 不量化）→ `zoom=zi` 档 `dev_w` 分数 0.25 → 红。
+    #[gpui::test]
+    async fn facing_device_quantized_card_width_ones_one(cx: &mut gpui::TestAppContext) {
+        skip_if_missing_pdf_fixture!();
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        let holder = zoom_holder();
+        let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
+            });
+        });
+        zoom_wait_frames(cx, 12);
+        // 读 fit（zoom=1）卡宽与 sf（K177：dev1 = cell_w·sf）。
+        let (cw0, sf) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let r = v.paged_display_rect(0).expect("页 0 应有显示矩形");
+            (r.w, _w.scale_factor())
+        });
+        assert!(cw0 > 50.0, "前置：应有真实 Facing 卡宽，实际 {cw0}");
+        // 构造一个「未量化必落 0.25 设备分数」的 zoom 档（dev1·zi = floor(dev1)+0.25，K177
+        // 演算：分数 <0.5 → 撤量化时显示宽 round < 位图宽 ceil → 1px 下采样），保证判别力；
+        // 其余为自然 1.12^k / 常用档。
+        let dev1 = cw0 * sf;
+        let zi = ((dev1.floor() + 0.25) / dev1).clamp(0.5, 8.0);
+        let mut zooms: Vec<f32> = vec![1.0, 1.12, 1.25, 1.4, 1.6, 2.0, 2.5, 3.0, 4.0];
+        zooms.push(zi);
+        for z in zooms {
+            cx.update(|_w, cx| {
+                holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                    v.set_zoom_abs(z, cx);
+                });
+            });
+            zoom_wait_frames(cx, 3);
+            let (dev_w, bmp_w, disp_w) = cx.update(|_w, cx| {
+                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let sf = _w.scale_factor();
+                let r = v.paged_display_rect(0).expect("页 0 应有显示矩形");
+                let card_w = r.w;
+                let dim = v.dims[0];
+                let scale = crate::pdf::layout::render_scale(card_w, sf, dim.0);
+                let bmp = crate::pdf::layout::page_bitmap_size(dim, scale);
+                (card_w * sf, bmp.0 as f32, card_w)
+            });
+            let dev_round = dev_w.round();
+            assert!(
+                (dev_w - dev_round).abs() <= 1e-3,
+                "[T-F1] zoom={z} Facing card_w·sf={dev_w:.3} 应落在设备像素网格（未量化 → 0/1px 下采样糊因）"
+            );
+            assert!(
+                (bmp_w - dev_round).abs() <= 1e-3,
+                "[T-F1] zoom={z} 位图宽 {bmp_w:.1} 应 == 显示设备宽 {dev_round:.1}（1:1 无下采样；显示宽 {disp_w:.2}）"
+            );
+        }
+    }
+
+    /// T-F2 判别式（Facing 横向滚动补偿，根因 B）：Facing 横向溢出（高倍 spread>视口）时
+    /// `page_visible_rect` 的可见切片必须按 `−scroll.offset().x` 偏移（对准真实屏显切片，
+    /// 对齐连续分支）；否则派发/组齐/S5 对账全按 x=0 切片、与屏显切片错开（>500% 闪烁）。
+    /// K177 独立真几何：`off_x=−offset.x`、`card_left=paged_display_rect.x`，切片左缘
+    /// `vx0=(off_x−card_left).clamp(0,card_w)`。判别式：撤补偿 → 切片恒从 0 → 红。
+    #[gpui::test]
+    async fn facing_visible_rect_compensates_horizontal_scroll(cx: &mut gpui::TestAppContext) {
+        skip_if_missing_pdf_fixture!();
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        let holder = zoom_holder();
+        let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
+                v.set_zoom_abs(2.5, cx); // 高倍横向溢出（spread>视口）
+            });
+        });
+        zoom_wait_frames(cx, 10);
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.scroll_to_page(50.min(v.page_count().saturating_sub(2)));
+                cx.notify();
+            });
+        });
+        zoom_wait_frames(cx, 6);
+        // 前置：横向溢出成立（spread > 视口）。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                let l = v.paged_layout_cell.borrow();
+                let layout = l.as_ref().expect("Facing 应有分页快照");
+                let spread = layout.spread_max * v.zoom.max(0.01);
+                let viewport_w = f32::from(v.scroll.bounds().size.width);
+                assert!(spread > viewport_w, "前置：Facing spread 应 > 视口（横向溢出）");
+            });
+        });
+        // 横向右移 150css（offset.x 变小 = 内容右移 → 页左缘滚出屏）。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                let off = v.scroll.offset();
+                v.scroll
+                    .set_offset(gpui::point(gpui::px(off.x.as_f32() - 150.0), off.y));
+            });
+        });
+        zoom_wait_frames(cx, 4);
+        let (page, card_left, card_w, got, off_x, vw, scrollx) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let pw = v.page_width();
+            let sy = f32::from(-v.scroll.offset().y);
+            let vh = f32::from(v.scroll.bounds().size.height);
+            // Facing 分支不读 wrap_w/page_width（唯一显示矩形源 paged_display_rect），占位即可。
+            let wrap_w = pw;
+            let l = v.paged_layout_cell.borrow();
+            let layout = l.as_ref().expect("Facing 应有分页快照");
+            let sy_fit = -(sy.max(0.0) / v.zoom.max(0.01));
+            let vh_fit = f32::from(v.scroll.bounds().size.height) / v.zoom.max(0.01);
+            let (r0, _) = layout.first_visible_row(sy_fit, vh_fit).expect("应有首可见行");
+            let page = layout.row_page_start[r0];
+            let rect = v.paged_display_rect(page).expect("页应有显示矩形");
+            let got = v
+                .page_visible_rect(page, sy, vh, pw, wrap_w)
+                .expect("页应可见");
+            (
+                page,
+                rect.x,
+                rect.w,
+                got,
+                f32::from(-v.scroll.offset().x),
+                f32::from(v.scroll.bounds().size.width),
+                f32::from(v.scroll.offset().x),
+            )
+        });
+        assert!(
+            scrollx.abs() > 1e-3,
+            "[T-F2] 前置：应有横向滚动 offset.x={scrollx}"
+        );
+        // K177 独立真几何（不引用生产 page_visible_rect 的计算本身，公式直接由补偿语义推导）。
+        let exp0 = (off_x - card_left).clamp(0.0, card_w);
+        let exp1 = (off_x - card_left + vw).clamp(0.0, card_w);
+        assert!(
+            exp0 > 0.5,
+            "[T-F2] 前置：横向滚动后页左缘应已滚出屏外（exp0={exp0:.2}>0 才能判别切片非贴 0）"
+        );
+        assert!(
+            (got.0 - exp0).abs() <= 0.01 && (got.2 - exp1).abs() <= 0.01,
+            "[T-F2] 页 {page} 可见切片应对准真实屏显 [{exp0:.1}..{exp1:.1}]（x-scroll 补偿 −{scrollx:.0}）：实际 [{:.1}..{:.1}]",
+            got.0, got.2
+        );
+    }
+
+    /// T-F3 判别式（Facing 高倍瓦片供给稳定，根因 C 收口）：Facing 高倍（render_scale 严格超
+    /// COVER_SCALE_CAP → 纯瓦片供给 + D2 zoom_base）+ 横向滚动≠0 停稳后，**真实屏显切片**
+    /// （独立几何按 −scroll.x 推算，不引用生产 page_visible_rect）内瓦片须在当前密度 1:1 全齐，
+    /// 且静置 N 帧无 toggle（zoom_base 已清定、无再度重新 harvest / 错切片判组齐的横跳转态）。
+    /// 判别式：撤 ②（不补偿横滚）→ 派发按 x=0 切片 → 真切片的右缘列缺瓦片 → 红；撤 ① 由
+    /// T-F1 单独判别。K185 真实宿主；K190 高倍参数。①+② 落定后本测试绿 = C 由错切片/亚像素
+    /// 根因吸收、无需单独改供给节奏（红测以「静止 N 帧签名不变」守住）。
+    #[gpui::test]
+    async fn facing_high_zoom_stable_full_tiles_after_settle(cx: &mut gpui::TestAppContext) {
+        skip_if_missing_pdf_fixture!();
+        use std::time::Duration;
+        let _guard = crate::pdf::test_util::lock().lock().unwrap();
+        let holder = zoom_holder();
+        let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
+            });
+        });
+        zoom_wait_frames(cx, 8);
+        // 推到高倍（Facing 密度 ≈ 连续一半 → zoom≈2 即越过 COVER_SCALE_CAP；推到 4+ 纯 1:1
+        // 瓦片供给）。距窗内 1.12^k 步进连滚（≈ D2 armed 场景）。
+        let mut z = 0.0f32;
+        for _ in 0..40 {
+            cx.simulate_event(zoom_wheel(true, 240.0));
+            zoom_wait_frames(cx, 2);
+            z = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+            if z >= 4.0 {
+                break;
+            }
+        }
+        assert!(z >= 4.0, "[T-F3] 应推到 zoom≥4：实际 {z}");
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                v.scroll_to_page(50.min(v.page_count().saturating_sub(2)));
+                cx.notify();
+            });
+        });
+        zoom_wait_frames(cx, 6);
+        // 横向右移 300css（真切片与 x=0 切片错开 ≥1 瓦片格 → 判别力；300 << max_sx≈spread−视口）。
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                let off = v.scroll.offset();
+                v.scroll
+                    .set_offset(gpui::point(gpui::px(off.x.as_f32() - 300.0), off.y));
+            });
+        });
+        // quiesce：armed 清 + cover/tile 在途清 + 稳定帧（独立于连续口径的 zoom_blur_ledger）。
+        let quiesce = |cx: &mut gpui::VisualTestContext| -> bool {
+            let mut stable = 0u32;
+            for _ in 0..1500 {
+                cx.executor().advance_clock(Duration::from_millis(16));
+                cx.run_until_parked();
+                std::thread::sleep(Duration::from_millis(2));
+                let busy = cx.update(|_w, cx| {
+                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    v.zoom_armed || !v.pending_cover.is_empty() || !v.pending_tiles.is_empty()
+                });
+                if !busy {
+                    stable += 1;
+                    if stable >= 10 {
+                        return true;
+                    }
+                } else {
+                    stable = 0;
+                }
+            }
+            false
+        };
+        assert!(quiesce(&mut *cx), "[T-F3] 高倍 Facing 应 quiescent");
+        // 独立真几何快照 = 首可见行行首页：真实屏显切片瓦片覆盖 + 屏显底签名（zoom_base 清/
+        // 密度匹配/缺口数）。返回 (page, miss, first_col, zoom_base_cleared, covered)。
+        let snap = |cx: &mut gpui::VisualTestContext| -> Option<(usize, u32, u32, bool, bool)> {
+            cx.update(|w, cx| {
+                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let sf = w.scale_factor();
+                let sy = f32::from(-v.scroll.offset().y);
+                let sy_fit = -(sy.max(0.0) / v.zoom.max(0.01));
+                let vh_fit = f32::from(v.scroll.bounds().size.height) / v.zoom.max(0.01);
+                let (r0, _) = {
+                    let l = v.paged_layout_cell.borrow();
+                    l.as_ref()?.first_visible_row(sy_fit, vh_fit)?
+                };
+                let page = {
+                    let l = v.paged_layout_cell.borrow();
+                    l.as_ref()?.row_page_start[r0]
+                };
+                let r = v.paged_display_rect(page)?;
+                let off_x = f32::from(-v.scroll.offset().x);
+                let vw = f32::from(v.scroll.bounds().size.width);
+                let vx0 = (off_x - r.x).clamp(0.0, r.w);
+                let vx1 = (off_x - r.x + vw).clamp(0.0, r.w);
+                let vh = f32::from(v.scroll.bounds().size.height);
+                let vy0 = (sy - r.y).clamp(0.0, r.h);
+                let vy1 = (sy + vh - r.y).clamp(0.0, r.h);
+                if vx1 <= vx0 || vy1 <= vy0 {
+                    return None;
+                }
+                let dim = v.dims[page];
+                let scale = crate::pdf::layout::render_scale(r.w, sf, dim.0);
+                let bmp = crate::pdf::layout::page_bitmap_size(dim, scale);
+                let rng = crate::pdf::layout::visible_tile_range_axis(
+                    bmp,
+                    r.w,
+                    r.h,
+                    (vx0, vy0, vx1, vy1),
+                    config::pdf::TILE_SIZE,
+                    config::pdf::TILE_MARGIN,
+                    config::pdf::TILE_MARGIN_COL,
+                )?;
+                let s = &v.slots[page];
+                let cur_density = (s.tile_scale - scale).abs() <= 1e-4;
+                let mut miss = 0u32;
+                if cur_density && !s.tiles.is_empty() {
+                    for row in rng.0..=rng.2 {
+                        for col in rng.1..=rng.3 {
+                            if !s.tiles.contains_key(&(row, col)) {
+                                miss += 1;
+                            }
+                        }
+                    }
+                } else {
+                    miss = u32::MAX;
+                }
+                let covered =
+                    crate::pdf::layout::tile_range_all_in_slot(&s.tiles, rng.0, rng.1, rng.2, rng.3);
+                Some((page, miss, rng.1, s.zoom_base.is_empty(), covered))
+            })
+        };
+        let s0 = snap(&mut *cx).expect("[T-F3] 首可见页应有真切片");
+        eprintln!(
+            "[T-F3] settled z={z:.2} page={} miss={} first_col={} zoom_base_cleared={} covered={}",
+            s0.0, s0.1, s0.2, s0.3, s0.4
+        );
+        // 判别 A：真实屏显切片在当前密度下瓦片 1:1 全齐（撤 ② → 派发 x=0 切片 → 真切片右缘
+        // 列缺瓦片 → covered=false / miss>0 → 红）。
+        assert!(
+            s0.1 == 0 && s0.4,
+            "[T-F3] 停稳后真实屏显切片瓦片应 1:1 全齐（miss={} covered={}；x-scroll 补偿缺失则派发/对账与屏显切片错开）",
+            s0.1, s0.4
+        );
+        // 判别 B：静置 N 帧屏显底签名不变（组齐清定、无再 harvest 的横跳转态）。
+        for _ in 0..10 {
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.run_until_parked();
+        }
+        let s1 = snap(&mut *cx).expect("[T-F3] 首可见页应有真切片");
+        assert!(
+            s1 == s0,
+            "[T-F3] 静置后屏显底签名应稳定不变（无横跳）：{s1:?} vs {s0:?}"
+        );
+    }
+
     // T-C（对称红测，K177）：Facing → Continuous 双向页对应——Facing 显第 10 页所在行
     // （行 4 = 页 9|10，current_page = 行首页 row_page_start[4]+1 = 9）→ 切 Continuous →
     // 首可见页应仍 ≈ 同一页（9）。修复前只翻状态不动 scroll：Facing 滚动位 sy ≈ row_top[4]

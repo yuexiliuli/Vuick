@@ -1,25 +1,31 @@
 //! PDF 阅读器子模块：三模式（单列连续 / 双页 Facing / 网格）切换的**逐页形态变换动画**。
 //!
-//! 机制（2026-11-30 定稿，已通过探索 + 设计 + 对抗评审）：
+//! 机制（2026-11-30 定稿，已通过探索 + 设计 + 对抗评审；2026-12-01 白卡流水线改版）：
 //! - **捕捉 `begin_mode_morph`**：`set_page_mode` / `set_grid_mode` **开头、模式翻转前**调用，
 //!   按「当前模式可见带」取页并算 `from_rect`（旧模式 + 旧滚动折算的 root 覆盖层坐标），
 //!   reading 位图复用 `page_base_image` 底图链、网格位图 = `grid_thumbs[i].image`；
-//!   缺位图页跳过；空文档 / 未加载 / 滚动容器未布局 / reduce_motion → 不建会话（回落淡入）。
+//!   缺位图页捕捉侧跳过；空文档 / 未加载 / 滚动容器未布局 / reduce_motion → 不建会话（回落淡入）。
 //! - **解析 `resolve_mode_morph`**：不在捕捉时算 to_rects——首新帧 `ensure_window` 在
 //!   `restore_pending` 之后（与 `container_w > 0` 同守卫）读**最终滚动**现算（Facing 布局
 //!   重建与 refit 之后；网格分支经 `ensure_window_grid` / `render_pdf_grid` 挂点）。
+//!   **白卡流水线（2026-12-01）**：to 可见带**全部页**（含当前无位图的页）都补进会话——
+//!   无图页建**占位条目**（img=None、opacity 0→e 淡入），overlay 先画浅色占位白卡；
+//!   该页满密内容（阅读 cover_now / 网格 thumb-or-base）就绪后下一帧起改画满密内容（T1/T2）。
 //! - **泵 `pump_mode_morph`**：挂在 `ensure_window` 顶部（阅读 + 网格两分支都经过）。
 //!   **Folio 忠实重构**时间线（2026-11-30 深研定稿；总时长 320ms 单一几何阶段，**无交叉淡化**
 //!   ——柔混是发虚根因）：
 //!   - `[0, 320ms)`：`e = smoothstep(u)`（`u = dt/320ms`）逐分量 mix from_rect → to_rect；
 //!     **body 从不抑制**（下层最终布局被不透明遮罩盖住 = 单影），base/瓦片由常态调度持续
-//!     预取（Folio sync 前移）——揭示时 body 已就绪；
-//!   - 几何完成 → **逐页滚动揭幕**（`resolved` + 各页「当前密度 cover_now」就绪即本帧单独
-//!     重绑为 body 同一位图 Arc——绝不绑 prefetch/mid/thumb 低档，揭幕糊根因）：带内全部页
-//!     重绑（或追尾上限 [`MORPH_AUTO_REVEAL_MS`] 任意档兜底）→ 置 `reveal_pending`，下一帧
-//!     整会话一次无痕摘除——摘下瞬间 overlay 末帧 == body 首帧同一缓存同一对象、逐像素
-//!     一致、零质量 pop（硬揭示，Folio 无交叉淡化；不再 freeze+pop 两段）；
-//!   - 未就绪 hold：几何冻结 to_rect、overlay 原图顶满、body 恒渲染被遮——永不露空白。
+//!     预取（Folio sync 前移）——揭示时 body 已就绪；overlay 逐帧重读 body 链（白卡 → 满密
+//!     边飞边填）；
+//!   - 几何完成（320ms，cap [`MORPH_AUTO_REVEAL_MS`] == 几何时长，本线 C 用户拍板「几何
+//!     完成即揭罩」）→ **揭罩重绑**：每帧把「当前密度 cover_now 就绪」的页重绑为 body 同一位图
+//!     Arc（不绑 prefetch/mid/thumb 低档，揭幕糊根因；带内全部就绪即提前揭），到点未就绪页
+//!     也以 `morph_body_base_bitmap`（任意档）有界重绑 → 置 `reveal_pending`，下一帧整会话
+//!     一次无痕摘除——摘下瞬间 overlay 末帧 == body 首帧同一缓存同一对象、逐像素一致、零质量
+//!     pop（硬揭示，Folio 无交叉淡化；不再 freeze+pop 两段）；
+//!   - 未就绪卡揭罩后：可见 body 以「第 N 页」占位 + 常态调度继续级联填充（用户已接受），
+//!     overlay 不 hold 露空白。
 //!   每帧 `cx.on_next_frame` 登记「下一帧 notify 本 view」续拍（gpui 动画同款帧需求，draw
 //!   相位内裸 notify 对静止窗不保证调度下一帧——P4-2 实测）。
 //! - **快速连点实时续接**：`begin_mode_morph` 替换式 begin 沿用旧会话每页**实时插值几何**
@@ -174,13 +180,14 @@ impl PdfViewer {
     /// - 网格：格盒原点 + **contain 放置矩形**（letterbox，评审必改——不用整个格盒），
     ///   视口整体下移 `GRID_TOOLBAR_H`，滚动平移用 `grid_scroll.offset()`。
     ///
-    /// `img` 供网格 contain 放置取位图纵横比（`None` = 退整个格盒）。
+    /// ⚠️ **几何不依赖该页有无位图**（2026-12-01，T4）：网格 contain 按
+    /// **页原始纵横比**（`grid_layout_dims()`——旋转锚同源、格盒即按此纵横比保持卡高）而非
+    /// 位图纵横比——占位页（无位图）与满密页共享同一 to_rect，占位→内容切换时页矩形不跳。
     fn mode_page_rect(
         &self,
         mode: MorphMode,
         page: usize,
         window: Option<&Window>,
-        img: Option<&Arc<RenderImage>>,
     ) -> Option<Rect> {
         match mode {
             MorphMode::Continuous => {
@@ -231,10 +238,18 @@ impl PdfViewer {
                 let (x, y, w, h) = layout.cell_rect(page)?;
                 let offx = f32::from(self.grid_scroll.offset().x);
                 let offy = f32::from(self.grid_scroll.offset().y);
-                let (rx, ry, rw, rh) = if let Some(img) = img {
-                    let sz = img.size(0);
-                    let (iw, ih) = (sz.width.0 as f32, sz.height.0 as f32);
-                    contain_rect((0.0, 0.0, w, h), iw, ih)
+                // 网格卡 contain 放置（2026-12-01 → dims 纵横比，2026-12-01 评审 K224 修正注释）：
+                // 格盒本身按页纵横比定卡高（grid_layout cell_h = cell_w × h/w），故以
+                // `grid_layout_dims` 纵横比 contain === 整格盒（数学恒等）——本函数只决定
+                // 「页 div 矩形」几何，不依赖该页有无位图/位图纵横比（T4：占位↔内容不跳）。
+                // 与 body `build_grid_cards`（grid.rs:307-311，按 thumb 纵横比 contain）的一致
+                // 性分两态：① 非旋转页 thumb 纵横比 == dims == 整格盒 → body contain == 本
+                // to_rect 整格盒，逐位一致；② 旋转页 thumb = 旋转后纵横比 ≠ 网格锚（旋转前）
+                // 纵横比 → body 对已旋转 thumb 按其自身纵横比 letterbox，本 to_rect 仍是锚
+                // 整格盒——最终同位由渲染端 overlay img `object-fit: contain` 在格盒内同样
+                // letterbox 兑现（摘罩帧 == body `pdf-grid-thumb`，零 snap，见 render/mod.rs）。
+                let (rx, ry, rw, rh) = if let Some(d) = self.grid_layout_dims().get(page).copied() {
+                    contain_rect((0.0, 0.0, w, h), d.0, d.1)
                 } else {
                     (0.0, 0.0, w, h)
                 };
@@ -257,7 +272,16 @@ impl PdfViewer {
     /// 阅读 = `page_base_image` 底图链（当前密度封面 → 旧密度封面桥 → 走廊 → 中清 → 缩略）。
     fn morph_source_image(&self, page: usize, mode: MorphMode) -> Option<Arc<RenderImage>> {
         match mode {
-            MorphMode::Grid => self.grid_thumbs.get(&page).map(|t| t.image.clone()),
+            MorphMode::Grid => {
+                // 欠密门（2026-12-01 与 body grid 卡同一判据）：grid thumb 原生设备像素 ≥
+                // 目标格盒显示设备像素才可作 morph 源；欠密（QUICK 0.5× 待满密）→ `None`
+                // （该页以占位条目进会话，不把低清放大画进覆盖层——与 body 白占位一致）。
+                if self.grid_thumb_sharp_for_page(page) {
+                    self.grid_thumbs.get(&page).map(|t| t.image.clone())
+                } else {
+                    None
+                }
+            }
             _ => {
                 let slot = self.slots.get(page)?;
                 super::render::page_base_image(
@@ -309,13 +333,12 @@ impl PdfViewer {
                 (op.rect, op.opacity, op.from_visible, op.img.clone())
             } else {
                 let Some(img) = self.morph_source_image(page, from_mode) else {
-                    continue; // 缺位图页跳过该页
+                    continue; // 缺位图页跳过该页（捕捉侧；resolve 侧会补占位条目，见 resolve）
                 };
-                let Some(from_rect) = self.mode_page_rect(from_mode, page, None, Some(&img))
-                else {
+                let Some(from_rect) = self.mode_page_rect(from_mode, page, None) else {
                     continue;
                 };
-                (from_rect, 1.0, true, img)
+                (from_rect, 1.0, true, Some(img))
             };
             pages.push(MorphPage {
                 page,
@@ -337,7 +360,7 @@ impl PdfViewer {
                     om.pages
                         .into_iter()
                         .filter(|p| !shared.contains(&p.page))
-                        .map(|p| p.img),
+                        .filter_map(|p| p.img),
                 );
             }
             return;
@@ -351,7 +374,7 @@ impl PdfViewer {
                 om.pages
                     .into_iter()
                     .filter(|p| !taken.contains(&p.page) && !shared.contains(&p.page))
-                    .map(|p| p.img),
+                    .filter_map(|p| p.img),
             );
         }
         self.morph = Some(ModeMorph {
@@ -363,8 +386,9 @@ impl PdfViewer {
     }
 
     /// **解析 to_rects**（首新帧，`restore_pending` 之后 / 网格布局之后就绪时）：按翻转后的
-    /// 新模式 + 最终滚动现算每个既有页的 `to_rect` + `to_visible`，并补「新带内位图可用的
-    /// 进场页」（opacity 0→e 淡入）。resolved 置位前 pump 保持 rect = from_rect。
+    /// 新模式 + 最终滚动现算每个既有页的 `to_rect` + `to_visible`，并补「新带内全部页」
+    /// （有图做位图条目、无图做**占位条目**，opacity 0→e 淡入）。resolved 置位前 pump 保持
+    /// rect = from_rect。
     /// 幂等：已 resolved 早退；布局未就绪（首帧）→ 下帧重试。可被多个挂点重复调用。
     /// 实现：把会话 `take` 出再算（对 `self` 的不可变读不与持有 `self.morph` 的借用互斥）。
     pub(super) fn resolve_mode_morph(&mut self, window: &Window) {
@@ -383,25 +407,26 @@ impl PdfViewer {
         let be = be.min(self.dims.len().saturating_sub(1));
         for pg in morph.pages.iter_mut() {
             if pg.page <= be
-                && let Some(to) = self.mode_page_rect(mode, pg.page, Some(window), Some(&pg.img))
+                && let Some(to) = self.mode_page_rect(mode, pg.page, Some(window))
             {
                 pg.to_rect = Some(to);
             }
             pg.to_visible = pg.page >= bs && pg.page <= be;
         }
-        // 补进场页（新带内有位图可用的页）：`from_rect == to_rect` → 几何**合成恒等**（无
-        // 位移/缩放，mix 恒为终点），其动画仅是 opacity 0→e 淡入。页从未在屏、无处可飞，
-        // 「淡入」实际等效于直接弹入（对用户近不可感知的透明度渐变，仅把入场点统一放进
-        // 覆盖层呈现）；无位图页跳过（下帧由恢复的 body 直接呈现）。
+        // 补进场页（**新带内全部页**，2026-12-01）：`from_rect == to_rect` →
+        // 几何**合成恒等**（无位移/缩放，mix 恒为终点），其动画仅是 opacity 0→e 淡入。页从未
+        // 在屏、无处可飞，「淡入」等效于在覆盖层内于目标位置呈现（对用户近不可感知的透明度
+        // 渐变）。**不再 `continue` 跳过无位图页**：无图页建**占位条目**（`img = None`、
+        // from_visible=false）——overlay 先画浅色占位白卡（随 opacity 淡入），该页满密内容
+        // 就绪后下一帧起改画满密内容（同插值矩形，几何不跳）——T1/T2 判别：撤本修改
+        // （`is_some()` 过滤/跳过）→ 无位图页不在会话、占位元素缺席 → 红。
         let have: std::collections::HashSet<usize> = morph.pages.iter().map(|p| p.page).collect();
         for page in bs..=be {
             if have.contains(&page) {
                 continue;
             }
-            let Some(img) = self.morph_source_image(page, mode) else {
-                continue;
-            };
-            let Some(to) = self.mode_page_rect(mode, page, Some(window), Some(&img)) else {
+            let img = self.morph_source_image(page, mode); // Option：无图 → 占位条目
+            let Some(to) = self.mode_page_rect(mode, page, Some(window)) else {
                 continue;
             };
             morph.pages.push(MorphPage {
@@ -423,13 +448,16 @@ impl PdfViewer {
     /// - `[0, 320)` 几何窗：`e = smoothstep(u)`（`u = dt/320ms`）逐分量 mix from_rect → to_rect；
     ///   **body 从不抑制**（下层的最终布局被不透明遮罩盖住 = 单影），其 base/瓦片由常态调度
     ///   持续预取（Folio sync 前移）——揭示时 body 已就绪。
-    /// - 几何完成（`resolved` 后）→ **逐页滚动揭幕**：每帧把「当前密度 cover_now 就绪」的页
+    /// - 几何完成（`resolved` 后，320ms）→ **揭罩重绑**：每帧把「当前密度 cover_now 就绪」的页
     ///   **本帧单独重绑**为 body 当前页同一位图 Arc（`morph_body_current_density_cover`，绝不
-    ///   绑 prefetch/mid/thumb 低档——揭幕糊根因），未就绪页继续 hold 泵（`on_next_frame`
-    ///   续帧）；带内全部页重绑（或追尾上限 [`MORPH_AUTO_REVEAL_MS`] 任意档兜底）→ 置
+    ///   绑 prefetch/mid/thumb 低档——揭幕糊根因）；带内全部就绪 → 置 `reveal_pending`（满密
+    ///   重绑）；**cap（[`MORPH_AUTO_REVEAL_MS`] == 几何时长，本线 C「几何完成即揭罩」）到点**
+    ///   未就绪页也以 `morph_body_base_bitmap`（任意档、与 body 此刻底图同 Arc）有界重绑
+    ///   （零 pop）→ 置
     ///   `reveal_pending` → 下一帧整会话摘除：摘下瞬间 overlay 末帧 == body 首帧**同一缓存
     ///   同一对象**、逐像素一致、零质量 pop（硬揭示，Folio 无交叉淡化；不再 freeze+pop 两段）。
-    /// - 未就绪 hold：几何冻结 to_rect、overlay（原图）顶满、body 恒渲染被遮 —— 永不露空白。
+    /// - 未就绪卡：揭罩后可见 body 以「第 N 页」占位 + 常态调度继续级联填充（用户已接受），
+    ///   overlay 到点即摘、不 hold 露空白。
     pub(super) fn pump_mode_morph(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(mut morph) = self.morph.take() else {
             return;
@@ -444,7 +472,7 @@ impl PdfViewer {
             // 逐像素一致后整会话摘除。
             for pg in morph.pages.iter_mut() {
                 if let Some(base) = self.morph_body_base_bitmap(pg.page) {
-                    pg.img = base;
+                    pg.img = Some(base);
                 }
             }
             // 只 drop **overlay 独自持有**（未与 body 共享 Arc）的图——重绑为 body 同源者由
@@ -455,52 +483,63 @@ impl PdfViewer {
                     .pages
                     .into_iter()
                     .filter(|p| !body_shared.contains(&p.page))
-                    .map(|p| p.img),
+                    .filter_map(|p| p.img),
             );
             return;
         }
-        // **逐页滚动揭幕**（2026-11-30 密度感知重构）：几何完成 + resolve 后，每帧把「已
-        // 就绪当前密度封面」的页本帧单独重绑为 body 同一位图 Arc（只绑 cover_now / 网格
-        // thumb，绝不绑 prefetch/mid/thumb 低档），未就绪页继续 hold；带内全部页就绪（或
-        // 追尾上限强制兜底，任意档保零 pop 有界退路）→ 置 reveal_pending → 下一帧整会话
-        // 一次无痕摘除（overlay 末帧 == body 首帧同 Arc，不再 freeze+pop 两段）。
-        // 重绑的幂等去重 = Arc 恒等（已绑定 body 同源 Arc 即跳过，免每帧无谓克隆）。
+        // **揭罩重绑**（2026-11-30 密度感知重构 + 本线 C cap==几何时长）：几何完成 + resolve
+        // 后，每帧把「已就绪当前密度封面」的页本帧单独重绑为 body 同一位图 Arc（只绑
+        // cover_now / 网格 thumb，绝不绑 prefetch/mid/thumb 低档——揭幕糊根因）；带内全部
+        // 就绪即提前置 reveal_pending；cap（[`MORPH_AUTO_REVEAL_MS`] == 几何完成时刻）到点
+        // 未就绪页也以 `morph_body_base_bitmap`（任意档、与 body 此刻底图同 Arc）有界重绑→
+        // 置 reveal_pending → 下一帧整会话一次无痕摘除（overlay 末帧 == body 首帧同 Arc，
+        // 不再 freeze+pop 两段）。重绑的幂等去重 = Arc 恒等（已绑定 body 同源 Arc 即跳过，
+        // 免每帧无谓克隆）。
         let cap = dt_ms >= MORPH_AUTO_REVEAL_MS;
         if geom_done && morph.resolved {
             for pg in morph.pages.iter_mut() {
                 let bind = if cap {
-                    // 追尾上限：任意档兜底（有界退路，宁瞬时低清也保零 pop）。
+                    // cap 到点（几何完成即揭罩）：任意档兜底（与 body 此刻底图同 Arc，零 pop）。
                     self.morph_body_base_bitmap(pg.page)
                 } else {
                     self.morph_body_current_density_cover(pg.page)
                 };
                 if let Some(base) = bind {
-                    if std::ptr::eq(Arc::as_ptr(&pg.img), Arc::as_ptr(&base)) {
+                    if pg
+                        .img
+                        .as_ref()
+                        .is_some_and(|cur| std::ptr::eq(Arc::as_ptr(cur), Arc::as_ptr(&base)))
+                    {
                         continue;
                     }
-                    pg.img = base;
+                    pg.img = Some(base);
                 }
             }
             // 揭幕完成 = 带内全部页「当前密度 cover_now」就绪（滚动循环本帧已把它们全部
-            // 重绑为 cover_now → 就绪 ⇔ 全部重绑）；追尾上限强制兜底。
+            // 重绑为 cover_now → 就绪 ⇔ 全部重绑）；cap 到点强制揭罩（未就绪页以上方
+            // 任意档重绑，body 以「第 N 页」占位 + 常态调度继续级联填充，用户已接受）。
             if self.morph_reveal_ready() || cap {
                 morph.reveal_pending = true;
             }
         }
-        // **追尾上限强制摘除（与 resolved 解耦，2026-11-30 评审健壮性）**：病理性 resolve
-        // 永不成功（如目标网格 `grid_scroll` 恒未布局/零尺寸）时，旧实现的 cap 被收进
-        // `resolved` 门内 → 会话永不摘除 + `on_next_frame` 每帧续拍 = 无限帧生成（K12 违例）
-        // + 覆盖层卡死。此处 cap 在 resolved 门外：无论 resolve 与否，超上限即把各页按
-        // `morph_body_base_bitmap`（任意档）重绑后置 `reveal_pending`，下一帧整会话摘除。
-        // cap(470ms) 恒在 geom_done(320ms) 之后，正常路径（cover 到齐于 320~470 间完成揭幕）
-        // 不会提前触发本块。
+        // **cap 强制揭罩（与 resolved 解耦，2026-11-30 评审健壮性）**：病理性 resolve 永不
+        // 成功（如目标网格 `grid_scroll` 恒未布局/零尺寸）时，cap 若被收进 `resolved` 门内 →
+        // 会话永不摘除 + `on_next_frame` 每帧续拍 = 无限帧生成（K12 违例）+ 覆盖层卡死。
+        // 此处 cap 在 resolved 门外：无论 resolve 与否，到点（== 几何完成 320ms，本线 C）即
+        // 把各页按 `morph_body_base_bitmap`（任意档）重绑后置 `reveal_pending`，下一帧整会话
+        // 摘除——几何完成即揭罩的强制语义 + resolve 失败时的 K12 退路。
+
         if cap && !morph.reveal_pending {
             for pg in morph.pages.iter_mut() {
                 if let Some(base) = self.morph_body_base_bitmap(pg.page) {
-                    if std::ptr::eq(Arc::as_ptr(&pg.img), Arc::as_ptr(&base)) {
+                    if pg
+                        .img
+                        .as_ref()
+                        .is_some_and(|cur| std::ptr::eq(Arc::as_ptr(cur), Arc::as_ptr(&base)))
+                    {
                         continue;
                     }
-                    pg.img = base;
+                    pg.img = Some(base);
                 }
             }
             morph.reveal_pending = true;
@@ -561,8 +600,9 @@ impl PdfViewer {
     /// 阅读分支揭幕就绪（D1 配套，K201/K173 判别）：cover_now **或** 当前密度瓦片组齐。
     /// D1 后高倍（`render_scale > COVER_DENSITY_EPS_ZOOM`）cap 截断封面不再当 cover_now →
     /// [`Self::morph_body_current_density_cover`] 恒 None → 若只按 cover_now 判就绪则阅读侧
-    /// morph 过渡在 [320, 470) 永不提前揭幕（只能靠追尾上限 [`MORPH_AUTO_REVEAL_MS`] 兜底，
-    /// hold 死观感）。兜底：当前密度瓦片（`tile_scale ≈ scale`）对可见带**整组就绪**（与
+    /// morph 早于几何完成（320ms）的**提前揭**会失效（只能靠 cap [`MORPH_AUTO_REVEAL_MS`] ==
+    /// 几何时长到点兜底，提前揭 = 白等 320ms 观感）。兜底：当前密度瓦片（`tile_scale ≈ scale`）
+    /// 对可见带**整组就绪**（与
     /// render/continuous.rs `group_complete` 同源同式，同一 `page_visible_rect` +
     /// `visible_tile_range_axis` + `tile_range_all_in_slot` 数学）→ body 已是 1:1 锐瓦片，
     /// 揭幕零糊（宁糊不混 → 整组原子换，与 D1 渲染门同口径）。网格分支不受影响：
@@ -587,8 +627,7 @@ impl PdfViewer {
         let scroll_y = f32::from(-self.scroll.offset().y);
         let viewport_h = f32::from(self.scroll.bounds().size.height);
         let page_width = self.page_width();
-        let wrap_w =
-            f32::from(self.scroll.bounds().size.width).max(page_width + 2.0 * PAGE_PAD_X);
+        let wrap_w = f32::from(self.scroll.bounds().size.width).max(page_width + 2.0 * PAGE_PAD_X);
         let bmp = page_bitmap_size(dim, scale);
         let disp_h = display_height(dim, card_w);
         self.page_visible_rect(page, scroll_y, viewport_h, card_w, wrap_w)
@@ -622,19 +661,11 @@ impl PdfViewer {
     /// prev_cover 4.0）与 D2 前行为逐字节一致、无回归；揭示门
     /// （`morph_reading_reveal_ready` 的瓦片组齐兜底）不依赖 zoom_base，settle 新全密瓦片组齐
     /// 即正常揭幕、不 hold 死。故此处保持单张链不变（改动会破坏 MorphPage.img 类型契约）。
-    /// 逐页滚动揭幕重绑（overlay 页图置为同源）/ 追尾上限兜底 / 就绪门 / body-shared 守卫共用。
+    /// 逐页滚动揭幕重绑（overlay 页图置为同源）/ cap 到点兜底（几何完成即揭罩）/ 就绪门 /
+    /// body-shared 守卫共用。
     fn morph_body_base_bitmap(&self, page: usize) -> Option<Arc<RenderImage>> {
         if self.grid_mode {
-            if let Some(t) = self.grid_thumbs.get(&page) {
-                return Some(t.image.clone());
-            }
-            let slot = self.slots.get(page)?;
-            slot.cover
-                .as_ref()
-                .or(slot.mid.as_ref())
-                .or(slot.prefetch_cover.as_ref())
-                .or(slot.thumb.as_ref())
-                .cloned()
+            self.morph_grid_body_base(page)
         } else {
             let slot = self.slots.get(page)?;
             let dim = *self.dims.get(page)?;
@@ -644,7 +675,8 @@ impl PdfViewer {
             // 与 continuous.rs `slot_cover` 同用 `cover_serves_scale`（D1 渲染门同源，防 K153
             // 两路分叉）——高倍 cap 截断糊封面不当作当前密度（见 `cover_serves_current_density`）。
             let scale = render_scale(card_w, sf, dim.0);
-            let slot_cover = if super::render::cover_serves_current_density(slot.cover_scale, scale) {
+            let slot_cover = if super::render::cover_serves_current_density(slot.cover_scale, scale)
+            {
                 slot.cover.clone()
             } else {
                 None
@@ -673,21 +705,13 @@ impl PdfViewer {
     /// render/continuous.rs `slot_cover` 同式密度相等（`|cover_scale − cover_scale(dim,
     /// card_w, sf)| ≤ 1e-4` 才有值），`card_w` 按目标模式 = `page_card_display_w`
     /// （Continuous = `page_width` / Facing = `paged_display_rect.w` = cell 宽 × zoom）；
-    /// 网格分支 = thumb 或任一 cover（≥thumb 密度可接受，网格揭幕恒不糊）。
+    /// 网格分支 = **足密 grid thumb**（欠密 thumb → 槽位链或 None，2026-12-01 欠密门）或任一
+    /// cover（≥thumb 密度可接受，网格揭幕恒不糊）。
     /// 逐页滚动揭幕**只持本函数返回值**（current-density cover / grid thumb），杜绝把
     /// prefetch/mid/thumb 低档钉上 overlay（揭幕糊 + 块状振动根因）。
     fn morph_body_current_density_cover(&self, page: usize) -> Option<Arc<RenderImage>> {
         if self.grid_mode {
-            if let Some(t) = self.grid_thumbs.get(&page) {
-                return Some(t.image.clone());
-            }
-            let slot = self.slots.get(page)?;
-            slot.cover
-                .as_ref()
-                .or(slot.mid.as_ref())
-                .or(slot.prefetch_cover.as_ref())
-                .or(slot.thumb.as_ref())
-                .cloned()
+            self.morph_grid_body_base(page)
         } else {
             let slot = self.slots.get(page)?;
             let dim = *self.dims.get(page)?;
@@ -704,6 +728,145 @@ impl PdfViewer {
         }
     }
 
+    /// 网格 body 此刻显示底图（**同一欠密门**，2026-12-01）：grid thumb **原生设备像素 ≥
+    /// 网格目标格盒显示设备像素**才作 body 显示底图返回；欠密（QUICK 0.5× 待满密）→ 继续
+    /// 槽位链（cover → mid → prefetch_cover → thumb）——与 body `build_grid_cards`
+    /// （grid.rs:295 欠密门）同一判据，防摘罩 overlay==body 不一致/pop（overlay 欠密页也画
+    /// 白占位）。`morph_body_base_bitmap` / `morph_body_current_density_cover` 网格分支共用。
+    fn morph_grid_body_base(&self, page: usize) -> Option<Arc<RenderImage>> {
+        if self.grid_thumb_sharp_for_page(page)
+            && let Some(t) = self.grid_thumbs.get(&page)
+        {
+            return Some(t.image.clone());
+        }
+        let slot = self.slots.get(page)?;
+        slot.cover
+            .as_ref()
+            .or(slot.mid.as_ref())
+            .or(slot.prefetch_cover.as_ref())
+            .or(slot.thumb.as_ref())
+            .cloned()
+    }
+
+    /// 该页网格目标显示矩（**设备 px**）下界：`cell_rect`（当前网格布局）× 缩略图纵横比
+    /// contain 显式 rect × scale_factor——与 body `build_grid_cards` 的 `rc × scale_factor`
+    /// 同几何同口径（同一「卡显示设备像素」）。无网格布局 / 无缩略图 → `None`。
+    fn grid_thumb_display_need(&self, page: usize) -> Option<(f32, f32)> {
+        let thumb = self.grid_thumbs.get(&page)?;
+        let vw = self.grid_zoom_viewport_w();
+        if vw <= 0.0 {
+            return None;
+        }
+        let layout = grid_layout(
+            self.grid_layout_dims(),
+            self.grid_card_width(),
+            GRID_GAP,
+            GRID_PADDING,
+            vw,
+        );
+        let (_x, _y, w, h) = layout.cell_rect(page)?;
+        let s = thumb.image.size(0);
+        let (iw, ih) = (s.width.0 as f32, s.height.0 as f32);
+        let (_rx, _ry, rw, rh) = contain_rect((0.0, 0.0, w, h), iw, ih);
+        let sf = self.scale_factor.max(1.0);
+        Some((rw * sf, rh * sf))
+    }
+
+    /// 网格缩略图是否足密（2026-12-01 与 body grid 卡同一欠密门）：`thumb` 原生设备像素 ≥
+    /// 网格目标格盒显示设备像素才为 `true`（FULL 恒满足、QUICK 0.5× 恒拒）。
+    fn grid_thumb_sharp_for_page(&self, page: usize) -> bool {
+        let Some(thumb) = self.grid_thumbs.get(&page) else {
+            return false;
+        };
+        let Some((need_w, need_h)) = self.grid_thumb_display_need(page) else {
+            return false;
+        };
+        let s = thumb.image.size(0);
+        crate::pdf::layout::image_sharp_for_display(
+            s.width.0 as f32,
+            s.height.0 as f32,
+            need_w,
+            need_h,
+        )
+    }
+
+    /// 网格低清缩略图「不放大」门（T6/T7 判别）：绘制矩形（`pg.rect`，root 覆盖层逻辑 px ×
+    /// scale_factor → 设备 px）≤ 缩略图原生像素尺寸（`image.size(0)` 设备 px）时才返回该低清
+    /// 网格缩略图——近最终卡位 downscale 锐利；飞行期大插值矩形把 0.5× 缩略图放大上屏 = 发糊
+    /// （用户「不要低清直接等满密」决策），返回 None → 白卡等满密 cover_now。
+    ///
+    /// 单位口径（K177：先注释演算再落值）：`RenderImage::size(0)` 返回设备 px；`pg.rect` 为
+    /// 逻辑 px → × scale_factor 归一到设备 px 再比（`scale_factor` 恒 ≥1，测试 1.0）。
+    fn morph_grid_thumb_sharp_within(&self, pg: &MorphPage) -> Option<Arc<RenderImage>> {
+        let thumb = self.grid_thumbs.get(&pg.page)?;
+        let s = thumb.image.size(0);
+        let (native_w, native_h) = (s.width.0 as f32, s.height.0 as f32);
+        let sf = self.scale_factor.max(1.0);
+        let (draw_w, draw_h) = (pg.rect.w * sf, pg.rect.h * sf);
+        (draw_w <= native_w && draw_h <= native_h).then(|| thumb.image.clone())
+    }
+
+    /// **每帧 overlay 页内容决策**（2026-12-01 白卡流水线两回归修复，K201 T5/T6/T7 判别）：
+    /// **逐帧重读 body 同源内容**（不依赖 resolve 一次性快照/`pg.img`）到当前插值矩形。
+    ///
+    /// 目标 = 每帧每页从候选里选「既不清糊也不闪白」的（用户两反馈，策略见下）：
+    /// - **摘罩帧**（`reveal_pending`）→ 逻辑保持（K224/④）：cover_now（pump 已本帧重绑为
+    ///   body 同源 Arc）→ 回落 `pg.img`（同源 / cap 任意档底图）：唯一允许低档的帧，保证
+    ///   overlay 末帧 == body 首帧逐像素一致、零 pop。
+    /// - **非摘罩帧**：
+    ///   ① 满密优先：阅读 = 当前密度 cover_now；网格 = **读侧高清底图链优先**
+    ///      （slot.cover → prev_cover → prefetch_cover → mid → thumb，与 body 网格 批G1 /
+    ///      `morph_body_base_bitmap` 同源但**无 grid thumb 抢占**）——把真正的高清盖页优先，
+    ///      飞行期不把 0.5× 网格缩略图放大画进大插值矩形（单/双→网格发糊根因回归）。
+    ///   ② cover_now 无、但有捕获快照（原可见页）→ 显示 `pg.img`（本批前恒画行为 = 消除闪屏
+    ///      回归：单/双切换改目标密度 → 缓存封面密度不匹配 cover_now=None，原本有内容的页
+    ///      不得闪成白卡，回落捕获快照——适度过密差，用户已言明本批前不闪）。
+    ///   ③ 两者都无（真·新进页）：阅读布局白卡等 cover_now（既有行为）；网格布局欠密度不变糊
+    ///      ——低清 thumb 仅在绘制矩形 ≤ 原生（不放大、近最终卡位 downscale 锐利）时显示，
+    ///      放大则白卡等满密（[`Self::morph_grid_thumb_sharp_within`]）。
+    pub(crate) fn morph_overlay_page_content(
+        &self,
+        pg: &MorphPage,
+        reveal_pending: bool,
+    ) -> MorphOverlayContent {
+        if reveal_pending {
+            if let Some(img) = self.morph_body_current_density_cover(pg.page) {
+                return MorphOverlayContent::Image(img);
+            }
+            if let Some(img) = pg.img.clone() {
+                return MorphOverlayContent::Image(img);
+            }
+            return MorphOverlayContent::Placeholder;
+        }
+        let high = if self.grid_mode {
+            // 网格飞行期读侧高清链优先（替代低清 grid thumb，防放大发糊）；末档
+            // slot.thumb 未做放大门——接受 ~2.3× 级短暂欠密（边缘 L0 页），换「不闪白卡」。
+            self.slots.get(pg.page).and_then(|slot| {
+                slot.cover
+                    .as_ref()
+                    .or(slot.prev_cover.as_ref())
+                    .or(slot.prefetch_cover.as_ref())
+                    .or(slot.mid.as_ref())
+                    .or(slot.thumb.as_ref())
+                    .cloned()
+            })
+        } else {
+            self.morph_body_current_density_cover(pg.page)
+        };
+        if let Some(img) = high {
+            return MorphOverlayContent::Image(img);
+        }
+        if let Some(img) = pg.img.clone() {
+            return MorphOverlayContent::Image(img);
+        }
+        if self.grid_mode {
+            if let Some(img) = self.morph_grid_thumb_sharp_within(pg) {
+                return MorphOverlayContent::Image(img);
+            }
+        }
+        MorphOverlayContent::Placeholder
+    }
+
     /// 与 body 槽位**共享同位图 Arc** 的页集合：`drop_image` 会删 atlas 条目、连带毁掉 body
     /// 显示纹理（下帧自动重传自愈，但有一帧开销）——凡回收 overlay 图（揭幕摘除 / 取消 /
     /// 重切未续接 / 空带回退）都要剔除 body 共享 Arc，只 drop overlay **独自持有**的图（
@@ -712,8 +875,10 @@ impl PdfViewer {
         pages
             .iter()
             .filter(|p| {
-                self.morph_body_base_bitmap(p.page)
-                    .is_some_and(|b| std::ptr::eq(Arc::as_ptr(&p.img), Arc::as_ptr(&b)))
+                p.img.as_ref().is_some_and(|i| {
+                    self.morph_body_base_bitmap(p.page)
+                        .is_some_and(|b| std::ptr::eq(Arc::as_ptr(i), Arc::as_ptr(&b)))
+                })
             })
             .map(|p| p.page)
             .collect()
@@ -742,7 +907,7 @@ impl PdfViewer {
                 m.pages
                     .into_iter()
                     .filter(|p| !shared.contains(&p.page))
-                    .map(|p| p.img),
+                    .filter_map(|p| p.img),
             );
             true
         } else {
@@ -758,10 +923,11 @@ impl PdfViewer {
             return;
         };
         self.pending_drops.retain(|arc| {
-            !morph
-                .pages
-                .iter()
-                .any(|p| std::ptr::eq(Arc::as_ptr(&p.img), Arc::as_ptr(arc)))
+            !morph.pages.iter().any(|p| {
+                p.img
+                    .as_ref()
+                    .is_some_and(|i| std::ptr::eq(Arc::as_ptr(i), Arc::as_ptr(arc)))
+            })
         });
     }
 }
