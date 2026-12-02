@@ -279,10 +279,20 @@ impl PdfViewer {
         // 分页/Facing 态同理只在空视口帧跳过，命中 Facing 冷开生效前的连续残余帧（T1
         // 观测点，见 `t1_facing_cold_open_skips_all_none_cover_window`）。「全 None」为
         // 天然语义，无帧计数去抖副作用。
-        let window_all_none = !(cover_first..=cover_last).any(|p| {
-            self.page_visible_rect(p, scroll_y, viewport_h, page_width, wrap_w)
-                .is_some()
-        });
+        // 帧内同参去重（包1 1c）：封面窗 [cover_first..=cover_last] 内逐页「真可见」
+        // 判定（`page_visible_rect` 纯同参）**一次**算好，作下方全 None 判定 + 逐页密度
+        // 分档共用。原先 `.any` 扫描 + 主循环各判一遍；短路得失精确对比（K153 语义不变）：
+        // - 全 None 帧：旧 `.any` 本就扫满全部 N 页（无真可见页不短路）且主循环被早退跳过
+        //   → rect 次数与新版持平 N（不劣）；
+        // - 有可见页且首个可见位为 k：旧实现付 (k+1) 次 any 扫描 + 主循环再 N 次 =
+        //   N+(k+1)；新实现恒每页 1 次 = N → **严格更少**（省 k+1）。
+        let cover_vis: Vec<bool> = (cover_first..=cover_last)
+            .map(|p| {
+                self.page_visible_rect(p, scroll_y, viewport_h, page_width, wrap_w)
+                    .is_some()
+            })
+            .collect();
+        let window_all_none = cover_vis.iter().all(|&v| !v);
         if window_all_none {
             // 跳过本帧封面派发；封面驻留窗维护照常（窗外旧封面回收/退位桥，下帧接管）。
             self.evict_covers(cover_first, cover_last, retire);
@@ -298,13 +308,11 @@ impl PdfViewer {
             }
             let dim = self.dims[page];
             // **P1 ③**：按「真可见」分档密度——可见页满密度；仅露角/窗外邻居（有封面窗内
-            // 但不可见）降档，低驻留同时靠既有桥机制无缝接管（见方法注释）。
+            // 但不可见）降档，低驻留同时靠既有桥机制无缝接管（见方法注释）。cover_vis 复用
+            // 上方全窗口一次扫描（包1 1c），不再逐页重调 `page_visible_rect`。
             let cscale = {
                 let full = cover_scale(dim, self.page_card_display_w(page), scale_factor);
-                if self
-                    .page_visible_rect(page, scroll_y, viewport_h, page_width, wrap_w)
-                    .is_some()
-                {
+                if cover_vis[page - cover_first] {
                     full
                 } else {
                     full.min(config::pdf::COVER_SCALE_CAP_NEIGHBOR)
@@ -373,6 +381,8 @@ impl PdfViewer {
         page_width: f32,
         wrap_w: f32,
     ) -> Option<(f32, f32, f32, f32)> {
+        #[cfg(debug_assertions)]
+        super::geom_evals::RECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // 分页页拍（R5）：可见矩形 = `paged_display_rect(page)`（唯一显示矩形源，水平按视口
         // 居中）与视口 `(0,0,vw,vh)` 求交（内容显示坐标，`scroll_y` = 内容顶 −offset.y），
         // 返回**页内局部显示 px**（与连续分支同姿势）。无分页快照 → 不可见（调度侧按 None 跳，

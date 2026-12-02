@@ -432,6 +432,57 @@ fn zoom_three_notch_roundtrip_within_half_px() {
     );
 }
 
+/// 包4 4b 判别：`zoom_anchor_at`（顶/中心锚共享单源）与旧公式**逐字节恒等**——
+/// 顶锚（`clamp_frac=false`, `viewport_h=None`）= `zoom_rescroll_anchor` 原式；中心锚
+/// （`clamp_frac=true`, `Some(vh)`）= 旧 `zoom_viewport_center_anchor` 内联展开（frac clamp +
+/// `−vh/2` 尾偏移）。跨 缩放比 / 滚动位置 / 视口高 / 空布局 批量。
+/// **clamp 语义非被统一**：视图中心落到页外（frac ∈ (−∞,0)∪(1,∞)）时中心锚（clamp）≠
+/// 同一输入的未 clamp 中心锚 —— 差异保留（K153，禁止借机统一 clamp）。
+#[test]
+fn zoom_anchor_at_matches_legacy_top_and_center() {
+    let dims = vec![(612.0, 792.0), (700.0, 1000.0), (400.0, 500.0)];
+    let page_width_old = 840.0f32;
+    let (tops, total) = compute_layout(&dims, page_width_old);
+    let mut saw_clamp_difference = false;
+    for ratio in [0.5f32, 1.12, 2.0] {
+        let new_w = page_width_old * ratio;
+        let (tops_new, _) = compute_layout(&dims, new_w);
+        for &sy in &[-2000.0f32, -50.0, 0.0, 100.0, tops[1], tops[2], total * 0.9] {
+            // 顶锚：shared(clamp=false) == zoom_rescroll_anchor（原式）。
+            let a =
+                zoom_anchor_at(&dims, &tops, &tops_new, page_width_old, ratio, sy, false, None);
+            let b = zoom_rescroll_anchor(&dims, &tops, &tops_new, page_width_old, ratio, sy);
+            assert_eq!(a, b, "顶锚：shared 与 zoom_rescroll_anchor 恒等 (ratio={ratio} sy={sy})");
+            // 中心锚：shared(clamp=true, Some(vh)) == 旧内联展开。
+            for &vh in &[400.0f32, 700.0, 1200.0] {
+                let got =
+                    zoom_anchor_at(&dims, &tops, &tops_new, page_width_old, ratio, sy, true, Some(vh));
+                let cy = sy + vh / 2.0;
+                let k = first_visible_page(&dims, &tops, page_width_old, cy);
+                let top_old = tops.get(k).copied().unwrap_or(0.0);
+                let top_newv = tops_new.get(k).copied().unwrap_or(top_old * ratio);
+                let h_old = display_height(dims[k], page_width_old).max(f32::EPSILON);
+                let frac = ((cy - top_old) / h_old).clamp(0.0, 1.0);
+                let expect = top_newv + frac * (h_old * ratio) - vh / 2.0;
+                assert_eq!(got, expect, "中心锚：shared 与旧内联恒等 (ratio={ratio} sy={sy} vh={vh})");
+                // clamp 差异保留判定：同一输入下 clamp=false 的中心锚（anchor_y=cy、无 frac 夹）
+                let unclamped =
+                    zoom_anchor_at(&dims, &tops, &tops_new, page_width_old, ratio, sy, false, Some(vh));
+                if got != unclamped {
+                    saw_clamp_difference = true;
+                }
+            }
+        }
+    }
+    assert!(saw_clamp_difference, "clamp 语义必须生效——中心锚 frac 越界用例中 clamp ≠ 未 clamp（K153 差异保留）");
+    // 空布局兜底：两侧都是 scroll_y×ratio。
+    let empty: Vec<(f32, f32)> = Vec::new();
+    let e1 = zoom_anchor_at(&empty, &[], &[], 840.0, 1.12, 100.0, false, None);
+    let e2 = zoom_anchor_at(&empty, &[], &[], 840.0, 1.12, 100.0, true, Some(700.0));
+    assert_eq!(e1, 100.0f32 * 1.12, "顶锚空布局兜底 = scroll_y×ratio");
+    assert_eq!(e2, 100.0f32 * 1.12, "中心锚空布局兜底 = scroll_y×ratio（非 anchor_y，K153 原样）");
+}
+
 #[test]
 fn plan_renders_only_unrendered_visible_pages() {
     // 10 页，第 0 页已渲染且代次一致；视口 [0,2] → 只应渲染 1、2
@@ -846,6 +897,44 @@ fn pt_to_local_roundtrips_via_local_to_pt() {
             (bx - px).abs() < 0.05 && (by - py).abs() < 0.05,
             "往返应闭合: ({px},{py}) → local({lx},{ly}) → ({bx},{by})"
         );
+    }
+}
+
+/// 包1 1e 判别：`pt_to_local_with_dims`（叠加层复用变体，传入页级一次算好的
+/// `page_bitmap_size`/`display_height`）与 `pt_to_local`（每次内部重推）在**全部输入**
+/// 下**逐位同值**——强证「复用已算中间量」与「重推」两路径不漂移（K153 铁律；
+/// 撤任一路径即红）。覆盖大小页 / 宽扁 / 竖长 / 极值 scale / 退化（含 w≤0）。
+#[test]
+fn pt_to_local_matches_with_dims_variant() {
+    let dims = [
+        a4(),            // 595×842 常规竖页
+        (842.0, 595.0),  // 横页（宽扁）
+        (200.0, 2000.0), // 极端竖长
+        (2000.0, 200.0), // 极端宽扁
+        (1.0, 1.0),      // 极小页
+        (0.0, 500.0),    // w≤0 退化（display_height 兜底 page_width）
+    ];
+    for (pw, ph) in dims {
+        for scale in [0.01f32, 0.3, 1.0, 4.0, 9.66] {
+            for dw in [100.0f32, 840.0, 1750.0] {
+                let bmp = page_bitmap_size((pw, ph), scale.max(0.01));
+                let disp_h = display_height((pw, ph), dw);
+                for (px, py) in [
+                    (0.0f32, 0.0),
+                    (pw * 0.5, ph * 0.5),
+                    (pw, 0.0),
+                    (0.0, ph),
+                    (pw * 1.3, ph * 0.7),
+                ] {
+                    let a = pt_to_local(px, py, pw, ph, dw, scale);
+                    let b = pt_to_local_with_dims(px, py, ph, dw, scale, bmp, disp_h);
+                    assert_eq!(
+                        a, b,
+                        "with_dims 与 pt_to_local 应逐位同值: dims=({pw}×{ph}) scale={scale} dw={dw} pt=({px},{py})"
+                    );
+                }
+            }
+        }
     }
 }
 

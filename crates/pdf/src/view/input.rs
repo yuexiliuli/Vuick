@@ -271,14 +271,13 @@ impl PdfViewer {
     /// 页列 wrap 宽度 = 滚动容器实际可视宽。⚠️ 不用 `window.bounds()`（那是全窗口宽）：
     /// 侧边栏开启时可视区比窗口窄，若 wrap 按窗口宽居中，页列会相对可视区整体右偏。
     /// 首帧未布局时 `scroll.bounds()` 宽为 0，回退到窗口宽——只影响首帧，布局后即校正。
+    /// **包4 4d 单源**：视口读取收敛进公共 [`crate::pdf::view::scroll_viewport`]（取 `.0`
+    /// 再施加 wrap 语义地板 `page_width + 2·PAGE_PAD_X`——该地板 ≥1 恒支配
+    /// `scroll_viewport` 的 1.0 退化夹，故逐字节恒等，K153）。
     pub(super) fn wrap_width(&self, window: &Window, page_width: f32) -> f32 {
-        let view = f32::from(self.scroll.bounds().size.width);
-        let view = if view > 0.0 {
-            view
-        } else {
-            window.bounds().size.width.as_f32()
-        };
-        view.max(page_width + 2.0 * PAGE_PAD_X)
+        scroll_viewport(&self.scroll, window)
+            .0
+            .max(page_width + 2.0 * PAGE_PAD_X)
     }
 
     /// 是否**横向溢出**（内容宽于视口、可横向平移）。两条件缺一不可：

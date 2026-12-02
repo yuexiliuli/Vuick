@@ -309,6 +309,61 @@
         );
     }
 
+    /// **E5（3d）判别**：命中片段只对前 [`config::limits::SEARCH_PDF_DISPLAY_ROWS`] 个命中
+    /// 构建，其后命中 `snippet` 为空串但命中本身完整保留。判别 = 前 N 片段与「旧全量构建
+    /// 截取」逐字节恒等 + 第 N+1 命中仍在且片段空（不丢命中、不参与高亮/计数）。
+    #[test]
+    fn search_snippet_built_only_for_first_display_rows() {
+        use super::{search_one_page_into, PageText, PdfTextChar, SEARCH_MAX_HITS, SEARCH_SNIPPET_CTX};
+        use crate::pdf::layout::search_snippet as ref_build_snippet;
+        let display = config::limits::SEARCH_PDF_DISPLAY_ROWS;
+        assert!(
+            display <= SEARCH_MAX_HITS,
+            "展示行上限不得超 parser 扫描上限（否则 `search_snippets` 会读到空片段区）"
+        );
+        // 构造 2×display 个「ab」命中（非重叠，每两字一命中）→ 命中数 > 展示上限且 < 扫描上限。
+        let mut chars = Vec::new();
+        for i in 0..(display * 4) {
+            chars.push(PdfTextChar {
+                ch: if i % 2 == 0 { 'a' } else { 'b' },
+                left: i as f32,
+                bottom: 0.0,
+                right: i as f32 + 1.0,
+                top: 1.0,
+                synthetic: false,
+                origin_x: i as f32,
+                origin_y: 0.0,
+            });
+        }
+        let text = PageText {
+            page_index: 5,
+            width: 1000.0,
+            height: 100.0,
+            chars,
+            synthetic_count: 0,
+            rotation_quarters: 0,
+        };
+        let mut hits = Vec::new();
+        let mut truncated = false;
+        search_one_page_into(5, &text, &['a', 'b'], &mut hits, &mut truncated);
+        assert_eq!(hits.len(), display * 2, "应生成 2×展示上限 命中（未触扫描上限）");
+        assert!(!truncated, "2×展示上限 < 扫描上限，不应截断");
+        for (i, hit) in hits.iter().enumerate() {
+            assert_eq!(hit.page, 5, "命中 {i}: 页号恒为本页");
+            assert!(hit.start < hit.end, "命中 {i}: 区间应合法");
+            if i < display {
+                let expect = ref_build_snippet(&text, hit.start, hit.end, SEARCH_SNIPPET_CTX);
+                assert_eq!(hit.snippet, expect, "命中 {i}: 前 N 片段应与旧全量构建恒等");
+            } else {
+                assert_eq!(hit.snippet, "", "命中 {i}: 展示上限之后片段应为空串");
+            }
+        }
+        // 第 N+1 命中仍在 matches（不丢命中），区间合法、片段空（不参与高亮/计数）。
+        let beyond = &hits[display];
+        assert_eq!(beyond.snippet, "", "第 N+1 命中片段为空串");
+        assert!(beyond.start < beyond.end, "第 N+1 命中区间仍合法");
+    }
+
     /// 纯逻辑（不触 pdfium）：字符盒回退策略 tight > loose > synthetic。
     #[test]
     fn resolve_char_box_prefers_tight_then_loose_then_synthetic() {

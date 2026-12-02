@@ -204,6 +204,16 @@ impl PdfViewer {
     // 结果经 [`super::PdfViewer::collect_search_results`] 收集进 `search_matches` → 阅读器
     // 渲染命中高亮，侧边栏展示计数与页列表。阅读器只负责检索执行、高亮与跳转。
 
+    /// 清空检索状态（命中 / 截断 / 激活下标 / 在途结果）并请求重绘。
+    /// 查询为空（含仅空白）时调用（`set_search` 与 `run_search` 同构，3c 抽取）。
+    fn clear_search(&mut self, cx: &mut Context<Self>) {
+        self.search_matches.clear();
+        self.search_truncated = false;
+        self.search_active = 0;
+        self.search_pending = None;
+        cx.notify();
+    }
+
     /// 注入新查询（侧边栏搜索框内容变化时调用）。空串立即清空命中；非空防抖后后台检索。
     pub fn set_search(&mut self, query: &str, cx: &mut Context<Self>) {
         let q = query.trim().to_string();
@@ -212,11 +222,7 @@ impl PdfViewer {
         }
         self.search_query = q;
         if self.search_query.is_empty() {
-            self.search_matches.clear();
-            self.search_truncated = false;
-            self.search_active = 0;
-            self.search_pending = None;
-            cx.notify();
+            self.clear_search(cx);
             return;
         }
         self.schedule_search(cx);
@@ -231,14 +237,23 @@ impl PdfViewer {
         )
     }
 
-    /// 命中上下文片段（侧边栏逐行展示）：`(页号, 前5字+目标+后5字)`，封顶 60 行。
+    /// 命中上下文片段（侧边栏逐行展示）：`(页号, 前5字+目标+后5字)`，封顶展示行上限
+    /// [`config::limits::SEARCH_PDF_DISPLAY_ROWS`] 行（3b 单源化，侧边栏同一常量渲染）。
     /// 片段在 worker 搜到时就地生成（`PdfSearchHit::snippet`），不依赖阅读器文本缓存。
     pub fn search_snippets(&self) -> Vec<(usize, String)> {
         self.search_matches
             .iter()
-            .take(60)
+            .take(config::limits::SEARCH_PDF_DISPLAY_ROWS)
             .map(|h| (h.page, h.snippet.clone()))
             .collect()
+    }
+
+    /// 跳到命中页并预取其文本层（高亮立即可用）+ 请求重绘。
+    /// 调用方须已设置 `search_active`（`focus_match_on_page` / `move_match` 同构尾，3c 抽取）。
+    fn jump_to_match_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        self.scroll_to_page(page);
+        self.prefetch_texts(page, page);
+        cx.notify();
     }
 
     /// 跳到某页上**第一个命中**（侧边栏点"第 N 页"）。
@@ -249,9 +264,7 @@ impl PdfViewer {
             return;
         };
         self.search_active = pos;
-        self.scroll_to_page(page);
-        self.prefetch_texts(page, page);
-        cx.notify();
+        self.jump_to_match_page(page, cx);
     }
 
     /// 查询变化 → 防抖调度检索（防抖 250ms，只允许最新一次生效）。
@@ -275,11 +288,7 @@ impl PdfViewer {
     pub(super) fn run_search(&mut self, cx: &mut Context<Self>) {
         let q = self.search_query.trim();
         if q.is_empty() {
-            self.search_matches.clear();
-            self.search_truncated = false;
-            self.search_active = 0;
-            self.search_pending = None;
-            cx.notify();
+            self.clear_search(cx);
             return;
         }
         let Some(worker) = self.worker.clone() else {
@@ -323,8 +332,6 @@ impl PdfViewer {
         };
         self.search_active = next;
         let page = self.search_matches[next].page;
-        self.scroll_to_page(page);
-        self.prefetch_texts(page, page);
-        cx.notify();
+        self.jump_to_match_page(page, cx);
     }
 }

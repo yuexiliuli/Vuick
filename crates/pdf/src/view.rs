@@ -179,8 +179,9 @@ use crate::pdf::layout::{
     cover_affordable, cover_scale, display_height, downsample_max, first_visible_page, grid_layout,
     grid_zoom_limits_for_cols, hit_char, keep_window, local_to_pt, min_ar, page_bitmap_size,
     page_segment_text, paged_layout, paged_layout_scaled, paged_render_window, pt_to_local,
+    pt_to_local_with_dims,
     render_scale, rotate_bgra_angle, selection_spans_pt, transpose_quarter,
-    visible_tile_range_axis, zoom_rescroll_anchor, zoom_rescroll_anchor_paged,
+    visible_tile_range_axis, zoom_anchor_at, zoom_rescroll_anchor, zoom_rescroll_anchor_paged,
 };
 use crate::pdf::parser::PDF_MERGE_MAX_SRC_BYTES;
 use crate::pdf::{
@@ -198,6 +199,80 @@ use config::pdf::{
     ZOOM_MAX, ZOOM_MIN, ZOOM_STEP,
 };
 use viewer::pan_zoom;
+
+/// 包4 4d：滚动容器可视视口 `(w, h)` **单源**（K153）：读指定 `ScrollHandle` 真实 bounds
+/// （分页/连续阅读 = `PdfViewer::scroll`、网格 = `grid_scroll`；谁布局谁喂谁）；首帧
+/// bounds 为 0（未布局）回退窗口全宽高（与 `wrap_width` 首帧口径一致），两轴 `.max(1.0)`
+/// 防退化布局。`paged_viewport` / `grid_viewport` / `wrap_width` 全部经本 helper——过去三者
+/// 各自内联同构（grid 与 paged 逐行同构漏收敛的漂移面），现收敛；输出与各原内联
+/// **逐字节恒等**（纯搬移不换公式；`wrap_width` 另施加各自语义地板，见调用侧）。
+#[inline]
+pub(crate) fn scroll_viewport(scroll: &ScrollHandle, window: &Window) -> (f32, f32) {
+    let bw = f32::from(scroll.bounds().size.width);
+    let bh = f32::from(scroll.bounds().size.height);
+    let w = if bw > 0.0 {
+        bw
+    } else {
+        window.bounds().size.width.as_f32()
+    };
+    let h = if bh > 0.0 {
+        bh
+    } else {
+        window.bounds().size.height.as_f32()
+    };
+    (w.max(1.0), h.max(1.0))
+}
+
+/// 包4 4c：分页「显示滚动 → 布局（zoom=1 fit）滚动」换算**单源**——8 处调用点原先各自
+/// 内联 `-(scroll_y.max(0.0) / zoom)` + `vh / zoom`（`zoom = self.zoom.max(0.01)`）。换算
+/// 公式**逐字原样**（K153，含 `.max(0.0)` 夹与除法顺序），输出与各原内联逐字节恒等；
+/// 各调用点既有的模式守卫（`paged_mode_active` + `rows > 0` 等）留在调用侧不变。
+/// **`zoom` 作入参而非自读 `self.zoom`**：`zoom.rs` 的缩放重锚用**旧**缩放
+/// （`old_zoom` = 缩放前自缩放），若 helper 自读 `self.zoom` 会读到缩放后值 → 漂移；
+/// 故 zoom 由调用方喂（常为 `self.zoom.max(0.01)`，zoom.rs 喂 `old_zoom`）。
+#[inline]
+pub(crate) fn paged_scroll_fit(scroll_y: f32, vh: f32, zoom: f32) -> (f32, f32) {
+    let zoom = zoom.max(0.01);
+    (-(scroll_y.max(0.0) / zoom), vh / zoom)
+}
+
+/// 包4 4e：**整槽 GPU 纹理驱逐**（防泄漏 + 去重，K14）：cover → prev_cover → zoom_base
+/// （`zoom_base_scale` 复位）→ thumb → mid → prefetch_cover → tiles 逐个 take 进 `out`。
+/// 生产旧复刻里**整槽拆除**的三处（open/mod.rs 重载换槽、open/recolor.rs R8 门控翻转、
+/// open/release.rs 关档释放）统一收敛到本函数——今后新增纹理字段只在本函数收一次即防漏收
+/// （K14：漏 drop_image 的 Arc 会累积显存提交）。
+/// **时窗由调用方决定**：入 `out` 后由调用方选择立即 `cx.drop_image`（release）或延后
+/// `pending_drops`（重载/R8 翻转）。各字段 take 顺序对独立位图语义无关，本函数取 canonical
+/// 序（thumb/mid 先于 prefetch_cover，与 release/recolor 原序一致；mod.rs 重载原序为
+/// prefetch_cover 先——取/弃顺序对独立 Arc 无影响，K153 输出不变）。
+/// **evict 的窗口外封面链 / zoom_base 定点回收是「真子集」**（页滚出后 thumb/mid/tiles
+/// 仍须在位保底图）→ 不用本整槽函数（强用会过度驱逐，见 tiles/evict.rs 调用点注释）。
+#[inline]
+pub(crate) fn drain_slot_images(slot: &mut Slot, out: &mut Vec<Arc<RenderImage>>) {
+    if let Some(arc) = slot.cover.take() {
+        out.push(arc);
+    }
+    if let Some(arc) = slot.prev_cover.take() {
+        out.push(arc);
+    }
+    for ts in slot.zoom_base.drain(..) {
+        out.push(ts.image);
+    }
+    slot.zoom_base_scale = 0.0;
+    if let Some(arc) = slot.thumb.take() {
+        out.push(arc);
+    }
+    if let Some(arc) = slot.mid.take() {
+        out.push(arc);
+    }
+    if let Some(arc) = slot.prefetch_cover.take() {
+        out.push(arc);
+    }
+    for (_, ts) in slot.tiles.drain() {
+        out.push(ts.image);
+    }
+}
+
 /// 是否开启视图侧计时日志（`VUICK_PDF_TIMING=1`，进程内缓存一次）。
 fn timing_view() -> bool {
     static EN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -329,9 +404,8 @@ fn paged_jump_cover_window(
     if layout.rows == 0 || n == 0 {
         return None;
     }
-    let zoom = zoom.max(0.01);
-    let scroll_y_fit = -(scroll_y.max(0.0) / zoom);
-    let vh_fit = viewport_h / zoom;
+    // 换算 = `paged_scroll_fit`（包4 4c 单源；此处 `zoom` 为调用方入参）。
+    let (scroll_y_fit, vh_fit) = paged_scroll_fit(scroll_y, viewport_h, zoom);
     if let Some((s, e)) = paged_render_window(layout, scroll_y_fit, vh_fit, n, 0)
         && s <= target
         && target <= e
@@ -418,12 +492,47 @@ pub(crate) use switch::{SWITCH_HOLD_MS, SWITCH_UNVEIL_MS, SwitchOverlay, SwitchP
 ///   TILE_MARGIN)` 覆盖的格子（R1 逐出跳过、R3 预算天然包住）；
 /// - `center`：可见中心页（淘汰排名 anchor，与调度派发优先级同源）；
 /// - `mid_rows`：各可见页可见行中心（R2 淘汰排名 = `|page−center|×1e6+|row−mid|`）。
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(crate) struct TileBudgetState {
     pub(crate) budget: u64,
     pub(crate) center: usize,
     pub(crate) pinned: std::collections::HashSet<(usize, u32, u32)>,
     pub(crate) mid_rows: std::collections::HashMap<usize, u32>,
+}
+
+/// 包2 2a：预算几何缓存（可见 span + 逐可见页瓦片窗口）的 **key** = 预算几何的全部输入
+/// （start/end 窗 + 纵向/横向滚动 + 视口 + 卡宽 + DPI + wrap 宽 + 分页态）。任一变化 →
+/// key 变 → 缓存失效走重推。`WindowSig` 已在调用侧覆盖大部分（scroll/zoom/viewport/pages/
+/// 分页特征），此处按**几何输入全集**再自证一遍（防未来 sig 变更漏维度；K153 铁律——
+/// key 不匹配绝不复用，宁可少跳）。
+/// `x_zoom_offset`（连续鼠标缩放焦点）未入 key：当前生产恒 ≡ 0（P1 居中锚语义，非鼠标
+/// 缩放即复位），其变化总伴随 `zoom_armed` 或 scroll（`WindowSig`）变化 → 缓存复用被拒。
+/// **若未来引入非零鼠标 x 偏移，必须把 `x_zoom_offset` 加进 key**（否则静态帧会复用旧
+/// 焦点几何 → 水平漂移）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub(crate) struct BudgetGeomKey {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) scroll_y_bits: u32,
+    pub(crate) viewport_h_bits: u32,
+    pub(crate) page_width_bits: u32,
+    pub(crate) scale_factor_bits: u32,
+    pub(crate) wrap_w_bits: u32,
+    pub(crate) paged: bool,
+}
+
+/// 包2 2a：预算**几何**缓存（不含会计/降级状态——demand/候选/钉住/降级计数每帧照常
+/// 用缓存几何重算，降级副作用必须推进，见 [`Self::update_tile_budget_and_degrade`]）。
+/// 纯几何复用：静态帧（key 命中 + 调用方允许）跳过 `visible_page_span`/`page_tile_window`
+/// 重推，会计输出与全量重推**逐字节恒等**（同几何 → 同 pins → 同分支/计数/钉住）。
+#[derive(Clone, Debug)]
+pub(crate) struct BudgetGeomCache {
+    pub(crate) key: BudgetGeomKey,
+    /// 可见页 span `(首, 尾)`（`page_visible_rect` 非空页）。
+    pub(crate) vis_span: (Option<usize>, Option<usize>),
+    /// 逐可见页瓦片窗口 `(page, (r0, c0, r1, c1))`——`page_tile_window` 结果浓缩
+    /// （demand/mid_row 会计派生，按当前 bpp 每帧重算，不入缓存）。
+    pub(crate) pin_windows: Vec<(usize, (u32, u32, u32, u32))>,
 }
 
 // ---- 网格视图（Grid）常量（wave3；推导见各条注释）----
@@ -502,21 +611,35 @@ pub(crate) fn grid_quick_target_px(target_px: f32) -> f32 {
     (target_px * GRID_QUICK_SCALE).max(GRID_QUICK_MIN_PX)
 }
 
-/// 网格可视页区间（纯函数，含行带上下缓冲）：`layout` 为当帧 [`grid_layout`] 结果，
-/// `offset` = 内容已滚动 px（≥0），`viewport_h` = 滚动容器可视高。取首/末可视行外侧各扩
-/// [`GRID_ROW_BUFFER`] 行后，返回该行带内页下标的闭区间 `[start, end]`（物化集合）；0 行
-/// 布局 / 视口完全落在内容之外（[`GridLayout::first_visible_grid_row`] = None）→ `None`
-/// （本帧不物化任何卡）。渲染与调度都走本函数，保证「物化的 = 派发的 = 保留的」同一几何。
-fn grid_visible_range(layout: &GridLayout, offset: f32, viewport_h: f32) -> Option<(usize, usize)> {
+/// 网格**行带 → 页区间**映射（纯函数，两调用方共用同一公式）：`layout` 为当帧
+/// [`grid_layout`] 结果，`offset` = 内容已滚动 px（≥0），`viewport_h` = 滚动容器可视高。
+/// 取首/末可视行外侧各外扩 `buf_rows` 行后，返回该行带内页下标的闭区间 `[start, end]`
+/// （物化集合）；0 行布局 / 视口完全落在内容之外（[`GridLayout::first_visible_grid_row`]
+/// = None）→ `None`（本帧不物化任何卡）。`buf_rows` 由调用方按需传（[`grid_visible_range`]
+/// = 渲染/调度带 [`GRID_ROW_BUFFER`]；[`grid_keep_range`] = 淘汰保活窗
+/// [`GRID_ROW_BUFFER`]+[`GRID_KEEP_ROWS`]）。渲染与调度都走 [`grid_visible_range`]，
+/// 保证「物化的 = 派发的 = 保留的」同一几何。
+fn grid_band_range(
+    layout: &GridLayout,
+    offset: f32,
+    viewport_h: f32,
+    buf_rows: usize,
+) -> Option<(usize, usize)> {
     let (r0, r1) = layout.first_visible_grid_row(offset, viewport_h)?;
-    let r0 = r0.saturating_sub(GRID_ROW_BUFFER);
-    let r1 = (r1 + GRID_ROW_BUFFER).min(layout.rows.saturating_sub(1));
+    let r0 = r0.saturating_sub(buf_rows);
+    let r1 = (r1 + buf_rows).min(layout.rows.saturating_sub(1));
     let start = layout.row_page_start[r0];
     let end = layout.row_page_start[r1 + 1].saturating_sub(1);
     if end < start {
         return None;
     }
     Some((start, end))
+}
+
+/// 网格可视页区间（纯函数，含行带上下缓冲）：见 [`grid_band_range`]，`buf_rows` 固定为
+/// [`GRID_ROW_BUFFER`]。渲染与调度都走本函数，保证「物化的 = 派发的 = 保留的」同一几何。
+fn grid_visible_range(layout: &GridLayout, offset: f32, viewport_h: f32) -> Option<(usize, usize)> {
+    grid_band_range(layout, offset, viewport_h, GRID_ROW_BUFFER)
 }
 
 /// 网格**风暴窗**页区间（纯函数，2026-12-01 修复）：在 [`grid_visible_range`]（可视 ±
@@ -554,16 +677,7 @@ fn grid_storm_window_range(
 /// 钉住；保留窗 = 带 + 2 行，超窗按距可视中心由远及近逐「最远者」。无可见带（视口在内容
 /// 外）→ `None`（调用方按全清处理）。
 fn grid_keep_range(layout: &GridLayout, offset: f32, viewport_h: f32) -> Option<(usize, usize)> {
-    let (r0, r1) = layout.first_visible_grid_row(offset, viewport_h)?;
-    let keep = GRID_ROW_BUFFER + GRID_KEEP_ROWS;
-    let r0 = r0.saturating_sub(keep);
-    let r1 = (r1 + keep).min(layout.rows.saturating_sub(1));
-    let start = layout.row_page_start[r0];
-    let end = layout.row_page_start[r1 + 1].saturating_sub(1);
-    if end < start {
-        return None;
-    }
-    Some((start, end))
+    grid_band_range(layout, offset, viewport_h, GRID_ROW_BUFFER + GRID_KEEP_ROWS)
 }
 
 // ---- 网格拖拽重组（wave6）：纯命中 / 纯重排 / 拖拽态载荷类型 ----
@@ -833,6 +947,14 @@ pub struct PdfViewer {
     /// 对全部页 `(w,h)` 的 O(N) 哈希（此前 `PagedFingerprint::of` 每帧重算全量 dims）。
     /// 失效源 = 一切 `self.dims =` 写点（当前唯一生产写点 = `open::apply_loaded`）。
     pub(crate) dims_hash: u64,
+    /// 网格布局指纹的 dims 哈希（[`GridFingerprint`] 的 O(1) 输入，包1 1a）：= 对
+    /// [`Self::grid_layout_dims`]（稳定纵横比锚 [Self::page_layout_dims] 优先）逐页 (w,h)
+    /// 的 FNV 压实，`apply_loaded` 维护**一次**——替代 `GridFingerprint::of` 每帧逐页
+    /// 重哈希（O(N) → O(1)）。旋转 reload 保留锚 → 网格格不变 → 哈希不变（不改写）；
+    /// 非旋转把锚刷为当前 dims → 现态 `grid_layout_dims() == dims` → 哈希 == `dims_hash`。
+    /// 失效源 = `grid_layout_dims()` 输出变化 = `dims` / `page_layout_dims` 写点
+    /// （生产唯一写点 = `open::apply_loaded`）。
+    pub(crate) grid_dims_hash: u64,
     /// S1 网格**稳定纵横比锚**：逐页「旋转前原始宽高」的映射，供 [`Self::grid_layout_dims`]
     /// 使用。旋转 reload 使 `dims` 变为旋转后显示尺寸（阅读/文件流/尺寸消费方语义不变），
     /// 但网格格纵横比锚定旋转前尺寸 → 旋转**不改** cell_h/行高/total_height（旋转只换
@@ -885,6 +1007,13 @@ pub struct PdfViewer {
     /// 消费）：`None` 仅在未走 `ensure_window` 的直接调用路径（如单测）出现 → 回退固定
     /// 32MiB 预算 + 无钉住 + 绝对行号排名（旧语义），保证既有测试语义不变。
     pub(crate) tile_budget_state: Option<TileBudgetState>,
+    /// 包2 2a：预算**几何**缓存（可见 span + 逐可见页瓦片窗口），静态帧几何复用 ——
+    /// key 命中且调用方允许（`idle_sig` + 非缩放 + 非快速 + 无 collect/无 drops）→
+    /// `update_tile_budget_and_degrade` 跳过 `visible_page_span`/`page_tile_window` 重推
+    /// （几何计数归零），降级计数/钉住/候选账务照常用缓存几何跑（输出逐字节恒等）。
+    /// 失效源：scroll/zoom/viewport/pages/分页特征（`WindowSig`）+ wrap 宽 + 分页态
+    /// （`BudgetGeomKey`）+ 异步 collect 结果落地 + `pending_drops` 非空 + 快速带。
+    pub(crate) budget_geom_cache: Option<BudgetGeomCache>,
     /// R4 均匀降级**候选页计数器**（页 → 连续「静态 + 可见组不齐 + 预算触硬顶」帧数；
     /// 达 [`config::pdf::DEGRADE_STATIC_FRAMES`] 即 degrade 激活并移入 [`Self::degraded`]）。
     pub(crate) degrade_frames: HashMap<usize, u32>,
@@ -1251,9 +1380,12 @@ pub struct PdfViewer {
     pub(crate) grid_layout_cell: std::cell::RefCell<Option<GridLayout>>,
     /// 网格布局**缓存**（性能）：render 每帧以 [`GridFingerprint`] 比对输入
     /// （`grid_layout_dims()` 长度/内容、`grid_card_width()`、视口宽 `vw`），输入不变 →
-    /// move 出复用上帧 [`GridLayout`]（零 O(行数) 向量分配），变化才 `grid_layout` 重建
-    /// （对齐 `paged_layout_cell` 指纹门控范式；纯滚动/静止帧零重建，几何同源逐字不变）。
-    pub(crate) grid_layout_cache: std::cell::RefCell<Option<(GridFingerprint, GridLayout)>>,
+    /// 复用上帧 [`GridLayout`]，变化才 `grid_layout` 重建（对齐 `paged_layout_cell` 指纹
+    /// 门控范式；纯滚动/静止帧零重建，几何同源逐字不变）。**存 `Arc`**（包1 1b）：命中返
+    /// 回 `Arc` clone（O(1) 引用计数，不再每调用整份 O(rows) 克隆）；拖拽快照
+    /// [`Self::grid_layout_cell`] 照旧深克隆独立持有（别名不变，见 render/grid.rs）。
+    pub(crate) grid_layout_cache:
+        std::cell::RefCell<Option<(GridFingerprint, std::sync::Arc<GridLayout>)>>,
     /// 分页页排（Facing）布局每帧快照：`ensure_window` 以 zoom=1（fit）口径、
     /// 真实阅读视口重算 [`PagedLayout`] 并抄入，render 期读上一帧布局做分页定位（同
     /// `grid_layout_cell`「渲染期写、render 期读」姿势，下一页排命中/滚动沿用本快照）。
@@ -1291,19 +1423,14 @@ pub(crate) struct GridFingerprint {
 }
 
 impl GridFingerprint {
-    /// 由布局输入压实（纯 u64/u32 归并，无分配）：`dims` 逐页 (w,h) 的 `f32::to_bits`
-    /// 混入 FNV-1a，`card_w`/`vw` 的 bit 直接并入尾项（与 [`PagedFingerprint::of`] 同姿势）。
-    fn of(dims: &[(f32, f32)], card_w: f32, vw: f32) -> Self {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for &(w, hh) in dims {
-            h ^= w.to_bits() as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            h ^= hh.to_bits() as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
+    /// 由布局输入压实（纯 u64/u32 归并，无分配）：`dims` 逐页 FNV 哈希（[`PdfViewer::grid_dims_hash`]，
+    /// dims 变化时维护**一次**）直接并入，`card_w`/`vw` 的 bit 直接并入尾项（与
+    /// [`PagedFingerprint::of`] 同姿势）。旧 `of` 内联的逐页 FNV 循环 == [`dims_fnv_hash`]——
+    /// 值由调用方在 dims 写点算好传入，命中判断不再每帧 O(N) 遍历全部页（O(N) → O(1)）。
+    fn of(dims_len: usize, dims_hash: u64, card_w: f32, vw: f32) -> Self {
         Self {
-            dims_len: dims.len(),
-            dims_hash: h,
+            dims_len,
+            dims_hash,
             card_w_bits: card_w.to_bits(),
             vw_bits: vw.to_bits(),
         }

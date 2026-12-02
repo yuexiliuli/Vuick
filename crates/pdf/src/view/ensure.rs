@@ -216,39 +216,148 @@ impl PdfViewer {
             }
         }
 
-        // 1) 回收在途结果（占位 → 缓存；瓦片 → 拼图；文本/检索 → 各自缓存）——非阻塞
+        // 1) 回收在途结果——非阻塞；9 个 collect 的 `cx.notify()` **次数/条件**与拆前内联
+        //    逐字节一致（见 [`Self::collect_all_results`]）。`collect_any` = 本帧是否有异步
+        //    结果落地（slots/pending_drops 变化，预算几何缓存复用失效源之一）。
+        let collect_any = self.collect_all_results(cx, scale_factor);
+
+        // 2) 滚动速度估计（EMA，px/帧）+ 迟滞判定 + 滚动方向（F2 封面单向预取用）；
+        //    `was_fast` = 上一帧快速态（供三速调度边界世代步进）。
+        let was_fast = self.estimate_scroll_speed(scroll_y);
+
+        let viewport_h = f32::from(self.scroll.bounds().size.height);
+        // 3) 调度窗：分页走分页几何（`paged_schedule_window`）→ 连续 `keep_window` 回落
+        //    （A 线，与旧内联逐字节一致，见 [`Self::schedule_window`]）。
+        let (start, end) = self.schedule_window(scroll_y, page_width, viewport_h);
+
+        // 4) 动态瓦片预算 + 钉住集 + R4 均匀降级状态机 + 静态帧门控签名/几何复用判定
+        //    （包2 2a 预算几何缓存，见 [`Self::budget_and_degrade`]）。返回 `(sig, idle_sig)`
+        //    ——`sig` 供本帧末 `window_sig` 更新、`idle_sig` 供静态帧门控共用。
+        let (sig, idle_sig) = self.budget_and_degrade(
+            window,
+            start,
+            end,
+            scroll_y,
+            viewport_h,
+            page_width,
+            scale_factor,
+            collect_any,
+        );
+
+        // 5) 静态帧门控（Sprint 5）：静置且无在途 → idle 分支（走廊预取 + 泵 + 探针）
+        //    并**早退**（keep_window/内存封顶/schedule/evict 全跳过）。见
+        //    [`Self::try_static_idle_gate`]。
+        if self.try_static_idle_gate(
+            cx,
+            scroll_y,
+            viewport_h,
+            page_width,
+            scale_factor,
+            start,
+            end,
+            idle_sig,
+        ) {
+            return;
+        }
+
+        // `start`/`end` 已在 2.4 处计算（keep_window 同源），此处直接沿用。
+        let center = (start + end) / 2;
+        // L1.1 大跳检测（每帧 update_fast_flag 后、调度前）：当前可见中心页位移超过
+        // JUMP_PAGES_THRESHOLD → 置 jump_armed/jump_target + nav_gen++ 并清掉旧世代在途
+        // 条目（预算立即释放）；快速连续跳每帧重算落点、后到覆盖先到。
+        // 包2 2a：可见 span 直接取预算阶段刚写入的几何缓存（全量重推 or 复用后同值）——
+        // nav_jump 自身零几何（原每帧整窗 `visible_page_span` 也一并归零，2b 顺路收纳）。
+        let vis_span = self
+            .budget_geom_cache
+            .as_ref()
+            .map(|c| c.vis_span)
+            .unwrap_or((None, None));
+        self.update_nav_jump(start, end, vis_span);
+
+        // 4) L0 缩略图内存封顶（保留数超阈值丢离中心最远者，拆除走 `drop_image`）。
+        self.cap_thumb_retained(window, cx, center);
+        // 5) L0.5 中清内存封顶（数量硬顶，删除统一走 `pending_drops`）。
+        self.cap_mid_retained(start, end);
+
+        // 6) 调度（F3 三速分带）……见 [`Self::dispatch_three_speed`]。
+        self.dispatch_three_speed(
+            window,
+            start,
+            end,
+            scroll_y,
+            viewport_h,
+            page_width,
+            scale_factor,
+            was_fast,
+        );
+        // 6 尾) 回收与 settle（收回廊外旧廊封面 + 瓦片预算淘汰 + 高倍 cover 回收 +
+        //        D2 settle 收口清基 + 清尾帧走廊补派，见 [`Self::evict_settle`]）。
+        self.evict_settle(window, start, end, scroll_y, viewport_h, page_width, scale_factor);
+
+        // 更新门控状态（本轮已真实跑过调度）：签名对齐当前帧；settled = 非快速态
+        // 且调度后无在途瓦片/封面（即确认「已无待派的新 tile 请求」→ 下帧可门）。
+        // 快速态（占位调度）或仍有在途 → settled=false，绝不允许静态帧跳过调度。
+        self.window_sig = Some(sig);
+        self.window_settled =
+            !self.prev_fast && self.pending_tiles.is_empty() && self.pending_cover.is_empty();
+
+        // 7) 瓦片在途自刷新：若无用户输入就没有下一次重绘，而瓦片结果要等下一次
+        //    `ensure_window` 才收集——启动 ~16ms 泵直到在途瓦片清空（静置也能出图）。
+        self.ensure_tile_pump(cx);
+    }
+
+    /// 1) 回收在途结果（占位 → 缓存；瓦片 → 拼图；文本/检索 → 各自缓存）——非阻塞。
+    /// 包2 2a：`collect_any` 捕获「本帧是否有异步结果落地」（slots/pending_drops 变化），
+    /// 是预算几何缓存复用的失效源之一。**硬性约束（包6）**：9 个 `cx.notify()` 的
+    /// **次数与条件**与拆前内联逐字节一致（每个 collect 返回真才 notify，纯串行短路无合并）。
+    fn collect_all_results(&mut self, cx: &mut Context<Self>, scale_factor: f32) -> bool {
+        let mut collect_any = false;
         if self.collect_thumb_results() {
+            collect_any = true;
             cx.notify();
         }
         if self.collect_mid_results() {
+            collect_any = true;
             cx.notify();
         }
         if self.collect_text_results() {
+            collect_any = true;
             cx.notify();
         }
         if self.collect_image_results() {
+            collect_any = true;
             cx.notify();
         }
         if self.collect_search_results() {
+            collect_any = true;
             cx.notify();
         }
         // 封面（首屏整页锐化）先于瓦片收集：一个 render 即铺满首屏，立即清晰
         if self.collect_cover_results(scale_factor) {
+            collect_any = true;
             cx.notify();
         }
         // F4 空闲预取走廊结果收集（0.5 密度整页底图，独立于封面/瓦片密度守卫）。
         if self.collect_prefetch_cover_results(scale_factor) {
+            collect_any = true;
             cx.notify();
         }
         if self.collect_tile_results(scale_factor) {
+            collect_any = true;
             cx.notify();
         }
         // 重着色刷新结果收集（切档不重栅：worker 对缓存原图现算的新着色副本，替换显示位图）。
         if self.collect_recolor_results(scale_factor) {
+            collect_any = true;
             cx.notify();
         }
+        collect_any
+    }
 
-        // 2) 滚动速度估计（EMA，px/帧）+ 迟滞判定 + 滚动方向（F2 封面单向预取用）
+    /// 2) 滚动速度估计（EMA，px/帧）+ 迟滞判定 + 滚动方向（F2 封面单向预取用）。返回
+    /// `was_fast` = **上一帧**快速态（`update_fast_flag` 末尾才覆写为当前态，此处取样作
+    /// 批S1 边界世代步进/停滚回账的下降沿判定基准）。
+    fn estimate_scroll_speed(&mut self, scroll_y: f32) -> bool {
         let jump = scroll_y - self.last_scroll_y;
         // 方向：>0 向下（页号增大）、<0 向上；delta==0（静止帧）保持上一方向（迟滞，
         // 稳态封面窗口不因「停稳」扩回对称 ±1）。缩放（`adjust_zoom` 同比缩放偏移）只在
@@ -268,28 +377,56 @@ impl PdfViewer {
         // 令落点封面立刻可被 Slow/Idle 调度消费（拖拽停稳不再等 150-250ms 的指数衰减）。
         self.update_stop_detection(dy);
         self.last_scroll_y = scroll_y;
+        was_fast
+    }
 
-        let viewport_h = f32::from(self.scroll.bounds().size.height);
-        // A 线：分页页拍（Facing）调度窗改走**分页几何**（`paged_schedule_window`：
-        // 可见行页区间 ±PAGED_WINDOW_ROWS 行）——连续 `keep_window` 按连续页高 ±MARGIN 选页，
-        // 竖排页 + 宽视口下分页行高 ≈ 视口 < 连续页高，可见页会漂出 ±3 连续窗 → 显示页
-        // L0/L0.5/走廊/封面全部不被请求、长驻「加载中」（主因 1/2）。非分页/无快照回落连续。
-        let (start, end) = self
-            .paged_schedule_window(scroll_y, viewport_h)
-            .unwrap_or_else(|| {
-                keep_window(
-                    &self.dims,
-                    &self.page_tops,
-                    page_width,
-                    scroll_y,
-                    viewport_h,
-                )
-            });
+    /// 3) 调度窗：分页页拍（Facing）走分页几何（[`Self::paged_schedule_window`]，可见行页
+    /// 区间 ±[`config::pdf::PAGED_WINDOW_ROWS`] 行）；非分页 / 无快照回落连续
+    /// [`keep_window`]（按连续页高 ±MARGIN 选页）。A 线：分页行高 ≈ 视口 < 连续页高，
+    /// 否则可见页会漂出连续窗 → 显示页长驻「加载中」（主因 1/2）。
+    fn schedule_window(&self, scroll_y: f32, page_width: f32, viewport_h: f32) -> (usize, usize) {
+        self.paged_schedule_window(scroll_y, viewport_h).unwrap_or_else(|| {
+            keep_window(
+                &self.dims,
+                &self.page_tops,
+                page_width,
+                scroll_y,
+                viewport_h,
+            )
+        })
+    }
 
-        // 2.4) **动态瓦片预算 + 钉住集 + R4 均匀降级状态机**（每帧，含静态帧门控早退帧——
-        // 门控帧也须推进降级计数/保持钉住状态一致，跳过会让「静态 N 帧」解码停在 0）。
-        // 计算本帧预算/pinned（`evict_tiles` 消费）与降级激活（远距离页放不下 → 均匀 0.5 底）；
-        // 返回本帧因降级退休的 cover/清出的瓦片（入 `pending_drops` 下帧 drop_image）。
+    /// 2.4) **动态瓦片预算 + 钉住集 + R4 均匀降级状态机**（每帧，含静态帧门控早退帧——
+    /// 门控帧也须推进降级计数/保持钉住状态一致，跳过会让「静态 N 帧」解码停在 0）。
+    /// 计算本帧预算/pinned（`evict_tiles` 消费）与降级激活（远距离页放不下 → 均匀 0.5 底）；
+    /// 返回本帧因降级退休的 cover/清出的瓦片（入 `pending_drops` 下帧 drop_image）。
+    ///
+    /// 包2 2a：静态度（sig 未变 + 非缩放 + 非快速 + 无异步结果/无待弃）→ 预算阶段几何
+    /// **复用上帧缓存**（`budget_geom_cache`，`visible_page_span`+逐页 `page_tile_window`
+    /// 重推归零），降级计数/钉住/候选账务照常推进（输出恒等）。失效源列全：scroll/zoom/
+    /// viewport/pages/分页特征（`WindowSig` = `idle_sig`）+ wrap 宽/分页态（预算内
+    /// `BudgetGeomKey`）+ 异步 collect 落地（`collect_any`）+ 待弃非空（`pending_drops`）
+    /// + 快速带（`prev_fast`）+ `zoom_armed`。任一变化 → 走原路径全量重推。
+    /// 返回 `(sig, idle_sig)`：`sig` 供本帧末 `window_sig` 更新、`idle_sig` 供静态帧门控
+    /// 共用（同一判定）。
+    fn budget_and_degrade(
+        &mut self,
+        window: &mut Window,
+        start: usize,
+        end: usize,
+        scroll_y: f32,
+        viewport_h: f32,
+        page_width: f32,
+        scale_factor: f32,
+        collect_any: bool,
+    ) -> (WindowSig, bool) {
+        let sig = WindowSig::of(self, scroll_y, page_width, scale_factor, viewport_h);
+        let idle_sig = self.window_sig.is_some_and(|s| s == sig);
+        let allow_geom_reuse = idle_sig
+            && !self.zoom_armed
+            && !self.prev_fast
+            && !collect_any
+            && self.pending_drops.is_empty();
         let degrade_drops = self.update_tile_budget_and_degrade(
             start,
             end,
@@ -297,20 +434,33 @@ impl PdfViewer {
             viewport_h,
             page_width,
             scale_factor,
+            allow_geom_reuse,
             window,
         );
         self.pending_drops.extend(degrade_drops);
+        (sig, idle_sig)
+    }
 
-        // 2.5) **静态帧门控（Sprint 5）**：滚动/缩放/DPI/视口/页数全未变 + 在途清空 +
-        //      上帧已常态调度确认无待派（`window_settled`）→ 本帧 keep_window/内存封顶/
-        //      schedule/evict 全部跳过。调度是异步投机——跳过只影响后续滚动时冷片延迟，
-        //      恢复帧立即补调；首帧（sig=None）、加载/缩放/尺寸变化帧、任何「在途未决」
-        //      帧、快速拖动帧都绝不门（防贴图迟滞）。跳过帧不采样泵（无在途 + 视口非空
-        //      + 非快速 → `pump_still_needed` 本就为 false，早退不改变任何泵语义）。
-        let sig = WindowSig::of(self, scroll_y, page_width, scale_factor, viewport_h);
-        let idle_sig = self.window_sig.is_some_and(|s| s == sig);
-        // S3：缩放防抖（zoom_armed）期**必不门**——静态帧早退会跳过 S3 的 idle 计数，
-        // 缩放事件后只剩一帧渲染，`zoom_idle_frames` 到不了 3 帧、防抖永不收口。
+    /// 2.5) **静态帧门控（Sprint 5）**：滚动/缩放/DPI/视口/页数全未变 + 在途清空 +
+    ///      上帧已常态调度确认无待派（`window_settled`）→ 本帧 keep_window/内存封顶/
+    ///      schedule/evict 全部跳过。命中返回 `true`（idle 分支已执行走廊预取 + 泵 + 探针），
+    ///      调用方**立即早退**。调度是异步投机——跳过只影响后续滚动时冷片延迟，恢复帧立即
+    ///      补调；首帧（sig=None）、加载/缩放/尺寸变化帧、任何「在途未决」帧、快速拖动帧都
+    ///      绝不门（防贴图迟滞）。跳过帧不采样泵（无在途 + 视口非空 + 非快速 →
+    ///      `pump_still_needed` 本就为 false，早退不改变任何泵语义）。
+    ///      S3：缩放防抖（zoom_armed）期**必不门**——静态帧早退会跳过 S3 的 idle 计数，
+    ///      缩放事件后只剩一帧渲染，`zoom_idle_frames` 到不了 3 帧、防抖永不收口。
+    fn try_static_idle_gate(
+        &mut self,
+        cx: &mut Context<Self>,
+        scroll_y: f32,
+        viewport_h: f32,
+        page_width: f32,
+        scale_factor: f32,
+        start: usize,
+        end: usize,
+        idle_sig: bool,
+    ) -> bool {
         if idle_sig
             && self.window_settled
             && !self.prev_fast
@@ -396,18 +546,14 @@ impl PdfViewer {
                     }
                 }
             }
-            return;
+            return true;
         }
+        false
+    }
 
-        // `start`/`end` 已在 2.4 处计算（keep_window 同源），此处直接沿用。
-        let center = (start + end) / 2;
-        // L1.1 大跳检测（每帧 update_fast_flag 后、调度前）：当前可见中心页位移超过
-        // JUMP_PAGES_THRESHOLD → 置 jump_armed/jump_target + nav_gen++ 并清掉旧世代在途
-        // 条目（预算立即释放）；快速连续跳每帧重算落点、后到覆盖先到。
-        self.update_nav_jump(start, end, page_width, scroll_y, viewport_h, window);
-
-        // 4) L0 缩略图内存封顶：保留数超 THUMB_CACHE_PAGES 时丢离视口中心最远的，
-        //    拆除走 `drop_image`（显式下线 GPU 纹理工卡，否则仅丢 Arc 会累积显存提交）。
+    /// 4) L0 缩略图内存封顶：保留数超 [`THUMB_CACHE_PAGES`] 时丢离视口中心最远的，
+    ///    拆除走 `drop_image`（显式下线 GPU 纹理工卡，否则仅丢 Arc 会累积显存提交）。
+    fn cap_thumb_retained(&mut self, window: &mut Window, cx: &mut Context<Self>, center: usize) {
         let thumb_retained = self.slots.iter().filter(|s| s.thumb.is_some()).count();
         if thumb_retained > THUMB_CACHE_PAGES {
             let mut th_candidates: Vec<(usize, u64)> = self
@@ -431,8 +577,11 @@ impl PdfViewer {
                 cx.drop_image(arc, Some(window));
             }
         }
-        // 5) L0.5 中清内存封顶：中清页（~1.5MB/张）数量硬顶。删除统一走 `pending_drops`
-        //    （下一帧开头 `cx.drop_image` 显式下线 GPU 纹理，防显存/提交内存缓慢累积）。
+    }
+
+    /// 5) L0.5 中清内存封顶：中清页（~1.5MB/张）数量硬顶。删除统一走 `pending_drops`
+    ///    （下一帧开头 `cx.drop_image` 显式下线 GPU 纹理，防显存/提交内存缓慢累积）。
+    fn cap_mid_retained(&mut self, start: usize, end: usize) {
         let mid_retained = self.slots.iter().filter(|s| s.mid.is_some()).count();
         if mid_retained > MID_CACHE_PAGES {
             // LRU 先与槽同步（删除即丢引用，保证预算与队列一致），再按 LRU 淘汰。
@@ -476,11 +625,26 @@ impl PdfViewer {
             }
             self.pending_drops.extend(dropped);
         }
+    }
 
-        // 6) 调度（F3 三速分带）：常态（Idle/Slow）→ 瓦片+封面（瓦片先派防封面堵小片）；
-        //    中速带（Fast）→ 满密度封面优先、封面不可负担页回退中清/缩略占位；
-        //    高速带（VeryFast）→ 纯平移不派新栅格（含占位，渲染队列不加活），新进页由 F4
-        //    预取走廊兜底。之后统一做瓦片字节预算淘汰。
+    /// 6) 调度（F3 三速分带）：常态（Idle/Slow）→ 瓦片+封面（瓦片先派防封面堵小片）；
+    ///    中速带（Fast）→ 满密度封面优先、封面不可负担页回退中清/缩略占位；
+    ///    高速带（VeryFast）→ 纯平移不派新栅格（含占位，渲染队列不加活），新进页由 F4
+    ///    预取走廊兜底。之后统一做瓦片字节预算淘汰。
+    ///    内含（保序，与旧内联逐字节一致）：L1.2 落点直达使命结束清零 → S3 缩放防抖收口
+    ///    （zoom_armed 推进 reloc/drop_stale/harvest + debounce 到期收口）→ 批S1 快速带
+    ///    边界世代步进（`was_fast` 为上游保存的上一帧快速态）→ 三速 match 派发。
+    fn dispatch_three_speed(
+        &mut self,
+        window: &mut Window,
+        start: usize,
+        end: usize,
+        scroll_y: f32,
+        viewport_h: f32,
+        page_width: f32,
+        scale_factor: f32,
+        was_fast: bool,
+    ) {
         // L1.2：速度离开 VeryFast → 落点直达使命结束（后续由停稳/常态调度接管），清零
         // `jump_armed`/`jump_target`——防止旧落点标记在下次高速带残留派发旧窗封面。
         if self.speed_state != SpeedState::VeryFast {
@@ -612,6 +776,22 @@ impl PdfViewer {
                 }
             }
         }
+    }
+
+    /// 非 idle 帧（窗口有移动/调度运行）的回收与 settle，保序（与旧内联逐字节一致）：
+    /// 收回廊外旧廊封面（距离 LRU + 字节预算）→ 瓦片字节预算淘汰 → S5 高倍 cover 回收
+    /// （按可见矩形对账）→ D2 settle 收口清基（新全密整组到位清 `zoom_base`）→ 清尾帧
+    /// 走廊补派。中心页分页下走分页可见中心（与 idle 分支同口径），防深页「给错的页」派廊封面。
+    fn evict_settle(
+        &mut self,
+        window: &mut Window,
+        start: usize,
+        end: usize,
+        scroll_y: f32,
+        viewport_h: f32,
+        page_width: f32,
+        scale_factor: f32,
+    ) {
         // F4/B：非 idle 帧（窗口有移动/调度运行）按当前可见中心收回走廊窗外的旧廊封面
         // （距离 LRU + 字节预算）。idle 静置期的挂在 idle 分支的 `maybe_prefetch_corridor` 内。
         // A 线：中心页分页下走分页可见中心（与 idle 分支同口径），防深页「给错的页」派廊封面。
@@ -649,17 +829,37 @@ impl PdfViewer {
         // F4/B：清尾帧（非快速 + 四主队列全空）也尝试派发走廊——「最后一帧工作清空后泵
         // 须续出几帧把走廊填掉」，否则没有任何 idle 帧会到来（泵在清尾帧即停）。
         self.maybe_prefetch_corridor(vis_first, page_width, scale_factor);
+    }
 
-        // 更新门控状态（本轮已真实跑过调度）：签名对齐当前帧；settled = 非快速态
-        // 且调度后无在途瓦片/封面（即确认「已无待派的新 tile 请求」→ 下帧可门）。
-        // 快速态（占位调度）或仍有在途 → settled=false，绝不允许静态帧跳过调度。
-        self.window_sig = Some(sig);
-        self.window_settled =
-            !self.prev_fast && self.pending_tiles.is_empty() && self.pending_cover.is_empty();
-
-        // 7) 瓦片在途自刷新：若无用户输入就没有下一次重绘，而瓦片结果要等下一次
-        //    `ensure_window` 才收集——启动 ~16ms 泵直到在途瓦片清空（静置也能出图）。
-        self.ensure_tile_pump(cx);
+    /// `(page, frac)` 阅读进度恢复的**目标滚动 sy**（包4 4a **单源**，K153）：
+    /// Facing/连续两分支公式逐字节保持原值，收敛为唯一实现——`apply_restore_pending`
+    /// 与 `switch.rs::restore_target_scroll_y`（A3 白帧守卫投影）的**两处旧内联**各一行
+    /// 调用本函数（原 switch.rs 注释自曝「与 ensure.rs 逐式一致——须同步两处」的漂移
+    /// 战场，2026-12-02 重影/对不齐根因）。paged 分支 `r = page_row_of(k)`、`sy =
+    /// frac_to_offset(row_top, cell_h[k], frac, zoom)`（行顶 + frac·该页自身高 ×zoom，
+    /// 与 reading_progress 保存侧互逆，`paged_max_scroll` 夹）；连续分支
+    /// `sy = top[k] + frac·disp_h[k]`（`total_height` 夹）。
+    pub(crate) fn restore_scroll_y(&self, page: usize, frac: f32) -> f32 {
+        let k = page.min(self.dims.len().saturating_sub(1));
+        if self.paged_mode_active()
+            && let Some(layout) = self.paged_layout_cell.borrow().as_ref()
+            && layout.cols > 0
+        {
+            let zoom = self.zoom.max(0.01);
+            let r = crate::pdf::layout::page_row_of(layout, k);
+            let row_top = layout.row_top[r];
+            let cell_h = layout
+                .cell_h
+                .get(k)
+                .copied()
+                .unwrap_or_else(|| layout.row_height(r));
+            crate::pdf::layout::frac_to_offset(row_top, cell_h, frac.clamp(0.0, 1.0), zoom)
+                .clamp(0.0, self.paged_max_scroll())
+        } else {
+            let disp_h = display_height(self.dims[k], self.page_width()).max(1.0);
+            let top = self.page_tops.get(k).copied().unwrap_or(0.0);
+            (top + frac.clamp(0.0, 1.0) * disp_h).min(self.total_height.max(0.0))
+        }
     }
 
     /// 应用「阅读进度恢复待落地滚动」`restore_pending`（若有）：分页/连续两分支与原 ensure
@@ -669,51 +869,24 @@ impl PdfViewer {
         let Some((page, frac)) = self.restore_pending.take() else {
             return;
         };
+        let k = page.min(self.dims.len().saturating_sub(1));
         // 分页分支：`(page, frac)` → 行 `r = page/cols`、显示口径 `sy = 行顶×zoom +
         // frac·**该页自身高 cell_h[page]**×zoom`（与 `reading_progress()` 分页保存侧互逆，
         // 页内 frac 同分母）；并把 sticky 列钉到 `page % cols`——连续→Facing 时连续侧
         // `page` 已含「读者实际在读的页（含右/奇页）」，其列即 sticky 记忆，此后再切回
         // 连续按同列解析零漂移。受 `paged_max_scroll` 夹。
-        let paged_applied = if self.paged_mode_active()
+        // 换算 = `restore_scroll_y`（包4 4a 单源，与 switch 投影共用；下面只保留副作用）。
+        let paged_applied = self.paged_mode_active()
+            && self.paged_layout_cell.borrow().as_ref().is_some_and(|l| l.cols > 0);
+        if paged_applied
             && let Some(layout) = self.paged_layout_cell.borrow().as_ref()
-            && layout.cols > 0
         {
-            let zoom = self.zoom.max(0.01);
-            let k = page.min(self.dims.len().saturating_sub(1));
-            // D3 簇 1 单源：`r = page_row_of(k)`、显示偏移 `sy = frac_to_offset(row_top,
-            // cell_h, frac, zoom)`（行顶 + frac·该页自身高，×zoom；与 reading_progress 分页
-            // 保存侧互逆，页内 frac 同分母）；sticky 列仍钉到 `page % cols`。
-            let r = crate::pdf::layout::page_row_of(layout, k);
-            if layout.cols > 0 {
-                self.facing_anchor_col = k % layout.cols;
-            }
-            let row_top = layout.row_top[r];
-            // 页内 frac 分母用该页自身高（行内两页不等高时，行高会把 frac 失真放大；
-            // 用 cell_h[page] 与 reading_progress 分页分支同分母，往返精确）。
-            let cell_h = layout
-                .cell_h
-                .get(k)
-                .copied()
-                .unwrap_or_else(|| layout.row_height(r));
-            let sy = crate::pdf::layout::frac_to_offset(
-                row_top,
-                cell_h,
-                frac.clamp(0.0, 1.0),
-                zoom,
-            )
-            .clamp(0.0, self.paged_max_scroll());
-            self.scroll.set_offset(gpui::point(px(0.), px(-sy)));
+            self.facing_anchor_col = k % layout.cols;
+        }
+        let sy = self.restore_scroll_y(page, frac);
+        self.scroll.set_offset(gpui::point(px(0.), px(-sy)));
+        if paged_applied {
             self.last_scroll_y = sy;
-            true
-        } else {
-            false
-        };
-        if !paged_applied {
-            let k = page.min(self.dims.len().saturating_sub(1));
-            let disp_h = display_height(self.dims[k], self.page_width()).max(1.0);
-            let top = self.page_tops.get(k).copied().unwrap_or(0.0);
-            let sy = (top + frac.clamp(0.0, 1.0) * disp_h).min(self.total_height.max(0.0));
-            self.scroll.set_offset(gpui::point(px(0.), px(-sy)));
         }
     }
 

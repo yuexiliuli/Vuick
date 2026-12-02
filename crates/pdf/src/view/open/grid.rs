@@ -7,20 +7,10 @@ use crate::pdf::parser::grid_bucket_width;
 impl PdfViewer {
     /// 网格模式滚动容器可视区 `(宽, 高)`：容器已布局回真实 bounds；首帧 bounds=0 回退
     /// 窗口尺寸（与 `wrap_width` 首帧口径一致），两轴夹 ≥1 防退化布局。
+    /// **包4 4d 单源**：收敛进公共 [`crate::pdf::view::scroll_viewport`]（与 `paged_viewport`
+    /// 逐行同构收敛；`grid_zoom_viewport_w` 的 `last_grid_viewport_w` 兜底语义不同，不动）。
     pub(crate) fn grid_viewport(&self, window: &Window) -> (f32, f32) {
-        let bw = f32::from(self.grid_scroll.bounds().size.width);
-        let bh = f32::from(self.grid_scroll.bounds().size.height);
-        let w = if bw > 0.0 {
-            bw
-        } else {
-            window.bounds().size.width.as_f32()
-        };
-        let h = if bh > 0.0 {
-            bh
-        } else {
-            window.bounds().size.height.as_f32()
-        };
-        (w.max(1.0), h.max(1.0))
+        scroll_viewport(&self.grid_scroll, window)
     }
     /// 本线 A：进入网格「以当前阅读页为焦点」的**目标滚动偏移**（内容 y，正向向下）——读
     /// `grid_pending_entry_page` 所在行 `r = p / cols`，把「该行中心」对齐视口中心：
@@ -39,7 +29,11 @@ impl PdfViewer {
     /// `grid_entry_scroll_off` 的**共享布局变体**（2026-12-02 性能修复）：pump 进网格每帧已算好
     /// 一次 `grid_layout`，把 `layout` + 视口高传进来即免逐页重建（K153——同一公式同输入 → 同值，
     /// 滑动过渡全帧共享该布局，字节一致）。`ensure_window_grid` 仍走原入口（自算布局，语义不变）。
-    pub(crate) fn grid_entry_scroll_off_with(&self, layout: &GridLayout, viewport_h: f32) -> Option<f32> {
+    pub(crate) fn grid_entry_scroll_off_with(
+        &self,
+        layout: &GridLayout,
+        viewport_h: f32,
+    ) -> Option<f32> {
         let page = self.grid_pending_entry_page?;
         if self.dims.is_empty() {
             return None;
@@ -69,26 +63,30 @@ impl PdfViewer {
     /// 指纹缓存（输入 = `grid_layout_dims` / `grid_card_width` / 视口宽）的唯一计算点——
     /// 本帧所有消费点（render / prewarm / 风暴中心 / schedule / evict / compact / switch
     /// pump）从本方法取**同一输入 → 同一值**（K153），同帧只重建/克隆一次，杜绝多消费点
-    /// 各自重复 `grid_layout` 的 O(rows) 分配。命中 → 克隆返回（每帧一次 O(rows) clone 远
-    /// 好于多消费点各自 O(rows) 重算）；miss → 重建并写回缓存。`window`：
+    /// 各自重复 `grid_layout` 的 O(rows) 分配。命中 → `Arc<GridLayout>` clone 返回（O(1)
+    /// 引用计数，包1 1b——不再每调用整份 O(rows) 克隆；原版本帧一次 O(rows) clone 进一步
+    /// 归零）；miss → 重建并写回缓存。`window`：
     /// - `Some` → 用 `grid_viewport(w).0`（与 render 侧每帧口径逐式一致）；
     /// - `None` → 用 `grid_scroll` 自身 bounds 宽（进入网格/缩放/退出网格无窗口路径），
     ///   `.max(1.0)` 防退化（口径原子保留）。
-    pub(crate) fn grid_layout_cached(&self, window: Option<&Window>) -> GridLayout {
+    /// 指纹 = O(1) 归并（包1 1a）：dims FNV 哈希由 [`PdfViewer::grid_dims_hash`] 预维护读入，
+    /// 命中判断不再对全部页逐项重哈希（值 == 旧 `GridFingerprint::of` 逐项 FNV，同
+    /// `dims_fnv_hash` 循环 → 指纹语义不变，K153 几何逐字节不变）。
+    pub(crate) fn grid_layout_cached(&self, window: Option<&Window>) -> std::sync::Arc<GridLayout> {
         let vw = match window {
             Some(w) => self.grid_viewport(w).0,
             None => f32::from(self.grid_scroll.bounds().size.width).max(1.0),
         };
         let grid_dims = self.grid_layout_dims();
         let card_w = self.grid_card_width();
-        let fp = GridFingerprint::of(grid_dims, card_w, vw);
+        let fp = GridFingerprint::of(grid_dims.len(), self.grid_dims_hash, card_w, vw);
         let mut cache = self.grid_layout_cache.borrow_mut();
         if let Some((cached_fp, cached)) = cache.as_ref()
             && *cached_fp == fp
         {
             return cached.clone();
         }
-        let fresh = grid_layout(grid_dims, card_w, GRID_GAP, GRID_PADDING, vw);
+        let fresh = std::sync::Arc::new(grid_layout(grid_dims, card_w, GRID_GAP, GRID_PADDING, vw));
         *cache = Some((fp, fresh.clone()));
         fresh
     }
@@ -260,11 +258,7 @@ impl PdfViewer {
         let Some(&dim) = self.dims.get(page) else {
             return false;
         };
-        let grid_density = render_scale(
-            self.grid_card_width(),
-            self.scale_factor.max(1.0),
-            dim.0,
-        );
+        let grid_density = render_scale(self.grid_card_width(), self.scale_factor.max(1.0), dim.0);
         slot.cover.is_some() && slot.cover_scale + 1e-4 >= grid_density
     }
     /// 网格卡「此页可否上屏」**统一判据**（B2a，Folio organizer 语义「凡有图即上屏」；body

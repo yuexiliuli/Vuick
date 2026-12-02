@@ -54,7 +54,10 @@ impl PdfViewer {
         // 只在拖拽中读上一帧布局算插入位），避免每帧全量 `clone` 一份 GridLayout；
         // 进入拖拽后下一帧自会重新写入（on_drag 建立拖拽态 → 本帧/下帧写快照）。
         if self.grid_drag.is_some() {
-            *self.grid_layout_cell.borrow_mut() = Some(layout.clone());
+            // 拖拽快照**深克隆独立持有**（包1 1b：缓存改 `Arc` 后此处 `layout` 是
+            // `&Arc<GridLayout>`，必须解引用再 clone——存 Arc 复用会与缓存共享别名，
+            // 改动语义 = 突变别名；保持既有「快照 = 独立 owned GridLayout」不变式）。
+            *self.grid_layout_cell.borrow_mut() = Some((*layout).clone());
         }
         let offset = f32::from(-self.grid_scroll.offset().y);
         // 行带虚拟化：仅物化「可视行 ±1 行」的页卡，其余不建 DOM（对齐页列虚拟化口径）。

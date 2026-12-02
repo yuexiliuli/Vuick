@@ -33,6 +33,7 @@ impl PdfViewer {
         viewport_h: f32,
         page_width: f32,
         scale_factor: f32,
+        allow_geom_reuse: bool,
         window: &Window,
     ) -> Vec<Arc<RenderImage>> {
         // P2 R8：门控激活（GPU + FullBand + ink）时瓦片按单通道亮度编码（1BPP），单格名义
@@ -51,13 +52,68 @@ impl PdfViewer {
             self.tile_budget_state = None;
             self.degrade_frames.clear();
             self.recover_degraded();
+            // 无可几何（空窗/未布局）：缓存清空（下帧从零重建，防旧 key 误命中）。
+            self.budget_geom_cache = None;
             return drops;
         }
         let end = end.min(n - 1);
         let wrap_w = self.wrap_width(window, page_width);
-        // ① 各可见页钉住几何（页 → (格数, 行中心)）。
-        let (v_first, v_last) =
-            self.visible_page_span(start, end, scroll_y, viewport_h, page_width, window);
+        // ---- ①' 几何（包2 2a）：key 命中 + 调用方允许静态复用 → 直接用缓存 span/窗口，
+        // 零 `visible_page_span`/`page_tile_window`（静态帧判别：pre/post 几何计数）；否则
+        // 重推并把**纯几何**（span + 逐可见页瓦片窗口）写回 `budget_geom_cache`。demand/
+        // mid_row 是会计派生（随当前 bpp/窗口），不入缓存、每帧重算 → 输出与全量重推
+        // 逐字节恒等。----
+        let key = BudgetGeomKey {
+            start,
+            end,
+            scroll_y_bits: scroll_y.to_bits(),
+            viewport_h_bits: viewport_h.to_bits(),
+            page_width_bits: page_width.to_bits(),
+            scale_factor_bits: scale_factor.to_bits(),
+            wrap_w_bits: wrap_w.to_bits(),
+            paged: self.paged_mode_active(),
+        };
+        let reuse = allow_geom_reuse && self.budget_geom_cache.as_ref().is_some_and(|c| c.key == key);
+        let (v_first, v_last, pin_windows) = if reuse {
+            let c = self.budget_geom_cache.as_ref().unwrap();
+            (c.vis_span.0, c.vis_span.1, c.pin_windows.clone())
+        } else {
+            // 整窗可见扫描（帧头一次，与 update_nav_jump 共用同一值）。
+            let vis_span = if viewport_h > 0.0 {
+                self.visible_page_span(start, end, scroll_y, viewport_h, page_width, window)
+            } else {
+                (None, None)
+            };
+            let (vf, vl) = vis_span;
+            let mut pw: Vec<(usize, (u32, u32, u32, u32))> = Vec::new();
+            if let (Some(f), Some(l)) = (vf, vl) {
+                let l = l.min(n - 1);
+                for page in f..=l {
+                    // B 线：钉住几何/密度走页卡显示尺寸（分页 = paged_display_rect、连续 =
+                    // page_width），与 schedule/evict 共用 `page_tile_window` 单一几何链
+                    // （K153，disp_h 同一真源）。
+                    let Some((_, _, _, _, _, (r0, c0, r1, c1))) = self.page_tile_window(
+                        page,
+                        scroll_y,
+                        viewport_h,
+                        page_width,
+                        wrap_w,
+                        scale_factor,
+                    ) else {
+                        continue;
+                    };
+                    pw.push((page, (r0, c0, r1, c1)));
+                }
+            }
+            self.budget_geom_cache = Some(BudgetGeomCache {
+                key,
+                vis_span,
+                pin_windows: pw.clone(),
+            });
+            (vf, vl, pw)
+        };
+        // ① 各可见页钉住几何（页 → (格数, 行中心)）：从几何产出（缓存复用 or 本帧重推）
+        // 重建 pins（demand 按当前 bpp、mid_row/window 纯几何派生），会计与降级全链照常。
         let (Some(vis_first), Some(vis_last)) = (v_first, v_last) else {
             self.tile_budget_state = Some(TileBudgetState {
                 budget: TILE_CACHE_BYTES,
@@ -75,22 +131,20 @@ impl PdfViewer {
         struct Pin {
             demand: u64,
             mid_row: u32,
+            /// 瓦片窗口 `(r0, c0, r1, c1)`：loop1 算一次、钉住枚举两处复用——原实现
+            /// 在逐页 loop1 + 钉住 loop（未触顶/触顶两支）各调一次 `page_tile_window`
+            /// = 每可见页 2-3 次同参重复求值（帧内同参去重，包1 1c，字节不变）。
+            window: (u32, u32, u32, u32),
         }
-        let mut pins: Vec<(usize, Pin)> = Vec::new();
-        for page in vis_first..=vis_last {
-            // B 线：钉住几何/密度走页卡显示尺寸（分页 = paged_display_rect、连续 = page_width），
-            // 与 schedule/evict 共用 `page_tile_window` 单一几何链（K153，disp_h 同一真源）。
-            let Some((_, _, _, _, _, (r0, c0, r1, c1))) =
-                self.page_tile_window(page, scroll_y, viewport_h, page_width, wrap_w, scale_factor)
-            else {
-                continue;
-            };
+        let mut pins: Vec<(usize, Pin)> = Vec::with_capacity(pin_windows.len());
+        for (page, (r0, c0, r1, c1)) in pin_windows {
             let cells = (r1 - r0 + 1) as u64 * (c1 - c0 + 1) as u64;
             pins.push((
                 page,
                 Pin {
                     demand: demand_of(cells),
                     mid_row: (r0 + r1) / 2,
+                    window: (r0, c0, r1, c1),
                 },
             ));
         }
@@ -105,16 +159,7 @@ impl PdfViewer {
             let mut mid_rows = HashMap::new();
             for &(page, pin) in &pins {
                 mid_rows.insert(page, pin.mid_row);
-                let Some((_, _, _, _, _, (r0, c0, r1, c1))) = self.page_tile_window(
-                    page,
-                    scroll_y,
-                    viewport_h,
-                    page_width,
-                    wrap_w,
-                    scale_factor,
-                ) else {
-                    continue;
-                };
+                let (r0, c0, r1, c1) = pin.window;
                 for row in r0..=r1 {
                     for col in c0..=c1 {
                         pinned.insert((page, row, col));
@@ -181,11 +226,7 @@ impl PdfViewer {
                 continue;
             }
             mid_rows.insert(page, pin.mid_row);
-            let Some((_, _, _, _, _, (r0, c0, r1, c1))) =
-                self.page_tile_window(page, scroll_y, viewport_h, page_width, wrap_w, scale_factor)
-            else {
-                continue;
-            };
+            let (r0, c0, r1, c1) = pin.window;
             for row in r0..=r1 {
                 for col in c0..=c1 {
                     pinned.insert((page, row, col));

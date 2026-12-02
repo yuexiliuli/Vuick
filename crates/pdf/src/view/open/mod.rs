@@ -5,6 +5,9 @@
 //! 本模块保留打开/加载核心、状态访问器、阅读导航、分页几何与自由辅助函数。
 
 use super::*;
+// 包5 I2：`spawn_open` 泛型打开 Future 尾样板的 trait / 返回类型（与 ops.rs 共享尾样板）。
+use gpui::Task;
+use std::future::Future;
 
 mod annot;
 mod grid;
@@ -136,6 +139,7 @@ impl PdfViewer {
             doc_id: 0,
             dims: Vec::new(),
             dims_hash: super::dims_fnv_hash(&[]),
+            grid_dims_hash: super::dims_fnv_hash(&[]),
             page_layout_dims: Vec::new(),
             pending_rotation: None,
             page_tops: Vec::new(),
@@ -151,6 +155,7 @@ impl PdfViewer {
             pending_recolor: None,
             tile_bytes: 0,
             tile_budget_state: None,
+            budget_geom_cache: None,
             degrade_frames: HashMap::new(),
             degraded: HashSet::new(),
             tile_budget_cap_override: None,
@@ -262,28 +267,26 @@ impl PdfViewer {
         this.start_load(cx);
         this
     }
-    /// 后台加载：读文件 + 经单例 pdfium 工作线程解析 + 量页，完成后在主线程铺页槽。
-    /// 批G2-P1a/B：优先**路径直开**（超大文件免整档入读内存）；书签目录不再随 Open 同步
-    /// 返回（首帧不被 TOC 重文档拖后），由 [`Self::spawn_outline_fetch`] 后台异步送达填入。
-    pub(crate) fn start_load(&mut self, cx: &mut Context<Self>) {
-        // S1：磁盘新开 = 全新文档会话——网格稳定纵横比锚清空（`apply_loaded` 按当前
-        // dims 重装）、旋转待确认标记复位（防残留旧标记干扰本档 assemble 判别；旋转
-        // 标记只由 `rotate_pages` Ok 在 `open_from_bytes` 路径消费）。
-        self.page_layout_dims.clear();
-        self.pending_rotation = None;
-        // S2：磁盘新开 = 全新会话 → 旋转动画一并清（旧文档旋转动画不跨新档）。
-        self.clear_grid_rotate_anim();
-        let path = self.path.clone();
+    /// 后台打开**公共尾样板**（磁盘新开 [`Self::start_load`] 与待保存模型
+    /// [`PdfViewer::open_from_bytes`] 共用，包5 I2 收敛）：接收调用方**已构造好的打开
+    /// Future**（差异——路径直开 vs 字节打开——由调用方在 Future 里手工编织），在
+    /// `background_executor` 运行后统一落地：Ok → `apply_loaded` + 异步 outline 送达；
+    /// 弱实体已释放（关标签页 / 丢弃视图）→ `worker.close(doc_id)`（H1 防泄漏：worker 无
+    /// Drop 钩子，文档表残留只能靠显式 Close 消息回收——否则每次加载中关 tab 泄漏整份
+    /// pdfium 句柄 + 字节附件）；Err → `set_error + refresh + notify`。`open_from_bytes`
+    /// 的 Err 分支额外清 `pending_rotation`（旋转→重开失败→同页数成功重载防残留标记），
+    /// 经 `clear_pending_rotation_on_err` 参数化保留差异（逐字对齐两调用点现状）。
+    /// ⚠️ 调用方必须 `.detach()`（K37）：不 detach 句柄在 drop 即取消，打开静默不执行。
+    pub(crate) fn spawn_open(
+        &mut self,
+        open: impl Future<Output = Result<(PdfWorker, DocId, Vec<(f32, f32)>), String>> + Send + 'static,
+        clear_pending_rotation_on_err: bool,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
         cx.spawn(async move |weak, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move {
-                    // 路径直开（中文路径安全：path 不经 UTF-8 C 串，File::open 走平台宽字符）；
-                    // 失败自动回退既有字节整读打开（永不回归旧路径）。
-                    let (worker, doc_id, dims) = PdfWorker::open_from_path_fallback(&path)
-                        .map_err(|e| format!("无法启动 pdfium：{e}"))?;
-                    Ok::<_, String>((worker, doc_id, dims))
-                })
+                .spawn(async move { open.await })
                 .await;
             match result {
                 Ok((worker, doc_id, dims)) => {
@@ -307,12 +310,53 @@ impl PdfViewer {
                 Err(e) => {
                     let _ = weak.update(cx, |this, cx| {
                         this.state.set_error(e);
+                        if clear_pending_rotation_on_err {
+                            // IM3：打开失败分支清 `pending_rotation`（`rotate_pages` Ok 置位后
+                            // 本链不经过 `apply_loaded` 的 `take` 消费）——极端「旋转→重开字节
+                            // 失败→后续同页数成功重载」会被残留标记误判为旋转（stale 哨兵 +
+                            // 动画误启动）。
+                            this.pending_rotation = None;
+                        }
                         cx.refresh_windows();
                         cx.notify();
                     });
                 }
             }
         })
+    }
+    /// 后台加载：读文件 + 经单例 pdfium 工作线程解析 + 量页，完成后在主线程铺页槽。
+    /// 批G2-P1a/B：优先**路径直开**（超大文件免整档入读内存）；书签目录不再随 Open 同步
+    /// 返回（首帧不被 TOC 重文档拖后），由 [`Self::spawn_outline_fetch`] 后台异步送达填入。
+    pub(crate) fn start_load(&mut self, cx: &mut Context<Self>) {
+        // S1：磁盘新开 = 全新文档会话——网格稳定纵横比锚清空（`apply_loaded` 按当前
+        // dims 重装）、旋转待确认标记复位（防残留旧标记干扰本档 assemble 判别；旋转
+        // 标记只由 `rotate_pages` Ok 在 `open_from_bytes` 路径消费）。
+        self.page_layout_dims.clear();
+        // 评审 NIT（包1 收口）：本行是 [`PdfViewer::grid_dims_hash`] 的**第三（瞬态）写点**——
+        // 磁盘新开把稳定纵横比锚清空（`apply_loaded` 按当前 dims 重装，见其对 `grid_dims_hash`
+        // 的维护），新开档旋转态下「锚(空)≠dims」的窗口期里缓存布局仍**帧内自洽**（指纹的
+        // dims 哈希字段此刻与 grid_layout_dims() 的回退 dims 同源，不入脏），`apply_loaded`
+        // 落定即重同步——故此处无需手动改写 `grid_dims_hash`，仅史注明写点全貌（dims /
+        // page_layout_dims 之后，第三个）。
+        self.pending_rotation = None;
+        // S2：磁盘新开 = 全新会话 → 旋转动画一并清（旧文档旋转动画不跨新档）。
+        self.clear_grid_rotate_anim();
+        let path = self.path.clone();
+        // 后台尾样板收敛进 [`Self::spawn_open`]（与待保存模型 `open_from_bytes` 共用 H1
+        // 防泄漏 + 统一落地尾；差异——路径直开 vs 字节打开——在构造的 open Future 里保留，
+        // Err 分支差异经 `clear_pending_rotation_on_err` 参数化）。
+        self.spawn_open(
+            async move {
+                // 路径直开（中文路径安全：path 不经 UTF-8 C 串，File::open 走平台宽字符）；
+                // 失败自动回退既有字节整读打开（永不回归旧路径）。
+                let (worker, doc_id, dims) = PdfWorker::open_from_path_fallback(&path)
+                    .map_err(|e| format!("无法启动 pdfium：{e}"))?;
+                Ok::<_, String>((worker, doc_id, dims))
+            },
+            // 磁盘新开 Err 分支**不**清 `pending_rotation`（上方 S1 已复位）——差异保留原样。
+            false,
+            cx,
+        )
         .detach();
     }
     /// 批G2-B：后台异步提取书签目录并填入 `self.outlines`（打开返回时 outline 未阻塞）。
@@ -376,7 +420,13 @@ impl PdfViewer {
         let rot_is_rotation = rot.is_some() && self.dims.len() == prev_len;
         if !rot_is_rotation {
             self.page_layout_dims = self.dims.clone();
+            // 网格布局指纹的 dims 哈希维护（包1 1a）：稳定锚刷为当前 dims → 现态
+            // `grid_layout_dims()` == dims → 网格 dims 哈希 = `dims_hash`（一次算好，
+            // `GridFingerprint::of` 命中判断只 O(1) 读，不再每帧全页重哈希）。
+            self.grid_dims_hash = self.dims_hash;
         }
+        // 旋转 reload：稳定锚保留（网格格/行高/总高不变）→ `grid_layout_dims()` 不变 →
+        // 网格 dims 哈希不改写（上面的分支不落入）。
         // 缓存全文档最小纵横比（contain-fit 用；读缓存字段，勿每帧 O(n) 全扫 dims）。
         self.doc_min_ar = min_ar(&self.dims);
         self.outlines = outlines;
@@ -397,34 +447,10 @@ impl PdfViewer {
         // 替换槽位前，旧槽的 GPU 位图（封面/缩略/中清/瓦片）先转入 pending_drops，
         // 由下一帧 ensure_window 逐个 cx.drop_image 下线（仅丢 Arc 不 drop_image
         // 会累积显存提交，K14；写回重载路径此前漏此步 → 每次修改泄漏整页显存）。
+        // 包4 4e：整槽纹理驱逐收敛进 `drain_slot_images`（防未来新增纹理字段漏收，K14）。
         let mut old_images: Vec<std::sync::Arc<gpui::RenderImage>> = Vec::new();
         for mut slot in self.slots.drain(..) {
-            if let Some(arc) = slot.cover.take() {
-                old_images.push(arc);
-            }
-            if let Some(arc) = slot.prev_cover.take() {
-                old_images.push(arc);
-            }
-            // D2 高倍过渡活基与封面同族 GPU 纹理，reload 漏收即每次重载泄漏整页显存（K14，
-            // 与 release/invalidate_page_bitmaps_for_r8_flip 两处一致）。
-            for ts in slot.zoom_base.drain(..) {
-                old_images.push(ts.image);
-            }
-            slot.zoom_base_scale = 0.0;
-            // 预取封面与封面同族 GPU 纹理，漏收即每次重载泄漏整页显存（与 release:1757、
-            // invalidate_page_bitmaps_for_r8_flip:1643 两处一致，K14）。
-            if let Some(arc) = slot.prefetch_cover.take() {
-                old_images.push(arc);
-            }
-            if let Some(arc) = slot.thumb.take() {
-                old_images.push(arc);
-            }
-            if let Some(arc) = slot.mid.take() {
-                old_images.push(arc);
-            }
-            for (_, ts) in slot.tiles.drain() {
-                old_images.push(ts.image);
-            }
+            crate::pdf::view::drain_slot_images(&mut slot, &mut old_images);
         }
         self.pending_drops.extend(old_images);
         self.slots = vec![Slot::default(); self.dims.len()];
@@ -567,7 +593,8 @@ impl PdfViewer {
             let vh = f32::from(self.scroll.bounds().size.height);
             let r = crate::pdf::layout::page_row_of(layout, page_index);
             let cell_h = layout.cell_h.get(page_index).copied().unwrap_or(0.0);
-            let row_top_z = crate::pdf::layout::frac_to_offset(layout.row_top[r], cell_h, 0.0, zoom);
+            let row_top_z =
+                crate::pdf::layout::frac_to_offset(layout.row_top[r], cell_h, 0.0, zoom);
             let cell_h_z = cell_h * zoom;
             let mag = (row_top_z - (vh - cell_h_z) / 2.0).clamp(0.0, self.paged_max_scroll());
             self.scroll.set_offset(gpui::point(px(0.), px(-mag)));
@@ -665,9 +692,9 @@ impl PdfViewer {
         {
             let zoom = self.zoom.max(0.01);
             let content_top = scroll_y.max(0.0);
-            let vh = f32::from(self.scroll.bounds().size.height) / zoom;
-            // 布局（zoom=1）负偏移口径：内容显示 = 布局 × zoom → 布局滚动偏移 = 显示 / zoom。
-            let scroll_y_fit = -(content_top / zoom);
+            // 换算 = `paged_scroll_fit`（包4 4c 单源；`content_top` 下游 `offset_to_frac` 仍用）。
+            let (scroll_y_fit, vh) =
+                paged_scroll_fit(scroll_y, f32::from(self.scroll.bounds().size.height), zoom);
             if let Some((r0, _)) = layout.first_visible_row(scroll_y_fit, vh) {
                 let row_top = layout.row_top[r0];
                 // 页解析（D3 簇 1 单源 `row_page_of`）：行内 anchor_col 列（sticky
@@ -682,8 +709,7 @@ impl PdfViewer {
                     .copied()
                     .unwrap_or(1.0)
                     .max(f32::EPSILON);
-                let frac =
-                    crate::pdf::layout::offset_to_frac(content_top, row_top, cell_h, zoom);
+                let frac = crate::pdf::layout::offset_to_frac(content_top, row_top, cell_h, zoom);
                 return Some((page, frac, self.zoom));
             }
         }
@@ -755,9 +781,12 @@ impl PdfViewer {
             && layout.rows > 0
         {
             let zoom = self.zoom.max(0.01);
-            let content_top = f32::from(-self.scroll.offset().y).max(0.0);
-            let vh = f32::from(self.scroll.bounds().size.height) / zoom;
-            let scroll_y_fit = -(content_top / zoom);
+            // 换算 = `paged_scroll_fit`（包4 4c 单源；`content_top` 仅喂换算，可消）。
+            let (scroll_y_fit, vh) = paged_scroll_fit(
+                f32::from(-self.scroll.offset().y),
+                f32::from(self.scroll.bounds().size.height),
+                zoom,
+            );
             if let Some((r0, _)) = layout.first_visible_row(scroll_y_fit, vh) {
                 // D3 簇 1 单源：列 0（行首页）→ 页下标，再 +1 转 1 基。
                 let page = crate::pdf::layout::row_page_of(layout, r0, 0) + 1;
@@ -773,20 +802,10 @@ impl PdfViewer {
     /// bounds——分页页排复用阅读 scroll，故视口源与连续阅读一致（不同于网格的
     /// [`grid_viewport`] 读 `grid_scroll`）；首帧 `scroll.bounds()` 为 0 回退窗口尺寸
     /// （同 [`Self::wrap_width`] 首帧口径），两轴夹 ≥1 防退化布局。
+    /// **包4 4d 单源**：与 `grid_viewport` / `wrap_width` 收敛进公共
+    /// [`crate::pdf::view::scroll_viewport`]（原本 grid 与 paged 逐行同构漏收敛的漂移面）。
     pub(crate) fn paged_viewport(&self, window: &Window) -> (f32, f32) {
-        let bw = f32::from(self.scroll.bounds().size.width);
-        let bh = f32::from(self.scroll.bounds().size.height);
-        let w = if bw > 0.0 {
-            bw
-        } else {
-            window.bounds().size.width.as_f32()
-        };
-        let h = if bh > 0.0 {
-            bh
-        } else {
-            window.bounds().size.height.as_f32()
-        };
-        (w.max(1.0), h.max(1.0))
+        scroll_viewport(&self.scroll, window)
     }
     /// 设置阅读页排模式（连续/双页；状态层 + 跨模式**页对应重锚**）。
     /// - **幂等**：模式未变且不在网格态时直接返回（不重复 `notify`）。
@@ -919,9 +938,8 @@ impl PdfViewer {
         if layout.rows == 0 {
             return None;
         }
-        let zoom = self.zoom.max(0.01);
-        let scroll_y_fit = -(scroll_y.max(0.0) / zoom);
-        let vh_fit = viewport_h / zoom;
+        // 换算 = `paged_scroll_fit`（包4 4c 单源；原内联 `-(scroll_y.max(0)/zoom)` + `vh/zoom`）。
+        let (scroll_y_fit, vh_fit) = paged_scroll_fit(scroll_y, viewport_h, self.zoom.max(0.01));
         crate::pdf::layout::paged_schedule_window(
             layout,
             scroll_y_fit,
@@ -942,9 +960,8 @@ impl PdfViewer {
         if layout.rows == 0 {
             return None;
         }
-        let zoom = self.zoom.max(0.01);
-        let scroll_y_fit = -(scroll_y.max(0.0) / zoom);
-        let vh_fit = viewport_h / zoom;
+        // 换算 = `paged_scroll_fit`（包4 4c 单源）。
+        let (scroll_y_fit, vh_fit) = paged_scroll_fit(scroll_y, viewport_h, self.zoom.max(0.01));
         let (s, e) =
             crate::pdf::layout::paged_visible_pages(layout, scroll_y_fit, vh_fit, self.dims.len())?;
         Some((s + e) / 2)

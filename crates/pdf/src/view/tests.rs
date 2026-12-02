@@ -27,6 +27,7 @@ async fn ctrl_zoom_clamps_and_reanchors_scroll(cx: &mut TestAppContext) {
                 doc_id: 0,
                 dims: dims.clone(),
                 dims_hash: super::dims_fnv_hash(&dims),
+                grid_dims_hash: super::dims_fnv_hash(&dims),
                 page_layout_dims: Vec::new(),
                 pending_rotation: None,
                 grid_rotate_pending: None,
@@ -44,6 +45,7 @@ async fn ctrl_zoom_clamps_and_reanchors_scroll(cx: &mut TestAppContext) {
                 pending_recolor: None,
                 tile_bytes: 0,
                 tile_budget_state: None,
+                budget_geom_cache: None,
                 degrade_frames: HashMap::new(),
                 degraded: HashSet::new(),
                 tile_budget_cap_override: None,
@@ -446,6 +448,7 @@ async fn pending_annot_lifecycle_add_undo_delete(cx: &mut TestAppContext) {
                 worker: None,
                 doc_id: 0,
                 dims_hash: super::dims_fnv_hash(&dims),
+                grid_dims_hash: super::dims_fnv_hash(&dims),
                 dims,
                 page_layout_dims: Vec::new(),
                 pending_rotation: None,
@@ -464,6 +467,7 @@ async fn pending_annot_lifecycle_add_undo_delete(cx: &mut TestAppContext) {
                 pending_recolor: None,
                 tile_bytes: 0,
                 tile_budget_state: None,
+                budget_geom_cache: None,
                 degrade_frames: HashMap::new(),
                 degraded: HashSet::new(),
                 tile_budget_cap_override: None,
@@ -618,6 +622,7 @@ async fn recolor_setter_updates_state_without_reraster(cx: &mut TestAppContext) 
                 doc_id: 0,
                 dims: dims.clone(),
                 dims_hash: super::dims_fnv_hash(&dims),
+                grid_dims_hash: super::dims_fnv_hash(&dims),
                 page_layout_dims: Vec::new(),
                 pending_rotation: None,
                 grid_rotate_pending: None,
@@ -635,6 +640,7 @@ async fn recolor_setter_updates_state_without_reraster(cx: &mut TestAppContext) 
                 pending_recolor: None,
                 tile_bytes: 0,
                 tile_budget_state: None,
+                budget_geom_cache: None,
                 degrade_frames: HashMap::new(),
                 degraded: HashSet::new(),
                 tile_budget_cap_override: None,
@@ -788,6 +794,7 @@ fn minimal_viewer(cx: &mut gpui::Context<PdfViewer>) -> PdfViewer {
         doc_id: 0,
         dims: dims.clone(),
         dims_hash: super::dims_fnv_hash(&dims),
+        grid_dims_hash: super::dims_fnv_hash(&dims),
         page_layout_dims: Vec::new(),
         pending_rotation: None,
         grid_rotate_pending: None,
@@ -805,6 +812,7 @@ fn minimal_viewer(cx: &mut gpui::Context<PdfViewer>) -> PdfViewer {
         pending_recolor: None,
         tile_bytes: 0,
         tile_budget_state: None,
+        budget_geom_cache: None,
         degrade_frames: HashMap::new(),
         degraded: HashSet::new(),
         tile_budget_cap_override: None,
@@ -1529,6 +1537,8 @@ fn multi_page_viewer(cx: &mut gpui::Context<PdfViewer>, n: usize) -> PdfViewer {
     let (tops, total) = compute_layout(&dims, PAGE_WIDTH);
         v.dims = dims;
         v.dims_hash = super::dims_fnv_hash(&v.dims);
+        // 网格 dims 哈希同理（page_layout_dims 空 → `grid_layout_dims()` == dims）。
+        v.grid_dims_hash = super::dims_fnv_hash(&v.dims);
     v.page_tops = tops;
     v.total_height = total;
     v.slots = vec![Slot::default(); n.max(1)];
@@ -1797,6 +1807,8 @@ async fn cover_to_tile_transition_never_clears_cover(cx: &mut TestAppContext) {
             );
             v.slots[0].tile_scale = scale;
             v.slots[0].tile_bytes = 4;
+            // 1d 增量账不变量：测例直接种槽位账须同步全局账（evict 的 debug 对账断言）。
+            v.tile_bytes = v.slots.iter().map(|s| s.tile_bytes).sum();
             v.evict_tiles(0, 0, 1.0);
             assert!(
                 v.slots[0].cover.is_some(),
@@ -2166,6 +2178,8 @@ fn paged_viewer(cx: &mut gpui::Context<PdfViewer>, dims: Vec<(f32, f32)>) -> Pdf
         v.dims = dims.clone();
         // dims 直接赋值（不走 apply_loaded）：同步 dims_hash，防后续 ensure 指纹用 stale 哈希。
         v.dims_hash = super::dims_fnv_hash(&v.dims);
+        // 网格 dims 哈希同理（page_layout_dims 空 → `grid_layout_dims()` == dims）。
+        v.grid_dims_hash = super::dims_fnv_hash(&v.dims);
     // contain-fit 缓存字段同步设（测试建 viewer 不走 apply_loaded，漏设会 stale）。
     v.doc_min_ar = min_ar(&dims);
     v.page_tops = tops;
@@ -9431,6 +9445,82 @@ async fn grid_layout_dims_falls_back_to_dims_when_anchor_unset(cx: &mut TestAppC
     });
 }
 
+/// 包1 1a 判别：网格指纹 O(1) 化——`GridFingerprint::of` 现在只收 `(len, 已维护 hash,
+/// card_w, vw)`（无 dims 切片 = 结构上不再逐页遍历，K153 性能指纹）；维护的
+/// [`PdfViewer::grid_dims_hash`] 值 == 旧逐项 FNV（`dims_fnv_hash` 即旧 `of` 内联循环），
+/// 固定 dims 集上恒等 → 指纹语义逐字节不变（命中断言不误放行/误重建）。
+#[test]
+fn grid_fingerprint_dims_hash_matches_legacy_fnv() {
+    let dims = vec![(612.0, 792.0), (400.0, 500.0), (100.0, 200.0)];
+    let legacy = super::dims_fnv_hash(&dims);
+    let fp = GridFingerprint::of(dims.len(), legacy, GRID_CARD_WIDTH, 1000.0);
+    assert_eq!(fp.dims_hash, legacy, "O(1) 输入的维护哈希 == 旧逐项 FNV 结果");
+    // 评审 NIT（包1 收口）：**锁死 FNV 输出**——硬编码一次算好的期望常量（0x… 由同
+    // 循环对上图 dims 手算），防未来改哈希循环/初始种子被「维护 hash == 同函数」自证漏掉。
+    assert_eq!(
+        fp.dims_hash,
+        0x206f0be2036e713du64,
+        "固定 dims 集的 FNV-1a 压实值必须恒等（改循环/种子=红）"
+    );
+    assert_eq!(fp.dims_len, 3, "页数独立入指纹（快路径）");
+    assert_eq!(fp.card_w_bits, GRID_CARD_WIDTH.to_bits(), "卡宽 bit 并入（逐位比较）");
+    assert_eq!(fp.vw_bits, 1000.0f32.to_bits());
+    // 同输入 → 同指纹（与旧 `of` 输出逐字节一致，K153 语义未变）。
+    let again = GridFingerprint::of(dims.len(), super::dims_fnv_hash(&dims), GRID_CARD_WIDTH, 1000.0);
+    assert_eq!(fp, again);
+}
+
+/// 包1 1b 判别：网格布局缓存命中路径**不再整份 O(rows) 克隆**——两次同输入
+/// `grid_layout_cached` 返回**同一 Arc 分配**（`Arc::ptr_eq` = O(1) 引用计数复用）；
+/// 且返回几何与独立 `grid_layout` 重建逐字段一致（K153 指纹语义未变）。合成 viewer
+/// （无 pdfium，纯占位），网格滚动容器真实布局（K185 真实宿主结构）。
+#[gpui::test]
+async fn grid_layout_cache_hit_shares_arc_and_geometry_identical(cx: &mut TestAppContext) {
+    let (holder, vcx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 6]);
+    vcx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .update(cx, |v, cx| v.set_grid_mode(true, cx));
+    });
+    for _ in 0..5 {
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+    }
+    let (l1, l2, fresh) = vcx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        // `None` 口径（进入网格/缩放无窗口路径）：vw = grid_scroll bounds 宽。
+        let vw = f32::from(v.grid_scroll.bounds().size.width).max(1.0);
+        let l1 = v.grid_layout_cached(None);
+        let l2 = v.grid_layout_cached(None);
+        let fresh = grid_layout(
+            v.grid_layout_dims(),
+            v.grid_card_width(),
+            GRID_GAP,
+            GRID_PADDING,
+            vw,
+        );
+        (l1, l2, fresh)
+    });
+    assert!(
+        std::sync::Arc::ptr_eq(&l1, &l2),
+        "同输入命中应返回同一 Arc（O(1) 复用，零整份克隆）"
+    );
+    // 几何逐字段一致（byte-identical，K153）。
+    assert_eq!(l1.cols, fresh.cols);
+    assert_eq!(l1.rows, fresh.rows);
+    assert_eq!(l1.cell_w, fresh.cell_w);
+    assert_eq!(l1.gap, fresh.gap);
+    assert_eq!(l1.col_gap, fresh.col_gap);
+    assert_eq!(l1.left_pad, fresh.left_pad);
+    assert_eq!(l1.padding, fresh.padding);
+    assert_eq!(l1.row_top, fresh.row_top);
+    assert_eq!(l1.row_page_start, fresh.row_page_start);
+    assert_eq!(l1.cell_h, fresh.cell_h);
+    assert_eq!(l1.total_height, fresh.total_height);
+}
+
 /// S1 T1：**稳定纵横比锚** —— 网格旋转 reload 前后 `grid_layout`（经 `grid_layout_dims`
 /// 稳定锚）的 cols / cell_w / gap / col_gap / left_pad / row_top / total_height / cell_h
 /// 逐字段相等（旋转只换缩略图内容、格不跳）；`page_layout_dims` 保留为旋转前原始 dims。
@@ -15450,4 +15540,242 @@ async fn triple_click_selects_full_line(cx: &mut TestAppContext) {
         Some(expected_line.as_str()),
         "三击应选中整行文本"
     );
+}
+
+/// 包1 1c 探针（正式计数，打印无硬断言）：直接调用 `update_tile_budget_and_degrade`（本机
+/// pdfium 不可跑时唯一可执行的几何重消费方——不要求 worker），读 [`tiles::geom_evals`]
+/// 计数，报告单次 budget 调用内 `page_visible_rect`/`page_tile_window` 求值次数。
+/// 判别（1c）：同参去重生效 = 每可见页 `page_tile_window` 从 2-3 次(逐页循环+钉住循环
+/// 重复求值) 降到 1 次。before/after 同窗对比见战役记录。
+/// `#[cfg(debug_assertions)]`：`geom_evals` 计数仅 debug 编译（release 测试构建不存在）。
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn geom_eval_probe_budget_call(cx: &mut TestAppContext) {
+    let (holder, vcx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 8]);
+    for _ in 0..6 {
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+    }
+    for _ in 0..3 {
+        vcx.update(|window, cx| {
+            let binding = holder.borrow();
+            let v = binding.as_ref().unwrap();
+            v.update(cx, |v, _cx| {
+                let vh = f32::from(v.scroll.bounds().size.height);
+                let sy = f32::from(-v.scroll.offset().y);
+                let pw = v.page_width();
+                let sf = window.scale_factor();
+                let n = v.dims.len();
+                // 强制健康预算（不触顶 → 走「全钉住」分支）：该分支对每可见页 2 次重复
+                // `page_tile_window`（逐页 loop1 + 钉住枚举 loop2），是 1c 去重的目标路径。
+                v.tile_budget_cap_override = Some(1 << 40);
+                crate::pdf::view::tiles::geom_evals::reset();
+                // 包2 2a 后 budget 自管理可见 span（不再由调用方传；allow=false = 全量重推）。
+                let _ = v.update_tile_budget_and_degrade(0, n - 1, sy, vh, pw, sf, false, window);
+                let r = crate::pdf::view::tiles::geom_evals::rect();
+                let t = crate::pdf::view::tiles::geom_evals::tile_win();
+                let pinned = v
+                    .tile_budget_state
+                    .as_ref()
+                    .map(|s| s.pinned.len())
+                    .unwrap_or(0);
+                eprintln!(
+                    "[GEOM-PROBE] budget-call pages={n} pinned_cells={pinned}: page_visible_rect={r} page_tile_window={t}"
+                );
+            });
+        });
+    }
+}
+
+/// 包2 2a 判别：预算**几何缓存复用**——同参静态帧（key 命中 + allow_geom_reuse=true）
+/// 直接复用上帧缓存：`page_visible_rect`/`page_tile_window` 计数**归零**（=0，判别核心），
+/// 且输出（tile_budget_state）与全量重推**逐字节恒等**（K153）；非静态帧（key 变，如滚动）
+/// 计数非 0（照常重推，不误跳）。合成 viewer（无 pdfium）+ 强制健康预算走「全钉住」分支。
+#[cfg(debug_assertions)]
+#[gpui::test]
+async fn budget_geom_reuse_skips_geometry_and_output_identical(cx: &mut TestAppContext) {
+    let (holder, vcx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 8]);
+    for _ in 0..6 {
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+    }
+    for _ in 0..3 {
+        vcx.update(|window, cx| {
+            let binding = holder.borrow();
+            let v = binding.as_ref().unwrap();
+            v.update(cx, |v, _cx| {
+                let vh = f32::from(v.scroll.bounds().size.height);
+                let sy = f32::from(-v.scroll.offset().y);
+                let pw = v.page_width();
+                let sf = window.scale_factor();
+                let n = v.dims.len();
+                v.tile_budget_cap_override = Some(1 << 40);
+                // ① 首算全量（allow=false）→ 几何计数 > 0，记输出快照。
+                crate::pdf::view::tiles::geom_evals::reset();
+                let _ = v.update_tile_budget_and_degrade(0, n - 1, sy, vh, pw, sf, false, window);
+                let r0 = crate::pdf::view::tiles::geom_evals::rect();
+                let t0 = crate::pdf::view::tiles::geom_evals::tile_win();
+                let s0 = v.tile_budget_state.clone();
+                // ② 同参静态复用（allow=true，key 命中）→ 计数归零 + 输出恒等。
+                crate::pdf::view::tiles::geom_evals::reset();
+                let _ = v.update_tile_budget_and_degrade(0, n - 1, sy, vh, pw, sf, true, window);
+                let r1 = crate::pdf::view::tiles::geom_evals::rect();
+                let t1 = crate::pdf::view::tiles::geom_evals::tile_win();
+                let s1 = v.tile_budget_state.clone();
+                assert_eq!(
+                    (r1, t1),
+                    (0, 0),
+                    "静态复用帧预算几何计数必须归零（2a 判别：full rect={r0} tilewin={t0} vs reuse rect={r1} tilewin={t1}）"
+                );
+                let (a, b) = (s0.as_ref(), s1.as_ref());
+                assert_eq!(a.map(|s| &s.budget), b.map(|s| &s.budget), "预算输出恒等");
+                assert_eq!(a.map(|s| &s.center), b.map(|s| &s.center), "中心输出恒等");
+                assert_eq!(a.map(|s| &s.pinned), b.map(|s| &s.pinned), "钉住集输出恒等");
+                assert_eq!(a.map(|s| &s.mid_rows), b.map(|s| &s.mid_rows), "mid_rows 输出恒等");
+                // ③ 非静态（key 变：scroll_y 扰动）→ 照常重推（计数非 0，不误跳）。
+                crate::pdf::view::tiles::geom_evals::reset();
+                let _ = v.update_tile_budget_and_degrade(0, n - 1, sy - 1.0, vh, pw, sf, true, window);
+                let r2 = crate::pdf::view::tiles::geom_evals::rect();
+                let t2 = crate::pdf::view::tiles::geom_evals::tile_win();
+                assert!(
+                    r2 > 0,
+                    "非静态帧（滚动）必须重推几何（key 变化 → 不误跳）：rect={r2}"
+                );
+                eprintln!(
+                    "[GEOM-PROBE2a] pages={n} full: rect={r0} tilewin={t0} | static-reuse: rect={r1} tilewin={t1} | moved: rect={r2} tilewin={t2}"
+                );
+            });
+        });
+    }
+}
+
+/// 包4 4a 判别：`restore_scroll_y`（ensure 落地与 switch 投影两调用点的共享单源）与
+/// **旧公式逐字节恒等**（K153）——Facing（注入 PagedLayout：含 page=last / frac∈{0,0.5,1}、
+/// zoom=2 多档、`cell_h` 封顶注入离纯宽高比派生、末页 frac=1 触发 `paged_max_scroll` 夹）+
+/// 连续 批量用例；判别 = 新旧输出恒等。撤单源（任一侧改回自内联）即红。
+/// 合成分页布局注入依 `evict_zoom_base_group_complete_uses_schedule_disp_h` 同类姿势
+/// （PagedFingerprint 不变 → ensure 不重建、注入持续生效）。
+#[gpui::test]
+async fn restore_scroll_y_matches_legacy_inline(cx: &mut TestAppContext) {
+    use crate::pdf::layout::{frac_to_offset, page_row_of};
+    let (holder, vcx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 6]);
+    for _ in 0..6 {
+        let _ = vcx.refresh();
+        vcx.run_until_parked();
+    }
+    // ① 连续态对拍（total_height 夹）。
+    vcx.update(|_w, cx| {
+        let binding = holder.borrow();
+        let v = binding.as_ref().unwrap();
+        v.update(cx, |v, _cx| {
+            assert!(!v.paged_mode_active(), "合成 viewer 默认连续");
+            for &page in &[0usize, 3, 5] {
+                for &frac in &[0.0f32, 0.5, 1.0] {
+                    let got = v.restore_scroll_y(page, frac);
+                    let k = page.min(v.dims.len().saturating_sub(1));
+                    let disp_h = display_height(v.dims[k], v.page_width()).max(1.0);
+                    let top = v.page_tops.get(k).copied().unwrap_or(0.0);
+                    let expect =
+                        (top + frac.clamp(0.0, 1.0) * disp_h).min(v.total_height.max(0.0));
+                    assert_eq!(got, expect, "连续分支 ({page},{frac}) 与旧公式恒等");
+                }
+            }
+        });
+    });
+    // ② Facing 态对拍：注入 PagedLayout（cell_h 封顶注入离纯宽高比；末页 frac=1 → sy 超
+    // page_max 触发 `paged_max_scroll` 夹；zoom=2 认证换档）。
+    vcx.update(|_w, cx| {
+        let binding = holder.borrow();
+        let v = binding.as_ref().unwrap();
+        v.update(cx, |v, _cx| {
+            v.page_mode = PageMode::Facing;
+            v.zoom = 2.0;
+            *v.paged_layout_cell.borrow_mut() = Some(std::sync::Arc::new(PagedLayout {
+                cols: 2,
+                rows: 3,
+                h_gap: PAGED_GAP_X,
+                v_gap: PAGED_GAP_Y,
+                padding: 0.0,
+                row_top: vec![0.0, 5000.0, 10000.0],
+                row_page_start: vec![0, 2, 4, 6],
+                cell_w_per_row: vec![2000.0, 2000.0, 2000.0],
+                cell_h: vec![5000.0, 6000.0, 5000.0, 6000.0, 5000.0, 6000.0],
+                left_pad_per_row: vec![0.0, 0.0, 0.0],
+                spread_max: 2.0 * 2000.0 + PAGED_GAP_X,
+                total_height: 15000.0,
+            }));
+        });
+    });
+    vcx.update(|_w, cx| {
+        let binding = holder.borrow();
+        let v = binding.as_ref().unwrap();
+        v.update(cx, |v, _cx| {
+            assert!(v.paged_mode_active(), "注入 Facing 布局后应处于分页态");
+            for &page in &[0usize, 1, 3, 5] {
+                for &frac in &[0.0f32, 0.5, 1.0] {
+                    let got = v.restore_scroll_y(page, frac);
+                    let k = page.min(v.dims.len().saturating_sub(1));
+                    let cell_guard = v.paged_layout_cell.borrow();
+                    let layout = cell_guard.as_ref().unwrap();
+                    let zoom = v.zoom.max(0.01);
+                    let r = page_row_of(layout, k);
+                    let row_top = layout.row_top[r];
+                    let cell_h = layout
+                        .cell_h
+                        .get(k)
+                        .copied()
+                        .unwrap_or_else(|| layout.row_height(r));
+                    let expect = frac_to_offset(row_top, cell_h, frac.clamp(0.0, 1.0), zoom)
+                        .clamp(0.0, v.paged_max_scroll());
+                    assert_eq!(got, expect, "Facing 分支 ({page},{frac}) 与旧公式恒等");
+                }
+            }
+        });
+    });
+}
+
+/// 包4 4e 判别：`drain_slot_images` 整槽驱逐**完整性**（K14 防漏收）——全字段注入后调用，
+/// 断言：cover / prev_cover / zoom_base 逐片 / thumb / mid / prefetch_cover / tiles 全部被收进
+/// `out`（canonical 顺次 = cover→prev→zoom_base→thumb→mid→prefetch→tiles），槽位纹理字段
+/// 清空、`zoom_base_scale` 归 0。今后新增纹理字段漏收即红（K14：漏 drop_image 累积显存）。
+#[test]
+fn drain_slot_images_collects_all_textures_in_order() {
+    use crate::pdf::layout::{Slot, TileSlot};
+    let make_img = |ch: u8| crate::render_image_from_bgra(vec![ch, ch, ch, 255], 1, 1).expect("测试位图");
+    let wrap = |img: std::sync::Arc<gpui::RenderImage>| TileSlot { image: img, x0: 0, y0: 0, w: 1, h: 1 };
+    let mut slot = Slot::default();
+    let (c, pc, z1, z2, th, m, pf, t1) = (
+        make_img(1), make_img(2), make_img(3), make_img(4), make_img(5),
+        make_img(6), make_img(7), make_img(8),
+    );
+    slot.cover = Some(c.clone());
+    slot.prev_cover = Some(pc.clone());
+    slot.zoom_base = vec![wrap(z1.clone()), wrap(z2.clone())];
+    slot.zoom_base_scale = 2.0;
+    slot.thumb = Some(th.clone());
+    slot.mid = Some(m.clone());
+    slot.prefetch_cover = Some(pf.clone());
+    // 单瓦片（`tiles` 是 HashMap、顺次本就非确定——旧实现亦只保证「全收」，不保证瓦片间序，
+    // 故上图只锁确定性部分 + 单瓦片收齐）。
+    slot.tiles.insert((0, 0), wrap(t1.clone()));
+    let mut out: Vec<std::sync::Arc<gpui::RenderImage>> = Vec::new();
+    crate::pdf::view::drain_slot_images(&mut slot, &mut out);
+    // canonical 顺次（确定性部分）：cover → prev_cover → zoom_base[z1, z2] → thumb → mid
+    // → prefetch_cover → tiles[t1]。
+    let expected = vec![&c, &pc, &z1, &z2, &th, &m, &pf, &t1];
+    assert_eq!(out.len(), expected.len(), "应收集全部 8 个纹理");
+    for (i, (got, want)) in out.iter().zip(expected.iter()).enumerate() {
+        assert!(std::sync::Arc::ptr_eq(got, want), "第 {i} 个纹理应为注入顺序的原 Arc（canonical 序）");
+    }
+    assert!(
+        slot.cover.is_none()
+            && slot.prev_cover.is_none()
+            && slot.thumb.is_none()
+            && slot.mid.is_none()
+            && slot.prefetch_cover.is_none(),
+        "封面族字段应全部 take 清空"
+    );
+    assert!(slot.zoom_base.is_empty(), "zoom_base 应 drain 清空");
+    assert!(slot.tiles.is_empty(), "tiles 应 drain 清空");
+    assert_eq!(slot.zoom_base_scale, 0.0, "zoom_base_scale 应随 zoom_base 一并复位");
 }

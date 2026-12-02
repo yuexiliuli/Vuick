@@ -72,6 +72,9 @@ impl PdfViewer {
         // 下一帧走一次调度来收集回传结果并重绘；不碰 slots / pending / 在途请求。
         self.window_sig = None;
         self.window_settled = false;
+        // 包4 收口 nit（包2 评审防御性建议）：预算几何缓存一并清空——静态帧几何复用不依赖
+        // 「sig 重置→下帧必重推」的执行顺序；显式失效，下帧 budget 必然全量重推。
+        self.budget_geom_cache = None;
         cx.notify();
     }
     /// **R8 门控翻转 → 受影响页重栅化一次**（P2 接受口径）：R8 位图（单通道亮度 1BPP）与
@@ -82,32 +85,14 @@ impl PdfViewer {
     fn invalidate_page_bitmaps_for_r8_flip(&mut self) {
         let mut drops: Vec<std::sync::Arc<gpui::RenderImage>> = Vec::new();
         for slot in self.slots.iter_mut() {
-            if let Some(arc) = slot.cover.take() {
-                drops.push(arc);
-            }
-            if let Some(arc) = slot.prev_cover.take() {
-                drops.push(arc);
-            }
-            // D2 高倍过渡活基随 R8 门控翻转一并回收（旧格式马赛克不得混新格式重栅，K14）。
-            slot.zoom_base.drain(..).for_each(|ts| drops.push(ts.image));
-            slot.zoom_base_scale = 0.0;
-            if let Some(arc) = slot.thumb.take() {
-                drops.push(arc);
-            }
-            if let Some(arc) = slot.mid.take() {
-                drops.push(arc);
-            }
-            if let Some(arc) = slot.prefetch_cover.take() {
-                drops.push(arc);
-            }
+            // 包4 4e：整槽纹理驱逐收敛进 `drain_slot_images`（R8 门控翻转时旧格式位图整批
+            // 下线，防未来新增纹理字段漏收，K14）；栅格式化账复位留在下方逐槽簿记。
+            crate::pdf::view::drain_slot_images(slot, &mut drops);
             slot.cover_scale = 0.0;
             slot.tile_scale = 0.0;
             slot.tile_bytes = 0;
             slot.thumb_loading = false;
             slot.mid_loading = false;
-            for (_, ts) in slot.tiles.drain() {
-                drops.push(ts.image);
-            }
         }
         self.pending_drops.extend(drops);
         // 丢弃在途请求（rx drop → 结果作废），避免旧格式结果晚到覆盖新槽位。

@@ -106,6 +106,12 @@ impl PdfViewer {
             let scale = render_scale(card_w, scale_factor, dim.0);
             let bmp = page_bitmap_size(dim, scale);
             let (sx, sy) = bitmap_display_scales(bmp, card_w, card_h);
+            // 叠加层换算上下文（包1 1e）：本页一次算好（复用上方 `bmp`/`scale`），簇内
+            // 全部选区/检索/注释/图片 quad 经 `OverlayGeom::local` 复用——替代每 quad
+            // `pt_to_local` 各自重推 `page_bitmap_size`/`display_height`。**`disp_h` 用
+            // `display_height(dim, card_w)`（与 `pt_to_local` 内部同位），不复用 `card_h`
+            // （分页 contain-fit 封顶下 `card_h ≠ display_height`，强并即几何漂移，K153）。
+            let overlay_geom = OverlayGeom::new(dim, card_w, scale, bmp);
 
             // 收集该页在**当前密度**下已就绪的瓦片（Arc 克隆 + 卡片局部定位）。
             let slot = &self.slots[i];
@@ -180,9 +186,7 @@ impl PdfViewer {
             let mut overlays = selection_overlays_for_page(
                 i,
                 selection,
-                dim,
-                card_w, // 显示宽 = 卡宽（分页 = cell_rect.w×zoom；连续 = page_width，不变）
-                scale,
+                &overlay_geom,
                 self.text_pages.get(&i),
                 sel_color,
             );
@@ -192,9 +196,7 @@ impl PdfViewer {
                     &self.search_matches,
                     self.search_active,
                     self.text_pages.get(&i),
-                    dim,
-                    card_w,
-                    scale,
+                    &overlay_geom,
                     hit_color,
                     active_color,
                 ));
@@ -203,18 +205,14 @@ impl PdfViewer {
             overlays.extend(pending_annot_overlays_for_page(
                 i,
                 &self.pending_annots,
-                dim,
-                card_w,
-                scale,
+                &overlay_geom,
             ));
             // 灰框（点击命中的待存注释包围盒）
             if let Some(frame) = annot_focus_frame_overlay_for_page(
                 i,
                 self.focused_annot,
                 &self.pending_annots,
-                dim,
-                card_w,
-                scale,
+                &overlay_geom,
             ) {
                 overlays.push(frame);
             }
@@ -223,9 +221,7 @@ impl PdfViewer {
                 i,
                 self.selected_image,
                 self.image_pages.get(&i),
-                dim,
-                card_w,
-                scale,
+                &overlay_geom,
                 img_color,
             ) {
                 overlays.push(frame);

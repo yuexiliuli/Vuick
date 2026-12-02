@@ -153,13 +153,54 @@ pub fn zoom_rescroll_anchor(
     ratio: f32,
     scroll_y: f32,
 ) -> f32 {
+    // 包4 4b：收敛到共享 `zoom_anchor_at`（顶锚 = 不 clamp + 无中心偏移；签名/行为不变，
+    // 仅实现单源）。中心锚 `zoom_viewport_center_anchor`（view 侧）同走该共享纯函数。
+    zoom_anchor_at(dims, tops_old, tops_new, page_width_old, ratio, scroll_y, false, None)
+}
+
+/// 缩放锚点重锚的**共享纯函数**（包4 4b，K153 单源）：顶锚 [`zoom_rescroll_anchor`] 与
+/// 中心锚（view 侧 `zoom_viewport_center_anchor`，注释自曝同构）的同一份数学
+/// `top_new[K] + frac × (h_old × ratio) + out_offset`，K = `first_visible_page(anchor_y)`：
+/// - 顶锚：`anchor_y = scroll_y`、`clamp_frac = false`（`frac` **不夹**——契约原样）、
+///   `viewport_h = None`（无尾偏移）；
+/// - 中心锚：`anchor_y = scroll_y + viewport_h/2`、`clamp_frac = true`、`viewport_h =
+///   Some(h)`（结果尾 `−h/2`）。
+/// **三个行为差异全部参数化，禁止借机统一 clamp 语义**（当前 clamp 差异保留、行为不改）。
+/// 空布局兜底两侧都是 `scroll_y × ratio`（中心锚原实现即如此——非 `anchor_y`，K153 原样）。
+/// 输出与两旧内联**逐字节恒等**（clamp_frac=false 时 `(anchor_y − top_old) × ratio` 与顶锚
+/// 原式同值；true 时 `((anchor_y − top_old)/h_old).clamp(0,1) × (h_old × ratio)` 与中心锚原式
+/// 同值）。
+pub fn zoom_anchor_at(
+    dims: &[(f32, f32)],
+    tops_old: &[f32],
+    tops_new: &[f32],
+    page_width_old: f32,
+    ratio: f32,
+    scroll_y: f32,
+    clamp_frac: bool,
+    viewport_h: Option<f32>,
+) -> f32 {
     if tops_old.is_empty() && tops_new.is_empty() {
         return scroll_y * ratio;
     }
-    let k = first_visible_page(dims, tops_old, page_width_old, scroll_y);
+    let anchor_y = match viewport_h {
+        Some(h) => scroll_y + h / 2.0,
+        None => scroll_y,
+    };
+    let k = first_visible_page(dims, tops_old, page_width_old, anchor_y);
     let top_old = tops_old.get(k).copied().unwrap_or(0.0);
     let top_new = tops_new.get(k).copied().unwrap_or(top_old * ratio);
-    top_new + (scroll_y - top_old) * ratio
+    let offset = if clamp_frac {
+        let h_old = display_height(dims[k], page_width_old).max(f32::EPSILON);
+        ((anchor_y - top_old) / h_old).clamp(0.0, 1.0) * (h_old * ratio)
+    } else {
+        (anchor_y - top_old) * ratio
+    };
+    let out = top_new + offset;
+    match viewport_h {
+        Some(h) => out - h / 2.0,
+        None => out,
+    }
 }
 
 /// 分页模式缩放锚点重锚（纯函数契约，S6）：返回缩放后应保持「锚点行 `row` 的行内相对
@@ -633,6 +674,24 @@ pub fn pt_to_local(
     let scale = scale.max(0.01);
     let (bmp_w, bmp_h) = page_bitmap_size((page_pt_w, page_pt_h), scale);
     let disp_h = display_height((page_pt_w, page_pt_h), display_w);
+    pt_to_local_with_dims(px, py, page_pt_h, display_w, scale, (bmp_w, bmp_h), disp_h)
+}
+
+/// [`pt_to_local`] 的内层复用变体（包1 1e）：调用方对**同一页**已算好位图尺寸/显示高
+/// （同 `scale`/`display_w` 输入下与 `pt_to_local` 内部重推**逐位同值**，K153），叠加层
+/// 簇内多 quad/strike 共用本路径免重复 `page_bitmap_size`/`display_height` 重推。公式与
+/// `pt_to_local` 逐位同源（`pt_to_local` 即本函数 + `page_bitmap_size`/`display_height`）。
+pub fn pt_to_local_with_dims(
+    px: f32,
+    py: f32,
+    page_pt_h: f32,
+    display_w: f32,
+    scale: f32,
+    bmp: (u32, u32),
+    disp_h: f32,
+) -> (f32, f32) {
+    let scale = scale.max(0.01);
+    let (bmp_w, bmp_h) = bmp;
     let bx = px * scale;
     let by = (page_pt_h - py) * scale;
     (

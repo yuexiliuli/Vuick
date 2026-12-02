@@ -18,6 +18,28 @@
 
 use super::*;
 
+/// 包1 1c **几何求值计数探针**（debug-only，release 零开销）：累计
+/// `page_visible_rect`（`GEOM_RECT_EVAL`）与 `page_tile_window`（`GEOM_TILEWIN_EVAL`）
+/// 的调用次数，供「帧内同参几何去重」before/after 同窗判别——调用次数不下降 = 改动
+/// 未生效（1c 判别式）。测试串行（--test-threads=1）下在探针测试内 reset/读回，跨测试
+/// 不互扰。非测试/生产构建不编译（无零成本负担）。
+#[cfg(debug_assertions)]
+pub(crate) mod geom_evals {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    pub(crate) static RECT: AtomicU64 = AtomicU64::new(0);
+    pub(crate) static TILE_WIN: AtomicU64 = AtomicU64::new(0);
+    pub(crate) fn reset() {
+        RECT.store(0, Ordering::Relaxed);
+        TILE_WIN.store(0, Ordering::Relaxed);
+    }
+    pub(crate) fn rect() -> u64 {
+        RECT.load(Ordering::Relaxed)
+    }
+    pub(crate) fn tile_win() -> u64 {
+        TILE_WIN.load(Ordering::Relaxed)
+    }
+}
+
 mod budget;
 mod collect;
 mod evict;
@@ -298,10 +320,7 @@ impl PdfViewer {
         &mut self,
         start: usize,
         end: usize,
-        page_width: f32,
-        scroll_y: f32,
-        viewport_h: f32,
-        window: &Window,
+        vis_span: (Option<usize>, Option<usize>),
     ) {
         let n = self.dims.len();
         if n == 0 {
@@ -312,8 +331,10 @@ impl PdfViewer {
         let end = end.max(start).min(n - 1);
         // 当前可见中心页：优先取「真可见页 span」的算术中心（`keep_window` 中心含 MARGIN 缓冲，
         // 与本帧落点窗口径一致），span 为空（极端横溢/空视口）退化为 keep_window 中心。
+        // 包1 1c：span 由帧头一次算好传入（与 `update_tile_budget_and_degrade` 同参同值，
+        // 不再每帧重复整窗 `page_visible_rect` 扫描）。
         let center =
-            match self.visible_page_span(start, end, scroll_y, viewport_h, page_width, window) {
+            match vis_span {
                 (Some(a), Some(b)) => (a + b) / 2,
                 _ => (start + end) / 2,
             };
@@ -410,6 +431,8 @@ impl PdfViewer {
         (f32, f32, f32, f32),
         (u32, u32, u32, u32),
     )> {
+        #[cfg(debug_assertions)]
+        geom_evals::TILE_WIN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         // ① 页卡显示尺寸（单一真源：分页 = paged_display_rect 的卡宽/卡高——Paged 表达层含
         //    contain-fit 封顶的 `cell_h`；连续 = (page_width, display_height)）。
         let dim = self.dims.get(page)?;

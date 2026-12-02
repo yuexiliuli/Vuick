@@ -14,6 +14,9 @@ use super::{DocId, DocState, PageText, PageTextCache, cached_page_text};
 /// 一次文档级检索的命中：页号 + 页内**原始字符区间**（`[start, end)`，与
 /// [`PageText::chars`](PageText) 下标一致）+ 就地生成的**上下文片段**
 /// （前/后各 [`SEARCH_SNIPPET_CTX`] 字，侧边栏逐行展示用；不依赖阅读器文本缓存）。
+/// **snippet 惰性化（3d）**：只对前 [`config::limits::SEARCH_PDF_DISPLAY_ROWS`] 个命中
+/// 构建片段，其后命中 `snippet` 为空串——唯一消费方 `search_snippets` 本就只取前 N 行、
+/// 高亮渲染只用 `start/end`，故零行为变更（省每次搜索对海量命中即时构建 String 并长驻）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PdfSearchHit {
     pub page: usize,
@@ -109,7 +112,11 @@ impl PendingSearch {
 }
 
 /// 单页检索：把该页命中合并进 `hits`；已达上限置 `truncated` 并停止追加。页文本缺失 → 无命中。
-fn search_one_page_into(
+///
+/// **snippet 惰性化（3d）**：命中片段只在「前 [`config::limits::SEARCH_PDF_DISPLAY_ROWS`]
+/// 个命中」时构建（`hits.len() < 展示上限`），其后命中 `snippet` 置空串——命中本身完整保留
+/// （页/起始/结束不受影响，高亮与计数逐一不变），省对 >N 个命中即时构建 String 并长驻。
+pub(crate) fn search_one_page_into(
     page_ix: usize,
     text: &PageText,
     needle: &[char],
@@ -120,7 +127,11 @@ fn search_one_page_into(
         return;
     }
     for (s, e) in search_page_text(text, needle) {
-        let snippet = crate::pdf::layout::search_snippet(text, s, e, SEARCH_SNIPPET_CTX);
+        let snippet = if hits.len() < config::limits::SEARCH_PDF_DISPLAY_ROWS {
+            crate::pdf::layout::search_snippet(text, s, e, SEARCH_SNIPPET_CTX)
+        } else {
+            String::new()
+        };
         hits.push(PdfSearchHit {
             page: page_ix,
             start: s,

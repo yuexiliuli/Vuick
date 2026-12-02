@@ -25,9 +25,18 @@ impl PdfViewer {
     /// 固定 [`config::pdf::TILE_CACHE_BYTES`] 预算、无钉住、绝对行号排名。旧纹理走
     /// `pending_drops` 显式下线 GPU 纹理。
     pub(crate) fn evict_tiles(&mut self, start: usize, end: usize, scale_factor: f32) {
-        // 统一从各槽位账簿汇总全局占用（O(页)）：替代原「O(页×瓦片) 全扫自愈重算」——
-        // 各瓦片增删点已同步维护 `Slot::tile_bytes`（单点增删改账），此处只做兜底对账。
-        self.tile_bytes = self.slots.iter().map(|s| s.tile_bytes).sum();
+        // 增量账对账（包1 1d）：`Slot::tile_bytes` 全链**增量**维护 `self.tile_bytes`
+        // （入槽/替换 collect.rs:88-93/341-348、密度失效 schedule.rs:76-78、降级
+        // budget.rs:231-233、冗余/逐出 evict.rs:50-52/90-92、高倍收割 evict.rs:403-407；
+        // 重载/recolor/release 整组归零同步）。此处**不再每帧 O(N) 全量重求**；debug 下以
+        // 全量求和作对账断言（增量账漂移即净红），release 零开销。测例直接种槽位账
+        // （tests.rs `tile_bytes` 同步显式设全局账）保持不变量。
+        #[cfg(debug_assertions)]
+        debug_assert_eq!(
+            self.tile_bytes,
+            self.slots.iter().map(|s| s.tile_bytes).sum::<u64>(),
+            "tile_bytes 增量账与槽位账簿总和必须一致（撤增量维护=红）"
+        );
         {
             let mut drops: Vec<Arc<RenderImage>> = Vec::new();
             for p in 0..self.slots.len() {

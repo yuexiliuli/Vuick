@@ -276,17 +276,52 @@ impl PdfViewer {
                 sp.alpha = 1.0;
             }
         }
+        // A3：续拍段 merge 新带页（仅阅读态；进网格全页 capture 已含）——见
+        // [`Self::merge_a3_pages`]。`ov` 为从 `self.switch_overlay` 取出的属主本地覆盖层，
+        // 与 `&mut self` 无别名冲突，可作 `&mut` 传入。
+        self.merge_a3_pages(&mut ov, view, window, projected_scroll);
+        // 摘罩：滑动到位（progress ≥ 1）且（目标带就绪早退 ∨ 像素等价静候到点）——无
+        // 「死等 cap 硬切」。
+        let progress_full = t >= 1.0;
+        let grace_due = dt_ms >= SWITCH_HOLD_MS + SWITCH_UNVEIL_MS;
+        let ready = self.switch_overlay_ready_with(grid_layout_ctx.as_deref(), Some(window));
+        if progress_full && (ready || grace_due) {
+            // 释放帧 overlay 不再渲染：本帧已 take、不放回 → 会话消失；body 以当前同链
+            // base 直接呈现（覆盖层已消失，无 pop 面）。
+            return;
+        }
+        // 续拍：draw 相位裸 notify 对静止窗不保证下一帧（K222/P4-2 实测）——
+        // `Context::on_next_frame` 内部 `schedule_frame()` + `wake_platform()` 强制帧。
+        self.switch_overlay = Some(ov);
+        cx.on_next_frame(window, |_this, _window, cx| {
+            cx.notify();
+        });
+    }
+
+    /// A3 续拍段 merge（`pump_switch_overlay` 分节，纯搬移 + 参数化中间量，行为零漂移）：
+    /// 仅阅读态翻转 / 退网格把「目标带可算且不在 `ov.pages`」的页以新模式几何 + 新态活底图
+    /// 追加进 overlay（宁糊不白）——阅读翻转/退网格 to 带新进页提前可见；进网格全页 capture
+    /// 已含、不跑。`ov` 为从 `self.switch_overlay` 取出的**属主本地**覆盖层（`take()` 移出后
+    /// 不再被 self 借用），故可与 `&mut self` 同帧共存；本文内对 self 的只读/可变借序列与旧
+    /// 内联逐字节一致（K153）。
+    /// **A3 白帧守卫（2026-12-02 诊断机制①）**：翻转首帧 `restore_pending` 尚未被
+    /// `apply_restore_pending`（ensure.rs，本帧 pump 之后）落地 → 滚动仍是旧 Facing 态，
+    /// `switch_visible_band(Continuous)` 按旧滚动算出「非目标带、从未渲染」的页 → 其
+    /// img=None → overlay 纸白块盖窗顶 1 帧。判定 = **restore 投影后带 ≠ 当前带**（restore
+    /// 真会移动可见带）才跳帧；==（restore 不移动带，如已贴目标 / worker=None 合成夹具
+    /// restore 永不落地但滚动本就正确）照常 merge——按带比对而非滚动像素比对，防 PAGE_PAD
+    /// 级微差误判。跳帧后次帧 restore 已落地 → A3 按正确带 merge（滑动 400ms 内 1 帧
+    /// 不可感知）。
+    fn merge_a3_pages(
+        &mut self,
+        ov: &mut SwitchOverlay,
+        view: SwitchView,
+        window: &mut Window,
+        projected_scroll: Option<f32>,
+    ) {
         // A3（保留；**仅阅读态**）续拍段 merge 新带页进 overlay：目标带每帧重算（帧 2+ 布局
         // 已就位）→ 把「不在 ov.pages」的页以新模式几何 + 新态活底图追加（宁糊不白）——阅读
         // 翻转/退网格 to 带新进页提前可见；进网格全页 capture 已含、不跑。
-        // **A3 白帧守卫（2026-12-02 诊断机制①）**：翻转首帧 `restore_pending` 尚未被
-        // `apply_restore_pending`（ensure.rs，本帧 pump 之后）落地 → 滚动仍是旧 Facing 态，
-        // `switch_visible_band(Continuous)` 按旧滚动算出「非目标带、从未渲染」的页 → 其
-        // img=None → overlay 纸白块盖窗顶 1 帧。判定 = **restore 投影后带 ≠ 当前带**（restore
-        // 真会移动可见带）才跳帧；==（restore 不移动带，如已贴目标 / worker=None 合成夹具
-        // restore 永不落地但滚动本就正确）照常 merge——按带比对而非滚动像素比对，防 PAGE_PAD
-        // 级微差误判。跳帧后次帧 restore 已落地 → A3 按正确带 merge（滑动 400ms 内 1 帧
-        // 不可感知）。
         if let Some(mode) = match view {
             SwitchView::Reading(m) => Some(m),
             SwitchView::Grid => None, // 进网格全页 capture 已含 → 不跑 A3
@@ -337,22 +372,6 @@ impl PdfViewer {
                 }
             }
         }
-        // 摘罩：滑动到位（progress ≥ 1）且（目标带就绪早退 ∨ 像素等价静候到点）——无
-        // 「死等 cap 硬切」。
-        let progress_full = t >= 1.0;
-        let grace_due = dt_ms >= SWITCH_HOLD_MS + SWITCH_UNVEIL_MS;
-        let ready = self.switch_overlay_ready_with(grid_layout_ctx.as_ref(), Some(window));
-        if progress_full && (ready || grace_due) {
-            // 释放帧 overlay 不再渲染：本帧已 take、不放回 → 会话消失；body 以当前同链
-            // base 直接呈现（覆盖层已消失，无 pop 面）。
-            return;
-        }
-        // 续拍：draw 相位裸 notify 对静止窗不保证下一帧（K222/P4-2 实测）——
-        // `Context::on_next_frame` 内部 `schedule_frame()` + `wake_platform()` 强制帧。
-        self.switch_overlay = Some(ov);
-        cx.on_next_frame(window, |_this, _window, cx| {
-            cx.notify();
-        });
     }
 
     /// A4/B7（2026-12-01/02）切换期**交互取消**：滚轮/鼠标按下/缩放/跳页/网格滚动条拖拽等
@@ -447,44 +466,23 @@ impl PdfViewer {
                 if layout.rows == 0 {
                     return None;
                 }
-                let zoom = self.zoom.max(0.01);
                 let scroll_y =
                     scroll_y_override.unwrap_or_else(|| f32::from(-self.scroll.offset().y));
                 let vh = f32::from(self.scroll.bounds().size.height);
-                let scroll_y_fit = -(scroll_y.max(0.0) / zoom);
-                let vh_fit = vh / zoom;
+                // 换算 = `paged_scroll_fit`（包4 4c 单源）。
+                let (scroll_y_fit, vh_fit) = paged_scroll_fit(scroll_y, vh, self.zoom.max(0.01));
                 crate::pdf::layout::paged_visible_pages(layout, scroll_y_fit, vh_fit, self.dims.len())
             }
         }
     }
 
     /// `(page, frac)` 阅读进度恢复的**目标滚动 sy**（A3 白帧守卫算「restore 投影后可见带」
-    /// 用）。连续/分页两分支与 `ensure.rs::apply_restore_pending` **逐式一致**——本函数因
-    /// 改动文件范围限制留在 switch.rs（镜像 ensure 侧换算；若后续改动 ensure 侧公式须同步
-    /// 两处，K153）。paged 分支 `r = page_row_of(k)`、`sy = frac_to_offset(row_top, cell_h[k],
-    /// frac, zoom)`（行顶 + frac·该页自身高，×zoom，与 reading_progress 保存侧互逆，
-    /// `paged_max_scroll` 夹）；连续分支 `sy = top[k] + frac·disp_h[k]`（`total_height` 夹）。
+    /// 用）。**包4 4a 单源收敛**：本函数成为 [`crate::pdf::view::PdfViewer::restore_scroll_y`]
+    /// 的一行代理——过去与 `ensure.rs::apply_restore_pending` 各自内联同一套 Facing/连续
+    /// 换算（注释自曝「须同步两处」的 2026-12-02 重影/对不齐战场）；现在二者同一实现，
+    /// 公式逐字节保持原值（K153）。
     fn restore_target_scroll_y(&self, page: usize, frac: f32) -> f32 {
-        let k = page.min(self.dims.len().saturating_sub(1));
-        if self.paged_mode_active()
-            && let Some(layout) = self.paged_layout_cell.borrow().as_ref()
-            && layout.cols > 0
-        {
-            let zoom = self.zoom.max(0.01);
-            let r = crate::pdf::layout::page_row_of(layout, k);
-            let row_top = layout.row_top[r];
-            let cell_h = layout
-                .cell_h
-                .get(k)
-                .copied()
-                .unwrap_or_else(|| layout.row_height(r));
-            crate::pdf::layout::frac_to_offset(row_top, cell_h, frac.clamp(0.0, 1.0), zoom)
-                .clamp(0.0, self.paged_max_scroll())
-        } else {
-            let disp_h = display_height(self.dims[k], self.page_width()).max(1.0);
-            let top = self.page_tops.get(k).copied().unwrap_or(0.0);
-            (top + frac.clamp(0.0, 1.0) * disp_h).min(self.total_height.max(0.0))
-        }
+        self.restore_scroll_y(page, frac)
     }
 
     /// 网格态可见带的**共享布局**（K153 单源，2026-12-02 性能修复）：输入与渲染
@@ -492,10 +490,11 @@ impl PdfViewer {
     /// `GRID_PADDING` / `grid_viewport(w).0` 或网格滚动容器自身 bounds 宽回退）。pump 进网格
     /// 每帧只算一次，页矩形 / band / ready / 入口锚全帧共享——消除逐页重建 `grid_layout`
     /// 造成的 O(N²)。
-    fn grid_layout_for(&self, window: Option<&Window>) -> GridLayout {
+    fn grid_layout_for(&self, window: Option<&Window>) -> std::sync::Arc<GridLayout> {
         // 并入网格布局单源访问器（方案包 A/D）：与渲染/调度共享 `grid_layout_cache`，
         // vw 口径（Some → grid_viewport(w).0 / None → grid_scroll bounds 宽）与访问器
-        // 逐式一致（K153 同输入 → 同值，pump 每帧不再单独建布局）。
+        // 逐式一致（K153 同输入 → 同值，pump 每帧不再单独建布局）。返回 `Arc`（包1 1b）：
+        // 调用点 `&layout` 经 deref 提权为 `&GridLayout`，几何逐字节不变。
         self.grid_layout_cached(window)
     }
 

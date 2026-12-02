@@ -31,9 +31,7 @@ pub(super) fn selection_color(cx: &App) -> Hsla {
 pub(super) fn selection_overlays_for_page(
     page: usize,
     selection: Option<((usize, usize), (usize, usize))>,
-    dim: (f32, f32),
-    display_w: f32,
-    scale: f32,
+    geom: &OverlayGeom,
     text: Option<&PageText>,
     color: Hsla,
 ) -> Vec<gpui::AnyElement> {
@@ -61,8 +59,8 @@ pub(super) fn selection_overlays_for_page(
     }
     let mut out = Vec::new();
     for (l, b, r, t) in selection_spans_pt(text, lo, hi) {
-        let (x0, y_top) = pt_to_local(l, t, dim.0, dim.1, display_w, scale); // (left, top → 小 y)
-        let (x1, y_bottom) = pt_to_local(r, b, dim.0, dim.1, display_w, scale); // (right, bottom → 大 y)
+        let (x0, y_top) = geom.local(l, t); // (left, top → 小 y)
+        let (x1, y_bottom) = geom.local(r, b); // (right, bottom → 大 y)
         out.push(quad_el(x0, y_top, x1, y_bottom).bg(color).into_any_element());
     }
     out
@@ -92,6 +90,51 @@ pub(super) fn search_active_color() -> Hsla {
 /// 已收编：`ui::content_colors::PDF_ANNOT_HIGHLIGHT_YELLOW`。
 fn annot_highlight_color() -> Hsla {
     ui::content_colors::PDF_ANNOT_HIGHLIGHT_YELLOW
+}
+
+/// 同页叠加层的「PDF 点 → 卡片局部」换算上下文（包1 1e）：`pt_to_local` 的内部中间量
+/// （位图尺寸 `page_bitmap_size` + 显示高 `display_height`）对同页同 `scale`/`display_w`
+/// 恒同值——页级**算一次**，本页簇内全部 quad/strike 经 [`Self::local`] 复用
+/// （`pt_to_local_with_dims`），替代「每 quad 调 2-3 次 `pt_to_local` 各自重推」。
+/// **`disp_h` 必须 = `display_height(dim, display_w)`（与 `pt_to_local` 内部同位、逐位同值），
+/// 禁复用 continuous.rs 的 `card_h`**：分页 contain-fit 封顶下 `card_h`（`cell_h×zoom`，可被
+/// 高度封顶）≠ `display_height(dim, card_w)`（纯纵横比），强并即几何漂移（K153 铁律）。
+pub(super) struct OverlayGeom {
+    page_pt_h: f32,
+    display_w: f32,
+    scale: f32,
+    bmp: (u32, u32),
+    disp_h: f32,
+}
+
+impl OverlayGeom {
+    /// 由页尺寸 / 显示宽 / 缩放构造（与 `pt_to_local` 的 `scale.max(0.01)` 口径一致）。
+    /// **前置条件（评审 NIT，包2 收口）**：调用方必须保证传入 `bmp = page_bitmap_size(dim,
+    /// scale.max(0.01))`（即 `pt_to_local` 内部会算的那份位图尺寸）。当前唯一调用方
+    /// continuous.rs 的 `scale = render_scale(...)` 恒 ≥0.5，故 `max(0.01)` 为 no-op 恒等
+    /// （其 `bmp` 直接复用）；若未来出现 `scale < 0.01` 的调用方，须按上述公式构造再传入，
+    /// 否则 y/x 位图分母会对不上 `pt_to_local`（几何漂移，K153）。
+    pub(super) fn new(dim: (f32, f32), display_w: f32, scale: f32, bmp: (u32, u32)) -> Self {
+        Self {
+            page_pt_h: dim.1,
+            display_w,
+            scale: scale.max(0.01),
+            bmp,
+            disp_h: display_height(dim, display_w),
+        }
+    }
+    /// `pt_to_local(px, py, ..)` 的复用变体：`bmp`/`disp_h` 已由构造时算好一次。
+    fn local(&self, px: f32, py: f32) -> (f32, f32) {
+        pt_to_local_with_dims(
+            px,
+            py,
+            self.page_pt_h,
+            self.display_w,
+            self.scale,
+            self.bmp,
+            self.disp_h,
+        )
+    }
 }
 
 /// 待存删除线色：红（不透明细条）。
@@ -136,9 +179,7 @@ pub(super) fn image_select_frame_overlay_for_page(
     page: usize,
     selected: Option<(usize, usize)>,
     images: Option<&Vec<PdfImageBox>>,
-    dim: (f32, f32),
-    display_w: f32,
-    scale: f32,
+    geom: &OverlayGeom,
     color: Hsla,
 ) -> Option<gpui::AnyElement> {
     let (sel_page, sel_obj) = selected?;
@@ -148,8 +189,8 @@ pub(super) fn image_select_frame_overlay_for_page(
     let b = images?.iter().find(|b| b.obj_index == sel_obj)?;
     // 外框略外扩（视觉包住图片本身），PDF 点 → 卡片局部（同灰框 pad=2.0）。
     let pad = 2.0;
-    let (x0, y_top) = pt_to_local(b.x0 - pad, b.y1 + pad, dim.0, dim.1, display_w, scale);
-    let (x1, y_bottom) = pt_to_local(b.x1 + pad, b.y0 - pad, dim.0, dim.1, display_w, scale);
+    let (x0, y_top) = geom.local(b.x0 - pad, b.y1 + pad);
+    let (x1, y_bottom) = geom.local(b.x1 + pad, b.y0 - pad);
     Some(
         quad_el(x0, y_top, x1, y_bottom)
             .border_1()
@@ -168,9 +209,7 @@ pub(super) fn image_select_frame_overlay_for_page(
 pub(super) fn pending_annot_overlays_for_page(
     page: usize,
     pending: &[PendingAnnot],
-    dim: (f32, f32),
-    display_w: f32,
-    scale: f32,
+    geom: &OverlayGeom,
 ) -> Vec<gpui::AnyElement> {
     let mut out = Vec::new();
     let strike_col = annot_strike_color();
@@ -178,8 +217,8 @@ pub(super) fn pending_annot_overlays_for_page(
     for annot in pending.iter().filter(|a| a.page == page) {
         if annot.kind == AnnotKind::Highlight {
             for q in &annot.quads_pt {
-                let (x0, y_top) = pt_to_local(q.x0, q.y1, dim.0, dim.1, display_w, scale);
-                let (x1, y_bottom) = pt_to_local(q.x1, q.y0, dim.0, dim.1, display_w, scale);
+                let (x0, y_top) = geom.local(q.x0, q.y1);
+                let (x1, y_bottom) = geom.local(q.x1, q.y0);
                 out.push(
                     quad_el(x0, y_top, x1, y_bottom)
                         .bg(annot_highlight_color())
@@ -188,16 +227,16 @@ pub(super) fn pending_annot_overlays_for_page(
             }
         } else {
             // 删除线/下划线：细条厚度随显示缩放（~1.5pt），视宽随 quad 宽
-            let bar_h = (scale * 1.5).clamp(1.0, 3.0);
+            let bar_h = (geom.scale * 1.5).clamp(1.0, 3.0);
             for q in &annot.quads_pt {
-                let (x0, y_top) = pt_to_local(q.x0, q.y1, dim.0, dim.1, display_w, scale);
-                let (x1, y_bottom) = pt_to_local(q.x1, q.y0, dim.0, dim.1, display_w, scale);
+                let (x0, y_top) = geom.local(q.x0, q.y1);
+                let (x1, y_bottom) = geom.local(q.x1, q.y0);
                 let w = (x1 - x0).max(1.0);
                 let h = (y_bottom - y_top).max(1.0);
                 // 删除线 = 垂直中心细条（pt y 中点 → local）；下划线 = 贴底缘
                 let y_bar = if annot.kind == AnnotKind::Strikeout {
                     let mid_pt = (q.y0 + q.y1) * 0.5;
-                    let (_, y_mid) = pt_to_local(0.0, mid_pt, dim.0, dim.1, display_w, scale);
+                    let (_, y_mid) = geom.local(0.0, mid_pt);
                     y_mid - bar_h * 0.5
                 } else {
                     y_top + h - bar_h
@@ -229,9 +268,7 @@ pub(super) fn annot_focus_frame_overlay_for_page(
     page: usize,
     focused: Option<u64>,
     pending: &[PendingAnnot],
-    dim: (f32, f32),
-    display_w: f32,
-    scale: f32,
+    geom: &OverlayGeom,
 ) -> Option<gpui::AnyElement> {
     let annot = pending
         .iter()
@@ -251,8 +288,8 @@ pub(super) fn annot_focus_frame_overlay_for_page(
     }
     // 外框略外扩（视觉包住高亮条），PDF 点 → 卡片局部
     let pad = 2.0;
-    let (x0, y_top) = pt_to_local(min_x - pad, max_y + pad, dim.0, dim.1, display_w, scale);
-    let (x1, y_bottom) = pt_to_local(max_x + pad, min_y - pad, dim.0, dim.1, display_w, scale);
+    let (x0, y_top) = geom.local(min_x - pad, max_y + pad);
+    let (x1, y_bottom) = geom.local(max_x + pad, min_y - pad);
     // 已收编：待存注释聚焦填充底 `ui::content_colors::PDF_ANNOT_FOCUS_FILL_GRAY`（rgba(0x6b6b6b14)
     // = 灰框同色相的低透明填充，与边框 `PDF_ANNOT_FRAME_GRAY` 配套）。
     Some(
@@ -264,6 +301,17 @@ pub(super) fn annot_focus_frame_overlay_for_page(
     )
 }
 
+/// 某页命中切片 `[lo, hi)`（**页号升序**前提，见 [`PdfSearchResults::hits`] 注释——worker
+/// 按页序逐页追加命中）：`partition_point` 二分定位 → 每可见页从「对全量 O(M) 每帧过滤」
+/// 降到「O(log M + k)」（M = 全部命中 ≤ `SEARCH_MAX_HITS`，k = 本页命中数，可见页多、命中
+/// 少时迭代次数显著下降）。返回的 `idx ∈ [lo, hi)` 是 `matches` **全局下标**（`active`
+/// 比较语义与旧全量扫 `enumerate` 逐字一致）。
+pub(super) fn page_hits_range(matches: &[PdfSearchHit], page: usize) -> std::ops::Range<usize> {
+    let lo = matches.partition_point(|h| h.page < page);
+    let hi = matches.partition_point(|h| h.page <= page);
+    lo..hi
+}
+
 /// 某页的检索命中高亮元素（**卡片局部**坐标，原点 = 卡片左上角，Y 向下）。
 /// 命中区间经 [`selection_spans_pt`] 按行合并；激活命中（`idx == active`）用橙，其余用蓝。
 #[allow(clippy::too_many_arguments)] // 检索叠加纯函数：几何/颜色参数互为正交
@@ -272,9 +320,7 @@ pub(super) fn search_overlays_for_page(
     matches: &[PdfSearchHit],
     active: usize,
     text: Option<&PageText>,
-    dim: (f32, f32),
-    display_w: f32,
-    scale: f32,
+    geom: &OverlayGeom,
     hit_color: Hsla,
     active_color: Hsla,
 ) -> Vec<gpui::AnyElement> {
@@ -286,10 +332,10 @@ pub(super) fn search_overlays_for_page(
         return Vec::new();
     }
     let mut out = Vec::new();
-    for (idx, hit) in matches.iter().enumerate() {
-        if hit.page != page {
-            continue;
-        }
+    // E1（3a）：matches 页号升序 → 二分定位本页命中切片，只迭代本页 k 个
+    // （旧实现每可见页全扫 ≤1000 命中再逐条 page 过滤）。
+    for idx in page_hits_range(matches, page) {
+        let hit = &matches[idx];
         let lo = hit.start.min(n);
         let hi = hit.end.saturating_sub(1).min(n - 1);
         if lo > hi {
@@ -301,8 +347,8 @@ pub(super) fn search_overlays_for_page(
             hit_color
         };
         for (l, b, r, t) in selection_spans_pt(text, lo, hi) {
-            let (x0, y_top) = pt_to_local(l, t, dim.0, dim.1, display_w, scale);
-            let (x1, y_bottom) = pt_to_local(r, b, dim.0, dim.1, display_w, scale);
+            let (x0, y_top) = geom.local(l, t);
+            let (x1, y_bottom) = geom.local(r, b);
             out.push(quad_el(x0, y_top, x1, y_bottom).bg(color).into_any_element());
         }
     }

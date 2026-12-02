@@ -12,27 +12,9 @@ impl PdfViewer {
         self.switch_overlay = None;
         let mut drops = std::mem::take(&mut self.pending_drops);
         for slot in self.slots.iter_mut() {
-            if let Some(arc) = slot.cover.take() {
-                drops.push(arc);
-            }
-            if let Some(arc) = slot.prev_cover.take() {
-                drops.push(arc);
-            }
-            // D2 高倍过渡活基随文档释放一并回收（防显存/提交内存缓慢累积，K14）。
-            slot.zoom_base.drain(..).for_each(|ts| drops.push(ts.image));
-            slot.zoom_base_scale = 0.0;
-            if let Some(arc) = slot.thumb.take() {
-                drops.push(arc);
-            }
-            if let Some(arc) = slot.mid.take() {
-                drops.push(arc);
-            }
-            if let Some(arc) = slot.prefetch_cover.take() {
-                drops.push(arc);
-            }
-            for (_, ts) in slot.tiles.drain() {
-                drops.push(ts.image);
-            }
+            // 包4 4e：整槽纹理驱逐收敛进 `drain_slot_images`（关档/释放整批下线，防新增
+            // 纹理字段漏收，K14）；`tile_bytes` 账复位留在下方（与旧实现逐字节一致）。
+            crate::pdf::view::drain_slot_images(slot, &mut drops);
             slot.tile_bytes = 0;
         }
         for arc in drops {

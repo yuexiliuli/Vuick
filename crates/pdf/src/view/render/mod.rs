@@ -507,4 +507,52 @@ mod tests {
         let el = super::placeholder_bg_element(super::placeholder_paper_bg(None));
         let _ = el;
     }
+
+    /// **E1（3a）判别**：`page_hits_range` 二分切片与「线性全量扫 + 页过滤」逐页恒等。
+    /// 构造多页命中序列（页号升序）、对每个页号（含缺页/首末页/越界/单元素页/页内多命中）
+    /// 对拍线性引用——判别式：把 3a 的二分定位换回线性过滤实现 → 断言结果不一致 → 红。
+    #[test]
+    fn search_page_hit_range_slices_matches_like_linear_reference() {
+        use super::overlays::page_hits_range;
+        let mk = |page: usize, i: usize| crate::PdfSearchHit {
+            page,
+            start: i,
+            end: i + 1,
+            snippet: String::new(),
+        };
+        // 页号升序命中流 {0,0,1,1,1,3,5,5,9}（缺 2/4/6/7/8 → 空区间）
+        let matches = vec![
+            mk(0, 0),
+            mk(0, 1),
+            mk(1, 0),
+            mk(1, 1),
+            mk(1, 2),
+            mk(3, 0),
+            mk(5, 0),
+            mk(5, 1),
+            mk(9, 0),
+        ];
+        // 线性引用：全量 enumerate + page 过滤 → 全局下标序列
+        let linear = |page: usize| -> Vec<usize> {
+            matches
+                .iter()
+                .enumerate()
+                .filter(|(_, h)| h.page == page)
+                .map(|(i, _)| i)
+                .collect()
+        };
+        for page in 0..=10 {
+            let slice: Vec<usize> = page_hits_range(&matches, page).collect();
+            assert_eq!(slice, linear(page), "page={page}: 二分切片应与线性扫恒等");
+        }
+        // 显式边界：缺页空区间 / 首页 / 末页 / 越界页 / 单元素页
+        assert_eq!(page_hits_range(&matches, 2), 5..5, "缺页 → 空区间 [lo=hi]");
+        assert_eq!(page_hits_range(&matches, 0), 0..2, "首页两命中");
+        assert_eq!(page_hits_range(&matches, 9), 8..9, "末页单命中");
+        assert_eq!(page_hits_range(&matches, 10), 9..9, "页号越界 → 空区间");
+        let one = vec![mk(4, 0)];
+        assert_eq!(page_hits_range(&one, 4), 0..1);
+        assert_eq!(page_hits_range(&one, 3), 0..0);
+        assert_eq!(page_hits_range(&one, 5), 1..1);
+    }
 }

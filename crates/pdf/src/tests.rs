@@ -5806,47 +5806,12 @@
     #[gpui::test]
     async fn pdf_resize_refits_page_width(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
-        use gpui::{AppContext, Entity, IntoElement, ParentElement, Render, Styled};
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
-        struct FitProbe {
-            pdf: Entity<crate::pdf::PdfViewer>,
-        }
-        impl Render for FitProbe {
-            fn render(
-                &mut self,
-                _window: &mut gpui::Window,
-                _cx: &mut gpui::Context<Self>,
-            ) -> impl IntoElement {
-                gpui::div().size_full().child(self.pdf.clone())
-            }
-        }
-
         let _guard = crate::pdf::test_util::lock().lock().unwrap();
-        cx.update(crate::test_support::bind_local_keymaps);
-        let pdf_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/pdf测试.pdf");
-        let holder: Rc<RefCell<Option<Entity<crate::pdf::PdfViewer>>>> = Rc::default();
-        let (_root, cx) = cx.add_window_view(|_window, cx| {
-            let pdf = cx.new(|cx| crate::pdf::PdfViewer::new(pdf_path.clone(), cx));
-            *holder.borrow_mut() = Some(pdf.clone());
-            FitProbe { pdf }
-        });
-        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
-        for _ in 0..200 {
-            cx.run_until_parked();
-            let loaded = cx.update(|_w, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .map(|pv| pv.read(cx).is_loaded())
-                    .unwrap_or(false)
-            });
-            if loaded {
-                break;
-            }
-        }
+        let (_root, holder, cx) = crate::pdf::test_support::open_pdf_and_settle(
+            cx,
+            "pdf测试.pdf",
+            gpui::size(gpui::px(1500.), gpui::px(900.)),
+        );
         for _ in 0..4 {
             cx.run_until_parked();
         }
@@ -5940,44 +5905,12 @@
     #[gpui::test]
     async fn fit_width_open_matches_content_width(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
-        use gpui::{AppContext, Entity, IntoElement, ParentElement, Render, Styled};
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
         let _guard = crate::pdf::test_util::lock().lock().unwrap();
-        cx.update(crate::test_support::bind_local_keymaps);
-        let pdf_path =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/pdf测试.pdf");
-
-        struct FitProbe {
-            pdf: Entity<crate::pdf::PdfViewer>,
-        }
-        impl Render for FitProbe {
-            fn render(
-                &mut self,
-                _window: &mut gpui::Window,
-                _cx: &mut gpui::Context<Self>,
-            ) -> impl IntoElement {
-                gpui::div().size_full().child(self.pdf.clone())
-            }
-        }
-
-        let holder: Rc<RefCell<Option<Entity<crate::pdf::PdfViewer>>>> = Rc::default();
-        let (_root, cx) = cx.add_window_view(|_window, cx| {
-            let pdf = cx.new(|cx| crate::pdf::PdfViewer::new(pdf_path.clone(), cx));
-            *holder.borrow_mut() = Some(pdf.clone());
-            FitProbe { pdf }
-        });
-        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
-        for _ in 0..200 {
-            cx.run_until_parked();
-            let loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
-            });
-            if loaded {
-                break;
-            }
-        }
+        let (_root, holder, cx) = crate::pdf::test_support::open_pdf_and_settle(
+            cx,
+            "pdf测试.pdf",
+            gpui::size(gpui::px(1500.), gpui::px(900.)),
+        );
         let pump = |cx: &mut gpui::VisualTestContext| {
             for _ in 0..10 {
                 let _ = cx.update(|w, _| w.refresh());
@@ -6004,44 +5937,12 @@
     #[gpui::test]
     async fn fit_width_resize_keeps_page_and_inpage_frac(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
-        use gpui::{AppContext, Entity, IntoElement, ParentElement, Render, Styled};
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
         let _guard = crate::pdf::test_util::lock().lock().unwrap();
-        cx.update(crate::test_support::bind_local_keymaps);
-        let pdf_path =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/pdf测试.pdf");
-
-        struct FitProbe {
-            pdf: Entity<crate::pdf::PdfViewer>,
-        }
-        impl Render for FitProbe {
-            fn render(
-                &mut self,
-                _window: &mut gpui::Window,
-                _cx: &mut gpui::Context<Self>,
-            ) -> impl IntoElement {
-                gpui::div().size_full().child(self.pdf.clone())
-            }
-        }
-
-        let holder: Rc<RefCell<Option<Entity<crate::pdf::PdfViewer>>>> = Rc::default();
-        let (_root, cx) = cx.add_window_view(|_window, cx| {
-            let pdf = cx.new(|cx| crate::pdf::PdfViewer::new(pdf_path.clone(), cx));
-            *holder.borrow_mut() = Some(pdf.clone());
-            FitProbe { pdf }
-        });
-        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
-        for _ in 0..200 {
-            cx.run_until_parked();
-            let loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
-            });
-            if loaded {
-                break;
-            }
-        }
+        let (_root, holder, cx) = crate::pdf::test_support::open_pdf_and_settle(
+            cx,
+            "pdf测试.pdf",
+            gpui::size(gpui::px(1500.), gpui::px(900.)),
+        );
         let pump = |cx: &mut gpui::VisualTestContext| {
             for _ in 0..10 {
                 let _ = cx.update(|w, _| w.refresh());
@@ -6198,52 +6099,12 @@
     #[gpui::test]
     async fn tiles_fill_viewport_on_visible_pages(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
-        use gpui::{AppContext, Entity, IntoElement, ParentElement, Render, Styled};
-        use std::cell::RefCell;
-        use std::rc::Rc;
-
         let _guard = crate::pdf::test_util::lock().lock().unwrap();
-        cx.update(crate::test_support::bind_local_keymaps);
-        let pdf_path =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/pdf测试.pdf");
-        assert!(pdf_path.exists(), "测试 PDF 应存在");
-
-        struct PageProbe {
-            pdf: Entity<crate::pdf::PdfViewer>,
-        }
-        impl Render for PageProbe {
-            fn render(
-                &mut self,
-                _window: &mut gpui::Window,
-                _cx: &mut gpui::Context<Self>,
-            ) -> impl IntoElement {
-                gpui::div().size_full().child(self.pdf.clone())
-            }
-        }
-
-        let holder: Rc<RefCell<Option<Entity<crate::pdf::PdfViewer>>>> = Rc::default();
-        let (_root, cx) = cx.add_window_view(|_window, cx| {
-            let pdf = cx.new(|cx| crate::pdf::PdfViewer::new(pdf_path.clone(), cx));
-            *holder.borrow_mut() = Some(pdf.clone());
-            PageProbe { pdf }
-        });
-        cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
-        for _ in 0..3 {
-            cx.run_until_parked();
-        }
-        for _ in 0..400 {
-            cx.run_until_parked();
-            let loaded = cx.update(|_w, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .map(|pv| pv.read(cx).is_loaded())
-                    .unwrap_or(false)
-            });
-            if loaded {
-                break;
-            }
-        }
+        let (_root, holder, cx) = crate::pdf::test_support::open_pdf_and_settle(
+            cx,
+            "pdf测试.pdf",
+            gpui::size(gpui::px(1500.), gpui::px(900.)),
+        );
         // 无任何输入/显式 refresh：只用 advance_clock 推进虚拟时钟驱动 16ms 自刷新泵 +
         // 少量真实等待给 pdfium worker（真实 app 是真实时钟，帧天然持续）。
         // 验证完整链路：负载完成 → refresh → 布局就位 → 调度瓦片/封面 + 邻居封面预取 →

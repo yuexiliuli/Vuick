@@ -25,6 +25,8 @@
 | `recolor_switch_partial_refresh_when_visible_cover_evicted` | 阅读态 recolor 刷新时序（可见集应在位） | 测试文件本批未改；scope 计算在 `open/recolor.rs:48` 与 `ops.rs:1276`（评审批外） |
 | `a_measure_two_stage_base_image` | 时序 flake（帧 27 > 预算 12） | HEAD stash 复跑同值 `Some(27)` |
 | `grid_rotation_e2e_ensure_consumes_pending_and_clears` | 时序 flake（3/3 快退；合成孪生全绿，作者自注时序不确定） | 未按盲改处理，待 owner 核 |
+| `recolor_switch_sends_zero_raster_commands` / `recolor_switch_refreshes_only_visible_set` | 断言级失败（`VUICK_PDFIUM` 设置时才到达断言；`gpu_recolor_gate()` 测试内默认 False，R8 分支不执行） | 2026-12-02 stash 到 HEAD 复跑同位同断言 0 passed/1 failed——**HEAD 基线即红**，非战役回归（路径隔离：两测试走连续模式、无缩放/无叠加层，不触战役改动） |
+| `navigate_gen_drops_stale_queued_renders` | tests.rs:8910 断言 panic（0.05s 快速；VUICK_PDFIUM 下可达断言） | 2026-12-02 stash 到 HEAD 复跑同位同断言 0 passed/1 failed——**HEAD 基线即红**，预存非回归（tests.rs 本战役未改） |
 
 ## 四、批量级联失败（非真失败）
 

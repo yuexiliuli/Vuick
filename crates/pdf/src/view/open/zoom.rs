@@ -9,10 +9,13 @@ use super::super::*;
 ///
 /// 连续页列：页宽随缩放线性、但 `PAGE_PAD_Y`/`PAGE_GAP` 常量不缩放 → 不能「整段 ×ratio」，
 /// 须锚「视口中心所在页 K」的页内相对位置：`top_new[K] + frac × (h_old × ratio) − vh/2`
-/// （与 [`zoom_rescroll_anchor`] 同构，仅把锚点从「视口顶」换成「视口中心」；`frac` 由
+///（与 [`zoom_rescroll_anchor`] 同构，仅把锚点从「视口顶」换成「视口中心」；`frac` 由
 /// 缩放前视口中心的页内位置定，缩放回原档无漂移，合约见 zoom_rescroll_anchor 注释）。
 /// 分页页拍是均匀缩放（display = 布局×zoom，含 paddings）→ 中心映射线性 `cy×ratio`，
 /// 在 `zoom_target_impl` 内直接给出，不走本函数。
+/// **包4 4b 单源**：本函数收敛进共享纯函数 [`crate::pdf::layout::zoom_anchor_at`]（中心锚
+/// = `clamp_frac=true` + `viewport_h=Some(h)`；与顶锚 `zoom_rescroll_anchor` 同一数学，
+/// **clamp 语义差异保留、行为逐字节不变**）。
 fn zoom_viewport_center_anchor(
     dims: &[(f32, f32)],
     tops_old: &[f32],
@@ -22,16 +25,16 @@ fn zoom_viewport_center_anchor(
     scroll_y: f32,
     viewport_h: f32,
 ) -> f32 {
-    let cy = scroll_y + viewport_h / 2.0;
-    if tops_old.is_empty() && tops_new.is_empty() {
-        return scroll_y * ratio;
-    }
-    let k = first_visible_page(dims, tops_old, page_width_old, cy);
-    let top_old = tops_old.get(k).copied().unwrap_or(0.0);
-    let top_new = tops_new.get(k).copied().unwrap_or(top_old * ratio);
-    let h_old = display_height(dims[k], page_width_old).max(f32::EPSILON);
-    let frac = ((cy - top_old) / h_old).clamp(0.0, 1.0);
-    top_new + frac * (h_old * ratio) - viewport_h / 2.0
+    zoom_anchor_at(
+        dims,
+        tops_old,
+        tops_new,
+        page_width_old,
+        ratio,
+        scroll_y,
+        true,
+        Some(viewport_h),
+    )
 }
 
 impl PdfViewer {
@@ -136,8 +139,14 @@ impl PdfViewer {
                     return None;
                 }
                 let content_top = f32::from(-self.scroll.offset().y).max(0.0);
-                let scroll_y_fit = -(content_top / old_zoom);
-                let vh_fit = f32::from(self.scroll.bounds().size.height) / old_zoom;
+                // 换算 = `paged_scroll_fit`（包4 4c 单源）：显式喂**旧**缩放 `old_zoom`
+                // （缩放前自缩放；若 helper 自读 `self.zoom` 会读到 `self.zoom = target`
+                // 后的新值 → 漂移，故 zoom 入参化）。`content_top` 下游 map 仍用。
+                let (scroll_y_fit, vh_fit) = paged_scroll_fit(
+                    f32::from(-self.scroll.offset().y),
+                    f32::from(self.scroll.bounds().size.height),
+                    old_zoom,
+                );
                 l.first_visible_row(scroll_y_fit, vh_fit)
                     .map(|(r0, _)| (r0, content_top, l.clone()))
             })

@@ -78,6 +78,50 @@ impl PdfViewer {
         .detach();
     }
 
+    /// 后台「成败信号」**公共样板**（`extract_page_to` / `print_pages` / `export_pages_to`
+    /// 三处共用，包5 I7 收敛）：**只报成功/失败信号、不重载文档**（区别于
+    /// [`Self::submit_async_op`] 的 reload 链，故不复位「保持网格」待办位）。`worker` +
+    /// `doc_id` 由调用方 [`Self::ensure_loaded`]（`print_pages` 因 pre-drop(target) 手写
+    /// 双查）提取；`op` 在后台执行器运行回传结果。成功 → 清 `last_modify_error`、`on_ok`
+    /// （各操作特有的成功信号置位与额外清理如清网格选中集，逐字对齐各调用点）+ `notify`
+    /// 一次；失败 → 记 `last_modify_error`（文案经 `err_msg` 参数化，`print_pages` 带
+    /// 「打印失败:」前缀）+ `notify` 一次。
+    /// ⚠️ 内部已 `.detach()`（K37）：不 detach 句柄在 drop 即取消，操作静默不执行。
+    fn spawn_reporting_op<T, F, K>(
+        &mut self,
+        worker: PdfWorker,
+        doc_id: DocId,
+        op: F,
+        err_msg: impl Fn(&anyhow::Error) -> String + Send + 'static,
+        on_ok: K,
+        cx: &mut Context<Self>,
+    ) where
+        T: Send + 'static,
+        F: FnOnce(PdfWorker, DocId) -> Result<T, anyhow::Error> + Send + 'static,
+        K: FnOnce(&mut Self, T, &mut Context<Self>) + Send + 'static,
+    {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { op(worker, doc_id) })
+                .await;
+            let _ = this.update(cx, move |v, cx| match res {
+                Ok(t) => {
+                    // 成功：清上次修改错误，on_ok 置成功信号，notify 一次——成败提示都收敛
+                    // 到异步完成的确定性结果（壳层 observe 消费弹 toast）。
+                    v.last_modify_error = None;
+                    on_ok(v, t, cx);
+                    cx.notify();
+                }
+                Err(e) => {
+                    v.last_modify_error = Some(err_msg(&e));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 提交一次**内存级**页面操作（插页/删页）：worker 只改内存工作副本、**不写盘**，
     /// 成功回传新镜像 → viewer 内存级重载；待存注释页号随后平移/丢弃；撤销栈记录
     /// 逆操作（恢复操作前字节镜像 + 注释快照）。失败记 [`Self::last_modify_error`]。
@@ -395,26 +439,18 @@ impl PdfViewer {
         let doc_id = self.doc_id;
         self.last_modify_error = None;
         let success_msg = format!("第 {} 页 → {}", page_index + 1, out_path.display());
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { worker.extract_page_to(doc_id, page_index, out_path) })
-                .await;
-            let _ = this.update(cx, move |v, cx| match res {
-                Ok(_) => {
-                    v.last_modify_error = None;
-                    // 成功结果信号：置位 + notify → 壳层 `_pdf_sub` observe 消费一次弹
-                    // 成功 toast（成败提示都收敛到异步完成的确定性结果）。
-                    v.last_extract_success = Some(success_msg);
-                    cx.notify();
-                }
-                Err(e) => {
-                    v.last_modify_error = Some(format!("{e:#}"));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.spawn_reporting_op(
+            worker,
+            doc_id,
+            move |w, id| w.extract_page_to(id, page_index, out_path),
+            |e| format!("{e:#}"),
+            move |v, _: (), _cx| {
+                // 成功结果信号：置位 → notify（`spawn_reporting_op` 内统一）→ 壳层 `_pdf_sub`
+                // observe 消费一次弹成功 toast（成败提示都收敛到异步完成的确定性结果）。
+                v.last_extract_success = Some(success_msg);
+            },
+            cx,
+        );
     }
 
     /// 取走最近一次「提取页面」**成功**提示文案（消费后清空，供壳层 observe 一次性弹
@@ -471,26 +507,18 @@ impl PdfViewer {
         self.last_modify_error = None;
         // parse 返回 1 基页数组 → 减 1 转 0 基喂 worker（parse 已保证 p>=1，p-1 安全）。
         let pages: Vec<usize> = pages.into_iter().map(|p| p - 1).collect();
-        // ⚠️ 必须 `.detach()`（K37）：不 detach 句柄在 drop 即取消，打印静默不执行。
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { worker.print_doc(doc_id, target, pages) })
-                .await;
-            let _ = this.update(cx, move |v, cx| match res {
-                Ok(c) => {
-                    v.last_modify_error = None;
-                    // 成功结果信号：置位 + notify → 壳层 observe 消费一次弹成功 toast。
-                    v.last_extract_success = Some(format!("已打印 {c} 页"));
-                    cx.notify();
-                }
-                Err(e) => {
-                    v.last_modify_error = Some(format!("打印失败: {e:#}"));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.spawn_reporting_op(
+            worker,
+            doc_id,
+            move |w, id| w.print_doc(id, target, pages),
+            |e| format!("打印失败: {e:#}"),
+            move |v, c: usize, _cx| {
+                // 成功结果信号：置位 → notify（`spawn_reporting_op` 内统一）→ 壳层 observe
+                // 消费一次弹成功 toast（成败提示都收敛到异步完成的确定性结果）。
+                v.last_extract_success = Some(format!("已打印 {c} 页"));
+            },
+            cx,
+        );
     }
 
     /// **提取多页到新文件**（wave7b；副本语义）：`pages` 为 0 基待提取页数组（**可任意
@@ -525,29 +553,21 @@ impl PdfViewer {
         let doc_id = self.doc_id;
         let out_display = out_path.display().to_string();
         self.last_modify_error = None;
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { worker.export_pages_to(doc_id, pages, out_path) })
-                .await;
-            let _ = this.update(cx, move |v, cx| match res {
-                Ok(written) => {
-                    v.last_modify_error = None;
-                    // 副本语义：不改变当前文档、不重载、不入撤销栈；成功信号供壳层 toast。
-                    // 网格提取的选中集消费清空**只在异步成功后**执行——失败（含同步预检失败）
-                    // 不清选保持可重试（本函数唯一生产调用方 = `grid_apply_extract` 网格提取；
-                    // 其它调用方网格选中集为空，本清选无副作用）。
-                    v.grid_selected.clear();
-                    v.last_extract_success = Some(format!("已导出 {written} 页 → {out_display}"));
-                    cx.notify();
-                }
-                Err(e) => {
-                    v.last_modify_error = Some(format!("{e:#}"));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.spawn_reporting_op(
+            worker,
+            doc_id,
+            move |w, id| w.export_pages_to(id, pages, out_path),
+            |e| format!("{e:#}"),
+            move |v, written: usize, _cx| {
+                // 副本语义：不改变当前文档、不重载、不入撤销栈；成功信号供壳层 toast。
+                // 网格提取的选中集消费清空**只在异步成功后**执行——失败（含同步预检失败）
+                // 不清选保持可重试（本函数唯一生产调用方 = `grid_apply_extract` 网格提取；
+                // 其它调用方网格选中集为空，本清选无副作用）。
+                v.grid_selected.clear();
+                v.last_extract_success = Some(format!("已导出 {written} 页 → {out_display}"));
+            },
+            cx,
+        );
     }
 
     /// **拆分区间到新文件并移除**（wave7b）：`range = (start, end)` 含端点的 0 基区间。
@@ -1211,44 +1231,25 @@ impl PdfViewer {
         self.search_pending = None;
         self.window_sig = None;
         self.window_settled = false;
+        // 包4 收口 nit（包2 评审防御性建议）：预算几何缓存一并清空——静态帧几何复用**不依赖
+        // 「sig 重置→窗口首帧必重推」的执行顺序**；这里显式失效，下帧 budget 必然全量重推。
+        self.budget_geom_cache = None;
         self.reload_anchor = anchor;
-        cx.spawn(async move |weak, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    // 批G2-B：内存打开同样只回 dims（不再同步 outline），目录随
-                    // `spawn_outline_fetch` 后台异步送达——页操作重载首帧不被 TOC 拖后。
-                    PdfWorker::open_and_dims(bytes).map_err(|e| format!("无法启动 pdfium：{e}"))
-                })
-                .await;
-            // 与 `start_load` 同款 H1 防泄漏：打开成功即已登记 worker 文档，实体若在加载中
-            // 被释放（`weak.update` Err）须补 `close(doc_id)`，否则 pdfium 句柄 + 字节附件残留。
-            match result {
-                Ok((worker, doc_id, dims)) => {
-                    if weak
-                        .update(cx, |this, cx| {
-                            this.apply_loaded(worker.clone(), doc_id, dims, Vec::new(), cx);
-                            this.spawn_outline_fetch(worker.clone(), doc_id, cx);
-                        })
-                        .is_err()
-                    {
-                        worker.close(doc_id);
-                    }
-                }
-                Err(e) => {
-                    let _ = weak.update(cx, |this, cx| {
-                        this.state.set_error(e);
-                        // IM3：打开失败分支清 `pending_rotation`（`rotate_pages` Ok 置位后
-                        // 本链不经过 `apply_loaded` 的 `take` 消费）——极端「旋转→重开字节
-                        // 失败→后续同页数成功重载」会被残留标记误判为旋转（stale 哨兵 + 动画
-                        // 误启动）。
-                        this.pending_rotation = None;
-                        cx.refresh_windows();
-                        cx.notify();
-                    });
-                }
-            }
-        })
+        // 后台尾样板收敛进 [`Self::spawn_open`]（与磁盘新开 `start_load` 共用 H1 防泄漏 +
+        // 统一落地尾；差异——字节打开 vs 路径直开——在构造的 open Future 里保留；Err 分支
+        // 清 `pending_rotation` 经 `clear_pending_rotation_on_err` 参数化保留）。
+        self.spawn_open(
+            async move {
+                // 批G2-B：内存打开同样只回 dims（不再同步 outline），目录随
+                // `spawn_outline_fetch` 后台异步送达——页操作重载首帧不被 TOC 拖后。
+                PdfWorker::open_and_dims(bytes).map_err(|e| format!("无法启动 pdfium：{e}"))
+            },
+            // IM3：打开失败分支清 `pending_rotation`（`rotate_pages` Ok 置位后本链不经过
+            // `apply_loaded` 的 `take` 消费）——极端「旋转→重开字节失败→后续同页数成功
+            // 重载」会被残留标记误判为旋转（stale 哨兵 + 动画误启动）。
+            true,
+            cx,
+        )
         .detach();
     }
 }

@@ -56,9 +56,13 @@ pub const FOLDER_SEARCH_RESULT_CAP: usize = 500;
 pub const SEARCH_FILE_RESULTS_CAP: usize = 200;
 /// 侧边栏「当前文件」搜索**行内容命中行**的**渲染**条数上限（同上护栏，配额独立于文件行）。
 pub const SEARCH_LINE_RESULTS_CAP: usize = 200;
-/// 侧边栏 **PDF 全文检索命中行**的**渲染**条数上限：PDF 检索结果（`search_snippets`）
-/// 目前没有任何扫描上限，命中数可无界增长；渲染物化封顶到该值并追加一行「…」指示。
-pub const SEARCH_PDF_HIT_CAP: usize = 200;
+/// 侧边栏 **PDF 全文检索命中行**的**展示行上限（单一事实源，3b）**：阅读器 `search_snippets`
+/// 只物化前 [`SEARCH_PDF_DISPLAY_ROWS`] 条命中片段、侧边栏命中行渲染数按同一值封顶——
+/// 搜索命中行数 = 展示行数单源化，取代原先「阅读器 `.take(60)` / 侧栏 200（从不触发的死分支）」。
+/// **与 parser「扫描上限」`pdf_core::SEARCH_MAX_HITS`（1000，防海量结果撑爆内存）语义分开**：
+/// 本值是「给用户展示多少命中行」，扫描上限是扫描期内存护栏，两者独立可调。
+/// 侧边栏超限追加一行「…」指示是渲染物化侧兜底护栏（当前命中片段恒 ≤ 本值，护栏不触发）。
+pub const SEARCH_PDF_DISPLAY_ROWS: usize = 60;
 /// WYSIWYG 行整形缓存容量（按**块下标**计）：滚动/带重建复用已整形的块（文本/代码/
 /// 表格），避免每档重建把可视带整批重 shape + 代码块重跑 syntect（对齐 `view` 的
 /// 行虚拟化复用与 `editor` 「只重排变更区」）。超出后按最近最少使用淘汰。

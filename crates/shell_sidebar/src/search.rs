@@ -1044,9 +1044,10 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
 
     /// PDF 搜索命中行（每个命中一行）：`L N  前5字…目标…后5字`，单行显示、超出省略；
     /// 当前激活命中高亮，点击跳转到该命中页（直接驱动 PdfViewer `focus_match_on_page`）。
-    /// 命中列表（`search_snippets`）无扫描上限 → 渲染行数按
-    /// [`config::limits::SEARCH_PDF_HIT_CAP`] 物化封顶，超限追加一行「…更多」指示
-    /// （`snippets` 本身不截断，计数头仍显示全部命中数）。
+    /// 命中列表（`search_snippets`）已按展示行上限截取（前
+    /// [`config::limits::SEARCH_PDF_DISPLAY_ROWS`] 条，3b 单源化）→ 渲染行数按**同一常量**
+    /// 物化封顶，超限追加一行「…更多」指示（渲染物化侧兜底护栏，当前不触发；计数头仍显示
+    /// 全部命中数）。
     #[allow(clippy::too_many_arguments)] // 三色 + 数据源 + 命中列表，与 render_* 同构
     fn sidebar_pdf_hit_rows(
         &self,
@@ -1059,7 +1060,7 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
         active_bg: gpui::Hsla,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
-        let cap = config::limits::SEARCH_PDF_HIT_CAP;
+        let cap = config::limits::SEARCH_PDF_DISPLAY_ROWS;
         let total = snippets.len();
         let (rows_len, truncated) = capped_rows(total, cap);
         let mut hit_rows: Vec<gpui::AnyElement> = Vec::new();

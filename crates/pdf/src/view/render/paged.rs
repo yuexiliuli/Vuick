@@ -45,10 +45,10 @@ impl PdfViewer {
         let spread = (layout.spread_max * zoom).max(1.0);
         let viewport_h = f32::from(self.scroll.bounds().size.height);
         // 可见行换算回布局坐标：内容显示 = 布局 × zoom → 布局滚动偏移 = 显示偏移 / zoom
-        // （first_visible_row 用「负偏移」，视口顶内容 y = −scroll_y）。
-        let offset = f32::from(-self.scroll.offset().y).max(0.0);
-        let scroll_y_fit = -(offset / zoom);
-        let vh_fit = viewport_h / zoom;
+        // （first_visible_row 用「负偏移」，视口顶内容 y = −scroll_y）。换算 = `paged_scroll_fit`
+        // （包4 4c 单源；`-scroll_y` 即旧 `offset` 的未夹输入，helper 内 `.max(0.0)` 同位）。
+        let (scroll_y_fit, vh_fit) =
+            paged_scroll_fit(f32::from(-self.scroll.offset().y), viewport_h, zoom);
 
         let mut cards: Vec<gpui::AnyElement> = Vec::new();
         // **body 恒渲染（Folio 忠实重构 2026-11-30）**：同连续路径——分页 body 卡**永不抑制**，
