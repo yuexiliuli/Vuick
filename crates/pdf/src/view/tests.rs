@@ -127,6 +127,7 @@
                     grid_bytes: 0,
                     grid_prewarm_pushed: None,
                     grid_pending_entry_page: None,
+                    grid_entry_reading: None,
                     grid_selected: HashSet::new(),
                     grid_anchor: None,
                     grid_press: None,
@@ -391,6 +392,7 @@
                     grid_bytes: 0,
                     grid_prewarm_pushed: None,
                     grid_pending_entry_page: None,
+                    grid_entry_reading: None,
                     grid_selected: HashSet::new(),
                     grid_anchor: None,
                     grid_press: None,
@@ -560,6 +562,7 @@
                     grid_bytes: 0,
                     grid_prewarm_pushed: None,
                     grid_pending_entry_page: None,
+                    grid_entry_reading: None,
                     grid_selected: HashSet::new(),
                     grid_anchor: None,
                     grid_press: None,
@@ -728,6 +731,7 @@
             grid_bytes: 0,
             grid_prewarm_pushed: None,
             grid_pending_entry_page: None,
+            grid_entry_reading: None,
             grid_selected: HashSet::new(),
             grid_anchor: None,
             grid_press: None,
@@ -2923,6 +2927,195 @@ fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTe
         assert!(
             (frac2 - frac_read).abs() < 0.01,
             "恢复后 frac 应≈原值：{frac_read} vs {frac2}"
+        );
+    }
+
+    /// 网格往返（Facing → 网格 → Continuous）保持阅读页码（2026-12-02 跳页根因判别，K177）：
+    /// `set_grid_mode(true)` 若在 `grid_mode` 翻转**后**才取 `reading_progress()`——翻转后
+    /// `paged_mode_active()` 为 false、走**连续分支**用 Facing 几何的阅读 scroll 反算页码
+    /// （Facing 行高远小于连续页高）→ 页码远小（单列 40 → 双页 39 → 网格 ≈9 → 单列 ≈10）。
+    /// 修复：`grid_entry_reading` 在翻转**前**捕获阅读锚（几何=当前阅读模式），网格态
+    /// `reading_progress/current_page` 直接返回它（阅读 scroll 网格内不移动）；退出网格 /
+    /// 结构性重载 / 关档清空（旋转重载保留）。**撤修复 = 红**：步骤 3/4 的页码断言全部
+    /// 落在 ≈9/10 而非 39/40。
+    ///
+    /// 夹具说明：`open_paged_host_pages` 的 viewer `worker=None`，`ensure_window` 在
+    /// `worker.is_none()` 守卫早退 → `apply_restore_pending` 不自动跑（真实 app 有 worker 会
+    /// 自动落位）。故步骤 2/4 用同为真实 API 的 `scroll_to_page(39)` 复现 restore 的落点
+    /// （数学同式：r=page/cols、col=page%cols、行顶对齐，见 `scroll_to_page` 分页分支与
+    /// `apply_restore_pending`）；步骤 4 的关键红点改为断言 **`set_page_mode` 捕获进
+    /// `restore_pending` 的锚**——这正是真实 app 里决定「网格切回单列落哪页」的机制
+    /// （`set_page_mode` 先 `reading_progress()` 捕获、后 `set_grid_mode(false)`）。
+    #[gpui::test]
+    async fn grid_roundtrip_from_facing_preserves_reading_page(cx: &mut TestAppContext) {
+        let (holder, cx) = open_paged_host_pages(cx, vec![(793.0, 1123.0); 80]);
+        // 步骤 1：Continuous（默认）定位到索引 39（第 40 页）顶对齐。
+        cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |v, _cx| v.scroll_to_page(39));
+        });
+        for _ in 0..4 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        let (p0, c0) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (
+                v.reading_progress().map(|x| x.0),
+                v.current_page().map(|x| x.0),
+            )
+        });
+        eprintln!("DIAG 步骤1 连续 page39: reading={p0:?} current={c0:?}");
+        assert_eq!(p0, Some(39), "前置：连续 scroll_to_page(39) 后 reading_progress 应 = 39");
+        assert_eq!(c0, Some(40), "前置：连续 current_page 应 = 40（1 基）");
+
+        // 步骤 2：切 Facing + 分页布局落位 → 用 scroll_to_page(39) 复现真实 restore 落点
+        //（r=39/2=19、sticky col=1、行顶对齐）→ 记下 facing reading 页。
+        cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
+        });
+        for _ in 0..6 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |v, _cx| v.scroll_to_page(39));
+        });
+        for _ in 0..6 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        let facing = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (v.reading_progress(), v.current_page())
+        });
+        let (facing_page, facing_frac, _) = facing.0.expect("Facing 应读到进度");
+        eprintln!(
+            "DIAG 步骤2 Facing: reading=({facing_page}, {facing_frac:.3}) current={:?}",
+            facing.1.map(|x| x.0)
+        );
+        assert_eq!(
+            facing_page,
+            39,
+            "Facing 应还原同一页 39（K177：r=39/2=19、sticky col=1 → row_page_start[19]+1=39）"
+        );
+        assert!(
+            facing_frac < 0.01,
+            "步骤2 顶对齐 frac 应≈0，实际 {facing_frac}"
+        );
+
+        // 步骤 3：进入网格（翻转前捕获阅读锚）。
+        // `grid_pending_entry_page` 会被 `ensure_window_grid` 首帧消费清空 → 刷新前先读。
+        cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |v, cx| v.set_grid_mode(true, cx));
+        });
+        let pending_before = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            v.grid_pending_entry_page
+        });
+        eprintln!("DIAG 步骤3 网格 pending_before: {pending_before:?}");
+        assert_eq!(
+            pending_before,
+            Some(39),
+            "网格入口待定位页应为 39（翻转前捕获；撤修复 = 连续分支误读 Facing scroll ≈9 = 红）"
+        );
+        // 网格滚动不碰阅读 scroll → 阅读位置恒为入场锚；reading_progress/current_page 纯状态
+        // 直读锚即可（再泵几帧确保布局稳定、无副作用）。
+        for _ in 0..4 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        let (g_rp, g_cp) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (v.reading_progress(), v.current_page())
+        });
+        eprintln!(
+            "DIAG 步骤3 网格态: reading={:?} current={:?}",
+            g_rp.map(|x| x.0),
+            g_cp.map(|x| x.0)
+        );
+        assert_eq!(
+            g_rp.map(|x| x.0),
+            Some(facing_page),
+            "网格态 reading_progress 页应 = 入场 facing 页（{facing_page}）；撤修复 ≈9 = 红"
+        );
+        assert_eq!(
+            g_cp.map(|x| x.0),
+            Some(facing_page + 1),
+            "网格态 current_page（1 基）应 = {}；撤修复 ≈10 = 红",
+            facing_page + 1
+        );
+
+        // 步骤 4：网格态直接切 Continuous。关键红点 = `set_page_mode` 在 `set_grid_mode(false)`
+        // **之前**用 reading_progress 捕获的 `restore_pending` 锚必须 = 网格入场锚 (39, ~0)——
+        // 这正是真实 app 决定「切回单列落哪页」的机制（`apply_restore_pending` 按此锚落位）。
+        cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |v, cx| v.set_page_mode(PageMode::Continuous, cx));
+        });
+        let pending_after = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            v.restore_pending
+        });
+        eprintln!("DIAG 步骤4 网格切出 restore_pending: {pending_after:?}");
+        assert_eq!(
+            pending_after.map(|x| x.0),
+            Some(39),
+            "网格→Continuous 捕获的 restore_pending 锚应 = 39（撤修复 = 网格态连续分支误读 ≈9 = 红）"
+        );
+        assert!(
+            pending_after.is_some_and(|(_, f)| f < 0.01),
+            "锚 frac 应≈0（入场顶对齐），实际 {pending_after:?}"
+        );
+        // 夹具 worker=None → ensure_window 不跑 apply_restore_pending；按其所用的同一逆公式
+        //（连续：sy = tops[k] + frac·disp_h，frac≈0 → scroll_to_page(39) 顶对齐精确等效）手动
+        // 落地，断言**可见症状** current_page 回 40。
+        cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .update(cx, |v, _cx| v.scroll_to_page(39));
+        });
+        for _ in 0..4 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        let (c1, r1) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (
+                v.current_page().map(|x| x.0),
+                v.reading_progress().map(|x| x.0),
+            )
+        });
+        eprintln!("DIAG 步骤4 回单列: reading={r1:?} current={c1:?}");
+        assert_eq!(
+            c1,
+            Some(40),
+            "网格→Continuous 往返后 current_page 应回 40（撤修复 = ≈10 = 红）"
+        );
+        assert_eq!(
+            r1,
+            Some(39),
+            "网格→Continuous 往返后 reading_progress 应回 39"
         );
     }
 

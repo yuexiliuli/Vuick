@@ -239,6 +239,8 @@ impl PdfViewer {
             // B2a：`grid_thumb_latched` 已整格退役（凡有图即上屏，见 `view.rs` 退役注）。
             // 进入网格「以当前阅读页为焦点」（本线 A）：初值 None = 新开无待定位目标。
             grid_pending_entry_page: None,
+            // 进入网格时的阅读锚（K177）：磁盘新开 = 全新会话，无入场锚。
+            grid_entry_reading: None,
             // S2 网格旋转动画：无待启动标记、无动画会话（磁盘新开 = 全新会话）。
             grid_rotate_pending: None,
             grid_rotate_anim: None,
@@ -434,6 +436,16 @@ impl PdfViewer {
         } else {
             self.grid_mode = false;
             self.clear_grid_resources();
+            // 2026-12-02（K177）：结构重载清网格入场阅读锚。例外：**网格保持 reload**
+            //（`grid_hold_on_reload` 保持网格：网格内删/拆/合/重排，anchor 一律 None——
+            // 阅读 scroll **未重锚**，仍是进入网格时的几何）→ **保留**锚：若清空，网格态
+            // `reading_progress`/`current_page` 落回连续分支，Facing 几何 scroll 会被误读成
+            // 远小页码（跳页根因重演）；锚的 `min(len-1)` 短路已兜底缩页越界。旋转 reload
+            //（True 分支）阅读 scroll 亦未重锚 → 保留锚。仅真正离开网格的重载（阅读模式
+            // 操作经 `reload_anchor` 把 scroll 重锚成连续几何）才清。
+            if !self.grid_hold_on_reload {
+                self.grid_entry_reading = None;
+            }
         }
         // S1 旋转 reload：把被转页的旧桥图标标 stale（`bucket=0` 哨兵——真实桶 ≥
         // GRID_BUCKET_PX=32，0 使 `schedule_grid_thumbs` idle 段 B 的 `bucket != full_bucket`
@@ -623,6 +635,17 @@ impl PdfViewer {
         if self.dims.is_empty() || self.page_tops.len() != self.dims.len() {
             return None;
         }
+        // 网格模式：阅读位置 = 网格入场锚（`grid_entry_reading`，`set_grid_mode(true)` 在翻转
+        // 前按当前阅读模式捕获）。网格滚动（`grid_scroll`）不碰阅读 scroll；若此刻走下方连续
+        // 分支，会用 Facing 几何（行高远小于连续页高）的阅读 scroll 反算页码 → 页码远小于
+        // 真实（单列40→双页39→网格≈10 跳页根因）。页下标夹合法。
+        // `None`（未进网格/旧会话）→ 照常走下方既有分支。
+        if self.grid_mode
+            && let Some((page, frac)) = self.grid_entry_reading
+        {
+            let total = self.dims.len();
+            return Some((page.min(total.saturating_sub(1)), frac, self.zoom));
+        }
         let scroll_y = f32::from(-self.scroll.offset().y);
         // 分页分支：首可见行 → (真正当前页, 页内比例)。快照缺失/空布局回落连续口径。
         if self.paged_mode_active()
@@ -705,6 +728,15 @@ impl PdfViewer {
     pub fn current_page(&self) -> Option<(usize, usize)> {
         if self.dims.is_empty() {
             return None;
+        }
+        // 网格模式：显示「网格入场阅读锚页」（1 基）——语义 = 离开阅读面时的页。网格滚动不碰
+        // 阅读 scroll；连续几何误读 Facing 阅读 scroll 会把页码反算得远小（单列40→双页39→
+        // 网格≈10 跳页根因）。`None`（未进网格/旧会话）→ 走下方既有分支。
+        if self.grid_mode
+            && let Some((page, _)) = self.grid_entry_reading
+        {
+            let total = self.dims.len();
+            return Some((page.min(total.saturating_sub(1)) + 1, total));
         }
         // 分页分支：首可见行 r0 → 行首页 +1（1 基）。快照缺失/空布局回落连续。
         if self.paged_mode_active()

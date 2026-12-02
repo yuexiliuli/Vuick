@@ -294,6 +294,13 @@ impl PdfViewer {
         // `self.grid_mode == enabled` 早退 → `set_grid_mode(false)` 只在网格态调用时才建
         // （幂等，不会重复建过渡）。
         self.capture_switch_overlay(cx, enabled);
+        // 2026-12-02（K177 跳页根因）：进入网格**前**（网格未翻转、几何 = 当前阅读模式）先捕获
+        // 阅读锚 `(页, 页内比例)`——进入后 `paged_mode_active()` 变 false、`reading_progress()`
+        // 走连续分支，若拿 Facing 几何（行高远小于连续页高）的阅读 scroll 反算页码会远小于真实
+        //（单列40→双页39→网格≈10）。本锚 = 网格会话内恒定的阅读位置（网格滚动不碰阅读 scroll）；
+        // 退出网格读回它、网格态 `set_page_mode` 捕获它也落回同页。Continuous→网格：连续几何
+        // 本就走连续分支，捕获值不变（既有正确行为保全）。
+        let entry_reading = self.reading_progress();
         self.grid_mode = enabled;
         if enabled {
             // 本线 A：进入网格 =「以当前阅读页为焦点」——不再无条件滚顶，改记 pending 目标页
@@ -303,7 +310,12 @@ impl PdfViewer {
             // bounds()` 为 0、window 未就绪，此刻
             // 直接滚只会落在顶部带。`reading_progress()` 无值（空档/未布局）→ pending = None →
             // 回落既有归零行为（顶部开始）。
-            self.grid_pending_entry_page = self.reading_progress().map(|p| p.0);
+            self.grid_pending_entry_page = entry_reading.map(|(p, _, _)| p);
+            // 2026-12-02（K177，同上）：网格态阅读锚持久化——`reading_progress`/`current_page`
+            // 在网格态直读它（状态栏页码保持「离开阅读面时的页」）；退出网格/结构性重载/关档清，
+            // 旋转重载（阅读 scroll 未动）保留。翻转前捕获两分支复用同一 `entry_reading`，
+            // 语义与上方 `grid_pending_entry_page` 同源。
+            self.grid_entry_reading = entry_reading.map(|(p, f, _)| (p, f));
             // S2：进入网格 = 全新网格会话 → 清「旋转待启动」与动画（阅读态/其它会话残留
             // 的旋转动画不跨界续跑；本帧起按当前网格会话从头调度）。
             self.clear_grid_rotate_anim();
@@ -329,6 +341,10 @@ impl PdfViewer {
             self.compact_grid_cache();
             // 本线 A：退出网格清 pending（未消费的待定位目标不再延时生效）。
             self.grid_pending_entry_page = None;
+            // 2026-12-02（K177）：退出网格清入场阅读锚——阅读 scroll 仍停在进入时位置，
+            // 阅读位置恢复由 `reading_progress` 按当前模式实时反算（不再直读锚，否则已退网格
+            // 仍报旧锚，与阅读 scroll 实际位置脱节）。
+            self.grid_entry_reading = None;
         }
         // wave5：选中集 = **一次网格会话语义**——进入清空（上一会话残留不串场）、退出清空
         // （本会话选中作废）都在模式翻转时复位，Shift 锚点一并清（点卡跳页经

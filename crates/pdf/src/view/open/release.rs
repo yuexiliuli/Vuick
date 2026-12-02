@@ -61,6 +61,8 @@ impl PdfViewer {
         // 网格模式随文档释放复位到单列 + 清空网格缩略图/在途（防关闭后残留卡图引用）。
         self.grid_mode = false;
         self.clear_grid_resources();
+        // 2026-12-02（K177）：关档/释放清网格入场阅读锚（文档已释放，锚无意义）。
+        self.grid_entry_reading = None;
         // wave5：文档已释放 → 选中集随网格会话一并清空（防反向复用旧页码集合）。
         self.grid_selected.clear();
         self.grid_anchor = None;

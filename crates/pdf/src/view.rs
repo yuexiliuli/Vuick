@@ -1196,6 +1196,17 @@ pub struct PdfViewer {
     /// 滚动偏移 → 清 None。消费前（容器未布局）跳过顶部带 prewarm/schedule（防按旧 offset
     /// 派发顶部带浪费）；以「页 0」进网格 → off≈0 与既有归零行为逐位一致。退出网格时清。
     pub(crate) grid_pending_entry_page: Option<usize>,
+    /// **进入网格时的阅读锚**（2026-12-02 K177）：`(页下标, 页内比例)`，`set_grid_mode(true)`
+    /// 在 `grid_mode` 翻转**前**按当前阅读模式捕获——进入后 `paged_mode_active()` 变 false、
+    /// `reading_progress()`/`current_page()` 走连续分支，若拿 Facing 几何（行高远小于连续页高）
+    /// 的阅读 scroll 反算页码会远小于真实页（单列 40→双页 39→网格≈10 跳页根因）。网格滚动
+    /// （`grid_scroll`）不碰阅读 scroll，阅读位置在网格会话内恒为此锚 → 网格态
+    /// `reading_progress`/`current_page` 直读它（状态栏页码保持「离开阅读面时的页」）。
+    /// **清空规则**：退出网格（`set_grid_mode(false)`）清；结构性重载（`apply_loaded` 非旋转
+    /// 分支，含 `grid_hold_on_reload` 保持网格——此时阅读 scroll 已按连续几何重锚、旧锚作废）
+    /// 清；关档（`release`）清。**旋转 reload 保留**（阅读 scroll 未重新锚定）。
+    /// `None`（未进网格/旧会话）→ 既有阅读页码反算口径照常。
+    pub(crate) grid_entry_reading: Option<(usize, f32)>,
     // ---- S2 网格旋转动画（本线）：旋转 reload 动画 ----
     /// 旋转 reload（`apply_loaded` 旋转分支）登记的**待启动标记**：`(被转页, quarter)`——
     /// `apply_loaded` 无 window 句柄，实际起动画（旧缩略图取字节/降采样/可视带筛选）延迟到
