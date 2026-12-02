@@ -52,15 +52,26 @@ pub fn parse_hex_hsla(s: &str) -> Option<gpui::Hsla> {
     Some(rgb_bytes_to_hsla([r, g, b]))
 }
 
+/// 命名预设（非 Custom）→ `(画布/纸色字节, 可选墨迹提亮色)`：夜间档深色纸面须同步提亮
+/// 墨迹（黑字黑底不可读），浅色档（护眼/羊皮纸）只染纸面、墨迹直通。`None` = default
+/// 档（直通）；Custom 不在预设集——自定义色由 [`canvas_bg`]/[`canvas_recolor`] 各自按
+/// `pdf_bg_custom` 解析。是 [`canvas_bg`] 与 [`canvas_recolor`] 两条平行 match 的共用映射。
+fn preset_bg_ink(p: PdfBgPref) -> Option<([u8; 3], Option<[u8; 3]>)> {
+    match p {
+        PdfBgPref::Default => None,
+        PdfBgPref::Night => Some((CANVAS_PRESET_NIGHT, Some(CANVAS_DARK_INK))),
+        PdfBgPref::Eye => Some((CANVAS_PRESET_EYE, None)),
+        PdfBgPref::Parchment => Some((CANVAS_PRESET_PARCHMENT, None)),
+        PdfBgPref::Custom => None,
+    }
+}
+
 /// 当前 PDF 画布底色映射（读 `&AppModel`）：`None` = 跟随主题（viewer 回落
 /// `default_canvas`）；自定义档自定义色缺失/非法 → 回退 `None`（default，安全护栏）。
 pub fn canvas_bg(m: &AppModel) -> Option<gpui::Hsla> {
     match m.pdf_bg {
-        PdfBgPref::Default => None,
-        PdfBgPref::Night => Some(rgb_bytes_to_hsla(CANVAS_PRESET_NIGHT)),
-        PdfBgPref::Eye => Some(rgb_bytes_to_hsla(CANVAS_PRESET_EYE)),
-        PdfBgPref::Parchment => Some(rgb_bytes_to_hsla(CANVAS_PRESET_PARCHMENT)),
         PdfBgPref::Custom => m.pdf_bg_custom.as_deref().and_then(parse_hex_hsla),
+        p => preset_bg_ink(p).map(|(bg, _)| rgb_bytes_to_hsla(bg)),
     }
 }
 
@@ -70,19 +81,13 @@ pub fn canvas_bg(m: &AppModel) -> Option<gpui::Hsla> {
 /// 一并映射为浅色（只动近黑像素，图片/中间调内容不动，见 `pdf::recolor`）；
 /// 浅色档（护眼/羊皮纸/浅色自定义）只染纸面、内容直通（既有行为）。
 pub fn canvas_recolor(m: &AppModel) -> Option<RecolorParams> {
-    let dark_ink = is_dark_bg;
     match m.pdf_bg {
-        PdfBgPref::Default => None,
-        PdfBgPref::Night => {
-            Some(RecolorParams { bg: CANVAS_PRESET_NIGHT, ink: Some(CANVAS_DARK_INK) })
-        }
-        PdfBgPref::Eye => Some(RecolorParams { bg: CANVAS_PRESET_EYE, ink: None }),
-        PdfBgPref::Parchment => Some(RecolorParams { bg: CANVAS_PRESET_PARCHMENT, ink: None }),
         PdfBgPref::Custom => m
             .pdf_bg_custom
             .as_deref()
             .and_then(parse_hex_rgb)
-            .map(|bg| RecolorParams { bg, ink: dark_ink(bg).then_some(CANVAS_DARK_INK) }),
+            .map(|bg| RecolorParams { bg, ink: is_dark_bg(bg).then_some(CANVAS_DARK_INK) }),
+        p => preset_bg_ink(p).map(|(bg, ink)| RecolorParams { bg, ink }),
     }
 }
 

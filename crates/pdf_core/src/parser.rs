@@ -1007,6 +1007,10 @@ impl PdfWorker {
     }
 
     /// 工作线程主体（进程内唯一）：绑定 pdfium 一次 → 循环处理命令。
+    /// D2 方案包 B：`run` 的全部局域状态收进 [`WorkerState`]（5 桶 + per-doc 单值化
+    /// [`DocState`] + 跨文档页文本缓存 + 4 个对角态），本函数只留「取队 → 按优先级分派 →
+    /// reap」编排；各桶的 drain/采纳逻辑收成 [`WorkerState`] 的方法，控制消息统一走
+    /// [`WorkerState::apply_control_msg`]（sweep 与真空闲 `rx.recv` 两入口同一函数）。
     fn run(rx: mpsc::Receiver<(u64, u64, WorkerMsg)>, dll: PathBuf) {
         let bindings = match Pdfium::bind_to_library(&dll) {
             Ok(b) => b,
@@ -1020,1070 +1024,1396 @@ impl PdfWorker {
         // 与 PdfDocument 渲染共用同一 pdfium 实例（单工作线程不变式，见模块头注释）。
         let fpdf: &dyn PdfiumLibraryBindings = PdfiumLibraryBindingsAccessor::bindings(&pdfium);
         // 文档存活期 = `pdfium` 存活期；所有 `PdfDocument<'a>` 都借用上面的 `pdfium`。
-        let mut docs: HashMap<DocId, PdfDocument<'_>> = HashMap::new();
-        // 各文档在内存中的源 bytes（与 `docs` 同生命周期）：写回/提取/另存时把 bytes
-        // 载入**自有 raw 句柄**做修改再落盘，不动正在渲染的 PdfDocument；落盘后同步镜像，
-        // 保证后续操作基于最新内容（重开显示由 viewer 的 Close→Open 负责）。
-        let mut stores: HashMap<DocId, Arc<Vec<u8>>> = HashMap::new();
-        // 本地优先级队列：按类分桶（render > mid > thumb > 其余），桶内 FIFO——
-        // **Render 永不排在 Text 之后**（滚动画帧的栅格化优先于懒加载的文本提取），
-        // 同优先级保持到达顺序。替代原「单队 + 每轮 `iter().position()+remove(i)`」的
-        // O(n) 扫描抽取；调度语义（严格类优先级 + 同类 FIFO）与原实现完全一致。
-        // item = `(enqueue-n_gen, WorkerMsg)`（L2.2）：`n_gen` 供出队时与文档级 `navigate_gen`
-        // 镜像比对，render 类消息 `n_gen < navigate_gen[doc]` → drop 不渲（只渲最新落点）。
-        let mut render_q: VecDeque<(u64, u64, WorkerMsg)> = VecDeque::new();
-        let mut mid_q: VecDeque<(u64, u64, WorkerMsg)> = VecDeque::new();
-        let mut thumb_q: VecDeque<(u64, u64, WorkerMsg)> = VecDeque::new();
-        let mut grid_q: VecDeque<(u64, u64, WorkerMsg)> = VecDeque::new();
-        let mut rest_q: VecDeque<(u64, u64, WorkerMsg)> = VecDeque::new();
-        // 在途的全文档检索（分片续跑）：worker 无渲染/占位积压时每轮扫一片（几页/几 ms），
-        // 保证检索期间到达的 Render/RenderTile 可以插队先跑——否则一次全量扫描会冻结所有
-        // 瓦片/封面（87 页文本 PDF 实测检索 ~440ms，期间渲染被整段堵住 → 随机页先模糊）。
-        let mut pending_search: Option<PendingSearch> = None;
-        // worker 侧页文本缓存（search/Text 共用、多查询复用）：`extract_page_text` 每页
-        // LoadPage+Text_LoadPage+每字符多个 FFI，每次查询全量重提取是纯浪费——持久缓存页
-        // 文本、同文档多查询零重提取；`Close` 整档清空（有界 LRU，见 `text_cache` 模块）。
-        let mut page_text_cache = PageTextCache::new();
-        // 纸墨重着色参数（**按文档**键控；`Option`：None = 直通）。每次栅格化 return 前经
-        // apply_recolor 就地重着色；SetRecolor 在收到当下按 doc_id 写入（见下方 sweep 的
-        // match）。进程级单 worker 多阅读器共享 → 绝不能退化成单槽全局值（会跨窗口互相
-        // 覆盖、把错误纸墨渲到对方文档上）。
-        let mut recolor: HashMap<DocId, Option<RecolorParams>> = HashMap::new();
-        // **重着色世代号**（按文档）：view 是世代**唯一真源**（`set_recolor` 实际变更时 +1），
-        // worker 只**采纳**消息携带的世代值（`max(当前, 消息)`），绝不自行递增——修评审 BLOCK：
-        // 开档时序 worker 接线前的多次 `set_recolor` 经 `apply_loaded` 补推折叠成一次
-        // `SetRecolor`，若 worker 侧自行计数会永远落后 view（旧色结果全部被 view 世代守卫
-        // 丢弃 → CPU 回退路径整页空白）。worker 出队渲染时把该世代回填进结果
-        // （[`RenderResult::recolor_epoch`] / [`TileResult::recolor_epoch`]），view 据此丢弃
-        // 「切档后仍在途的旧世代结果」——修 W1：SetRecolor/RecolorRefresh 与在途渲染走两条
-        // mpsc 无总体次序，旧色结果晚到会覆盖新参数槽位。缺省=0。
-        let mut recolor_epoch: HashMap<DocId, u64> = HashMap::new();
-        // **导航世代**（按文档，L1/L2）：view 是**唯一真源**（大跳 `nav_gen++` 时经
-        // [`WorkerMsg::Navigate`] 推送），worker 只**采纳**（`max(当前, 消息)`）为镜像、绝不
-        // 自行递增。出队 render 类消息时若 `enqueue-n_gen < navigate_gen[doc]` → 直接 drop 不渲
-        // （只渲染最新落点；快速连续跳的中间页不再烧 pdfium 带宽）；在飞项渲完由 view 侧
-        // 清 pending（rx drop）丢弃。缺省=0 → 常规非大跳滚动零影响。
-        let mut navigate_gen: HashMap<DocId, u64> = HashMap::new();
-        // **网格导航世代**（按文档，批S2）：view 是**唯一真源**（网格风暴期滚动把中心推向新行时
-        // `grid_gen++` 经 [`WorkerMsg::SetGridGen`] 推送），worker 只**采纳**（`max`）为镜像，绝不
-        // 自行递增。出队 Grid 消息时若 `enqueue-n_gen < grid_gen_mirror[doc]` → 直接 drop 不渲
-        // （风暴期刷掉「已滚走旧带」积压请求，防止 worker FIFO 把整条已滚走带逐页渲成浪费、并
-        // 延迟静止后落底带的供给）。与 navigate_gen 相互独立：阅读侧 `Navigate` 只影响 Render 类
-        // 家系，网格只对 grid 世代比对（读侧 nav_gen 跳高不误杀网格在途、反之亦然）。
-        let mut grid_gen_mirror: HashMap<DocId, u64> = HashMap::new();
-        // **网格风暴窗镜像**（按文档，2026-12-01 修复）：view 是**唯一真源**（风暴期每帧中心
-        // 变时推送当前窗、停滚/退出/跨桶推 None），worker 侧**直接采用**（`insert` 覆盖 /
-        // `remove` 移除，非 max——窗是「当前有效区间」覆盖语义，后到覆盖先到，与世代 `max`
-        // 采纳不同）。出队 Grid 消息时若页 `∉` 当前窗 → 直接 drop 不渲（滚走的旧带在出队侧被
-        // 窗拦下，代替逐帧 `grid_step_gen` 世代杀，风暴滚动不再 0 落地）。缺失 = 无窗 = 全放行。
-        let mut grid_storm_window_mirror: HashMap<DocId, (usize, usize)> = HashMap::new();
-        // **缩放世代**（按文档，Z2）：view 是**唯一真源**（每次缩放新档 `zoom_epoch++` 时经
-        // [`WorkerMsg::SetZoomEpoch`] 推送），worker 只**采纳**（`max(当前, 消息)`）为镜像、绝不
-        // 自行递增。出队 render 类消息时若 `enqueue-zoom < zoom_epoch_mirror[doc]` → 直接 drop
-        // 不渲（中间档 cover/瓦片/preview 留在队列也是白烧 pdfium 带宽；最终档 stamp==镜像必过）。
-        // 与 nav_gen 独立（滚动/大跳时代不变）；缺省=0 → 常规非缩放零影响。控制消息
-        // （Text/Search 等非 render）stamp 恒 0 → 不受本 drop 影响。
-        let mut zoom_epoch_mirror: HashMap<DocId, u64> = HashMap::new();
-        // 未着色原图缓存（**按文档**键控，条目见 [`RawEntry`]）：切档（`SetRecolor`）只对
-        // 缓存内该文档的原图重跑 apply_recolor 现算新着色副本回传刷新可见区——不失效缓存
-        // 槽、不重置门控、不重调 pdfium 栅格（根治「夜间档加载慢」）。与 recolor 同生命周期，
-        // 关闭文档时一并清理（防 doc_id 复用残留旧原图）。
-        let mut raw_cache: HashMap<DocId, Vec<RawEntry>> = HashMap::new();
-        // 网格视图缩略图缓存（**按文档**键控、独立预算 LRU，见 [`GridEntry`]）：与
-        // raw_cache（封面/瓦片原图）、阅读器 THUMB/MID/cover 缓存**完全隔离**——网格是
-        // 桌面背景信道，budget 独立、逐出只动本方条目，绝不挤占/污染阅读器驻留。条目 =
-        // **最终着色** BGRA（`render_grid` 复用 thumb 的着色出口；**仅 CPU 模式**——GPU
-        // 门控下 `finalize_render` 直传 raw/luma、着色在绘制时现算，缓存存的是原图/luma）；
-        // `SetRecolor`/`Close` 时随文档清空（CPU 模式保缓存按当前离线着色、不残留旧色，
-        // 格卡廉价可秒级重渲；GPU 模式清亦无害）。
-        // `last_used` = 全局单调序列号（LRU 裁决只在本文档缓存内比较，全局递增即可）。
-        let mut grid_cache: HashMap<DocId, Vec<GridEntry>> = HashMap::new();
-        let mut grid_seq: u64 = 0;
-        // 网格**带宽预熟**状态（本线，M1+T6）：`Some` = 已开启当前文档「以视口中心页为
-        // 核心的水平带宽」预熟（见 [`WorkerMsg::SetGridPrewarm`]）。只在「四桶全空 + 无在途
-        // 检索/刷新」时推进（run 循环 5.5 步），从中心页起双向交替外扩：近带（[`GridPrewarmGeom::near`]）
-        // 全清+低清双档、中带（window 内 beyond near）仅低清、更远不预熟；窗口刷齐即自然
-        // idle（`None`），**不再整本推进**——长文档预熟有界、LRU 滑动窗抖动/永不完成根治。
-        // 文档关闭/切换/recolor 时由下方各分支重置游标或清除；滚动重定中心由 view 推送新
-        // 几何（从新中心重扫，旧窗口已缓存页快速跳过）。预熟不经 view round-trip（无 tx
-        // 回传），结果只落 worker 缓存。近带 ⊆ view 可视带+保留窗不变式见
-        // [`config::pdf::GRID_NBAND_ROWS`] 注释。
-        let mut grid_prewarm: Option<GridPrewarm> = None;
-        // 在途的重着色刷新分帧状态（见 [`PendingRefresh`]）：切档只刷可见集、逐批回传。
-        let mut pending_refresh: Option<PendingRefresh> = None;
-        // 各文档最近一次**已完成**刷新所用的参数：worker 端同参短路基准（同参不再重复回传）。
-        let mut last_refreshed: HashMap<DocId, Option<RecolorParams>> = HashMap::new();
-        // **当前活跃页对象缓存**（worker 单线程局域，问题 A）：`(doc, page)` → 已
-        // `FPDF_LoadPage` 的 [`PdfPage`]（见 [`render::ActivePage`]）。同页连续渲染多瓦片/
-        // 整页/缩略图复用句柄，消除每 tile 一次 LoadPage/ClosePage 原生往返；页码/文档切换
-        // 自然置换；文档关闭（Close）时先 `clear_doc` 释放缓存页句柄再关文档（防悬空句柄）。
-        // `PdfPage` 不要求 `Send`：本缓存不进跨线程通道、只在 worker 线程局部存活。
-        let mut active_page = render::ActivePage::new();
+        let mut state = WorkerState {
+            render_q: VecDeque::new(),
+            mid_q: VecDeque::new(),
+            thumb_q: VecDeque::new(),
+            grid_q: VecDeque::new(),
+            rest_q: VecDeque::new(),
+            doc_states: HashMap::new(),
+            page_text_cache: PageTextCache::new(),
+            pending_search: None,
+            pending_refresh: None,
+            pending_export: VecDeque::new(),
+            grid_prewarm: None,
+            active_page: render::ActivePage::new(),
+            grid_seq: 0,
+            write_io: WriteIoDriver::spawn(),
+            pending_writeio: None,
+        };
         loop {
             // 现积压一次性分桶入队（每桶 FIFO；跨类优先序由下方「先取高优先桶」体现）。
-            // `SetRecolor`/`RecolorRefresh`/`Navigate` 是控制消息：**当下应用**，不入桶——
-            // 保证 Navigate 早于同批次的任何渲染出队生效（view 先发 Navigate 推进世代、
-            // 再发携带新世代的渲染请求，经单通道 FIFO 保序 → 旧世代请求出队时被 drop）。
+            // `SetRecolor`/`RecolorRefresh`/`Navigate`/`SetGridGen`/`SetGridStormWindow`/
+            // `SetZoomEpoch`/`SetGridPrewarm` 是控制消息：**当下应用**，不入桶——保证 Navigate
+            // 早于同批次的任何渲染出队生效；统一经 [`WorkerState::apply_control_msg`] 收口
+            // （sweep 与下方真空闲 `rx.recv` 双入口同一实现，改一处必同步，消除双臂重复）。
             while let Ok(item) = rx.try_recv() {
-                let (n_gen, z_gen, msg) = item;
-                match msg {
-                    WorkerMsg::SetRecolor(doc_id, params, epoch) => {
-                        // 只更新参数（重着色刷新走 RecolorRefresh）；同参写入幂等，跳过重复。
-                        // BLOCK：worker 采纳 view 消息携带的世代（view 唯一真源；接线前多次
-                        // 变更经补推折叠成一次消息，靠携带的最终世代对齐），不自行递增。
-                        let cur = recolor_epoch.get(&doc_id).copied().unwrap_or(0);
-                        recolor_epoch.insert(doc_id, cur.max(epoch));
-                        recolor.insert(doc_id, params);
-                        // 网格缓存存的是「最终着色」位图（仅 CPU 回退模式；GPU 门控下存
-                        // raw/luma、着色在绘制时现算）：切档即旧色失效 → 整文档清空（格卡
-                        // 廉价可秒级重渲，避免夜/日档切换残留旧色卡；GPU 模式清亦无害）。
-                        grid_cache.remove(&doc_id);
-                        // 缓存已清 → 预熟从新几何中心重扫（旧游标会漏扫；新色按当前带宽窗口
-                        // 以新色重熟，窗口内已缓存页跳过）。
-                        if let Some(p) = grid_prewarm.as_mut()
-                            && p.doc_id == doc_id
-                        {
+                state.apply_control_msg(item);
+            }
+            // 0.5) IO 线程写盘完成回传：view 的保存/注释等待 future 只在磁盘+fsync+rename
+            //      真正完成后唤醒；stores 新镜像也在此提交（保「stores 只在真正落盘后更新」）。
+            if state.drain_write_io() {
+                continue;
+            }
+            // 1) 渲染永远最优先：全尺寸 Render / RenderTile（瓦片与整页同为视口内容）。
+            if state.drain_render() {
+                continue;
+            }
+            // 2) LOD 占位：Mid（中清）> Thumb（缩略），低于渲染、高于其余。
+            if state.drain_mid() {
+                continue;
+            }
+            if state.drain_thumb() {
+                continue;
+            }
+            // 3) 其余 FIFO：Open / Close / Text / Search / 写回·页操作·注释读回（见 5 桶分桶
+            //    与 `enqueue_msg`；rest 类与导航/缩放世代无关，`n_gen`/`z_gen` 恒忽略）。
+            if state.drain_rest(&pdfium, fpdf) {
+                continue;
+            }
+            // 3.5) Grid 网格缩略图（背景信道，**最低优先级**）：排序 render > mid > thumb >
+            //      rest > grid——仅当 render/mid/thumb/rest 均空时才出队，绝不阻塞/饿死阅读器。
+            if state.drain_grid() {
+                continue;
+            }
+            // 4) 无渲染/占位/其他积压时，跑一片在途检索再回主循环（新渲染消息可插队）。
+            if state.drain_search_slice() {
+                continue;
+            }
+            // 4.5) 重着色刷新**分帧分批**回传（每轮至多 [`RECOLOR_BATCH_BYTES`] 一批）。
+            if state.drain_refresh_batch() {
+                continue;
+            }
+            // 4.7) 在途导出**分片推进**（每轮至多「建状态 / 一段导入 / 收尾落盘」之一后回主
+            //      循环，与新渲染插话交替）——长档导出不再整本同步栅格+落盘饿死瓦片。
+            if state.step_pending_export() {
+                continue;
+            }
+            // 5.5) 网格**带宽预熟**：四桶全空 + 无在途检索/刷新 + 预熟启用未完成时推进。
+            if state.step_grid_prewarm() {
+                continue;
+            }
+            // 5) 真空闲：有在途磁盘写回未落盘 → 不能真阻塞 `rx.recv`（完成无人接、view 等待
+            //    future 会 hang）；短让步让出 CPU、回循环顶轮询 IO 完成（写盘 ms 级，非忙等），
+            //    期间新到达的渲染/占位消息照常经 top try_recv 采纳。无在途 → 真阻塞等新消息。
+            if state.pending_writeio.is_some() {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                continue;
+            }
+            match rx.recv() {
+                Ok(item) => state.apply_control_msg(item),
+                Err(_) => break, // 所有发送端已关闭（全部阅读器已释放）
+            }
+        }
+    }
+}
+
+/// 在途磁盘写回（单槽）登记项：worker 提交内存 bytes 给 [`WriteIoDriver`]（独立 IO 线程）
+/// 后，把「如何收口」登记在这里——IO 真正落盘（写临时文件 + fsync + rename + 清理）完成
+/// 后经 [`WorkerState::drain_write_io`] 一次性收口（更新 stores + 向 view 回传），**绝不
+/// 提前**。错误 = IO 线程 `anyhow::Error` 原样回传（文案与现状逐字一致），绝不丢。
+struct PendingWriteIo {
+    /// 本写回所属文档（收口时按它更新 `doc_states[..].stores`）。
+    doc_id: DocId,
+    /// IO 成功后要写入 stores 的**新镜像**（写盘编辑型：Annotate/InsertBlankPage/DeletePage/
+    /// SplitToFile）；仅落盘（Save/ExtractPage）为 `None`——落盘失败时 stores 保持
+    /// 操作前基线（现状「文件写失败 → stores 不变」语义）。
+    new_stores: Option<Arc<Vec<u8>>>,
+    /// 把 IO 终态（`Ok = 磁盘+fsync+rename 已真正完成` / `Err = 错误原样`）投递给 view
+    /// 等待方的回传闭包（现状各 `tx` 通道；只在 IO 完成后调用一次）。
+    reply: Box<dyn FnOnce(anyhow::Result<()>)>,
+}
+
+/// worker 单线程局域的全部可变状态（D2 方案包 B）：原 `run` 大函数里的 5 桶 + per-doc
+/// 单值化（[`DocState`] 装 11 组 DocId 键控镜像）+ 跨文档页文本缓存 + 4 个对角态
+/// （`pending_search`/`pending_refresh`/`grid_prewarm`/`active_page`）+ 磁盘写回 IO 驱动
+/// （[`WriteIoDriver`]，写盘移出 worker 的 C 部分）全收成一个结构。
+/// `run` 只留「取队 → 按优先级分派 → reap」编排，各桶的 drain/采纳逻辑收成下方方法；
+/// 7 种控制消息**单一实现** [`Self::apply_control_msg`]（sweep 与真空闲 `rx.recv` 两入口
+/// 同一函数，改一处必同步）。
+struct WorkerState<'a> {
+    /// 本地优先级队列：按类分桶（render > mid > thumb > rest > grid），桶内 FIFO——
+    /// **Render 永不排在 Text 之后**（滚动画帧的栅格化优先于懒加载的文本提取），同优先级
+    /// 保持到达顺序。替代原「单队 + 每轮 `iter().position()+remove(i)`」的 O(n) 扫描抽取；
+    /// 调度语义（严格类优先级 + 同类 FIFO）与原实现完全一致。item = `(enqueue-n_gen,
+    /// enqueue-zoom, WorkerMsg)`（L2.2/Z2 通道包装：出队时 render 类按世代比对 drop）。
+    render_q: VecDeque<(u64, u64, WorkerMsg)>,
+    mid_q: VecDeque<(u64, u64, WorkerMsg)>,
+    thumb_q: VecDeque<(u64, u64, WorkerMsg)>,
+    grid_q: VecDeque<(u64, u64, WorkerMsg)>,
+    rest_q: VecDeque<(u64, u64, WorkerMsg)>,
+    /// per-doc 并发状态单值化：11 组 DocId 键控镜像全部收进 [`DocState`]——`Close` 一次
+    /// remove 即清（docs/stores/recolor/世代镜像/raw 缓存/网格缓存/last_refreshed 全在其中），
+    /// 杜绝「新增状态漏列残留」（DocId 单调不复用 → 残留键无界 + 复用误伤）。
+    doc_states: HashMap<DocId, DocState<'a>>,
+    /// worker 侧页文本缓存（search/Text 共用、多查询复用；按 `(DocId, page)` 键控的有界
+    /// LRU，`Close` 随文档整档清空）。
+    page_text_cache: PageTextCache,
+    /// 在途的全文档检索（分片续跑）：worker 无渲染/占位积压时每轮扫一片（几页/几 ms）。
+    pending_search: Option<PendingSearch>,
+    /// 在途的重着色刷新分帧状态（切档只刷可见集、逐批回传）。
+    pending_refresh: Option<PendingRefresh>,
+    /// 在途的「导出到新文件」分片状态**队列**（[`PendingExport`]）：FIFO 先进先出，同一时刻只
+    /// 推进队头的导出（步骤 4.7 每片处理完队头后若未完 `push_front` 保持其队头、新请求
+    /// `push_back` 排队）——保留旧同步路径「rest_q 顺序逐个处理、无并发覆盖」的语义，杜绝
+    /// 多阅读器并发导出时单槽覆盖导致先发调用 `rx.recv()` 永久挂起。每轮只推进队头一片
+    /// 后回主循环 `continue`，渲染/占位消息可在片间插队，长档导出不再整本同步饿死瓦片。
+    pending_export: VecDeque<PendingExport<'a>>,
+    /// 网格**带宽预熟**状态（`Some` = 已开启当前文档「以视口中心页为核心的水平带宽」预熟，
+    /// 只在四桶全空 + 无在途检索/刷新时推进，窗口刷齐即自然 idle）。
+    grid_prewarm: Option<GridPrewarm>,
+    /// 当前活跃页对象缓存（worker 单线程局域，问题 A）：`(doc, page)` → 已 `FPDF_LoadPage`
+    /// 的 [`PdfPage`]。`PdfPage` 不要求 `Send`：本缓存不进跨线程通道、只在 worker 线程局部。
+    active_page: render::ActivePage<'a>,
+    /// 网格缓存全局单调序列号（每 doc 的 LRU 裁决只在本文档缓存内比较，全局递增即可）。
+    grid_seq: u64,
+    /// 磁盘写回 IO 线程驱动（单一持久 IO 线程）：worker 只把「已产出的内存 bytes」提交过去，
+    /// 落盘（写临时文件 + fsync + rename + 清理）由 IO 线程执行——写盘期间 worker 主循环
+    /// 照常渲染（存盘/注释/拆页不再冻结其他 tab 的栅格/滚动排队）。
+    write_io: WriteIoDriver,
+    /// 在途磁盘写回（单槽）：任一时刻至多一宗——`drain_rest`/`step_pending_export` 在
+    /// `Some` 时整体让出（rest 家族全局串行，与现状单线程顺序一致），保「前一宗完全落盘 +
+    /// stores 更新 + view 回传后才处理下一宗」语义；IO 完成经 [`Self::drain_write_io`] 收口
+    /// （同时提交 stores 新镜像 + 把 Ok/Err 投递给 view 等待方——**只在真正落盘之后**）。
+    pending_writeio: Option<PendingWriteIo>,
+}
+
+/// 一个文档私有的全部并发状态（`doc` 借用 `Pdfium` 生命周期 `'a`）。**单值化**原 `run` 的
+/// 11 个 DocId 键控镜像（docs/stores/recolor/recolor_epoch/navigate_gen/grid_gen_mirror/
+/// grid_storm_window_mirror/zoom_epoch_mirror/raw_cache/grid_cache/last_refreshed）为 11 个
+/// 字段——`HashMap<DocId, DocState>` 后 `Close` 一次 remove 即清，杜绝「新增状态漏列残留」。
+pub(crate) struct DocState<'a> {
+    /// 渲染文档（借用 `pdfium`；drop 时 `FPDF_CloseDocument`）。原 `docs` map。
+    doc: PdfDocument<'a>,
+    /// 各文档在内存中的源 bytes（写回/提取/另存时载入**自有 raw 句柄**做修改再落盘，不动
+    /// 正在渲染的 `PdfDocument`；落盘后同步镜像）。`None` = 未物化（T3 惰性，首写/首读经
+    /// [`writeback::materialize_stores`] 从 live doc 物化）。原 `stores` map。
+    stores: Option<Arc<Vec<u8>>>,
+    /// 纸墨重着色参数（`Option`：None = 直通）。每次栅格化 return 前经 `apply_recolor` 就地
+    /// 重着色；`SetRecolor` 收到当下按文档写入。进程级单 worker 多阅读器共享 → 绝不退化成
+    /// 单槽全局值（会跨窗口互相覆盖、把错误纸墨渲到对方文档上）。原 `recolor` map。
+    recolor: Option<RecolorParams>,
+    /// 重着色世代号（view 是世代**唯一真源**，worker 只采纳 `max(当前, 消息)`，绝不自行
+    /// 递增）；出队渲染时回填进结果，view 据此丢弃「切档后仍在途的旧世代结果」。缺省=0。
+    /// 原 `recolor_epoch` map。
+    recolor_epoch: u64,
+    /// 导航世代镜像（view 唯一真源，worker 只采纳 `max`）；出队 render 类时
+    /// `enqueue-n_gen < navigate_gen` → drop 不渲。缺省=0。原 `navigate_gen` map。
+    navigate_gen: u64,
+    /// 网格导航世代镜像（view 唯一真源，worker 只采纳 `max`）；出队 Grid 时
+    /// `enqueue-n_gen < grid_gen_mirror` → drop 不渲。原 `grid_gen_mirror` map。
+    grid_gen_mirror: u64,
+    /// 网格风暴窗镜像（`None` = 无窗 = 全放行）；出队 Grid 时页 `∉ [ws,we]` → drop 不渲。
+    /// `SetGridStormWindow` 采用**覆盖语义**（后到覆盖先到，与世代 `max` 不同）。原
+    /// `grid_storm_window_mirror` map。
+    grid_storm_window_mirror: Option<(usize, usize)>,
+    /// 缩放世代镜像（view 唯一真源，worker 只采纳 `max`）；出队 render 类时
+    /// `enqueue-zoom < zoom_epoch_mirror` → drop 不渲。缺省=0。原 `zoom_epoch_mirror` map。
+    zoom_epoch_mirror: u64,
+    /// 未着色原图缓存（LRU，见 [`cache::RawEntry`]）：切档只对缓存原图重跑 apply_recolor 现算
+    /// 新着色副本回传刷新可见区——不失效缓存槽、不重调 pdfium 栅格。原 `raw_cache` map。
+    raw_cache: Vec<RawEntry>,
+    /// 网格视图缩略图缓存（独立预算 LRU，见 [`grid::GridEntry`]）：只存「最终着色」BGRA
+    /// （仅 CPU 回退模式；GPU 门控下存 raw/luma）。`SetRecolor`/`Close` 时随文档清空。原
+    /// `grid_cache` map。
+    grid_cache: Vec<GridEntry>,
+    /// 最近一次**已完成**刷新所用的参数：worker 端同参短路基准（同参不再重复回传）。原
+    /// `last_refreshed` map。
+    last_refreshed: Option<RecolorParams>,
+}
+
+impl<'a> DocState<'a> {
+    /// 新开文档的初始 per-doc 状态（各键控镜像的缺省值与「map 缺失 = 缺省」语义一致：
+    /// stores 未物化、无重着色、世代 0、缓存空）。
+    fn new(doc: PdfDocument<'a>) -> Self {
+        Self {
+            doc,
+            stores: None,
+            recolor: None,
+            recolor_epoch: 0,
+            navigate_gen: 0,
+            grid_gen_mirror: 0,
+            grid_storm_window_mirror: None,
+            zoom_epoch_mirror: 0,
+            raw_cache: Vec::new(),
+            grid_cache: Vec::new(),
+            last_refreshed: None,
+        }
+    }
+}
+
+impl<'a> WorkerState<'a> {
+    /// **采纳一条控制/普通消息（单一实现）**：sweep（`rx.try_recv` 批量）与真空闲
+    /// `rx.recv` 两入口都调用本方法。7 种控制消息 = `SetRecolor` / `SetGridPrewarm` /
+    /// `RecolorRefresh` / `Navigate` / `SetGridGen` / `SetGridStormWindow` / `SetZoomEpoch`：
+    /// **收到当下即采纳、不入桶**（保证 Navigate 等早于同批次的任何渲染出队生效——view 先发
+    /// Navigate 推进世代、再发携带新世代的渲染请求，经单通道 FIFO 保序 → 旧世代请求出队时被
+    /// drop）；其余普通消息按优先级 [`enqueue_msg`] 分桶。
+    fn apply_control_msg(&mut self, (n_gen, z_gen, msg): (u64, u64, WorkerMsg)) {
+        match msg {
+            WorkerMsg::SetRecolor(doc_id, params, epoch) => {
+                // 只更新参数（重着色刷新走 RecolorRefresh）；同参写入幂等，跳过重复。
+                // BLOCK：worker 采纳 view 消息携带的世代（view 唯一真源；接线前多次变更经补推
+                // 折叠成一次消息，靠携带的最终世代对齐），不自行递增。
+                let cur = self
+                    .doc_states
+                    .get(&doc_id)
+                    .map(|st| st.recolor_epoch)
+                    .unwrap_or(0);
+                if let Some(st) = self.doc_states.get_mut(&doc_id) {
+                    st.recolor_epoch = cur.max(epoch);
+                    st.recolor = params;
+                    // 网格缓存存的是「最终着色」位图（仅 CPU 回退模式；GPU 门控下存 raw/luma、
+                    // 着色在绘制时现算）：切档即旧色失效 → 整文档清空（格卡廉价可秒级重渲，
+                    // 避免夜/日档切换残留旧色卡；GPU 模式清亦无害）。
+                    st.grid_cache.clear();
+                }
+                // 缓存已清 → 预熟从新几何中心重扫（旧游标会漏扫；新色按当前带宽窗口以新色重熟，
+                // 窗口内已缓存页跳过）。
+                if let Some(p) = self.grid_prewarm.as_mut()
+                    && p.doc_id == doc_id
+                {
+                    p.reach = 0;
+                    p.dir = -1;
+                    p.done = false;
+                }
+            }
+            WorkerMsg::SetGridPrewarm(doc_id, full_card, quick_card, scale_factor, geom) => {
+                // 预熟开启/目标/几何更新（「网格在用」显式信号）：进入网格 / 卡宽变化 / 滚动
+                // 重定中心时 view 推送全清 + 低清两档目标宽 + 带宽几何（center/window/near）+
+                // 风暴标志。分三种：
+                //  - **风暴（`geom.storm=true`，批S2）**：风暴位并入几何比较（`p.geom != geom`
+                //    含风暴翻转）→ 停滚/起手边界重推时**从新中心重扫**最终带；worker 侧不对
+                //    风暴做特殊暂停（风暴真正不烧 pdfium 由 view 侧 `grid_step_gen` 把已滚走
+                //    旧带请求世代 drop 承担——这里只保持预熟跟随中心，短跳风暴仍能预热落点带）。
+                //  - 跨桶（full 档目标分桶变了）→ 目标作废，从新中心重扫新桶；
+                //  - 同桶但几何变了（滚动/重定中心，非风暴）→ 更新几何、扫描从新中心重起；
+                //  - 同桶同几何重复推送 → 幂等：**不重置扫描进度**（推进中的预熟不打断）。
+                let same_doc = self
+                    .grid_prewarm
+                    .as_ref()
+                    .is_some_and(|p| p.doc_id == doc_id);
+                let cur_bucket = self
+                    .grid_prewarm
+                    .as_ref()
+                    .map(|p| grid_bucket_width(p.full_card * p.scale_factor.max(1.0)));
+                let new_bucket = grid_bucket_width(full_card * scale_factor.max(1.0));
+                match self.grid_prewarm.as_mut() {
+                    Some(p) if same_doc => {
+                        let geom_changed = p.geom != geom;
+                        if cur_bucket != Some(new_bucket) || geom_changed {
+                            p.full_card = full_card;
+                            p.quick_card = quick_card;
+                            p.scale_factor = scale_factor;
+                            p.geom = geom;
                             p.reach = 0;
                             p.dir = -1;
                             p.done = false;
                         }
                     }
-                    WorkerMsg::SetGridPrewarm(
-                        doc_id,
-                        full_card,
-                        quick_card,
-                        scale_factor,
-                        geom,
-                    ) => {
-                        // 预熟开启/目标/几何更新（「网格在用」显式信号）：进入网格 / 卡宽变化 /
-                        // 滚动重定中心时 view 推送全清 + 低清两档目标宽 + 带宽几何（center/window/
-                        // near）+ 风暴标志。分三种：
-                        //  - **风暴（`geom.storm=true`，批S2）**：风暴位并入几何比较
-                        //    （`p.geom != geom` 含风暴翻转）→ 停滚/起手边界重推时**从新中心重扫**
-                        //    最终带；worker 侧不对风暴做特殊暂停（风暴真正不烧 pdfium 由 view 侧
-                        //    `grid_step_gen` 把已滚走旧带请求世代 drop 承担——这里只保持预熟跟随
-                        //    中心，短跳风暴仍能预热落点带）。
-                        //  - 跨桶（full 档目标分桶变了）→ 目标作废，从新中心重扫新桶；
-                        //  - 同桶但几何变了（滚动/重定中心，非风暴）→ 更新几何、扫描从新中心重起（旧
-                        //    窗口已缓存页快速跳过，代价只限新入带页）；
-                        //  - 同桶同几何重复推送 → 幂等：**不重置扫描进度**（推进中的预熟不打断，
-                        //    视口在同窗口内微移时不重扫白耗 idle 片）。
-                        let same_doc = grid_prewarm.as_ref().is_some_and(|p| p.doc_id == doc_id);
-                        let cur_bucket = grid_prewarm
-                            .as_ref()
-                            .map(|p| grid_bucket_width(p.full_card * p.scale_factor.max(1.0)));
-                        let new_bucket = grid_bucket_width(full_card * scale_factor.max(1.0));
-                        match grid_prewarm.as_mut() {
-                            Some(p) if same_doc => {
-                                let geom_changed = p.geom != geom;
-                                if cur_bucket != Some(new_bucket) || geom_changed {
-                                    p.full_card = full_card;
-                                    p.quick_card = quick_card;
-                                    p.scale_factor = scale_factor;
-                                    p.geom = geom;
-                                    p.reach = 0;
-                                    p.dir = -1;
-                                    p.done = false;
-                                }
-                            }
-                            _ => {
-                                grid_prewarm = Some(GridPrewarm {
-                                    doc_id,
-                                    full_card,
-                                    quick_card,
-                                    scale_factor,
-                                    geom,
-                                    reach: 0,
-                                    dir: -1,
-                                    done: false,
-                                });
-                            }
-                        }
-                    }
-                    WorkerMsg::RecolorRefresh(doc_id, keys, tx) => {
-                        // 圈定可见集 → 挂分帧状态（首轮循环的 4.5 步开始逐批回传）。
-                        start_recolor_refresh(
-                            &mut pending_refresh,
-                            &mut last_refreshed,
-                            &recolor,
+                    _ => {
+                        self.grid_prewarm = Some(GridPrewarm {
                             doc_id,
-                            keys,
-                            tx,
-                        );
-                    }
-                    WorkerMsg::Navigate(doc_id, nav) => {
-                        // L1/L2：worker 采纳 view 消息携带的导航世代（view 唯一真源），
-                        // 不自行递增；`max` 兜底消息乱序（单通道 FIFO 下本不会发生）。
-                        let cur = navigate_gen.get(&doc_id).copied().unwrap_or(0);
-                        navigate_gen.insert(doc_id, cur.max(nav));
-                    }
-                    WorkerMsg::SetGridGen(doc_id, g) => {
-                        // 批S2：worker 采纳 view 消息携带的网格导航世代（view 唯一真源），
-                        // 不自行递增；`max` 兜底消息乱序（单通道 FIFO 下本不会发生）。
-                        let cur = grid_gen_mirror.get(&doc_id).copied().unwrap_or(0);
-                        grid_gen_mirror.insert(doc_id, cur.max(g));
-                    }
-                    WorkerMsg::SetGridStormWindow(doc_id, win) => {
-                        // 2026-12-01 修复：storm 窗**直接采用**（覆盖语义，后到覆盖先到），
-                        // `None` 移除（全放行）——与世代 `max` 采纳不同，窗是当前有效区间。
-                        match win {
-                            Some(w) => {
-                                grid_storm_window_mirror.insert(doc_id, w);
-                            }
-                            None => {
-                                grid_storm_window_mirror.remove(&doc_id);
-                            }
-                        }
-                    }
-                    WorkerMsg::SetZoomEpoch(doc_id, zoom) => {
-                        // Z2：worker 采纳 view 消息携带的缩放世代（view 唯一真源），
-                        // 不自行递增；`max` 兜底消息乱序（单通道 FIFO 下本不会发生）。
-                        let cur = zoom_epoch_mirror.get(&doc_id).copied().unwrap_or(0);
-                        zoom_epoch_mirror.insert(doc_id, cur.max(zoom));
-                    }
-                    other => enqueue_msg(
-                        (n_gen, z_gen, other),
-                        &mut render_q,
-                        &mut mid_q,
-                        &mut thumb_q,
-                        &mut grid_q,
-                        &mut rest_q,
-                    ),
-                }
-            }
-            // 1) 渲染永远最优先：全尺寸 Render / RenderTile（瓦片与整页同为视口内容），
-            //    即使渲染消息排在检索/文本之后到，也会先从队列里抽出来执行。
-            if let Some((n_gen, z_gen, msg)) = render_q.pop_front() {
-                let doc = match &msg {
-                    WorkerMsg::Render(d, ..)
-                    | WorkerMsg::RenderTile(d, ..)
-                    | WorkerMsg::RenderPreview(d, ..) => Some(*d),
-                    _ => unreachable!("render_q 只入 Render/RenderTile/RenderPreview"),
-                };
-                // L2.3：出队 drop——`enqueue-n_gen < navigate_gen[doc]` → 直接丢弃不渲。
-                // 快速连续跳时旧世代请求（中间落点页）不再白白消耗 pdfium 带宽；`continue`
-                // 跳过渲染与回传（rx 由 view 侧大跳清 pending 时已 drop，静默无副作用）。
-                // Z2：同理 `enqueue-zoom < zoom_epoch_mirror[doc]` → drop（缩放**中间档**的
-                // cover/瓦片/preview 留在队列也是白烧带宽；最终档请求 stamp==镜像必过）。
-                if let Some(d) = doc {
-                    let cur = navigate_gen.get(&d).copied().unwrap_or(0);
-                    if n_gen < cur {
-                        // **死 pending 自愈（B）**：守卫命中 = 本请求已过期、永不渲染——向
-                        // 请求通道回发 void（None），view 侧据此移除 pending 条目（否则该条目
-                        // 静默死占在途预算 → 高倍收口封死；见 `void_render_request`）。
-                        void_render_request(&msg);
-                        RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    let zcur = zoom_epoch_mirror.get(&d).copied().unwrap_or(0);
-                    if z_gen < zcur {
-                        // 同上：缩放中间档请求已过期 → void 回发，防死 pending 占死预算。
-                        void_render_request(&msg);
-                        RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                }
-                match msg {
-                    WorkerMsg::Render(doc_id, req, tx) => {
-                        // 批S1：真正「开始渲封面」计数（已过世代/缩放守卫，即将调 pdfium）。
-                        COVER_RENDER_STARTS.fetch_add(1, Ordering::Relaxed);
-                        let p = recolor.get(&doc_id).copied().flatten();
-                        let epoch = recolor_epoch.get(&doc_id).copied().unwrap_or(0); // W1
-                        let gpu = crate::recolor::gpu_recolor_gate();
-                        let result = {
-                            // 内层作用域：doc_cache 的 raw_cache 借用在 result 算完后即结束，
-                            // 好让下方批G3-P1b 的全局预算收敛能再 &mut raw_cache。
-                            let doc_cache = raw_cache.entry(doc_id).or_default();
-                            docs.get(&doc_id)
-                                .and_then(|doc| {
-                                    active_page.get(doc, doc_id, req.page).and_then(|page| {
-                                        render_page(page, req, p, doc_cache, RawKind::Cover, gpu)
-                                    })
-                                })
-                                .map(|mut r| {
-                                    r.recolor_epoch = epoch;
-                                    r
-                                }) // W1 世代回填
-                        };
-                        // 批G3-P1b：刚可能写入 raw 缓存（Cover）→ 收敛多 tab 全局预算
-                        // （总和 ≤ RAW_CACHE_GLOBAL_BYTES、每 doc 保底 DOC_FLOOR）。
-                        enforce_raw_global_budget(
-                            &mut raw_cache,
-                            config::pdf::RAW_CACHE_GLOBAL_BYTES,
-                            config::pdf::RAW_CACHE_DOC_FLOOR_BYTES,
-                        );
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::RenderPreview(doc_id, req, tx) => {
-                        // F4 廊封面预览：同 Render 几何与优先级，但 kind=Mid → `finalize_render`
-                        // 的 Mid/Thumb 分支：**不入 raw 缓存**（瞬态底图，切档刷新无消费方）。
-                        let p = recolor.get(&doc_id).copied().flatten();
-                        let epoch = recolor_epoch.get(&doc_id).copied().unwrap_or(0); // W1
-                        let gpu = crate::recolor::gpu_recolor_gate();
-                        let doc_cache = raw_cache.entry(doc_id).or_default();
-                        let result = docs
-                            .get(&doc_id)
-                            .and_then(|doc| {
-                                active_page.get(doc, doc_id, req.page).and_then(|page| {
-                                    render_page(page, req, p, doc_cache, RawKind::Mid, gpu)
-                                })
-                            })
-                            .map(|mut r| {
-                                r.recolor_epoch = epoch;
-                                r
-                            }); // W1 世代回填
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::RenderTile(doc_id, req, tx) => {
-                        let p = recolor.get(&doc_id).copied().flatten();
-                        let epoch = recolor_epoch.get(&doc_id).copied().unwrap_or(0); // W1
-                        let gpu = crate::recolor::gpu_recolor_gate();
-                        let result = {
-                            let doc_cache = raw_cache.entry(doc_id).or_default();
-                            docs.get(&doc_id)
-                                .and_then(|doc| {
-                                    active_page
-                                        .get(doc, doc_id, req.page)
-                                        .and_then(|page| render_tile(page, req, p, doc_cache, gpu))
-                                })
-                                .map(|mut r| {
-                                    r.recolor_epoch = epoch;
-                                    r
-                                }) // W1 世代回填
-                        };
-                        // 批G3-P1b：刚可能写入 raw 缓存（Tile）→ 收敛多 tab 全局预算。
-                        enforce_raw_global_budget(
-                            &mut raw_cache,
-                            config::pdf::RAW_CACHE_GLOBAL_BYTES,
-                            config::pdf::RAW_CACHE_DOC_FLOOR_BYTES,
-                        );
-                        let _ = tx.send(result);
-                    }
-                    _ => unreachable!("render_q 只入 Render/RenderTile/RenderPreview"),
-                }
-                continue;
-            }
-            // 2) LOD 占位：Mid（中清）> Thumb（缩略），低于渲染、高于其余。
-            if let Some((n_gen, z_gen, msg)) = mid_q.pop_front() {
-                let doc = match &msg {
-                    WorkerMsg::Mid(d, ..) => Some(*d),
-                    _ => unreachable!("mid_q 只入 Mid"),
-                };
-                // L2.3 + Z2：同 render_q 的世代/缩放 drop（旧世代中清占位不渲）。
-                // **死 pending 自愈（B）**：守卫命中同样回发 void——否则该中清条目死占
-                // `pending_mid`/`mid_loading`，占位链永久失能（与瓦片死 pending 同病，一并治）。
-                if let Some(d) = doc {
-                    let cur = navigate_gen.get(&d).copied().unwrap_or(0);
-                    if n_gen < cur {
-                        void_render_request(&msg);
-                        RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    let zcur = zoom_epoch_mirror.get(&d).copied().unwrap_or(0);
-                    if z_gen < zcur {
-                        void_render_request(&msg);
-                        RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                }
-                match msg {
-                    WorkerMsg::Mid(doc_id, page, sf, tx) => {
-                        let p = recolor.get(&doc_id).copied().flatten();
-                        let epoch = recolor_epoch.get(&doc_id).copied().unwrap_or(0); // W1
-                        let gpu = crate::recolor::gpu_recolor_gate();
-                        let doc_cache = raw_cache.entry(doc_id).or_default();
-                        let result = docs
-                            .get(&doc_id)
-                            .and_then(|doc| {
-                                active_page
-                                    .get(doc, doc_id, page)
-                                    .and_then(|pg| render_mid(pg, page, sf, p, doc_cache, gpu))
-                            })
-                            .map(|mut r| {
-                                r.recolor_epoch = epoch;
-                                r
-                            }); // W1 世代回填
-                        let _ = tx.send(result);
-                    }
-                    _ => unreachable!("mid_q 只入 Mid"),
-                }
-                continue;
-            }
-            if let Some((n_gen, z_gen, msg)) = thumb_q.pop_front() {
-                let doc = match &msg {
-                    WorkerMsg::Thumb(d, ..) => Some(*d),
-                    _ => unreachable!("thumb_q 只入 Thumb"),
-                };
-                // L2.3 + Z2：同 render_q 的世代/缩放 drop（旧世代缩略图占位不渲）。
-                // **死 pending 自愈（B）**：守卫命中同样回发 void——否则该缩略条目死占
-                // `pending_thumb`/`thumb_loading`（与瓦片死 pending 同病，一并治）。
-                if let Some(d) = doc {
-                    let cur = navigate_gen.get(&d).copied().unwrap_or(0);
-                    if n_gen < cur {
-                        void_render_request(&msg);
-                        RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                    let zcur = zoom_epoch_mirror.get(&d).copied().unwrap_or(0);
-                    if z_gen < zcur {
-                        void_render_request(&msg);
-                        RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
-                        continue;
-                    }
-                }
-                match msg {
-                    WorkerMsg::Thumb(doc_id, page, tx) => {
-                        let p = recolor.get(&doc_id).copied().flatten();
-                        let epoch = recolor_epoch.get(&doc_id).copied().unwrap_or(0); // W1
-                        let gpu = crate::recolor::gpu_recolor_gate();
-                        let doc_cache = raw_cache.entry(doc_id).or_default();
-                        let result = docs
-                            .get(&doc_id)
-                            .and_then(|doc| {
-                                active_page
-                                    .get(doc, doc_id, page)
-                                    .and_then(|pg| render_thumb(pg, page, p, doc_cache, gpu))
-                            })
-                            .map(|mut r| {
-                                r.recolor_epoch = epoch;
-                                r
-                            }); // W1 世代回填
-                        let _ = tx.send(result);
-                    }
-                    _ => unreachable!("thumb_q 只入 Thumb"),
-                }
-                continue;
-            }
-            // 3) 其余 FIFO：Open / Close / Text / Search / 写回·页操作·注释读回。
-            //    Search 只登记成分片状态、不在此阻塞；写回类（Annotate/Insert/Delete/Extract/Save）
-            //    与注释读回属低频结构操作，放这里不抢栅格化（Render 总是最先出队）。
-            //    L2.3 只对 render 类消息做世代 drop；rest 类（Text/Search/Open/写回…）与导航
-            //    世代无关，`n_gen` 恒忽略（zoom stamp 同理，非渲染类不参与世代比对）。
-            if let Some((_gen, _z, msg)) = rest_q.pop_front() {
-                match msg {
-                    WorkerMsg::Open(doc_id, bytes, tx) => {
-                        let t0 = std::time::Instant::now();
-                        // T3 延迟克隆：打开不再镜像源字节（stores 留空，省一份整本驻留）；
-                        // 首写/首读经 [`materialize_stores`] 从 live 渲染 doc 惰性物化。
-                        // 原始 bytes 移给渲染 doc（pdfium 内部 source_byte_buffer 持有）。
-                        let result = match pdfium.load_pdf_from_byte_vec(bytes, None) {
-                            Ok(doc) => {
-                                let t1 = std::time::Instant::now();
-                                let dims = doc_page_dims(&doc);
-                                let t2 = std::time::Instant::now();
-                                // 批G2-B：outline 提取**不再同步**——Open 返回即 dims 完成，
-                                // 目录由独立的 [`WorkerMsg::Outline`] 在后台提取、异步送达 view
-                                // （打开首帧不被 TOC 重文档拖后）。重文档的 outline 开销移出
-                                // Open 关键路径。
-                                if timing() {
-                                    eprintln!(
-                                        "[{:.1}ms] [OPEN-STRUCT] load={:.1}ms dims({}) total={:.1}ms (outline 已异步化)",
-                                        crate::pdf::timing_ms(),
-                                        t1.duration_since(t0).as_secs_f64() * 1e3,
-                                        dims.len(),
-                                        t2.duration_since(t0).as_secs_f64() * 1e3,
-                                    );
-                                }
-                                docs.insert(doc_id, doc);
-                                Ok(dims)
-                            }
-                            Err(e) => Err(anyhow::anyhow!("PDF 解析失败：{e}")),
-                        };
-                        let _ = tx.send(result);
-                    }
-                    // 批G2-P1a：路径直开（免整档入读）。中文路径安全——见 [`PdfWorker::open_from_path`]。
-                    // 失败给 Err，view 层 `open_from_path_fallback` 回退字节打开。
-                    WorkerMsg::OpenPath(doc_id, path, tx) => {
-                        let t0 = std::time::Instant::now();
-                        let result = if force_byte_open_for_test() {
-                            // 测试专用强制回退门：让「路径失败 → 字节回退仍可用」判别式
-                            // 真实执行（K173：证明防御路径被走到，非假绿）。
-                            Err(anyhow!(
-                                "测试强制回退字节打开（VUICK_PDF_FORCE_BYTE_OPEN=1）"
-                            ))
-                        } else {
-                            match pdfium.load_pdf_from_file(&path, None) {
-                                Ok(doc) => {
-                                    PATH_OPEN_OK.fetch_add(1, Ordering::Relaxed);
-                                    let dims = doc_page_dims(&doc);
-                                    if timing() {
-                                        eprintln!(
-                                            "[{:.1}ms] [OPEN-PATH] {:?} pages={} load+dims={:.1}ms",
-                                            crate::pdf::timing_ms(),
-                                            path,
-                                            dims.len(),
-                                            t0.elapsed().as_secs_f64() * 1e3,
-                                        );
-                                    }
-                                    docs.insert(doc_id, doc);
-                                    Ok(dims)
-                                }
-                                Err(e) => Err(anyhow::anyhow!("路径直开失败（{path:?}）：{e}")),
-                            }
-                        };
-                        let _ = tx.send(result);
-                    }
-                    // 批G2-B：后台 outline 提取（低优先级 rest 类，不抢栅格化）；异步送达 view。
-                    WorkerMsg::Outline(doc_id, tx) => {
-                        let outlines = match docs.get(&doc_id) {
-                            Some(doc) => {
-                                OUTLINE_EXTRACT_STARTS.fetch_add(1, Ordering::Relaxed);
-                                extract_outline(doc)
-                            }
-                            None => Vec::new(),
-                        };
-                        let _ = tx.send(outlines);
-                    }
-                    WorkerMsg::Close(doc_id) => {
-                        // 问题 A：先释放活跃页缓存句柄（FPDF_ClosePage）再关闭文档
-                        // （FPDF_CloseDocument），防「文档已关、缓存页句柄悬空」的 UAF。
-                        active_page.clear_doc(doc_id);
-                        docs.remove(&doc_id);
-                        stores.remove(&doc_id);
-                        // 重着色按文档键控：关闭即清理（防 doc_id 复用残留旧参数）。
-                        recolor.remove(&doc_id);
-                        // WARN-1（评审）：世代 map 随文档清理，防长期开闭 PDF 后无界增长
-                        // （DocId 单调不复用，残留键永不复用）。
-                        recolor_epoch.remove(&doc_id);
-                        // L1/L2：导航世代 map 随文档清理（同 recolor_epoch 防残留键增长，
-                        // 且防 doc_id 复用读到旧世代把新渲请求全部误 drop）。
-                        navigate_gen.remove(&doc_id);
-                        // Z2：缩放世代 map 随文档清理（同 navigate_gen 防残留键增长）。
-                        zoom_epoch_mirror.remove(&doc_id);
-                        // 批S2：网格导航世代 map 随文档清理（同 navigate_gen 防残留键增长、
-                        // 防 doc_id 复用读到旧世代把新 Grid 请求全部误 drop）。
-                        grid_gen_mirror.remove(&doc_id);
-                        // 2026-12-01 修复：风暴窗 map 随文档清理（同 grid_gen_mirror 防残留键
-                        // 把新文档 Grid 请求误 drop）。
-                        grid_storm_window_mirror.remove(&doc_id);
-                        last_refreshed.remove(&doc_id);
-                        // 未着色原图缓存随文档一起清理（释放 CPU 内存，防跨文档残留）。
-                        raw_cache.remove(&doc_id);
-                        // worker 侧页文本缓存随文档清理（DocId 单调不复用，释放每页文本内存）。
-                        page_text_cache.clear_doc(doc_id);
-                        // 网格视图缩略图缓存随文档一起清理（释放内存、防 doc_id 复用残留）。
-                        grid_cache.remove(&doc_id);
-                        // 预熟随文档关闭一并停（防 doc_id 复用残留旧预熟游标）。
-                        if grid_prewarm.as_ref().is_some_and(|p| p.doc_id == doc_id) {
-                            grid_prewarm = None;
-                        }
-                        // 关闭本应在途的重着色刷新（残留分帧状态会在空 raw 上空转）。
-                        if pending_refresh
-                            .as_ref()
-                            .is_some_and(|pr| pr.doc_id == doc_id)
-                        {
-                            pending_refresh = None;
-                        }
-                    }
-                    WorkerMsg::Text(doc_id, page, tx) => {
-                        // 走 worker 侧页文本缓存（与 search 同池共用）：Text 预取暖搜索、
-                        // 搜索暖预取，同文档内不重复抽取。
-                        let result = docs.get(&doc_id).and_then(|doc| {
-                            cached_page_text(&mut page_text_cache, doc, doc_id, page)
+                            full_card,
+                            quick_card,
+                            scale_factor,
+                            geom,
+                            reach: 0,
+                            dir: -1,
+                            done: false,
                         });
-                        let _ = tx.send(result);
                     }
-                    WorkerMsg::PageImages(doc_id, page, tx) => {
-                        let result = docs
-                            .get(&doc_id)
-                            .and_then(|doc| extract_page_images(doc, page));
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::ImagePixels(doc_id, page, obj_index, w, h, tx) => {
-                        let result = docs
-                            .get(&doc_id)
-                            .and_then(|doc| extract_image_pixels(doc, page, obj_index, w, h));
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::Search(doc_id, needle, tx) => {
-                        if needle.is_empty() {
-                            let _ = tx.send(Some(PdfSearchResults {
-                                hits: Vec::new(),
-                                truncated: false,
-                            }));
-                        } else if let Some(doc) = docs.get(&doc_id) {
-                            // 只登记成分片状态：后续每轮在「步骤 4」分片执行，不整段占用 worker
-                            pending_search = Some(PendingSearch {
-                                doc_id,
-                                needle: needle.chars().collect(),
-                                next_page: 0,
-                                page_count: doc.pages().len() as usize,
-                                hits: Vec::new(),
-                                truncated: false,
-                                tx,
-                            });
-                        } else {
-                            let _ = tx.send(None);
-                        }
-                    }
-                    // ---- 写回 / 页操作 / 注释读回（全部 worker 单线程内，见各 handler）----
-                    WorkerMsg::Annotate(doc_id, items, out, tx) => {
-                        let result =
-                            writeback_edit(&mut stores, &docs, fpdf, doc_id, &out, |b, raw| {
-                                apply_annotations_raw(b, raw, &items)
-                            });
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::InsertBlankPage(doc_id, at, w, h, out, tx) => {
-                        let result =
-                            writeback_edit(&mut stores, &docs, fpdf, doc_id, &out, |b, raw| {
-                                let page =
-                                    unsafe { b.FPDFPage_New(raw, at as c_int, w as f64, h as f64) };
-                                if page.is_null() {
-                                    return Err(anyhow!(
-                                        "插入空白页失败（at={at} {w:.1}x{h:.1}pt）"
-                                    ));
-                                }
-                                // 新页句柄须 Close 释放（同 FPDF_LoadPage 的对称语义）
-                                unsafe { b.FPDF_ClosePage(page) };
-                                Ok(unsafe { b.FPDF_GetPageCount(raw) } as usize)
-                            });
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::DeletePage(doc_id, index, out, tx) => {
-                        // 越界/单页守卫以**实际待写 bytes**（stores←raw 句柄页数）为准，而非
-                        // `docs`（渲染文档可能在连环操作中滞后于 stores，旧计数会误判/漏判）。
-                        let result =
-                            writeback_edit(&mut stores, &docs, fpdf, doc_id, &out, |b, raw| {
-                                let count = unsafe { b.FPDF_GetPageCount(raw) } as usize;
-                                if count <= 1 {
-                                    return Err(anyhow!("不能删除仅剩的 1 页（当前 {count} 页）"));
-                                }
-                                if index >= count {
-                                    return Err(anyhow!(
-                                        "页码越界：删除第 {index} 页（共 {count} 页）"
-                                    ));
-                                }
-                                unsafe { b.FPDFPage_Delete(raw, index as c_int) };
-                                Ok(unsafe { b.FPDF_GetPageCount(raw) } as usize)
-                            });
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::ExtractPage(doc_id, index, out, tx) => {
-                        let result = (|| -> Result<()> {
-                            // T3：统一走惰性物化（缺失即从 live doc SaveAsCopy 产出并落 stores）
-                            let bytes = materialize_stores(&mut stores, &docs, doc_id)?;
-                            unsafe {
-                                let raw_src = load_raw_doc(fpdf, &bytes)?;
-                                let raw_dst = fpdf.FPDF_CreateNewDocument();
-                                if raw_dst.is_null() {
-                                    fpdf.FPDF_CloseDocument(raw_src);
-                                    return Err(anyhow!("FPDF_CreateNewDocument 失败"));
-                                }
-                                // pagerange 为 1 基页码串；index=0 表示插入到新文档开头
-                                let range = (index + 1).to_string();
-                                let ok = fpdf.FPDF_ImportPages(raw_dst, raw_src, &range, 0);
-                                if !fpdf.is_true(ok) {
-                                    fpdf.FPDF_CloseDocument(raw_dst);
-                                    fpdf.FPDF_CloseDocument(raw_src);
-                                    return Err(anyhow!("提取第 {index} 页失败"));
-                                }
-                                let res = save_raw_doc_to_file(fpdf, raw_dst, &out);
-                                fpdf.FPDF_CloseDocument(raw_dst);
-                                fpdf.FPDF_CloseDocument(raw_src);
-                                res
-                            }
-                        })();
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::Save(doc_id, out, tx) => {
-                        let result = (|| -> Result<()> {
-                            // T3：统一走惰性物化（缺失即从 live doc SaveAsCopy 产出并落 stores）
-                            let bytes = materialize_stores(&mut stores, &docs, doc_id)?;
-                            unsafe {
-                                let raw = load_raw_doc(fpdf, &bytes)?;
-                                let res = save_raw_doc_to_file(fpdf, raw, &out);
-                                fpdf.FPDF_CloseDocument(raw);
-                                res
-                            }
-                        })();
-                        let _ = tx.send(result);
-                    }
-                    // 待保存模型：内存级页面操作 / 镜像替换——只改 stores，不写盘。
-                    WorkerMsg::MemOpInsert(doc_id, at, w, h, tx) => {
-                        let result =
-                            writeback_edit_mem(&mut stores, &docs, fpdf, doc_id, |b, raw| {
-                                let page =
-                                    unsafe { b.FPDFPage_New(raw, at as c_int, w as f64, h as f64) };
-                                if page.is_null() {
-                                    return Err(anyhow!(
-                                        "插入空白页失败（at={at} {w:.1}x{h:.1}pt）"
-                                    ));
-                                }
-                                unsafe { b.FPDF_ClosePage(page) };
-                                Ok(unsafe { b.FPDF_GetPageCount(raw) } as usize)
-                            });
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::MemOpDelete(doc_id, index, tx) => {
-                        let result =
-                            writeback_edit_mem(&mut stores, &docs, fpdf, doc_id, |b, raw| {
-                                let count = unsafe { b.FPDF_GetPageCount(raw) } as usize;
-                                if count <= 1 {
-                                    return Err(anyhow!("不能删除仅剩的 1 页（当前 {count} 页）"));
-                                }
-                                if index >= count {
-                                    return Err(anyhow!(
-                                        "页码越界：删除第 {index} 页（共 {count} 页）"
-                                    ));
-                                }
-                                unsafe { b.FPDFPage_Delete(raw, index as c_int) };
-                                Ok(unsafe { b.FPDF_GetPageCount(raw) } as usize)
-                            });
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::MemOpReorder(doc_id, new_order, tx) => {
-                        let result = reorder_edit_mem(&mut stores, &docs, fpdf, doc_id, new_order);
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::MemOpBatchDelete(doc_id, pages, tx) => {
-                        let result =
-                            writeback_edit_mem(&mut stores, &docs, fpdf, doc_id, |b, raw| {
-                                let count = unsafe { b.FPDF_GetPageCount(raw) } as usize;
-                                // 逐页校验 + 去重（重复项只删一次，不视作错误）。
-                                // HashSet 记录已见页：插入成功 = 首次出现 → 保序收集（O(n)，
-                                // 替代原 `Vec::contains` 的 O(n²)）。
-                                let mut seen: HashSet<usize> = HashSet::with_capacity(pages.len());
-                                let mut to_delete: Vec<usize> = Vec::with_capacity(pages.len());
-                                for &p in pages.iter() {
-                                    if p >= count {
-                                        return Err(anyhow!(
-                                            "页码越界：批量删除第 {p} 页（共 {count} 页）"
-                                        ));
-                                    }
-                                    if seen.insert(p) {
-                                        to_delete.push(p);
-                                    }
-                                }
-                                // 保留至少 1 页（对齐单页删除「不能删除仅剩的 1 页」不变式，
-                                // 防产出 0 页文档）。
-                                if to_delete.len() >= count {
-                                    return Err(anyhow!(
-                                        "批量删除将删光全部 {count} 页（须保留至少 1 页）"
-                                    ));
-                                }
-                                // 按索引降序循环删除：先删高位，低位下标不受已删高位位移影响
-                                // （升序删会因下标位移错删）。
-                                to_delete.sort_unstable_by(|a, b| b.cmp(a));
-                                for &p in to_delete.iter() {
-                                    unsafe { b.FPDFPage_Delete(raw, p as c_int) };
-                                }
-                                Ok(unsafe { b.FPDF_GetPageCount(raw) } as usize)
-                            });
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::MemOpRotate(doc_id, pages, quarter, tx) => {
-                        let result =
-                            rotate_edit_mem(&mut stores, &docs, fpdf, doc_id, &pages, quarter);
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::Print(doc_id, target, pages, tx) => {
-                        let result =
-                            print::print_doc(&docs, &mut stores, fpdf, doc_id, &target, &pages);
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::ExportPages(doc_id, pages, out, tx) => {
-                        let result =
-                            export_pages_to_file(&mut stores, &docs, fpdf, doc_id, &pages, &out);
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::SplitToFile(doc_id, (start, end), out, tx) => {
-                        // 拆分 = ① 区间提取落盘 + ② 从当前移除（降序删）。整体复用
-                        // `writeback_edit_mem` 骨架（before/after/count + stores 更新）：
-                        // `written` 由闭包在文件落盘成功后回填，随 `MemOpResult` 一并返回。
-                        let mut written: usize = 0;
-                        let result =
-                            writeback_edit_mem(&mut stores, &docs, fpdf, doc_id, |b, raw| {
-                                let count = unsafe { b.FPDF_GetPageCount(raw) } as usize;
-                                // 严格校验：区间有序、端点 < 页数、剩余 ≥1 页（防 0 页文档）。
-                                if start > end {
-                                    return Err(anyhow!("拆分区间起点 {start} 不能大于终点 {end}"));
-                                }
-                                if end >= count {
-                                    return Err(anyhow!(
-                                        "拆分区间越界：{start}..={end}（共 {count} 页）"
-                                    ));
-                                }
-                                let len = end - start + 1;
-                                if len >= count {
-                                    return Err(anyhow!(
-                                        "拆分将移除全部 {count} 页（须保留至少 1 页）"
-                                    ));
-                                }
-                                // ① 区间页按原序（升序连续段）提取落盘——先写文件，失败则整个
-                                //    操作失败、当前文档不变（原子写盘，目标文件不受影响）。
-                                let seq: Vec<usize> = (start..=end).collect();
-                                let dst = new_doc_importing_seq(b, raw, &seq)?;
-                                match unsafe { save_raw_doc_to_file(b, dst, &out) } {
-                                    Ok(()) => written = seq.len(),
-                                    Err(e) => {
-                                        unsafe { b.FPDF_CloseDocument(dst) };
-                                        return Err(e);
-                                    }
-                                }
-                                unsafe { b.FPDF_CloseDocument(dst) };
-                                // ② 从当前文档移除该区间：降序删（先删高位，低位下标不受已删
-                                //    高位位移影响——升序删会因下标位移错删）。
-                                let mut idx = end as c_int;
-                                loop {
-                                    unsafe { b.FPDFPage_Delete(raw, idx) };
-                                    if idx == start as c_int {
-                                        break;
-                                    }
-                                    idx -= 1;
-                                }
-                                Ok(unsafe { b.FPDF_GetPageCount(raw) } as usize)
-                            });
-                        let _ = tx.send(result.map(|mem| (written, mem)));
-                    }
-                    WorkerMsg::MergeFromBytes(doc_id, src_bytes, tx) => {
-                        // 追加合并复用 `writeback_edit_mem` 骨架（before/after/count + stores
-                        // 更新）：闭包内从**字节消息**解析（view 侧读端已走过大小上界
-                        // `PDF_MERGE_MAX_SRC_BYTES` 与「合并源过大」文案——worker 不再读文件、
-                        // 不再阻塞 pdfium 单工作线程；字节经通道切边，view 侧元数据预检 +
-                        // 有界读盘后才发此消息）+ `FPDF_ImportPages` 追加。解析失败快速 Err 护栏
-                        // （坏字节 → pdfium 快速失败，不 OOM）。
-                        let result =
-                            writeback_edit_mem(&mut stores, &docs, fpdf, doc_id, |b, raw| {
-                                let src_raw = unsafe { load_raw_doc(b, &src_bytes)? };
-                                let src_count = unsafe { b.FPDF_GetPageCount(src_raw) } as usize;
-                                if src_count == 0 {
-                                    unsafe { b.FPDF_CloseDocument(src_raw) };
-                                    return Err(anyhow!("合并源不含任何页面"));
-                                }
-                                let dst_count = unsafe { b.FPDF_GetPageCount(raw) } as usize;
-                                // 追加：`FPDF_ImportPages` 的 index 是**插入位置**，必须传
-                                // 「目标文档当前页数」才能追加到尾部（传 0 = 插到开头）。
-                                let range = if src_count == 1 {
-                                    "1".to_string()
-                                } else {
-                                    format!("1-{src_count}")
-                                };
-                                let ok = unsafe {
-                                    b.FPDF_ImportPages(raw, src_raw, &range, dst_count as c_int)
-                                };
-                                unsafe { b.FPDF_CloseDocument(src_raw) };
-                                if !b.is_true(ok) {
-                                    return Err(anyhow!(
-                                        "合并导入失败（FPDF_GetLastError={}）",
-                                        fpdf_last_error(b)
-                                    ));
-                                }
-                                Ok(unsafe { b.FPDF_GetPageCount(raw) } as usize)
-                            });
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::MemRestoreBytes(doc_id, bytes, tx) => {
-                        let result = if let std::collections::hash_map::Entry::Occupied(mut e) =
-                            stores.entry(doc_id)
-                        {
-                            e.insert(Arc::new(bytes));
-                            Ok(stores.get(&doc_id).map(|b| b.len()).unwrap_or(0))
-                        } else {
-                            Err(anyhow!("文档 {doc_id} 不存在（无法恢复镜像）"))
-                        };
-                        let _ = tx.send(result);
-                    }
-                    WorkerMsg::MemGetBytes(doc_id, tx) => {
-                        // T3：惰性物化后读回（None = 文档不存在 / 物化失败）
-                        let r = materialize_stores(&mut stores, &docs, doc_id)
-                            .ok()
-                            .map(|b| b.to_vec());
-                        let _ = tx.send(r);
-                    }
-                    WorkerMsg::MemState(doc_id, tx) => {
-                        // T3 DIAG 只读探针：stores 物化状态（不触发物化）。
-                        // `None` = 尚未物化（打开即省一份源字节）；`Some(len)` = 已物化字节长。
-                        let r = stores.get(&doc_id).map(|b| b.len());
-                        let _ = tx.send(r);
-                    }
-                    WorkerMsg::RawCacheLen(doc_id, tx) => {
-                        let n = raw_cache.get(&doc_id).map_or(0, |v| v.len());
-                        let _ = tx.send(n);
-                    }
-                    WorkerMsg::GridCacheLen(doc_id, tx) => {
-                        let n = grid_cache.get(&doc_id).map_or(0, |v| v.len());
-                        let _ = tx.send(n);
-                    }
-                    WorkerMsg::GridCacheBuckets(doc_id, tx) => {
-                        let entries = grid_cache
-                            .get(&doc_id)
-                            .map(|v| v.iter().map(|e| (e.page, e.bucket_px)).collect())
-                            .unwrap_or_default();
-                        let _ = tx.send(entries);
-                    }
-                    WorkerMsg::NavigateGen(doc_id, tx) => {
-                        let n = navigate_gen.get(&doc_id).copied().unwrap_or(0);
-                        let _ = tx.send(n);
-                    }
-                    WorkerMsg::ReadAnnotations(doc_id, page, tx) => {
-                        let result = match docs.get(&doc_id) {
-                            Some(doc) => read_annotations(doc, page)
-                                .ok_or_else(|| anyhow!("文档或第 {page} 页不存在")),
-                            None => Err(anyhow!("文档 {doc_id} 不存在")),
-                        };
-                        let _ = tx.send(result);
-                    }
-                    _ => unreachable!(
-                        "rest_q 只入 Open/Close/Text/PageImages/ImagePixels/Search/写回/页操作/注释读回"
-                    ),
                 }
-                continue;
             }
-            // 3.5) Grid 网格缩略图（背景信道，**最低优先级**）：排序 render > mid > thumb >
-            //      rest > grid——仅当 render/mid/thumb 与 rest 类（Open/Close/Text/Search/
-            //      写回…）均空时才出队，网格洪流绝不阻塞/饿死阅读器任何既有请求（含文档
-            //      开关与文本/检索——rest 类恒先于 grid 出队）。桶内 FIFO + L2.3/Z2 世代
-            //      drop（同 Thumb）。
-            if let Some((n_gen, z_gen, msg)) = grid_q.pop_front() {
-                let doc = match &msg {
-                    WorkerMsg::Grid(d, ..) => Some(*d),
-                    _ => unreachable!("grid_q 只入 Grid"),
-                };
-                // 桶内 FIFO + 批S2 grid 世代 + Z2 缩放 drop（旧世代网格卡不渲）。
-                // 批S2：网格请求只对 **grid 世代**（`grid_gen_mirror`）比对——读侧 `navigate_gen`
-                // （Render 类家系）与网格解耦：阅读 nav_gen 跳高不误杀网格在途、网格风暴
-                // `grid_gen` 步进也不污染阅读在途（双向独立）。
-                if let Some(d) = doc {
-                    let gcur = grid_gen_mirror.get(&d).copied().unwrap_or(0);
-                    if n_gen < gcur {
-                        continue;
-                    }
-                    let zcur = zoom_epoch_mirror.get(&d).copied().unwrap_or(0);
-                    if z_gen < zcur {
-                        continue;
-                    }
-                    // 2026-12-01 修复：**风暴窗 never-start**——页出当前风暴窗 ([ws,we]) → 直接
-                    // drop 不渲（滚走的旧带在出队侧被窗拦下，代替逐帧 `grid_step_gen` 世代杀；
-                    // 窗 = 派发带超集 → 窗内请求永不误杀、idle 升级不受限）。缺失 = 无窗 = 全放行。
-                    if let Some((ws, we)) = grid_storm_window_mirror.get(&d)
-                        && let WorkerMsg::Grid(_, page, ..) = &msg
-                        && (*page < *ws || *page > *we)
-                    {
-                        continue;
-                    }
+            WorkerMsg::RecolorRefresh(doc_id, keys, tx) => {
+                // 圈定可见集 → 挂分帧状态（4.5 步开始逐批回传）。
+                self.start_recolor_refresh(doc_id, keys, tx);
+            }
+            WorkerMsg::Navigate(doc_id, nav) => {
+                // L1/L2：worker 采纳 view 消息携带的导航世代（view 唯一真源），不自行递增；
+                // `max` 兜底消息乱序（单通道 FIFO 下本不会发生）。
+                if let Some(st) = self.doc_states.get_mut(&doc_id) {
+                    st.navigate_gen = st.navigate_gen.max(nav);
                 }
-                match msg {
-                    WorkerMsg::Grid(doc_id, page, card_width, scale_factor, tx) => {
-                        let p = recolor.get(&doc_id).copied().flatten();
-                        let epoch = recolor_epoch.get(&doc_id).copied().unwrap_or(0); // W1
-                        let gpu = crate::recolor::gpu_recolor_gate();
-                        let doc_grid_cache = grid_cache.entry(doc_id).or_default();
-                        let result = docs
-                            .get(&doc_id)
-                            .and_then(|doc| {
-                                render_grid(
-                                    doc,
-                                    page,
-                                    card_width * scale_factor.max(1.0),
-                                    p,
-                                    doc_grid_cache,
-                                    &mut grid_seq,
-                                    gpu,
-                                )
-                            })
+            }
+            WorkerMsg::SetGridGen(doc_id, g) => {
+                // 批S2：worker 采纳 view 消息携带的网格导航世代（view 唯一真源），不自行递增。
+                if let Some(st) = self.doc_states.get_mut(&doc_id) {
+                    st.grid_gen_mirror = st.grid_gen_mirror.max(g);
+                }
+            }
+            WorkerMsg::SetGridStormWindow(doc_id, win) => {
+                // 2026-12-01 修复：storm 窗**直接采用**（覆盖语义，后到覆盖先到）；`None` 移除
+                // （全放行）——与世代 `max` 采纳不同，窗是当前有效区间。
+                if let Some(st) = self.doc_states.get_mut(&doc_id) {
+                    st.grid_storm_window_mirror = win;
+                }
+            }
+            WorkerMsg::SetZoomEpoch(doc_id, zoom) => {
+                // Z2：worker 采纳 view 消息携带的缩放世代（view 唯一真源），不自行递增。
+                if let Some(st) = self.doc_states.get_mut(&doc_id) {
+                    st.zoom_epoch_mirror = st.zoom_epoch_mirror.max(zoom);
+                }
+            }
+            other => enqueue_msg(
+                (n_gen, z_gen, other),
+                &mut self.render_q,
+                &mut self.mid_q,
+                &mut self.thumb_q,
+                &mut self.grid_q,
+                &mut self.rest_q,
+            ),
+        }
+    }
+
+    /// 1) 渲染桶出队（render_q）：世代/缩放守卫命中 → void 回发后 `continue`（守卫语义
+    /// `n_gen < navigate_gen` 即该请求已过期、永不渲染），否则按 Render / RenderPreview /
+    /// RenderTile 渲。取到消息处理完返回 true（= 外层 `continue`），桶空返回 false。
+    fn drain_render(&mut self) -> bool {
+        let Some((n_gen, z_gen, msg)) = self.render_q.pop_front() else {
+            return false;
+        };
+        let doc = match &msg {
+            WorkerMsg::Render(d, ..)
+            | WorkerMsg::RenderTile(d, ..)
+            | WorkerMsg::RenderPreview(d, ..) => Some(*d),
+            _ => unreachable!("render_q 只入 Render/RenderTile/RenderPreview"),
+        };
+        // L2.3/Z2：出队 drop——`enqueue-n_gen < navigate_gen[doc]` / `enqueue-zoom <
+        // zoom_epoch_mirror[doc]` 直接丢弃不渲（快速连续跳/缩放中间档的旧请求不再白白烧
+        // pdfium 带宽；`continue` 跳过渲染与回传，rx 由 view 侧清 pending 时已 drop，静默）。
+        if let Some(d) = doc {
+            let cur = self
+                .doc_states
+                .get(&d)
+                .map(|st| st.navigate_gen)
+                .unwrap_or(0);
+            if n_gen < cur {
+                // **死 pending 自愈（B）**：守卫命中 = 本请求已过期、永不渲染——向请求通道回发
+                // void（None），view 侧据此移除 pending 条目（否则该条目静默死占在途预算）。
+                void_render_request(&msg);
+                RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            let zcur = self
+                .doc_states
+                .get(&d)
+                .map(|st| st.zoom_epoch_mirror)
+                .unwrap_or(0);
+            if z_gen < zcur {
+                // 同上：缩放中间档请求已过期 → void 回发，防死 pending 占死预算。
+                void_render_request(&msg);
+                RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        match msg {
+            WorkerMsg::Render(doc_id, req, tx) => {
+                // 批S1：真正「开始渲封面」计数（已过世代/缩放守卫，即将调 pdfium）。
+                COVER_RENDER_STARTS.fetch_add(1, Ordering::Relaxed);
+                let gpu = crate::recolor::gpu_recolor_gate();
+                let result = match self.doc_states.get_mut(&doc_id) {
+                    Some(st) => {
+                        // doc 与 raw_cache 为同 `DocState` 不相交字段，可并存借出；active_page
+                        // 为 WorkerState 独立字段（同逻辑见 drain_mid/thumb/grid）。
+                        let p = st.recolor;
+                        let epoch = st.recolor_epoch; // W1 世代回填
+                        let page = self.active_page.get(&st.doc, doc_id, req.page);
+                        page.and_then(|page| {
+                            render_page(page, req, p, &mut st.raw_cache, RawKind::Cover, gpu)
+                        })
+                        .map(|mut r| {
+                            r.recolor_epoch = epoch;
+                            r
+                        })
+                    }
+                    None => None,
+                };
+                // 批G3-P1b：刚可能写入 raw 缓存（Cover）→ 收敛多 tab 全局预算。
+                self.enforce_raw_global_budget();
+                let _ = tx.send(result);
+            }
+            WorkerMsg::RenderPreview(doc_id, req, tx) => {
+                // F4 廊封面预览：同 Render 几何与优先级，但 kind=Mid → `finalize_render` 的
+                // Mid/Thumb 分支：**不入 raw 缓存**（瞬态底图，切档刷新无消费方）。
+                let gpu = crate::recolor::gpu_recolor_gate();
+                let result = match self.doc_states.get_mut(&doc_id) {
+                    Some(st) => {
+                        let p = st.recolor;
+                        let epoch = st.recolor_epoch; // W1 世代回填
+                        let page = self.active_page.get(&st.doc, doc_id, req.page);
+                        page.and_then(|page| {
+                            render_page(page, req, p, &mut st.raw_cache, RawKind::Mid, gpu)
+                        })
+                        .map(|mut r| {
+                            r.recolor_epoch = epoch;
+                            r
+                        })
+                    }
+                    None => None,
+                };
+                let _ = tx.send(result);
+            }
+            WorkerMsg::RenderTile(doc_id, req, tx) => {
+                let gpu = crate::recolor::gpu_recolor_gate();
+                let result = match self.doc_states.get_mut(&doc_id) {
+                    Some(st) => {
+                        let p = st.recolor;
+                        let epoch = st.recolor_epoch; // W1 世代回填
+                        let page = self.active_page.get(&st.doc, doc_id, req.page);
+                        page.and_then(|page| render_tile(page, req, p, &mut st.raw_cache, gpu))
                             .map(|mut r| {
                                 r.recolor_epoch = epoch;
                                 r
-                            }); // W1 世代回填
-                        let _ = tx.send(result);
+                            })
                     }
-                    _ => unreachable!("grid_q 只入 Grid"),
-                }
-                continue;
+                    None => None,
+                };
+                // 批G3-P1b：刚可能写入 raw 缓存（Tile）→ 收敛多 tab 全局预算。
+                self.enforce_raw_global_budget();
+                let _ = tx.send(result);
             }
-            // 4) 无渲染/占位/其他积压时，跑一片在途检索再回主循环（新渲染消息可插队）。
-            //    每片至多数页/数 ms，因此检索期间的前台渲染冻结有上界，不再拖到全文扫完。
-            if let Some(mut ps) = pending_search.take() {
-                search_slice(&mut docs, &mut page_text_cache, &mut ps);
-                if ps.is_done() {
-                    let _ = ps.tx.send(Some(PdfSearchResults {
-                        hits: ps.hits,
-                        truncated: ps.truncated,
-                    }));
+            _ => unreachable!("render_q 只入 Render/RenderTile/RenderPreview"),
+        }
+        true
+    }
+
+    /// 2) LOD 占位：Mid（中清）> Thumb（缩略），低于渲染、高于其余。世代/缩放守卫语义同
+    /// render_q（**死 pending 自愈（B）**：守卫命中同样回发 void，否则占位链永久失能）。
+    fn drain_mid(&mut self) -> bool {
+        let Some((n_gen, z_gen, msg)) = self.mid_q.pop_front() else {
+            return false;
+        };
+        let doc = match &msg {
+            WorkerMsg::Mid(d, ..) => Some(*d),
+            _ => unreachable!("mid_q 只入 Mid"),
+        };
+        if let Some(d) = doc {
+            let cur = self
+                .doc_states
+                .get(&d)
+                .map(|st| st.navigate_gen)
+                .unwrap_or(0);
+            if n_gen < cur {
+                void_render_request(&msg);
+                RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            let zcur = self
+                .doc_states
+                .get(&d)
+                .map(|st| st.zoom_epoch_mirror)
+                .unwrap_or(0);
+            if z_gen < zcur {
+                void_render_request(&msg);
+                RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        match msg {
+            WorkerMsg::Mid(doc_id, page_idx, sf, tx) => {
+                let gpu = crate::recolor::gpu_recolor_gate();
+                let result = match self.doc_states.get_mut(&doc_id) {
+                    Some(st) => {
+                        let p = st.recolor;
+                        let epoch = st.recolor_epoch; // W1 世代回填
+                        let pg = self.active_page.get(&st.doc, doc_id, page_idx);
+                        pg.and_then(|pg| render_mid(pg, page_idx, sf, p, &mut st.raw_cache, gpu))
+                            .map(|mut r| {
+                                r.recolor_epoch = epoch;
+                                r
+                            })
+                    }
+                    None => None,
+                };
+                let _ = tx.send(result);
+            }
+            _ => unreachable!("mid_q 只入 Mid"),
+        }
+        true
+    }
+
+    /// 2) LOD 占位：Thumb（缩略）。世代/缩放守卫语义同 render_q。
+    fn drain_thumb(&mut self) -> bool {
+        let Some((n_gen, z_gen, msg)) = self.thumb_q.pop_front() else {
+            return false;
+        };
+        let doc = match &msg {
+            WorkerMsg::Thumb(d, ..) => Some(*d),
+            _ => unreachable!("thumb_q 只入 Thumb"),
+        };
+        if let Some(d) = doc {
+            let cur = self
+                .doc_states
+                .get(&d)
+                .map(|st| st.navigate_gen)
+                .unwrap_or(0);
+            if n_gen < cur {
+                void_render_request(&msg);
+                RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+            let zcur = self
+                .doc_states
+                .get(&d)
+                .map(|st| st.zoom_epoch_mirror)
+                .unwrap_or(0);
+            if z_gen < zcur {
+                void_render_request(&msg);
+                RENDER_GUARD_VOIDED.fetch_add(1, Ordering::Relaxed);
+                return true;
+            }
+        }
+        match msg {
+            WorkerMsg::Thumb(doc_id, page_idx, tx) => {
+                let gpu = crate::recolor::gpu_recolor_gate();
+                let result = match self.doc_states.get_mut(&doc_id) {
+                    Some(st) => {
+                        let p = st.recolor;
+                        let epoch = st.recolor_epoch; // W1 世代回填
+                        let pg = self.active_page.get(&st.doc, doc_id, page_idx);
+                        pg.and_then(|pg| render_thumb(pg, page_idx, p, &mut st.raw_cache, gpu))
+                            .map(|mut r| {
+                                r.recolor_epoch = epoch;
+                                r
+                            })
+                    }
+                    None => None,
+                };
+                let _ = tx.send(result);
+            }
+            _ => unreachable!("thumb_q 只入 Thumb"),
+        }
+        true
+    }
+
+    /// 0.5) 收口一宗**已真正落盘**的磁盘写回（worker 主循环每轮最先 poll，主 agent 打工态
+    ///      一览见模块头；IO 线程 FIFO 完成序 == 提交序，单槽逐次配平）：
+    ///      - `Ok` = 写临时文件 + fsync + rename 全部成功 → 此刻才把 `new_stores` 提交到
+    ///        `doc_states[doc].stores`（保「stores 只在真正落盘后更新」现状语义）；
+    ///      - `Err` = IO 线程错误**原样**回传（文案逐字一致，绝不丢）；
+    ///      随后把 IO 终态投递给 view 等待方（`PendingWriteIo::reply`）——**成功送达 view
+    ///      = 磁盘+fsync+rename 真正完成之后**（严格契约，不得提前）。
+    /// 返回 `true` = 已收口一宗（外层 `continue` 回主循环；view 的保存 future 已被唤醒、
+    /// rest 家族随之解阻塞）。
+    fn drain_write_io(&mut self) -> bool {
+        let Some(outcome) = self.write_io.try_completion() else {
+            return false;
+        };
+        let Some(pending) = self.pending_writeio.take() else {
+            // 收到完成但无在途项：理论不可达（单槽 + FIFO 配平）。防御：丢弃防错、不 panic。
+            return true;
+        };
+        if outcome.is_ok() {
+            // 只在真正落盘后提交 stores 新镜像（Save/Extract 无 new_stores = None → 不动）。
+            if let Some(new_stores) = &pending.new_stores
+                && let Some(st) = self.doc_states.get_mut(&pending.doc_id)
+            {
+                st.stores = Some(new_stores.clone());
+            }
+        }
+        (pending.reply)(outcome);
+        true
+    }
+
+    /// 提交一宗磁盘写回：worker 已产出内存 `bytes`（pdfium 重编码），把纯文件 IO 交给
+    /// [`WriteIoDriver`]（独立 IO 线程）执行并登记在途项——worker **不等**立刻回渲染主循环；
+    /// 落盘完成由 [`Self::drain_write_io`] 收口（更新 stores + 回传 view）。
+    ///
+    /// `new_stores`: IO 成功后要写入 stores 的新镜像（写盘编辑型）；纯落盘（Save/Extract）
+    /// 为 `None`。`reply`: 把 IO 终态投递给 view tx 的闭包（只在 IO 完成后调用一次）。
+    ///
+    /// 单槽不变式：`drain_rest` 在在途期整体让出 → 任一时刻至多一宗在途（`debug_assert`
+    /// 防错），保序（现状单线程顺序）零乱序。
+    fn submit_write_io(
+        &mut self,
+        doc_id: DocId,
+        target: PathBuf,
+        bytes: Vec<u8>,
+        new_stores: Option<Arc<Vec<u8>>>,
+        reply: Box<dyn FnOnce(anyhow::Result<()>)>,
+    ) {
+        debug_assert!(
+            self.pending_writeio.is_none(),
+            "rest 写回已被在途项整体阻塞，不该再提交第二宗"
+        );
+        if self.write_io.submit(target, bytes) {
+            self.pending_writeio = Some(PendingWriteIo {
+                doc_id,
+                new_stores,
+                reply,
+            });
+        } else {
+            // 防御：IO 线程已退出（worker 生命周期内理论不可达）→ 立即回传错误，绝不丢错误、
+            // 绝不把 view 等待方留在永久挂起（正常时 reply 恒由 [`Self::drain_write_io`] 在
+            // 真正落盘后才调用）。
+            reply(Err(anyhow!("磁盘写回线程已退出，写盘未执行")));
+        }
+    }
+
+    /// 3) 其余 FIFO（rest_q）：Open / Close / Text / Search / 写回·页操作·注释读回。
+    ///    Search 只登记成分片状态；写回类与注释读回属低频结构操作，不抢栅格化。rest 类与
+    ///    导航/缩放世代无关，`n_gen`/`z_gen` 恒忽略（rest 类不参与世代比对）。`pdfium` 供
+    ///    Open/OpenPath 载入（`DocState` 不持有它，`run` 借入）。
+    fn drain_rest(
+        &mut self,
+        pdfium: &'a Pdfium,
+        fpdf: &'a dyn PdfiumLibraryBindings,
+    ) -> bool {
+        // 在途磁盘写回未完成 → 阻塞**整个 rest 家族**（Open/Close/Text/写回/页操作/注释读回
+        // 一律让位）：与现状单线程串行顺序一致——前一宗写回必须「完全落盘 + stores 更新 +
+        // view 回传」后才处理下一宗（否则同/异 doc 的 stores 时间线会乱、保序被破坏）。
+        // 渲染/占位/网格不受影响，照常插队——这正是「写盘移出 worker」的目标。
+        if self.pending_writeio.is_some() {
+            return false;
+        }
+        let Some((_gen, _z, msg)) = self.rest_q.pop_front() else {
+            return false;
+        };
+        match msg {
+            WorkerMsg::Open(doc_id, bytes, tx) => {
+                let t0 = std::time::Instant::now();
+                // T3 延迟克隆：打开不再镜像源字节（stores 留空，省一份整本驻留）；首写/首读经
+                // [`writeback::materialize_stores`] 从 live 渲染 doc 惰性物化。原始 bytes 移给
+                // 渲染 doc（pdfium 内部 source_byte_buffer 持有）。
+                let result = match pdfium.load_pdf_from_byte_vec(bytes, None) {
+                    Ok(doc) => {
+                        let t1 = std::time::Instant::now();
+                        let dims = doc_page_dims(&doc);
+                        let t2 = std::time::Instant::now();
+                        // 批G2-B：outline 提取**不再同步**——Open 返回即 dims 完成，目录由独立
+                        // 的 [`WorkerMsg::Outline`] 在后台提取、异步送达 view（打开首帧不被 TOC
+                        // 重文档拖后）。
+                        if timing() {
+                            eprintln!(
+                                "[{:.1}ms] [OPEN-STRUCT] load={:.1}ms dims({}) total={:.1}ms (outline 已异步化)",
+                                crate::pdf::timing_ms(),
+                                t1.duration_since(t0).as_secs_f64() * 1e3,
+                                dims.len(),
+                                t2.duration_since(t0).as_secs_f64() * 1e3,
+                            );
+                        }
+                        self.doc_states.insert(doc_id, DocState::new(doc));
+                        Ok(dims)
+                    }
+                    Err(e) => Err(anyhow::anyhow!("PDF 解析失败：{e}")),
+                };
+                let _ = tx.send(result);
+            }
+            // 批G2-P1a：路径直开（免整档入读）。中文路径安全——见 [`PdfWorker::open_from_path`]。
+            // 失败给 Err，view 层 `open_from_path_fallback` 回退字节打开。
+            WorkerMsg::OpenPath(doc_id, path, tx) => {
+                let t0 = std::time::Instant::now();
+                let result = if force_byte_open_for_test() {
+                    // 测试专用强制回退门：让「路径失败 → 字节回退仍可用」判别式真实执行
+                    // （K173：证明防御路径被走到，非假绿）。
+                    Err(anyhow!(
+                        "测试强制回退字节打开（VUICK_PDF_FORCE_BYTE_OPEN=1）"
+                    ))
                 } else {
-                    pending_search = Some(ps);
-                }
-                continue;
+                    match pdfium.load_pdf_from_file(&path, None) {
+                        Ok(doc) => {
+                            PATH_OPEN_OK.fetch_add(1, Ordering::Relaxed);
+                            let dims = doc_page_dims(&doc);
+                            if timing() {
+                                eprintln!(
+                                    "[{:.1}ms] [OPEN-PATH] {:?} pages={} load+dims={:.1}ms",
+                                    crate::pdf::timing_ms(),
+                                    path,
+                                    dims.len(),
+                                    t0.elapsed().as_secs_f64() * 1e3,
+                                );
+                            }
+                            self.doc_states.insert(doc_id, DocState::new(doc));
+                            Ok(dims)
+                        }
+                        Err(e) => Err(anyhow::anyhow!("路径直开失败（{path:?}）：{e}")),
+                    }
+                };
+                let _ = tx.send(result);
             }
-            // 4.5) 重着色刷新**分帧分批**回传：每轮循环只就地重着色并回传一个
-            //      [`RECOLOR_BATCH_BYTES`] 的批次（≥ 1 条，首批 = scope 首=近中心页），随后
-            //      `continue` 回主循环——渲染/占位消息可在批次间插队，主线程每帧也只收当前
-            //      已到达的批次。全部回传完（keys 空）→ 记录 `last_refreshed`、断通道；
-            //      raw 恒为未着色单真值（现算现发，绝不改缓存）。
-            if let Some(mut pr) = pending_refresh.take() {
-                // 预建 (kind,page,row,col)→条目下标 索引：每 key O(1) 查，替代原逐 key
-                // 线性扫描缓存的 O(keys×cache)。本块内 raw_cache 不被改动，整块复用同一
-                // 不可变借用（cache_vec），batch 内 `&RawEntry` 亦借用自它。
-                let cache_vec = raw_cache.get(&pr.doc_id);
-                let index: HashMap<(RawKind, usize, u32, u32), usize> = cache_vec
-                    .map(|v| {
-                        v.iter()
-                            .enumerate()
-                            .map(|(i, e)| ((e.kind, e.page, e.row, e.col), i))
+            // 批G2-B：后台 outline 提取（低优先级 rest 类，不抢栅格化）；异步送达 view。
+            WorkerMsg::Outline(doc_id, tx) => {
+                let outlines = match self.doc_states.get(&doc_id) {
+                    Some(st) => {
+                        OUTLINE_EXTRACT_STARTS.fetch_add(1, Ordering::Relaxed);
+                        extract_outline(&st.doc)
+                    }
+                    None => Vec::new(),
+                };
+                let _ = tx.send(outlines);
+            }
+            WorkerMsg::Close(doc_id) => {
+                // 问题 A：先释放活跃页缓存句柄（FPDF_ClosePage）再 drop 关文档
+                // （FPDF_CloseDocument），防「文档已关、缓存页句柄悬空」的 UAF。
+                self.close_doc(doc_id);
+            }
+            WorkerMsg::Text(doc_id, page, tx) => {
+                // 走 worker 侧页文本缓存（与 search 同池共用）：Text 预取暖搜索、搜索暖预取，
+                // 同文档内不重复抽取。
+                let result = self.doc_states.get(&doc_id).and_then(|st| {
+                    cached_page_text(&mut self.page_text_cache, &st.doc, doc_id, page)
+                });
+                let _ = tx.send(result);
+            }
+            WorkerMsg::PageImages(doc_id, page, tx) => {
+                let result = self
+                    .doc_states
+                    .get(&doc_id)
+                    .and_then(|st| extract_page_images(&st.doc, page));
+                let _ = tx.send(result);
+            }
+            WorkerMsg::ImagePixels(doc_id, page, obj_index, w, h, tx) => {
+                let result = self
+                    .doc_states
+                    .get(&doc_id)
+                    .and_then(|st| extract_image_pixels(&st.doc, page, obj_index, w, h));
+                let _ = tx.send(result);
+            }
+            WorkerMsg::Search(doc_id, needle, tx) => {
+                if needle.is_empty() {
+                    let _ = tx.send(Some(PdfSearchResults {
+                        hits: Vec::new(),
+                        truncated: false,
+                    }));
+                } else if let Some(page_count) = self
+                    .doc_states
+                    .get(&doc_id)
+                    .map(|st| st.doc.pages().len() as usize)
+                {
+                    // 只登记成分片状态：后续每轮在「步骤 4」分片执行，不整段占用 worker。
+                    self.pending_search = Some(PendingSearch {
+                        doc_id,
+                        needle: needle.chars().collect(),
+                        next_page: 0,
+                        page_count,
+                        hits: Vec::new(),
+                        truncated: false,
+                        tx,
+                    });
+                } else {
+                    let _ = tx.send(None);
+                }
+            }
+            // ---- 写回 / 页操作 / 注释读回 ----
+            //     写盘型写回（Annotate/InsertBlankPage/DeletePage/ExtractPage/Save/SplitToFile）
+            //     = **两阶段收口**：① worker 只做 pdfium 内存准备（重编码成 bytes）+ 提交给
+            //     独立 IO 线程（[`Self::submit_write_io`]），不等、立即回渲染主循环；② 落盘
+            //     （写临时文件+fsync+rename）完成后经 [`Self::drain_write_io`] 更新 stores 并
+            //     把 Ok/Err 回传 view（**成功只在真正落盘后送达**）。结果语义逐字不变。
+            WorkerMsg::Annotate(doc_id, items, out, tx) => {
+                let prep = self.doc_state_mut(doc_id).and_then(|st| {
+                    writeback_edit_prepare(st, fpdf, |b, raw| {
+                        apply_annotations_raw(b, raw, &items)
+                    })
+                });
+                match prep {
+                    Ok((new_bytes, count)) => {
+                        // stores 新镜像 = 待落盘同一份 bytes；IO 成功后才提交（现状语义：
+                        // 落盘失败 → stores 保持操作前基线）。
+                        let new_stores = Arc::new(new_bytes);
+                        let job_bytes = (*new_stores).clone();
+                        self.submit_write_io(
+                            doc_id,
+                            out,
+                            job_bytes,
+                            Some(new_stores),
+                            Box::new(move |res: anyhow::Result<()>| {
+                                let _ = tx.send(res.map(|()| count));
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
+                }
+            }
+            WorkerMsg::InsertBlankPage(doc_id, at, w, h, out, tx) => {
+                let prep = self.doc_state_mut(doc_id).and_then(|st| {
+                    writeback_edit_prepare(st, fpdf, |b, raw| {
+                        let page = unsafe { b.FPDFPage_New(raw, at as c_int, w as f64, h as f64) };
+                        if page.is_null() {
+                            return Err(anyhow!("插入空白页失败（at={at} {w:.1}x{h:.1}pt）"));
+                        }
+                        // 新页句柄须 Close 释放（同 FPDF_LoadPage 的对称语义）
+                        unsafe { b.FPDF_ClosePage(page) };
+                        Ok(unsafe { b.FPDF_GetPageCount(raw) } as usize)
+                    })
+                });
+                match prep {
+                    Ok((new_bytes, count)) => {
+                        let new_stores = Arc::new(new_bytes);
+                        let job_bytes = (*new_stores).clone();
+                        self.submit_write_io(
+                            doc_id,
+                            out,
+                            job_bytes,
+                            Some(new_stores),
+                            Box::new(move |res: anyhow::Result<()>| {
+                                let _ = tx.send(res.map(|()| count));
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
+                }
+            }
+            WorkerMsg::DeletePage(doc_id, index, out, tx) => {
+                // 越界/单页守卫以**实际待写 bytes**（stores←raw 句柄页数）为准，而非
+                // `doc`（渲染文档可能在连环操作中滞后于 stores，旧计数会误判/漏判）。
+                let prep = self.doc_state_mut(doc_id).and_then(|st| {
+                    writeback_edit_prepare(st, fpdf, |b, raw| {
+                        let count = unsafe { b.FPDF_GetPageCount(raw) } as usize;
+                        if count <= 1 {
+                            return Err(anyhow!("不能删除仅剩的 1 页（当前 {count} 页）"));
+                        }
+                        if index >= count {
+                            return Err(anyhow!("页码越界：删除第 {index} 页（共 {count} 页）"));
+                        }
+                        unsafe { b.FPDFPage_Delete(raw, index as c_int) };
+                        Ok(unsafe { b.FPDF_GetPageCount(raw) } as usize)
+                    })
+                });
+                match prep {
+                    Ok((new_bytes, count)) => {
+                        let new_stores = Arc::new(new_bytes);
+                        let job_bytes = (*new_stores).clone();
+                        self.submit_write_io(
+                            doc_id,
+                            out,
+                            job_bytes,
+                            Some(new_stores),
+                            Box::new(move |res: anyhow::Result<()>| {
+                                let _ = tx.send(res.map(|()| count));
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
+                }
+            }
+            WorkerMsg::ExtractPage(doc_id, index, out, tx) => {
+                let prep = self
+                    .doc_state_mut(doc_id)
+                    .and_then(|st| writeback_extract_prepare(st, fpdf, index));
+                match prep {
+                    Ok(bytes) => {
+                        // 提取不改 stores（new_stores=None）；落盘成功后回传 Ok / 失败原样 Err。
+                        self.submit_write_io(
+                            doc_id,
+                            out,
+                            bytes,
+                            None,
+                            Box::new(move |res: anyhow::Result<()>| {
+                                let _ = tx.send(res);
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
+                }
+            }
+            WorkerMsg::Save(doc_id, out, tx) => {
+                let prep = self.doc_state_mut(doc_id).and_then(|st| writeback_save_prepare(st, fpdf));
+                match prep {
+                    Ok(bytes) => {
+                        // 另存/刷新不改 stores；落盘成功后回传 Ok / 失败原样 Err。
+                        self.submit_write_io(
+                            doc_id,
+                            out,
+                            bytes,
+                            None,
+                            Box::new(move |res: anyhow::Result<()>| {
+                                let _ = tx.send(res);
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
+                }
+            }
+            // 待保存模型：内存级页面操作 / 镜像替换——只改 stores，不写盘。
+            WorkerMsg::MemOpInsert(doc_id, at, w, h, tx) => {
+                let result = self.doc_state_mut(doc_id).and_then(|st| {
+                    writeback_edit_mem(st, fpdf, |b, raw| {
+                        let page = unsafe { b.FPDFPage_New(raw, at as c_int, w as f64, h as f64) };
+                        if page.is_null() {
+                            return Err(anyhow!("插入空白页失败（at={at} {w:.1}x{h:.1}pt）"));
+                        }
+                        unsafe { b.FPDF_ClosePage(page) };
+                        Ok(unsafe { b.FPDF_GetPageCount(raw) } as usize)
+                    })
+                });
+                let _ = tx.send(result);
+            }
+            WorkerMsg::MemOpDelete(doc_id, index, tx) => {
+                let result = self.doc_state_mut(doc_id).and_then(|st| {
+                    writeback_edit_mem(st, fpdf, |b, raw| {
+                        let count = unsafe { b.FPDF_GetPageCount(raw) } as usize;
+                        if count <= 1 {
+                            return Err(anyhow!("不能删除仅剩的 1 页（当前 {count} 页）"));
+                        }
+                        if index >= count {
+                            return Err(anyhow!("页码越界：删除第 {index} 页（共 {count} 页）"));
+                        }
+                        unsafe { b.FPDFPage_Delete(raw, index as c_int) };
+                        Ok(unsafe { b.FPDF_GetPageCount(raw) } as usize)
+                    })
+                });
+                let _ = tx.send(result);
+            }
+            WorkerMsg::MemOpReorder(doc_id, new_order, tx) => {
+                let result = self
+                    .doc_state_mut(doc_id)
+                    .and_then(|st| reorder_edit_mem(st, fpdf, new_order));
+                let _ = tx.send(result);
+            }
+            WorkerMsg::MemOpBatchDelete(doc_id, pages, tx) => {
+                let result = self.doc_state_mut(doc_id).and_then(|st| {
+                    writeback_edit_mem(st, fpdf, |b, raw| {
+                        let count = unsafe { b.FPDF_GetPageCount(raw) } as usize;
+                        // 逐页校验 + 去重（重复项只删一次，不视作错误）。
+                        // HashSet 记录已见页：插入成功 = 首次出现 → 保序收集（O(n)，
+                        // 替代原 `Vec::contains` 的 O(n²)）。
+                        let mut seen: HashSet<usize> = HashSet::with_capacity(pages.len());
+                        let mut to_delete: Vec<usize> = Vec::with_capacity(pages.len());
+                        for &p in pages.iter() {
+                            if p >= count {
+                                return Err(anyhow!(
+                                    "页码越界：批量删除第 {p} 页（共 {count} 页）"
+                                ));
+                            }
+                            if seen.insert(p) {
+                                to_delete.push(p);
+                            }
+                        }
+                        // 保留至少 1 页（对齐单页删除「不能删除仅剩的 1 页」不变式，防产出
+                        // 0 页文档）。
+                        if to_delete.len() >= count {
+                            return Err(anyhow!(
+                                "批量删除将删光全部 {count} 页（须保留至少 1 页）"
+                            ));
+                        }
+                        // 按索引降序循环删除：先删高位，低位下标不受已删高位位移影响
+                        // （升序删会因下标位移错删）。
+                        to_delete.sort_unstable_by(|a, b| b.cmp(a));
+                        for &p in to_delete.iter() {
+                            unsafe { b.FPDFPage_Delete(raw, p as c_int) };
+                        }
+                        Ok(unsafe { b.FPDF_GetPageCount(raw) } as usize)
+                    })
+                });
+                let _ = tx.send(result);
+            }
+            WorkerMsg::MemOpRotate(doc_id, pages, quarter, tx) => {
+                let result = self
+                    .doc_state_mut(doc_id)
+                    .and_then(|st| rotate_edit_mem(st, fpdf, &pages, quarter));
+                let _ = tx.send(result);
+            }
+            WorkerMsg::Print(doc_id, target, pages, tx) => {
+                let result = self
+                    .doc_state_mut(doc_id)
+                    .and_then(|st| print::print_doc(st, fpdf, doc_id, &target, &pages));
+                let _ = tx.send(result);
+            }
+            WorkerMsg::ExportPages(doc_id, pages, out, tx) => {
+                // 导出不再整本同步（长档一次性栅格+落盘会饿死 render/mid/thumb）：只把请求
+                // 登成 [`PendingExport`] 分片状态挂 `pending_export`，由主循环步骤 4.7 每片推进
+                // 一段后 `continue`，让瓦片/封面在导出期间插队。**登记即取 stores 快照**
+                //（[`materialize_stores`]，存进 [`PendingExport::snapshot`]）：导出快照 = 登记
+                // 时刻，此后到达的任何写回/Close 都影响不到本导出（对齐旧同步路径「导出不可
+                // 被打断」的起点语义）。文档不存在 → 原地回传 Err（与现状同步路径同文案）。
+                let prep = self.doc_state_mut(doc_id).and_then(|st| materialize_stores(st));
+                match prep {
+                    Ok(snapshot) => {
+                        // FIFO 排队：多导出请求依次处理（与旧同步路径 rest_q 顺序逐个一致，
+                        // 防并发覆盖挂起先发调用）；同批仅队头分片推进、其余排队等待。
+                        self.pending_export.push_back(PendingExport::new_request(
+                            fpdf,
+                            pages,
+                            out,
+                            tx,
+                            snapshot,
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
+                }
+            }
+            WorkerMsg::SplitToFile(doc_id, (start, end), out, tx) => {
+                // 拆分 = ① 区间提取落盘 + ② 从当前移除（降序删）。分两阶段：worker 先做
+                // 全部 FPDF 内存准备（`writeback_split_prepare` 产出 extracted 区段 bytes +
+                // 移除区间后的 after 镜像 + 计数），再提交 extracted 给 IO 线程落盘；
+                // **IO 成功后**才提交 stores 新镜像（after）并回传 `Ok((written, mem))`——
+                // 保证「拆出文件真正落盘前当前文档不变」的现状语义（文件写失败 → 整个操作
+                // Err、stores 送回操作前基线）。
+                let prep = self
+                    .doc_state_mut(doc_id)
+                    .and_then(|st| writeback_split_prepare(st, fpdf, start, end));
+                match prep {
+                    Ok((extracted, written, mem)) => {
+                        // 文件 `out` 应写**拆分出的区段**（extracted）；stores 新镜像 = 剩余
+                        // 内容（after）。IO 成功后才提交 stores 并回传 Ok。
+                        let new_stores = Arc::new(mem.after.clone());
+                        self.submit_write_io(
+                            doc_id,
+                            out,
+                            extracted,
+                            Some(new_stores),
+                            Box::new(move |res: anyhow::Result<()>| {
+                                let _ = tx.send(res.map(|()| (written, mem)));
+                            }),
+                        );
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e));
+                    }
+                }
+            }
+            WorkerMsg::MergeFromBytes(doc_id, src_bytes, tx) => {
+                // 追加合并复用 `writeback_edit_mem` 骨架（before/after/count + stores 更新）：
+                // 闭包内从**字节消息**解析（view 侧读端已走过大小上界 `PDF_MERGE_MAX_SRC_BYTES`
+                // 与「合并源过大」文案——worker 不再读文件、不再阻塞 pdfium 单工作线程；字节经
+                // 通道切边，view 侧元数据预检 + 有界读盘后才发此消息）+ `FPDF_ImportPages` 追加。
+                // 解析失败快速 Err 护栏（坏字节 → pdfium 快速失败，不 OOM）。
+                let result = self.doc_state_mut(doc_id).and_then(|st| {
+                    writeback_edit_mem(st, fpdf, |b, raw| {
+                        let src_raw = unsafe { load_raw_doc(b, &src_bytes)? };
+                        let src_count = unsafe { b.FPDF_GetPageCount(src_raw) } as usize;
+                        if src_count == 0 {
+                            unsafe { b.FPDF_CloseDocument(src_raw) };
+                            return Err(anyhow!("合并源不含任何页面"));
+                        }
+                        let dst_count = unsafe { b.FPDF_GetPageCount(raw) } as usize;
+                        // 追加：`FPDF_ImportPages` 的 index 是**插入位置**，必须传「目标文档
+                        // 当前页数」才能追加到尾部（传 0 = 插到开头）。
+                        let range = if src_count == 1 {
+                            "1".to_string()
+                        } else {
+                            format!("1-{src_count}")
+                        };
+                        let ok =
+                            unsafe { b.FPDF_ImportPages(raw, src_raw, &range, dst_count as c_int) };
+                        unsafe { b.FPDF_CloseDocument(src_raw) };
+                        if !b.is_true(ok) {
+                            return Err(anyhow!(
+                                "合并导入失败（FPDF_GetLastError={}）",
+                                fpdf_last_error(b)
+                            ));
+                        }
+                        Ok(unsafe { b.FPDF_GetPageCount(raw) } as usize)
+                    })
+                });
+                let _ = tx.send(result);
+            }
+            WorkerMsg::MemRestoreBytes(doc_id, bytes, tx) => {
+                // 原语义：仅当 stores 已有该文档条目（已物化）才允许替换镜像；未物化 → Err。
+                let result = match self.doc_states.get_mut(&doc_id) {
+                    Some(st) if st.stores.is_some() => {
+                        let len = bytes.len();
+                        st.stores = Some(Arc::new(bytes));
+                        Ok(len)
+                    }
+                    _ => Err(anyhow!("文档 {doc_id} 不存在（无法恢复镜像）")),
+                };
+                let _ = tx.send(result);
+            }
+            WorkerMsg::MemGetBytes(doc_id, tx) => {
+                // T3：惰性物化后读回（None = 文档不存在 / 物化失败）。
+                let r = self
+                    .doc_state_mut(doc_id)
+                    .ok()
+                    .and_then(|st| materialize_stores(st).ok())
+                    .map(|b| b.to_vec());
+                let _ = tx.send(r);
+            }
+            WorkerMsg::MemState(doc_id, tx) => {
+                // T3 DIAG 只读探针：stores 物化状态（不触发物化）。
+                // `None` = 尚未物化（打开即省一份源字节）；`Some(len)` = 已物化字节长。
+                let r = self
+                    .doc_states
+                    .get(&doc_id)
+                    .and_then(|st| st.stores.as_ref().map(|b| b.len()));
+                let _ = tx.send(r);
+            }
+            WorkerMsg::RawCacheLen(doc_id, tx) => {
+                let n = self
+                    .doc_states
+                    .get(&doc_id)
+                    .map_or(0, |st| st.raw_cache.len());
+                let _ = tx.send(n);
+            }
+            WorkerMsg::GridCacheLen(doc_id, tx) => {
+                let n = self
+                    .doc_states
+                    .get(&doc_id)
+                    .map_or(0, |st| st.grid_cache.len());
+                let _ = tx.send(n);
+            }
+            WorkerMsg::GridCacheBuckets(doc_id, tx) => {
+                let entries = self
+                    .doc_states
+                    .get(&doc_id)
+                    .map(|st| {
+                        st.grid_cache
+                            .iter()
+                            .map(|e| (e.page, e.bucket_px))
                             .collect()
                     })
                     .unwrap_or_default();
-                let mut budget = RECOLOR_BATCH_BYTES as i64;
-                let mut batch: Vec<&RawEntry> = Vec::new();
-                while let Some(key) = pr.keys.front().copied() {
-                    // 查该 key 的缓存原图（已被 FIFO 挤出 → 跳过该 key：view 保持旧着色，
-                    // 用户滚回/缩放到该格时走常规渲染按新参数现算，不补回传）。
-                    // 【预期行为】48MB 预算紧张（`RAW_CACHE_BYTES`）下「滚出再滚回」的首可视页
-                    // 封面恰是最早写入的最旧条目，最易被挤出 → 刷新对该 key 为空跳过 = **部分
-                    // 刷新**（回传 ⊆ 仍驻留缓存的可见集子集），靠下一交互重渲恢复——这是预算
-                    // 取舍下的预期行为，不是缺陷（WARN-1 注释 + WARN-2 专项测试钉死）。
-                    let raw = cache_vec.and_then(|v| {
-                        index
-                            .get(&(key.kind, key.page, key.row, key.col))
-                            .map(|&i| &v[i])
-                    });
-                    match raw {
-                        Some(raw) => {
-                            let cost = raw.bgra.len() as i64;
-                            if !batch.is_empty() && cost > budget {
-                                break; // 本批预算满（≥ 1 条已装入）
-                            }
-                            budget -= cost;
-                            batch.push(raw);
-                            pr.keys.pop_front();
-                        }
-                        None => {
-                            pr.keys.pop_front();
-                        }
+                let _ = tx.send(entries);
+            }
+            WorkerMsg::NavigateGen(doc_id, tx) => {
+                let n = self
+                    .doc_states
+                    .get(&doc_id)
+                    .map(|st| st.navigate_gen)
+                    .unwrap_or(0);
+                let _ = tx.send(n);
+            }
+            WorkerMsg::ReadAnnotations(doc_id, page, tx) => {
+                let result = match self.doc_states.get(&doc_id) {
+                    Some(st) => read_annotations(&st.doc, page)
+                        .ok_or_else(|| anyhow!("文档或第 {page} 页不存在")),
+                    None => Err(anyhow!("文档 {doc_id} 不存在")),
+                };
+                let _ = tx.send(result);
+            }
+            _ => unreachable!(
+                "rest_q 只入 Open/Close/Text/PageImages/ImagePixels/Search/写回/页操作/注释读回"
+            ),
+        }
+        true
+    }
+
+    /// 3.5) Grid 网格缩略图（背景信道，**最低优先级**）：排序 render > mid > thumb > rest >
+    ///      grid——仅当 render/mid/thumb/rest 均空时才出队（rest 类恒先于 grid）。
+    ///      桶内 FIFO + **批S2 grid 世代** + Z2 缩放 drop + **风暴窗 never-start**（网格请求
+    ///      只对 `grid_gen_mirror` 比对——读侧 `navigate_gen`（Render 类家系）与网格解耦）。
+    ///      ⚠️ 已知陷阱：grid 桶出队守卫命中用 `continue`（**不回** `void_render_request`），
+    ///      ⚠️ 与 render/mid/thumb 的「死 pending 自愈 void」语义不同——此处必须保留。
+    fn drain_grid(&mut self) -> bool {
+        let Some((n_gen, z_gen, msg)) = self.grid_q.pop_front() else {
+            return false;
+        };
+        let doc = match &msg {
+            WorkerMsg::Grid(d, ..) => Some(*d),
+            _ => unreachable!("grid_q 只入 Grid"),
+        };
+        // 桶内 FIFO + 批S2 grid 世代 + Z2 缩放 drop（旧世代网格卡不渲；守卫命中 continue，
+        // 不回 void——网格侧的死卡由 view 侧 `grid_step_gen` 清 pending，语义保留）。
+        if let Some(d) = doc {
+            let gcur = self
+                .doc_states
+                .get(&d)
+                .map(|st| st.grid_gen_mirror)
+                .unwrap_or(0);
+            if n_gen < gcur {
+                return true;
+            }
+            let zcur = self
+                .doc_states
+                .get(&d)
+                .map(|st| st.zoom_epoch_mirror)
+                .unwrap_or(0);
+            if z_gen < zcur {
+                return true;
+            }
+            // 2026-12-01 修复：**风暴窗 never-start**——页出当前风暴窗 ([ws,we]) → 直接 drop
+            // 不渲（滚走的旧带在出队侧被窗拦下，代替逐帧 `grid_step_gen` 世代杀；窗 = 派发带
+            // 超集 → 窗内请求永不误杀、idle 升级不受限）。缺失 = 无窗 = 全放行。
+            if let Some((ws, we)) = self
+                .doc_states
+                .get(&d)
+                .and_then(|st| st.grid_storm_window_mirror)
+                && let WorkerMsg::Grid(_, page, ..) = &msg
+                && (*page < ws || *page > we)
+            {
+                return true;
+            }
+        }
+        match msg {
+            WorkerMsg::Grid(doc_id, page, card_width, scale_factor, tx) => {
+                let gpu = crate::recolor::gpu_recolor_gate();
+                let result = match self.doc_states.get_mut(&doc_id) {
+                    Some(st) => {
+                        let p = st.recolor;
+                        let epoch = st.recolor_epoch; // W1 世代回填
+                        let r = render_grid(
+                            &st.doc,
+                            page,
+                            card_width * scale_factor.max(1.0),
+                            p,
+                            &mut st.grid_cache,
+                            &mut self.grid_seq,
+                            gpu,
+                        );
+                        r.map(|mut r| {
+                            r.recolor_epoch = epoch;
+                            r
+                        })
+                    }
+                    None => None,
+                };
+                let _ = tx.send(result);
+            }
+            _ => unreachable!("grid_q 只入 Grid"),
+        }
+        true
+    }
+
+    /// 4) 无渲染/占位/其他积压时，跑一片在途检索再回主循环（新渲染消息可插队）。每片至多
+    ///    数页/数 ms，因此检索期间的前台渲染冻结有上界，不再拖到全文扫完。
+    fn drain_search_slice(&mut self) -> bool {
+        let Some(mut ps) = self.pending_search.take() else {
+            return false;
+        };
+        match self.doc_states.get_mut(&ps.doc_id) {
+            Some(st) => search_slice(st, &mut self.page_text_cache, &mut ps),
+            None => {
+                // 文档已被 Close：收尾（返回已扫到的部分结果）
+                ps.page_count = ps.next_page;
+            }
+        }
+        if ps.is_done() {
+            let _ = ps.tx.send(Some(PdfSearchResults {
+                hits: ps.hits,
+                truncated: ps.truncated,
+            }));
+        } else {
+            self.pending_search = Some(ps);
+        }
+        true
+    }
+
+    /// 4.5) 重着色刷新**分帧分批**回传：每轮循环只就地重着色并回传一个 [`RECOLOR_BATCH_BYTES`]
+    ///      的批次（≥ 1 条，首批 = scope 首=近中心页），随后回主循环——渲染/占位消息可在批次间
+    ///      插队。全部回传完（keys 空）→ 记录 `last_refreshed`、断通道；raw 恒为未着色单真值
+    ///      （现算现发，绝不改缓存）。
+    fn drain_refresh_batch(&mut self) -> bool {
+        let Some(mut pr) = self.pending_refresh.take() else {
+            return false;
+        };
+        let doc_id = pr.doc_id;
+        // 预建 (kind,page,row,col)→条目下标 索引：每 key O(1) 查，替代原逐 key 线性扫描缓存的
+        // O(keys×cache)。本块内 raw_cache 不被改动，整块复用同一不可变借用（cache_vec），
+        // batch 内 `&RawEntry` 亦借用自它（借用在最后一次使用后即结束，供收尾 get_mut）。
+        let cache_vec = self.doc_states.get(&doc_id).map(|st| &st.raw_cache);
+        let index: HashMap<(RawKind, usize, u32, u32), usize> = cache_vec
+            .map(|v| {
+                v.iter()
+                    .enumerate()
+                    .map(|(i, e)| ((e.kind, e.page, e.row, e.col), i))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut budget = RECOLOR_BATCH_BYTES as i64;
+        let mut batch: Vec<&RawEntry> = Vec::new();
+        while let Some(key) = pr.keys.front().copied() {
+            // 查该 key 的缓存原图（已被 FIFO 挤出 → 跳过该 key：view 保持旧着色，用户滚回/缩放
+            // 到该格时走常规渲染按新参数现算，不补回传）。【预期行为】48MB 预算紧张下「滚出再滚回」
+            // 的首可视页封面恰是最早写入的最旧条目，最易被挤出 → 刷新对该 key 为空跳过 = **部分
+            // 刷新**（回传 ⊆ 仍驻留缓存的可见集子集），靠下一交互重渲恢复（WARN-1/WARN-2 钉死）。
+            let raw = cache_vec.and_then(|v| {
+                index
+                    .get(&(key.kind, key.page, key.row, key.col))
+                    .map(|&i| &v[i])
+            });
+            match raw {
+                Some(raw) => {
+                    let cost = raw.bgra.len() as i64;
+                    if !batch.is_empty() && cost > budget {
+                        break; // 本批预算满（≥ 1 条已装入）
+                    }
+                    budget -= cost;
+                    batch.push(raw);
+                    pr.keys.pop_front();
+                }
+                None => {
+                    pr.keys.pop_front();
+                }
+            }
+        }
+        for en in recolored_entries(&batch, pr.params, crate::recolor::gpu_recolor_gate()) {
+            let _ = pr.tx.send(en);
+        }
+        if pr.keys.is_empty() {
+            // 本批把剩余全发完 → 记录完成参数（同参短路基准），tx 随后 drop 断通道。
+            if let Some(st) = self.doc_states.get_mut(&doc_id) {
+                st.last_refreshed = pr.params;
+            }
+        } else {
+            self.pending_refresh = Some(pr); // 下轮循环继续下一批
+        }
+        true
+    }
+
+    /// 4.7) 在途导出**分片推进**（[`PendingExport`]）：每轮只推进**队头**一片工作后 `continue`
+    ///      回主循环——建状态（用登记时快照载入/校验/建目标文档）或一段 `FPDF_ImportPages`
+    ///      或收尾落盘——让 render/mid/thumb 瓦片在导出期间插队（长档导出不再整本同步饿死
+    ///      栅格化）；全部段导完再一次性 `FPDF_SaveAsCopy` 落盘并回传页数，队头结束、下一
+    ///      请求出队。**Close 中途不影响本导出**：快照在登记时刻已取（[`PendingExport::snapshot`]），
+    ///      即使 doc_states 已 remove 该文档，导出仍用快照完成导入+落盘并回传 Ok——对齐旧
+    ///      同步路径「导出不可被打断」语义。
+    fn step_pending_export(&mut self) -> bool {
+        // 在途磁盘写回未完成 → 导出分片暂停（不让导出收尾的落盘与在途写回并发出队——现状
+        // 单线程下导出片不可能在一宗写回中途跑；导出快照已在登记时刻取好，不受写回影响，
+        // 此处仅避免并发落盘）。渲染/占位不受影响；IO 完成一经 [`Self::drain_write_io`] 收口，
+        // 下轮即恢复推进。
+        if self.pending_writeio.is_some() {
+            return false;
+        }
+        let Some(mut pe) = self.pending_export.pop_front() else {
+            return false;
+        };
+        match pe.phase {
+            ExportPhase::Setup => {
+                // 首片：用登记时快照载入 raw → 严格校验 → 建目标文档；失败在此回传原样 Err
+                //（begin 内句柄已关净、目标文件未产生）。**不再按 doc_states 判存**——快照已
+                // 在手，Close 中途不影响本导出（导出用快照完成落盘并回传 Ok）。
+                match pe.begin() {
+                    // 建好 → 仍是队头（`push_front` 保持），下轮开始逐段导入。
+                    Ok(()) => self.pending_export.push_front(pe),
+                    Err(e) => {
+                        let _ = pe.tx.send(Err(e));
                     }
                 }
-                for en in recolored_entries(&batch, pr.params, crate::recolor::gpu_recolor_gate()) {
-                    let _ = pr.tx.send(en);
-                }
-                if pr.keys.is_empty() {
-                    // 本批把剩余全发完 → 记录完成参数（同参短路基准），tx 随后 drop 断通道。
-                    last_refreshed.insert(pr.doc_id, pr.params);
-                } else {
-                    pending_refresh = Some(pr); // 下轮循环继续下一批
-                }
-                continue;
             }
-            // 5.5) 网格**带宽预熟**（本线，M1+T6）：四桶全空 + 无在途检索/刷新（走到这里即
-            //      证 render/mid/thumb/rest/grid 全空 + pending_search/pending_refresh 无，
-            //      因为任一非空都会在更早步骤 `continue` 走掉）且预熟启用未完成时，推进
-            //      **以视口中心页为核心的水平带宽**预熟：近带（[`GridPrewarmGeom::near`]，
-            //      完整覆盖 view 可视带+保留窗）全清 + 低清双档、中带（[`GridPrewarmGeom::window`]
-            //      内 beyond near）仅低清、更远不预熟——`render_grid` 直接算好写进
-            //      `grid_cache`（不经 view round-trip、不重开 pdfium；结果只落 worker `grid_cache`）。
-            //      扫描**从中心页起双向交替外扩**（`reach`/`dir`），窗口内已缓存页快速跳过、缺失
-            //      桶逐页栅格；每渲 1 页（至多两档）`continue` 回主循环查队列——任何真实消息
-            //      （含阅读模式渲染/Open/Close）到达即被抢占，预熟只在整机空闲时推进，**绝不
-            //      耽误阅读模式**（渲染/占位/rest 恒先出队）。窗口刷齐（额定最大页距扫完）→
-            //      **自然 idle 停**（`grid_prewarm = None`），不再推进「全整本」——长文档预熟
-            //      有界常驻几十 MB，整本淡扫 242p 超 GRID_CACHE_FULL_DOC_MAX 256MB cap 触发的
-            //      LRU 滑动窗/永不完成负资产根治。滚动把中心重定 → view 推送新几何 → 新窗口
-            //      从新中心重扫（旧窗口已缓存页快速跳过）。预设目标宽 = [`WorkerMsg::SetGridPrewarm`]
-            //      携带的**全清 + 低清两档**：滚动风暴走低清桶、idle 升级走全清桶——任一方向/
-            //      滚动状态命中缓存才真零闪（预熟只补「缓存里还没有对应桶」的页，已缓存跳过，
-            //      不自重复渲染）。先把预熟字段按值取出（避免 `grid_prewarm` 借用跨 render_grid
-            //      与状态清/改）。
-            let prewarm_snap = grid_prewarm.as_ref().map(|p| {
+            ExportPhase::Importing => match pe.step_import() {
+                Ok(true) => {
+                    // 还有段：回主循环，让渲染/占位插队（仍为队头）。
+                    self.pending_export.push_front(pe);
+                }
+                Ok(false) => {
+                    // 段全导完：收尾落盘 + 关柄 + 回传去重后页数；队头结束不回队。
+                    let result = pe.finish();
+                    let _ = pe.tx.send(result);
+                }
+                Err(e) => {
+                    // 导入失败：`pe` Drop 关闭句柄，回传原样 Err；队头结束不回队。
+                    let _ = pe.tx.send(Err(e));
+                }
+            },
+        }
+        true
+    }
+
+    /// 5.5) 网格**带宽预熟**（本线，M1+T6）：走到这里即证 render/mid/thumb/rest/grid 全空 +
+    ///       pending_search/pending_refresh 无（任一非空都会在更早步骤 `continue` 走掉）且预熟
+    ///       启用未完成时，按当前 idle 片推进一页（近带全清+低清、中带仅低清，写进
+    ///       `grid_cache`）。检测到推进/收尾 → true（外层 `continue` 回主循环查队列，任何真实
+    ///       消息到达即被抢占）；预熟未启用 → false。扫描**从中心页起双向交替外扩**（`reach`/
+    ///       `dir`），窗口刷齐 → 自然 idle（`grid_prewarm = None`）。
+    fn step_grid_prewarm(&mut self) -> bool {
+        // 先把预熟字段按值取出（避免 `grid_prewarm` 借用跨 render_grid 与状态清/改）。
+        let Some((pre_doc_id, pre_full, pre_quick, pre_scale, geom, reach, dir, done)) =
+            self.grid_prewarm.as_ref().map(|p| {
                 (
                     p.doc_id,
                     p.full_card,
@@ -2094,225 +2424,200 @@ impl PdfWorker {
                     p.dir,
                     p.done,
                 )
-            });
-            if let Some((pre_doc_id, pre_full, pre_quick, pre_scale, geom, reach, dir, done)) =
-                prewarm_snap
+            })
+        else {
+            return false;
+        };
+        let Some(page_count) = self
+            .doc_states
+            .get(&pre_doc_id)
+            .map(|st| st.doc.pages().len() as usize)
+        else {
+            // 预熟文档已关闭（正常应经 Close 清 prewarm，这里兜底防 race）。
+            self.grid_prewarm = None;
+            return true;
+        };
+        if done {
+            // 已刷齐 → 停（自然 idle；滚动重新定心推新几何时重新开启）。
+            self.grid_prewarm = None;
+            return true;
+        }
+        let scale = pre_scale.max(1.0);
+        let full_px = pre_full * scale;
+        let quick_px = pre_quick * scale;
+        let full_bucket = grid_bucket_width(full_px);
+        let quick_bucket = grid_bucket_width(quick_px);
+        let (lo, hi) = geom.window;
+        let (near_lo, near_hi) = geom.near;
+        let center = geom.center_page.min(page_count.saturating_sub(1));
+        // 额定最大页距：窗口两端到中心最远距离（`reach` 越过即双侧必已扫遍 → 刷齐）。
+        let max_reach = hi.saturating_sub(center).max(center.saturating_sub(lo));
+
+        // 锁定本 idle 片的目标文档（doc + grid_cache 为同 `DocState` 不相交字段，可并存借出）。
+        let Some(st) = self.doc_states.get_mut(&pre_doc_id) else {
+            self.grid_prewarm = None;
+            return true;
+        };
+        let cache: &mut Vec<GridEntry> = &mut st.grid_cache;
+        let doc: &PdfDocument<'_> = &st.doc;
+
+        // 从当前扫描游标推进：跳过窗口外 / 已刷齐页，定位本 idle 片待渲页（至多一页）。
+        // `has_full`/`has_quick` 在此页渲染前捕获（本片未渲它；两档都缺失才待渲）。
+        let mut scan = (reach, dir);
+        let mut pending: Option<usize> = None;
+        let mut finish = false;
+        let mut has_full = false;
+        let mut has_quick = false;
+        while pending.is_none() && !finish {
+            let (r, d) = scan;
+            if r > max_reach {
+                finish = true;
+                break;
+            }
+            // 候选页 = center ± r（按当前侧）；r=0 = 中心页本身。
+            let cand = if r == 0 {
+                center
+            } else if d >= 0 {
+                center.saturating_add(r)
+            } else {
+                center.saturating_sub(r)
+            };
+            // 推进扫描：处理完当前侧翻转方向；回同侧时页距 +1（下、上、下…交替外扩）。
+            if d >= 0 {
+                scan = (r, -1);
+            } else {
+                scan = (r + 1, 1);
+            }
+            if cand < lo || cand > hi {
+                continue; // 窗口外（一侧越界；另一侧由 max_reach 覆盖继续扫）
+            }
+            let in_near = cand >= near_lo && cand <= near_hi;
+            has_full = cache
+                .iter()
+                .any(|e| e.page == cand && e.bucket_px == full_bucket);
+            has_quick = cache
+                .iter()
+                .any(|e| e.page == cand && e.bucket_px == quick_bucket);
+            // 近带 → 需全清 + 低清双档；中带（window 内 beyond near）→ 仅低清。
+            let need_full = in_near && !has_full;
+            let need_quick = !has_quick;
+            if need_full || need_quick {
+                pending = Some(cand);
+                break;
+            }
+            // 该页所需桶已齐 → 继续推进扫描。
+        }
+
+        if finish {
+            // 窗口刷齐 → 自然 idle（不再整本推进）。
+            self.grid_prewarm = None;
+            return true;
+        }
+        if let Some(cand) = pending {
+            let p = st.recolor;
+            let gpu = crate::recolor::gpu_recolor_gate();
+            let in_near = cand >= near_lo && cand <= near_hi;
+            // 近带 → 全清 + 低清双档；中带 → 仅低清（与 view 风暴/idle 双档同口径：「中带仅低清」
+            // 保证中带页不占全清内存。若与全清同桶（极窄退化档）第二次 render_grid 命中缓存零成本）。
+            if in_near && !has_full {
+                render_grid(doc, cand, full_px, p, cache, &mut self.grid_seq, gpu);
+            }
+            if !has_quick {
+                render_grid(doc, cand, quick_px, p, cache, &mut self.grid_seq, gpu);
+            }
+            // 无论 render 成功与否都推进扫描：失败（页无法渲染）不卡死预熟循环。
+            if let Some(pre) = self.grid_prewarm.as_mut()
+                && pre.doc_id == pre_doc_id
             {
-                let Some(page_count) = docs.get(&pre_doc_id).map(|d| d.pages().len() as usize)
-                else {
-                    // 预熟文档已关闭（正常应经 Close 清 prewarm，这里兜底防 race）。
-                    grid_prewarm = None;
-                    continue;
-                };
-                if !done {
-                    let scale = pre_scale.max(1.0);
-                    let full_px = pre_full * scale;
-                    let quick_px = pre_quick * scale;
-                    let full_bucket = grid_bucket_width(full_px);
-                    let quick_bucket = grid_bucket_width(quick_px);
-                    let (lo, hi) = geom.window;
-                    let (near_lo, near_hi) = geom.near;
-                    let center = geom.center_page.min(page_count.saturating_sub(1));
-                    // 额定最大页距：窗口两端到中心最远距离（`reach` 越过即双侧必已扫遍 → 刷齐）。
-                    let max_reach = hi.saturating_sub(center).max(center.saturating_sub(lo));
-                    let cache = grid_cache.entry(pre_doc_id).or_default();
-
-                    // 从当前扫描游标推进：跳过窗口外 / 已刷齐页，定位本 idle 片待渲页（至多一页）。
-                    // `has_full`/`has_quick` 在此页渲染前捕获（本片未渲它；两档都缺失才待渲）。
-                    let mut scan = (reach, dir);
-                    let mut pending: Option<usize> = None;
-                    let mut finish = false;
-                    let mut has_full = false;
-                    let mut has_quick = false;
-                    while pending.is_none() && !finish {
-                        let (r, d) = scan;
-                        if r > max_reach {
-                            finish = true;
-                            break;
-                        }
-                        // 候选页 = center ± r（按当前侧）；r=0 = 中心页本身。
-                        let cand = if r == 0 {
-                            center
-                        } else if d >= 0 {
-                            center.saturating_add(r)
-                        } else {
-                            center.saturating_sub(r)
-                        };
-                        // 推进扫描：处理完当前侧翻转方向；回同侧时页距 +1（下、上、下…交替外扩）。
-                        if d >= 0 {
-                            scan = (r, -1);
-                        } else {
-                            scan = (r + 1, 1);
-                        }
-                        if cand < lo || cand > hi {
-                            continue; // 窗口外（一侧越界；另一侧由 max_reach 覆盖继续扫）
-                        }
-                        let in_near = cand >= near_lo && cand <= near_hi;
-                        has_full = cache
-                            .iter()
-                            .any(|e| e.page == cand && e.bucket_px == full_bucket);
-                        has_quick = cache
-                            .iter()
-                            .any(|e| e.page == cand && e.bucket_px == quick_bucket);
-                        // 近带 → 需全清 + 低清双档；中带（window 内 beyond near）→ 仅低清。
-                        let need_full = in_near && !has_full;
-                        let need_quick = !has_quick;
-                        if need_full || need_quick {
-                            pending = Some(cand);
-                            break;
-                        }
-                        // 该页所需桶已齐 → 继续推进扫描。
-                    }
-
-                    if finish {
-                        // 窗口刷齐 → 自然 idle（不再整本推进）。
-                        grid_prewarm = None;
-                        continue;
-                    }
-                    if let Some(cand) = pending {
-                        let p = recolor.get(&pre_doc_id).copied().flatten();
-                        let gpu = crate::recolor::gpu_recolor_gate();
-                        if let Some(doc) = docs.get(&pre_doc_id) {
-                            let in_near = cand >= near_lo && cand <= near_hi;
-                            // 近带 → 全清 + 低清双档；中带 → 仅低清（与 view 风暴/idle 双档
-                            // 同口径：「中带仅低清」保证中带页不占全清内存——内存验证见
-                            // `grid_band_residency_near_full_mid_low_far_none`）。若与全清同桶
-                            // （极窄退化档）第二次 render_grid 命中缓存零成本。
-                            if in_near && !has_full {
-                                render_grid(doc, cand, full_px, p, cache, &mut grid_seq, gpu);
-                            }
-                            if !has_quick {
-                                render_grid(doc, cand, quick_px, p, cache, &mut grid_seq, gpu);
-                            }
-                        }
-                        // 无论 render 成功与否都推进扫描：失败（页无法渲染）不卡死预熟循环。
-                        if let Some(pre) = grid_prewarm.as_mut()
-                            && pre.doc_id == pre_doc_id
-                        {
-                            pre.reach = scan.0;
-                            pre.dir = scan.1;
-                        }
-                        continue; // 回主循环查队列（真实消息到达即抢占）
-                    }
-                    // 理论不可达（while 循环要么 finish 要么定位 pending）：兜底置 idle。
-                    grid_prewarm = None;
-                    continue;
-                } else {
-                    // 已刷齐 → 停（自然 idle；滚动重新定心推新几何时重新开启）。
-                    grid_prewarm = None;
-                    continue;
-                }
+                pre.reach = scan.0;
+                pre.dir = scan.1;
             }
-            // 5) 真空闲：阻塞等新消息（只有在既无排队消息、无在途检索/刷新时才真阻塞）。
-            //    `SetRecolor`/`RecolorRefresh`/`Navigate` 与上方 sweep 走同一拦截：收到当下应用，
-            //    不入桶（否则经 enqueue_msg 落到 rest_q 会撞 `_ => unreachable!` 把工作线程打死）。
-            match rx.recv() {
-                Ok((_gen, _z, WorkerMsg::SetRecolor(doc_id, params, epoch))) => {
-                    // BLOCK：与上方 sweep 同一「采纳 view 世代」语义（见该分支注释）。
-                    let cur = recolor_epoch.get(&doc_id).copied().unwrap_or(0);
-                    recolor_epoch.insert(doc_id, cur.max(epoch));
-                    recolor.insert(doc_id, params);
-                    // 同 sweep：网格缓存存最终着色位图，切档即旧色失效 → 整套清空。
-                    grid_cache.remove(&doc_id);
-                    // 同 sweep：缓存已清 → 预熟从新几何中心重扫（当前带宽窗口内已缓存页跳过）。
-                    if let Some(p) = grid_prewarm.as_mut()
-                        && p.doc_id == doc_id
-                    {
-                        p.reach = 0;
-                        p.dir = -1;
-                        p.done = false;
-                    }
-                }
-                Ok((
-                    _gen,
-                    _z,
-                    WorkerMsg::SetGridPrewarm(doc_id, full_card, quick_card, scale_factor, geom),
-                )) => {
-                    // 与上方 sweep 同一「预熟开启/目标/几何更新」语义（view 唯一真源）：
-                    // 跨桶或几何变（含 `geom.storm` 翻转）→ 更新目标 + 从新中心重扫；同桶同
-                    // 几何重复推送幂等不打断（风暴自身的「不烧 pdfium」由 view 侧 `grid_step_gen`
-                    // 世代 drop 承担，见上方 sweep 注释）。
-                    let same_doc = grid_prewarm.as_ref().is_some_and(|p| p.doc_id == doc_id);
-                    let cur_bucket = grid_prewarm
-                        .as_ref()
-                        .map(|p| grid_bucket_width(p.full_card * p.scale_factor.max(1.0)));
-                    let new_bucket = grid_bucket_width(full_card * scale_factor.max(1.0));
-                    match grid_prewarm.as_mut() {
-                        Some(p) if same_doc => {
-                            let geom_changed = p.geom != geom;
-                            if cur_bucket != Some(new_bucket) || geom_changed {
-                                p.full_card = full_card;
-                                p.quick_card = quick_card;
-                                p.scale_factor = scale_factor;
-                                p.geom = geom;
-                                p.reach = 0;
-                                p.dir = -1;
-                                p.done = false;
-                            }
-                        }
-                        _ => {
-                            grid_prewarm = Some(GridPrewarm {
-                                doc_id,
-                                full_card,
-                                quick_card,
-                                scale_factor,
-                                geom,
-                                reach: 0,
-                                dir: -1,
-                                done: false,
-                            });
-                        }
-                    }
-                }
-                Ok((_gen, _z, WorkerMsg::RecolorRefresh(doc_id, keys, tx))) => {
-                    start_recolor_refresh(
-                        &mut pending_refresh,
-                        &mut last_refreshed,
-                        &recolor,
-                        doc_id,
-                        keys,
-                        tx,
-                    );
-                }
-                Ok((_gen, _z, WorkerMsg::Navigate(doc_id, nav))) => {
-                    // L1/L2：与上方 sweep 同一「采纳 view 导航世代」语义（view 唯一真源）。
-                    let cur = navigate_gen.get(&doc_id).copied().unwrap_or(0);
-                    navigate_gen.insert(doc_id, cur.max(nav));
-                }
-                Ok((_gen, _z, WorkerMsg::SetGridGen(doc_id, g))) => {
-                    // 批S2：与上方 sweep 同一「采纳 view 网格导航世代」语义（view 唯一真源）。
-                    let cur = grid_gen_mirror.get(&doc_id).copied().unwrap_or(0);
-                    grid_gen_mirror.insert(doc_id, cur.max(g));
-                }
-                Ok((_gen, _z, WorkerMsg::SetGridStormWindow(doc_id, win))) => {
-                    // 2026-12-01 修复：与上方 sweep 同一「直接采用 storm 窗」语义（view 唯一
-                    // 真源）；`None` 移除（全放行）。
-                    match win {
-                        Some(w) => {
-                            grid_storm_window_mirror.insert(doc_id, w);
-                        }
-                        None => {
-                            grid_storm_window_mirror.remove(&doc_id);
-                        }
-                    }
-                }
-                Ok((_gen, _z, WorkerMsg::SetZoomEpoch(doc_id, zoom))) => {
-                    // Z2：与上方 sweep 同一「采纳 view 缩放世代」语义（view 唯一真源）。
-                    let cur = zoom_epoch_mirror.get(&doc_id).copied().unwrap_or(0);
-                    zoom_epoch_mirror.insert(doc_id, cur.max(zoom));
-                }
-                Ok((n_gen, z_gen, msg)) => {
-                    enqueue_msg(
-                        (n_gen, z_gen, msg),
-                        &mut render_q,
-                        &mut mid_q,
-                        &mut thumb_q,
-                        &mut grid_q,
-                        &mut rest_q,
-                    );
-                }
-                Err(_) => break, // 所有发送端已关闭（全部阅读器已释放）
-            }
+            return true; // 回主循环查队列（真实消息到达即抢占）
+        }
+        // 理论不可达（while 循环要么 finish 要么定位 pending）：兜底置 idle。
+        self.grid_prewarm = None;
+        true
+    }
+
+    /// `RecolorRefresh` 的登记：挂到 `pending_refresh`，主循环随后按批分帧回传。**同参短路
+    /// （worker 端双保险）**：与上次**已完成**的刷新参数一致时直接断开通道（不重复回传同样
+    /// 内容）——view 侧同参已短路，此处防重复派发冗余。
+    fn start_recolor_refresh(
+        &mut self,
+        doc_id: DocId,
+        keys: Vec<RecolorKey>,
+        tx: mpsc::Sender<RecolorEntry>,
+    ) {
+        let params = self.doc_states.get(&doc_id).and_then(|st| st.recolor);
+        let last = self
+            .doc_states
+            .get(&doc_id)
+            .and_then(|st| st.last_refreshed);
+        if last == params {
+            // 同参短路：上次已用同参数完成过刷新 → 无新内容可回传。
+            drop(tx);
+            return;
+        }
+        self.pending_refresh = Some(PendingRefresh {
+            doc_id,
+            keys: keys.into(),
+            tx,
+            params,
+        });
+    }
+
+    /// 批G3-P1b：多 tab 全局预算收敛——所有文档 raw 字节总和 > [`config::pdf::RAW_CACHE_GLOBAL_BYTES`]
+    /// 时，从「当前字节量 > [`config::pdf::RAW_CACHE_DOC_FLOOR_BYTES`] 且用量最大」的文档逐最久
+    /// 未用条目，循环到总和回到全局内（每 doc 保底 floor，防某个 tab 被别的 tab 饿死）。
+    /// D2 单值化：raw 缓存内嵌 per-doc [`DocState`]，投影成 `(&mut Vec, DocId)` 切片喂
+    /// `cache` 簇纯函数（同一算法供 map 版/切片版共用）。
+    fn enforce_raw_global_budget(&mut self) {
+        let global = config::pdf::RAW_CACHE_GLOBAL_BYTES;
+        let floor = config::pdf::RAW_CACHE_DOC_FLOOR_BYTES;
+        let mut caches: Vec<(&mut Vec<RawEntry>, DocId)> = self
+            .doc_states
+            .iter_mut()
+            .map(|(id, st)| (&mut st.raw_cache, *id))
+            .collect();
+        cache::enforce_raw_global_budget_slices(&mut caches, global, floor);
+    }
+
+    /// 取某文档的 per-doc 状态；缺失 → 与原 [`writeback::materialize_stores`] 缺失时的同文案
+    /// Err（多条写回/页操作消息在文档不存在时统一经本函数首报「文档不存在」）。
+    fn doc_state_mut(&mut self, doc_id: DocId) -> anyhow::Result<&mut DocState<'a>> {
+        self.doc_states
+            .get_mut(&doc_id)
+            .ok_or_else(|| anyhow!("文档 {doc_id} 不存在（无法物化 stores）"))
+    }
+
+    /// `Close`：per-doc 状态**单值化一次 remove**——原 15 处手工清理（docs/stores/recolor/
+    /// recolor_epoch/navigate_gen/zoom_epoch_mirror/grid_gen_mirror/grid_storm_window_mirror/
+    /// last_refreshed/raw_cache/grid_cache）全部收进 [`DocState`]；新增状态若漏列会自动随 remove
+    /// 一起释放（杜绝残留键：DocId 单调不复用 → 无界增长 + 复用误伤）。另需：先释放活跃页缓存
+    /// 句柄（FPDF_ClosePage 先于 FPDF_CloseDocument，防悬空句柄 UAF）、清该文档页文本缓存条目
+    /// （跨文档共享 LRU）、停掉持该文档的预熟/在途重着色刷新（对角态）。
+    fn close_doc(&mut self, doc_id: DocId) {
+        // 问题 A：先释放活跃页缓存句柄（FPDF_ClosePage）再 drop 关文档（FPDF_CloseDocument），
+        // 防「文档已关、缓存页句柄悬空」的 UAF。
+        self.active_page.clear_doc(doc_id);
+        self.doc_states.remove(&doc_id);
+        // worker 侧页文本缓存跨文档共享：随文档清该 doc 条目（原 `page_text_cache.clear_doc`）。
+        self.page_text_cache.clear_doc(doc_id);
+        // 预熟随文档关闭一并停（防 doc_id 复用残留旧预熟游标）。
+        if self
+            .grid_prewarm
+            .as_ref()
+            .is_some_and(|p| p.doc_id == doc_id)
+        {
+            self.grid_prewarm = None;
+        }
+        // 关闭本应在途的重着色刷新（残留分帧状态会在空 raw 上空转）。
+        if self
+            .pending_refresh
+            .as_ref()
+            .is_some_and(|pr| pr.doc_id == doc_id)
+        {
+            self.pending_refresh = None;
         }
     }
 }

@@ -320,7 +320,7 @@ impl PdfViewer {
         // （水平已按视口重算居中、非均匀缩放，不能再 ÷zoom 走 `page_at`）。命中 → 页内局部
         // 显示坐标 → 按卡显示宽（rect.w）还原 PDF pt。间隙/留白/越界 → None（同连续语义）。
         if self.paged_mode_active() {
-            let layout = self.paged_layout_cell.borrow().clone()?;
+            let layout = std::sync::Arc::clone(self.paged_layout_cell.borrow().as_ref()?);
             if layout.rows == 0 {
                 return None;
             }

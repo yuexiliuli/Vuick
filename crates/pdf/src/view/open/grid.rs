@@ -30,14 +30,10 @@ impl PdfViewer {
     /// 视口 [grid_viewport]）。由 `ensure_window_grid` 在网格滚动容器布局就绪后消费；空档/页
     /// 越界 → `None`（消费方回落 0 = 顶部）。
     pub(crate) fn grid_entry_scroll_off(&self, window: &Window) -> Option<f32> {
-        let (vw, vh) = self.grid_viewport(window);
-        let layout = grid_layout(
-            self.grid_layout_dims(),
-            self.grid_card_width(),
-            GRID_GAP,
-            GRID_PADDING,
-            vw,
-        );
+        let vh = self.grid_viewport(window).1;
+        // 布局走单源访问器（方案包 A/D）：本帧共享缓存，vw 口径 = `grid_viewport(w).0`
+        // 与渲染侧逐式一致（K153 同输入 → 同值）。
+        let layout = self.grid_layout_cached(Some(window));
         self.grid_entry_scroll_off_with(&layout, vh)
     }
     /// `grid_entry_scroll_off` 的**共享布局变体**（2026-12-02 性能修复）：pump 进网格每帧已算好
@@ -68,6 +64,33 @@ impl PdfViewer {
     /// 按 `grid_zoom_limits_for_cols` **列数钳制**（2/9 列，见 [`Self::set_grid_zoom`]）。
     pub(crate) fn grid_card_width(&self) -> f32 {
         GRID_CARD_WIDTH * self.grid_zoom
+    }
+    /// 网格布局**单源访问器**（2026-12-02 方案包 A/D，K153）：渲染侧 `grid_layout_cache`
+    /// 指纹缓存（输入 = `grid_layout_dims` / `grid_card_width` / 视口宽）的唯一计算点——
+    /// 本帧所有消费点（render / prewarm / 风暴中心 / schedule / evict / compact / switch
+    /// pump）从本方法取**同一输入 → 同一值**（K153），同帧只重建/克隆一次，杜绝多消费点
+    /// 各自重复 `grid_layout` 的 O(rows) 分配。命中 → 克隆返回（每帧一次 O(rows) clone 远
+    /// 好于多消费点各自 O(rows) 重算）；miss → 重建并写回缓存。`window`：
+    /// - `Some` → 用 `grid_viewport(w).0`（与 render 侧每帧口径逐式一致）；
+    /// - `None` → 用 `grid_scroll` 自身 bounds 宽（进入网格/缩放/退出网格无窗口路径），
+    ///   `.max(1.0)` 防退化（口径原子保留）。
+    pub(crate) fn grid_layout_cached(&self, window: Option<&Window>) -> GridLayout {
+        let vw = match window {
+            Some(w) => self.grid_viewport(w).0,
+            None => f32::from(self.grid_scroll.bounds().size.width).max(1.0),
+        };
+        let grid_dims = self.grid_layout_dims();
+        let card_w = self.grid_card_width();
+        let fp = GridFingerprint::of(grid_dims, card_w, vw);
+        let mut cache = self.grid_layout_cache.borrow_mut();
+        if let Some((cached_fp, cached)) = cache.as_ref()
+            && *cached_fp == fp
+        {
+            return cached.clone();
+        }
+        let fresh = grid_layout(grid_dims, card_w, GRID_GAP, GRID_PADDING, vw);
+        *cache = Some((fp, fresh.clone()));
+        fresh
     }
     /// 程序化设置**网格独立缩放** `grid_zoom`（按当前视口宽**列数钳制**到
     /// `[GRID_MIN_COLS, GRID_MAX_COLS]` 列，见 [`grid_zoom_limits_for_cols`]），同比重锚
@@ -120,21 +143,13 @@ impl PdfViewer {
         if self.dims.is_empty() {
             return None;
         }
-        let (vw, vh) = match window {
-            Some(w) => self.grid_viewport(w),
-            None => {
-                let bw = f32::from(self.grid_scroll.bounds().size.width);
-                let bh = f32::from(self.grid_scroll.bounds().size.height);
-                (bw.max(1.0), bh.max(1.0))
-            }
+        let vh = match window {
+            Some(w) => self.grid_viewport(w).1,
+            None => f32::from(self.grid_scroll.bounds().size.height).max(1.0),
         };
-        let layout = grid_layout(
-            self.grid_layout_dims(),
-            self.grid_card_width(),
-            GRID_GAP,
-            GRID_PADDING,
-            vw,
-        );
+        // 布局走单源访问器（方案包 A/D）：与渲染/调度同帧共享缓存；vw 口径（Some →
+        // grid_viewport(w).0 / None → grid_scroll bounds 宽）与访问器逐式一致（K153）。
+        let layout = self.grid_layout_cached(window);
         if layout.rows == 0 {
             return None;
         }

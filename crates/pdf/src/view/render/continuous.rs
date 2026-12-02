@@ -4,7 +4,7 @@
 
 use super::super::*;
 use super::overlays::*;
-use super::{page_base_image, placeholder_bg_element, placeholder_paper_bg, tiles_layer_allowed};
+use super::{placeholder_bg_element, placeholder_paper_bg, tiles_layer_allowed};
 use gpui::StyledImage as _;
 use gpui::prelude::FluentBuilder as _;
 
@@ -110,65 +110,20 @@ impl PdfViewer {
             // 收集该页在**当前密度**下已就绪的瓦片（Arc 克隆 + 卡片局部定位）。
             let slot = &self.slots[i];
             let tile_ok = (slot.tile_scale - scale).abs() <= 1e-4;
-            let slot_thumb = slot.thumb.clone();
-            let slot_mid = slot.mid.clone();
-            // 首屏整页锐化封面（满显示密度；缩放过期时 schedule_tiles 已移入 prev_cover）。
-            // **D1 渲染门同源**：`cover_now` 判定与派发侧同用 `cover_serves_scale`——高倍
-            // （render_scale > COVER_DENSITY_EPS_ZOOM）下 cap 截断的 4.0 糊封面**不得**再当
-            // `cover_now`（否则 tiles_layer_allowed 豁免宁糊不混组闸 → 锐瓦片盖糊底 =
-            // 「糊→闪→清晰」）；cap 邻域「cover_serves_scale」刃语义与低倍等值判定逐值一致。
-            let slot_cover = if super::cover_serves_current_density(slot.cover_scale, scale) {
-                slot.cover.clone()
-            } else {
-                None
-            };
-            // 缩放过渡期兜底：旧密度封面（schedule_tiles 从 cover 移入）在新密度封面到位前
-            // 按新页宽 CSS 拉伸铺满，防「Ctrl+滚轮缩放期间每档闪一次『加载中』」空白。
-            let slot_prev_cover = slot.prev_cover.clone();
-            // **P1 ③（邻居降档封面入视防闪白）**：邻居页封面降到 ~2.0 档后，入视首帧若恰逢
-            // VeryFast（纯平移不跑 schedule 迁移 stale→prev_cover），该 2.0 封面仍在 slot.cover、
-            // 密度 ≠ 当前 cscale → `slot_cover` 缺席 → 无底图 → 闪「加载中」。把「密度不符但在位
-            // 的低档封面」也纳入过渡底图链（与 prev_cover 同角色、CSS 拉伸铺满）；schedule 随后
-            // 迁移 + 满密重派，或满密封面到位即替换——过渡期屏显恒有底图。
-            let slot_cover_stale = if slot_cover.is_some() || slot.cover_scale.abs() <= 1e-4 {
-                None
-            } else {
-                slot.cover.clone()
-            };
-            // F4 空闲预取走廊封面（0.5 密度整页）：高速平移切入的新页在满密度封面/瓦片
-            // 就位前的即时底图（瓦片未到、封面在途时 CSS 拉伸铺满，优于「加载中」白块）。
-            // **S2 修正（评审 BLOCK①）**：仅当**当前 cscale 密度** cover 在位才隐藏 preview；
-            // stale cover（`cover_scale≠当前 cscale`，缩放中途旧档）在位时 preview 仍作底图，
-            // 屏显从「旧封面复利拉伸」降为「当前档 0.5 密度」——与 `collect_prefetch_cover_results`
-            // 的「仅当前密度 cover 才弃」对称，共同让原地连续多档缩放的可见页能吃到 preview。
-            let slot_prefetch = slot.prefetch_cover.clone().filter(|_| {
-                slot.cover.is_none()
-                    || (slot.cover_scale - cover_scale(dim, card_w, scale_factor)).abs() > 1e-4
-            });
-            // 底图选择提前（本帧「同帧不混叠」门控的输入之一）：当前密度封面 → 旧密度封面
-            // 拉伸兜底（prev_cover 平移过渡桥 / P1 ③ 低档在位封面）→ 空闲预取走廊封面 → 中清
-            // → 缩略图。缩放期不闪白（宁可瞬时模糊也要有底图）；全空（首开/极速拖动）才落
-            // 「加载中」占位。
+            // 底图选择提前（D3 簇 2 单源 `page_base_chain`，本帧「同帧不混叠」门控的输入之一）：
+            // 当前密度封面 →（zoom_base 马赛克接管）→ 旧密度封面拉伸兜底（prev_cover /
+            // 低档在位封面）→ 空闲预取走廊封面 → 中清 → 缩略图。缩放期不闪白（宁可瞬时模糊
+            // 也要有底图）；全空（首开/极速拖动）才落「加载中」占位。
             // **D2 高倍过渡活基**：armed 首帧把上一档真密度瓦片挪进 `zoom_base`（见
             // `harvest_zoom_base`），过渡期屏显底 = 该**无缝马赛克**（密度 = 上一档 render_scale，
             // 可持续到渲染上限）——比 cap 4.0 的 cover_stale 更锐 → 消除「先糊→整组原子换」的
-            // 「先糊」段。底优先级 = cover_now（当前密度封面，最锐）→ **zoom_base（上一档真
-            // 密度马赛克）** → cover_stale（4.0 拉伸）→ prefetch → mid → thumb。zoom_base 是
-            // 多片马赛克、非单张位图，须单独铺（`zoom_base_element`），故 zoom_base 活跃时
-            // 不再让 page_base_image 选择 cover_stale/prefetch/mid/thumb（其各档都 ≤4.0 密度）。
-            let cover_stale = slot_prev_cover.as_ref().or(slot_cover_stale.as_ref());
-            let zoom_base_active = !slot.zoom_base.is_empty();
-            let base = if zoom_base_active && slot_cover.is_none() {
-                None // zoom_base 马赛克接管（优先级高于 cover_stale/prefetch/mid/thumb）
-            } else {
-                page_base_image(
-                    slot_cover.as_ref(),
-                    cover_stale,
-                    slot_prefetch.as_ref(),
-                    slot_mid.as_ref(),
-                    slot_thumb.as_ref(),
-                )
-            };
+            // 「先糊」段。zoom_base 是多片马赛克、非单张位图，须单独铺（`zoom_base_element`），
+            // 故 zoom_base 活跃且无当前密度 cover 时 `base=None`（马赛克接管，优先级高于
+            // cover_stale/prefetch/mid/thumb；其各档都 ≤4.0 密度）——判定在 `page_base_chain`
+            // 单源内，与 switch_body_base 同源（K153）。
+            let pbs = super::page_base_chain(slot, scale, card_w, dim, scale_factor);
+            let base = pbs.base;
+            let zoom_base_active = pbs.zoom_base_active;
             // 「有底」判定含 zoom_base 马赛克（宁糊不混门控输入 / 「加载中」占位判断）——
             // zoom_base 在供时该页视为「已有旧底」（即便无单张底图），部分新瓦片不得混上屏。
             let has_base = base.is_some() || zoom_base_active;
@@ -213,7 +168,7 @@ impl PdfViewer {
             // 仅「当前密度封面在位」或「全无底图（全新页，无旧底可混 → 保持流式）」例外。
             let render_tiles = tile_ok
                 && !tiles.is_empty()
-                && tiles_layer_allowed(slot_cover.is_some(), has_base, group_complete);
+                && tiles_layer_allowed(pbs.cover_now, has_base, group_complete);
             if render_tiles {
                 // 观测探针：本帧实际挂入卡片 DOM 的瓦片 img 元素数（S-series 原子换回归断言，
                 // 区分「旧底图 img」与「新瓦片 img」：修复前部分瓦片即 element 落树）。

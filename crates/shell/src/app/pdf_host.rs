@@ -273,96 +273,53 @@ impl EditorApp {
                         .separator();
                 }
                 // 添加书签：当前页存一条阅读位置书签（页码 + 标题，优先当前大纲标题）。
-                let app_bm = app.clone();
-                let pdf_bm = pdf.clone();
                 let menu = menu
-                    .item(
-                        PopupMenuItem::element(move |_w, _cx| {
-                            div()
-                                .debug_selector(|| "pdf-menu-bookmark".into())
-                                .child("添加书签")
-                                .into_any_element()
-                        })
-                        .on_click(move |_, _w, cx| {
-                            app_bm.update(cx, |this, cx| {
-                                this.pdf_add_bookmark_action(&pdf_bm, cx);
-                            });
-                        }),
-                    )
+                    .item(pdf_menu_item(
+                        "pdf-menu-bookmark",
+                        "添加书签",
+                        &app,
+                        &pdf,
+                        false,
+                        |this, _window, pdf, cx| this.pdf_add_bookmark_action(pdf, cx),
+                    ))
                     .separator();
                 // 插入页面：当前页后插同尺寸空白页并写回（覆盖原文件前确认）。
-                let app_ins = app.clone();
-                let pdf_ins = pdf.clone();
-                let dis_ins = page_count == 0;
-                let menu = menu.item(
-                    PopupMenuItem::element(move |_w, _cx| {
-                        div()
-                            .debug_selector(|| "pdf-menu-insert".into())
-                            .child("插入页面")
-                            .into_any_element()
-                    })
-                    .disabled(dis_ins)
-                    .on_click(move |_, window, cx| {
-                        app_ins.update(cx, |this, cx| {
-                            this.pdf_insert_page_action(window, &pdf_ins, cx);
-                        });
-                    }),
-                );
+                let menu = menu.item(pdf_menu_item(
+                    "pdf-menu-insert",
+                    "插入页面",
+                    &app,
+                    &pdf,
+                    page_count == 0,
+                    |this, window, pdf, cx| this.pdf_insert_page_action(window, pdf, cx),
+                ));
                 // 删除页面：删除当前页并写回（破坏性，确认后执行；唯一页该项禁用）。
-                let app_del = app.clone();
-                let pdf_del = pdf.clone();
-                let dis_del = page_count <= 1;
-                let menu = menu.item(
-                    PopupMenuItem::element(move |_w, _cx| {
-                        div()
-                            .debug_selector(|| "pdf-menu-delete".into())
-                            .child("删除页面")
-                            .into_any_element()
-                    })
-                    .disabled(dis_del)
-                    .on_click(move |_, window, cx| {
-                        app_del.update(cx, |this, cx| {
-                            this.pdf_delete_page_action(window, &pdf_del, cx);
-                        });
-                    }),
-                );
+                let menu = menu.item(pdf_menu_item(
+                    "pdf-menu-delete",
+                    "删除页面",
+                    &app,
+                    &pdf,
+                    page_count <= 1,
+                    |this, window, pdf, cx| this.pdf_delete_page_action(window, pdf, cx),
+                ));
                 // 提取页面：当前页存为独立 PDF（另存为对话框选目标路径）。
-                let app_ext = app.clone();
-                let pdf_ext = pdf.clone();
-                let dis_ext = page_count == 0;
-                // 打印项闭包捕获（与提取项同 `page_count` 禁用口径：无页禁用）。
-                let app_pr = app.clone();
-                let pdf_pr = pdf.clone();
-                menu.item(
-                    PopupMenuItem::element(move |_w, _cx| {
-                        div()
-                            .debug_selector(|| "pdf-menu-extract".into())
-                            .child("提取页面")
-                            .into_any_element()
-                    })
-                    .disabled(dis_ext)
-                    .on_click(move |_, window, cx| {
-                        app_ext.update(cx, |this, cx| {
-                            this.pdf_extract_page_action(window, &pdf_ext, cx);
-                        });
-                    }),
-                )
+                menu.item(pdf_menu_item(
+                        "pdf-menu-extract",
+                        "提取页面",
+                        &app,
+                        &pdf,
+                        page_count == 0,
+                        |this, window, pdf, cx| this.pdf_extract_page_action(window, pdf, cx),
+                    ))
                 // 打印：后台线程弹 Win32 打印对话框（K167 模态移出事件帧），选中后异步
                 // 打印当前页范围；无页（page_count==0）禁用。
-                .item(
-                    PopupMenuItem::element(move |_w, _cx| {
-                        div()
-                            .debug_selector(|| "pdf-menu-print".into())
-                            .child("打印")
-                            .into_any_element()
-                    })
-                    .disabled(page_count == 0)
-                    .on_click(move |_, window, cx| {
-                        app_pr.update(cx, |this, cx| {
-                            this.pdf_print_action(window, &pdf_pr, cx);
-                        });
-                    }),
-                )
+                .item(pdf_menu_item(
+                    "pdf-menu-print",
+                    "打印",
+                    &app,
+                    &pdf,
+                    page_count == 0,
+                    |this, window, pdf, cx| this.pdf_print_action(window, pdf, cx),
+                ))
                 .separator()
                 // 背景色：真悬浮二级菜单（悬停展开于父菜单右侧，父项保持可见）。
                 .item(
@@ -576,6 +533,36 @@ impl EditorApp {
             })
             .detach();
     }
+}
+
+/// PDF 右键菜单**单项工厂**：非条件项（添加书签 / 插入 / 删除 / 提取 / 打印）的
+/// 近同构装配收拢——`app`+`pdf` 实体 clone + on_click 转发宿主动作，仅 debug_id /
+/// 标签 / 禁用态 / 动作体不同，其余结构逐字一致（原 5 个 `PopupMenuItem::element` +
+/// 各自 `app.clone()`/`pdf.clone()` + on_click 转发块抽离）。
+fn pdf_menu_item<F>(
+    debug_id: &'static str,
+    label: &'static str,
+    app: &gpui::Entity<EditorApp>,
+    pdf: &gpui::Entity<pdf::PdfViewer>,
+    disabled: bool,
+    action: F,
+) -> PopupMenuItem
+where
+    F: Fn(&mut EditorApp, &mut Window, &gpui::Entity<pdf::PdfViewer>, &mut Context<EditorApp>)
+        + 'static,
+{
+    let app = app.clone();
+    let pdf = pdf.clone();
+    PopupMenuItem::element(move |_window, _cx| {
+        div()
+            .debug_selector(move || debug_id.into())
+            .child(label)
+            .into_any_element()
+    })
+    .disabled(disabled)
+    .on_click(move |_click, window, cx| {
+        app.update(cx, |this, cx| action(this, window, &pdf, cx));
+    })
 }
 
 /// 「背景色」二级子菜单的**预设项**：当前生效档前导 ✓（media.rs 勾选行同款）；

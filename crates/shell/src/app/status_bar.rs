@@ -91,13 +91,14 @@ impl EditorApp {
             let epub_page = tab
                 .map(|_| self.epub_page_bounds(window, cx))
                 .unwrap_or(None);
-            let pdf_page = tab.and_then(|t| match &t.payload.reader {
-                MediaReader::Pdf(pv) => {
-                    let v = pv.read(cx);
-                    v.current_page()
-                        .map(|(page, total)| (page, total, v.zoom_factor()))
-                }
-                _ => None,
+            // 激活选项卡的 PDF 阅读器实体一次取出（[`Self::active_pdf`] 短借用）——
+            // pdf_page/grid_on/page_mode/zoom 全部经它 read，消各独立闭包对
+            // 「tabs[active_tab] → MediaReader::Pdf(pv)」的逐字重复。
+            let active_pdf = self.active_pdf();
+            let pdf_page = active_pdf.as_ref().and_then(|pv| {
+                let v = pv.read(cx);
+                v.current_page()
+                    .map(|(page, total)| (page, total, v.zoom_factor()))
             });
             let cursor_pos = tab.and_then(|t| {
                 // 只读预览（EPUB/PDF/图片/视频）编辑区为空，无光标位置可示（EPUB 的
@@ -117,29 +118,21 @@ impl EditorApp {
             });
             // wave4：页面网格视图开关——显隐只依「激活选项卡是否为 PDF 阅读器」（PDF 恒
             // 只读全屏预览，勿加「非预览」门）；高亮态随 PdfViewer 的 grid_mode 实体状态。
-            let pdf_active = tab
-                .map(|t| matches!(&t.payload.reader, MediaReader::Pdf(_)))
-                .unwrap_or(false);
-            let pdf_grid_on = tab
-                .and_then(|t| match &t.payload.reader {
-                    MediaReader::Pdf(pv) => Some(pv.read(cx).grid_mode()),
-                    _ => None,
-                })
+            let pdf_active = active_pdf.is_some();
+            let pdf_grid_on = active_pdf
+                .as_ref()
+                .map(|pv| pv.read(cx).grid_mode())
                 .unwrap_or(false);
             // 阅读页排模式（连续/单页/双页；与网格总览正交，非 PDF 缺省连续）与阅读缩放
             // （Ctrl+滚轮 / 显示比例滑条共享同一 zoom 源）。供右区页排钮选中态与左区滑条 render 读。
-            let pdf_page_mode = tab
-                .and_then(|t| match &t.payload.reader {
-                    MediaReader::Pdf(pv) => Some(pv.read(cx).page_mode()),
-                    _ => None,
-                })
+            let pdf_page_mode = active_pdf
+                .as_ref()
+                .map(|pv| pv.read(cx).page_mode())
                 .unwrap_or(PageMode::Continuous);
-            let pdf_zoom = tab
-                .and_then(|t| match &t.payload.reader {
-                    MediaReader::Pdf(pv) => Some(pv.read(cx).zoom_factor()),
-                    _ => None,
-                })
-                .unwrap_or(1.0);
+            // pdf_zoom 复用 pdf_page 三元组内已读的 zoom（同一实体同一帧同值），消每帧二次
+            // 实体 read；pdf_page 为 None（文档未加载）时本值不被消费——middle 区仅在
+            // pdf_page 为 Some 的分支里读 zoom。
+            let pdf_zoom = pdf_page.map(|(_, _, z)| z).unwrap_or(1.0);
             (
                 line_count,
                 char_count,
@@ -212,6 +205,19 @@ impl EditorApp {
         ));
 
         root
+    }
+
+    /// 激活选项卡的 PDF 阅读器实体（非 PDF / 无选项卡 → `None`）。短借用即释放，
+    /// 返回 owned 克隆供后续 read/update。是状态栏内四处
+    /// 「tabs[active_tab] → MediaReader::Pdf(pv)」近同构闭包（submit/cancel/grid 钮/
+    /// mode 钮/zoom 滑条）与 render 派生数组的唯一合集落点。
+    fn active_pdf(&self) -> Option<gpui::Entity<pdf::PdfViewer>> {
+        let model = self.model.borrow();
+        let tab = model.tabs.get(model.active_tab)?;
+        match &tab.payload.reader {
+            MediaReader::Pdf(pv) => Some(pv.clone()),
+            _ => None,
+        }
     }
 
     /// 左侧区：语言徽标 pill（文件名与「悬停显示完整路径」提示在选项卡栏，
@@ -421,14 +427,7 @@ impl EditorApp {
         let Ok(n) = raw.trim().parse::<usize>() else {
             return;
         };
-        let Some(viewer) = (|| {
-            let model = self.model.borrow();
-            let tab = model.tabs.get(model.active_tab)?;
-            match &tab.payload.reader {
-                MediaReader::Pdf(pv) => Some(pv.clone()),
-                _ => None,
-            }
-        })() else {
+        let Some(viewer) = self.active_pdf() else {
             return;
         };
         let total = viewer.read(cx).page_count();
@@ -449,14 +448,7 @@ impl EditorApp {
     /// 页码输入框 **Esc 取消**：焦点归还 PDF 阅读器 + 输入框内容同步当前页
     /// （未聚焦每帧同步兜底，这里立即显式一次；不跳页）。
     fn pdf_page_input_cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let current = if let Some(viewer) = (|| {
-            let model = self.model.borrow();
-            let tab = model.tabs.get(model.active_tab)?;
-            match &tab.payload.reader {
-                MediaReader::Pdf(pv) => Some(pv.clone()),
-                _ => None,
-            }
-        })() {
+        let current = if let Some(viewer) = self.active_pdf() {
             let fh = viewer.read(cx).focus_handle_ref();
             window.focus(&fh, cx);
             viewer.read(cx).current_page().map(|(p, _)| p)
@@ -705,14 +697,7 @@ impl EditorApp {
         cx: &mut Context<Self>,
     ) -> impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static {
         cx.listener(|this: &mut EditorApp, _ev: &gpui::MouseDownEvent, _w, cx| {
-            let Some(viewer) = (|| {
-                let model = this.model.borrow();
-                let tab = model.tabs.get(model.active_tab)?;
-                match &tab.payload.reader {
-                    MediaReader::Pdf(pv) => Some(pv.clone()),
-                    _ => None,
-                }
-            })() else {
+            let Some(viewer) = this.active_pdf() else {
                 return;
             };
             viewer.update(cx, |v, cx| v.toggle_grid(cx));
@@ -786,14 +771,7 @@ impl EditorApp {
     ) -> impl Fn(&gpui::MouseDownEvent, &mut gpui::Window, &mut gpui::App) + 'static {
         cx.listener(
             move |this: &mut EditorApp, _ev: &gpui::MouseDownEvent, _w, cx| {
-                let Some(viewer) = (|| {
-                    let model = this.model.borrow();
-                    let tab = model.tabs.get(model.active_tab)?;
-                    match &tab.payload.reader {
-                        MediaReader::Pdf(pv) => Some(pv.clone()),
-                        _ => None,
-                    }
-                })() else {
+                let Some(viewer) = this.active_pdf() else {
                     return;
                 };
                 // 当前已是目标模式且非网格 → 弹起回连续；否则落新页排模式（`set_page_mode`
@@ -842,14 +820,7 @@ impl EditorApp {
     ) -> impl Fn(f32, &mut gpui::Window, &mut gpui::App) + 'static {
         let entity = cx.entity();
         move |f, _w, app| {
-            let Some(viewer) = (|| {
-                let model = entity.read(app).model.borrow();
-                let tab = model.tabs.get(model.active_tab)?;
-                match &tab.payload.reader {
-                    MediaReader::Pdf(pv) => Some(pv.clone()),
-                    _ => None,
-                }
-            })() else {
+            let Some(viewer) = entity.read(app).active_pdf() else {
                 return;
             };
             let zoom = config::pdf::ZOOM_MIN + f * (config::pdf::ZOOM_MAX - config::pdf::ZOOM_MIN);

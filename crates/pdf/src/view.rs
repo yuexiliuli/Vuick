@@ -227,8 +227,9 @@ fn fit_width_from_env_value(v: Option<&std::ffi::OsStr>) -> Option<bool> {
 /// `--test-threads=1` 下进程级静态安全，同 `grid_rot_steps` 姿势）。
 #[cfg(not(test))]
 pub(crate) fn fit_width_enabled() -> bool {
-    let from_env = *FIT_WIDTH_ENV_CACHE
-        .get_or_init(|| fit_width_from_env_value(std::env::var_os("VUICK_PDF_FIT_WIDTH").as_deref()));
+    let from_env = *FIT_WIDTH_ENV_CACHE.get_or_init(|| {
+        fit_width_from_env_value(std::env::var_os("VUICK_PDF_FIT_WIDTH").as_deref())
+    });
     from_env.unwrap_or(config::pdf::FIT_WIDTH)
 }
 
@@ -239,8 +240,9 @@ pub(crate) fn fit_width_enabled() -> bool {
     if o != 0 {
         return o > 0;
     }
-    let from_env = *FIT_WIDTH_ENV_CACHE
-        .get_or_init(|| fit_width_from_env_value(std::env::var_os("VUICK_PDF_FIT_WIDTH").as_deref()));
+    let from_env = *FIT_WIDTH_ENV_CACHE.get_or_init(|| {
+        fit_width_from_env_value(std::env::var_os("VUICK_PDF_FIT_WIDTH").as_deref())
+    });
     from_env.unwrap_or(config::pdf::FIT_WIDTH)
 }
 
@@ -534,10 +536,7 @@ fn grid_storm_window_range(
     let stride = layout.cols.saturating_mul(GRID_STORM_AHEAD_ROWS);
     let last = n.saturating_sub(1);
     if dir > 0 {
-        Some((
-            start,
-            end.saturating_add(stride).min(last),
-        ))
+        Some((start, end.saturating_add(stride).min(last)))
     } else if dir < 0 {
         Some((start.saturating_sub(stride), end))
     } else {
@@ -828,6 +827,12 @@ pub struct PdfViewer {
     pub(crate) doc_id: DocId,
     /// 每页 (宽,高)（PDF 点）。
     pub(crate) dims: Vec<(f32, f32)>,
+    /// `dims` 内容的 FNV-1a 压实哈希（对齐 [`PagedFingerprint`]/[`GridFingerprint`] 输入中
+    /// `dims_hash` 的同款循环，见 [`dims_fnv_hash`]）。`apply_loaded`（含旋转/页操作 reload）
+    /// 替换 `dims` 时**一次性**重算，`ensure_window` 每帧指纹比对直接读本字段——消掉每帧
+    /// 对全部页 `(w,h)` 的 O(N) 哈希（此前 `PagedFingerprint::of` 每帧重算全量 dims）。
+    /// 失效源 = 一切 `self.dims =` 写点（当前唯一生产写点 = `open::apply_loaded`）。
+    pub(crate) dims_hash: u64,
     /// S1 网格**稳定纵横比锚**：逐页「旋转前原始宽高」的映射，供 [`Self::grid_layout_dims`]
     /// 使用。旋转 reload 使 `dims` 变为旋转后显示尺寸（阅读/文件流/尺寸消费方语义不变），
     /// 但网格格纵横比锚定旋转前尺寸 → 旋转**不改** cell_h/行高/total_height（旋转只换
@@ -1255,7 +1260,7 @@ pub struct PdfViewer {
     /// 连续模式 / 网格 / 空文档 → `None`（渲染走连续或网格分支，不读它）。
     /// **问题 B 指纹门**：`ensure_window` 只在 [`Self::paged_fingerprint`] 变化时重建本
     /// 快照；纯滚动/静止帧输入不变 → 复用上帧（零 5×O(rows) 向量分配）。
-    pub(crate) paged_layout_cell: std::cell::RefCell<Option<PagedLayout>>,
+    pub(crate) paged_layout_cell: std::cell::RefCell<Option<Arc<PagedLayout>>>,
     /// Facing 分页快照的**指纹**（问题 B）：`Some` = `paged_layout_cell` 按此输入压实而成，
     /// `None` = 连续/网格/空文档或未算过。`ensure_window` 先比对指纹、只在变化时重建
     /// 分页快照并更新；连续/网格分支清为 `None`（模式切换后不误复用旧几何）。
@@ -1303,6 +1308,21 @@ impl GridFingerprint {
             vw_bits: vw.to_bits(),
         }
     }
+}
+
+/// `dims` 逐页 `(w,h)` 的 FNV-1a 压实（双目合并 `f32::to_bits`，无分配）：供
+/// [`PdfViewer::dims_hash`] 维护与 `PagedFingerprint` 的 `dims_hash` 共用同一条哈希循环——
+/// 「dims 变动时算一次、`ensure_window` 每帧直接读字段」取代旧「每帧对全量 dims 重哈希」
+/// （`PagedFingerprint::of` 原内联循环外提）。等价输入 → 同哈希（指纹语义不变）。
+fn dims_fnv_hash(dims: &[(f32, f32)]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &(w, hh) in dims {
+        h ^= w.to_bits() as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        h ^= hh.to_bits() as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 impl PdfViewer {
@@ -1383,10 +1403,7 @@ impl PdfViewer {
     /// （滑动中 = `mix(from,to,smoothstep(t))`）——判别式用：Path-K 滑动插值与「渲染只读
     /// cur」断言。无会话/页不在册 → `None`。
     #[cfg(test)]
-    pub(crate) fn switch_overlay_page_rect(
-        &self,
-        page: usize,
-    ) -> Option<crate::pdf::layout::Rect> {
+    pub(crate) fn switch_overlay_page_rect(&self, page: usize) -> Option<crate::pdf::layout::Rect> {
         self.switch_overlay
             .as_ref()
             .and_then(|ov| ov.pages.iter().find(|p| p.page == page))

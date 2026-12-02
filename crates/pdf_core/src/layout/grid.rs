@@ -228,10 +228,11 @@ pub fn grid_zoom_limits_for_cols(
 
 impl GridLayout {
     /// 第 `r` 行的行高 = 该行内最大卡高（派生值，不入字段保持结构最小）。
+    /// 共享 fold 见 [`super::row_height_max`]。
     fn row_height(&self, r: usize) -> f32 {
         let s = self.row_page_start[r];
         let e = self.row_page_start[r + 1];
-        self.cell_h[s..e].iter().copied().fold(0.0f32, f32::max)
+        super::row_height_max(&self.cell_h, s, e)
     }
 
     /// 第 `i` 页卡的放置矩形 `(x, y, w, h)`（内容坐标系，见 [`GridLayout`]）；越界 → `None`。
@@ -254,63 +255,28 @@ impl GridLayout {
     /// 可见行区间（含端点，闭区间）：视口 `[offset, offset + viewport_h]` 命中的所有行，
     /// 二分行顶直读缓存 O(log rows)，与 [`keep_window`] 同姿势；0 行或视口完全落在内容
     /// 之外（上/下/悬在行间 gap 里）→ `None`。`viewport_h ≤ 1` 回退默认 720（首帧前口径）。
+    /// 共享二分体见 [`super::first_visible_row_range`]（**正偏移** viewport 顶内容 y = `offset`；
+    /// Paged 的负 `scroll_y` 符号约定留在 [`PagedLayout::first_visible_row`]）。
     pub fn first_visible_grid_row(&self, offset: f32, viewport_h: f32) -> Option<(usize, usize)> {
-        if self.rows == 0 {
-            return None;
-        }
         let vh = if viewport_h > 1.0 { viewport_h } else { 720.0 };
         let top = offset.max(0.0);
         let bottom = top + vh;
-
-        // 首行 = 第一个「行底 > 视口顶」的行（`row_top` 严格递增 → 行底单调，可二分）。
-        let mut lo = 0usize;
-        let mut hi = self.rows;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.row_top[mid] + self.row_height(mid) <= top {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo == self.rows {
-            return None; // 已滚过末行：视口完全在内容之下
-        }
-        let first = lo;
-
-        // 末行 = 最后一个「行顶 < 视口底」的行。
-        let mut lo = 0usize;
-        let mut hi = self.rows;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.row_top[mid] < bottom {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo == 0 || lo - 1 < first {
-            return None; // 视口完全在内容之上，或仅悬在行间 gap 里（无任何行相交）
-        }
-        Some((first, lo - 1))
+        super::first_visible_row_range(
+            &self.row_top,
+            &self.cell_h,
+            &self.row_page_start,
+            top,
+            bottom,
+        )
     }
 
     /// **行二分原语**：最后一个「行顶 ≤ y」的行下标（`row_top` 严格递增可二分；0 行 → 0）。
     /// 供 2D 命中 / 插入位实现共用同一套行几何（view 侧 `compute_insert_index` 与既有
     /// 命中语义都基于本原语，不再在 view 侧重复手写行二分）。调用方按需自行判定
-    /// padding / 行间 gap 的语义（本原语只回答「y 属于哪一行」）。
+    /// padding / 行间 gap 的语义（本原语只回答「y 属于哪一行」）。共享二分体见
+    /// [`super::bisect_row_at_y`]（本方法保持 `usize` 契约：空布局 → 0）。
     pub fn row_index_at_y(&self, y: f32) -> usize {
-        let mut lo = 0usize;
-        let mut hi = self.rows;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.row_top[mid] <= y {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        lo.saturating_sub(1)
+        super::bisect_row_at_y(&self.row_top, y).unwrap_or(0)
     }
 
     /// **列槽原语**：由内容 x 算整数列槽 `round((x − padding − left_pad) / (cell_w + col_gap))`

@@ -25,18 +25,66 @@ enum MemOpKind {
 }
 
 impl PdfViewer {
+    /// 文档已加载守卫：无 worker 或 `doc_id == 0` → 记「文档尚未加载」并返回 `None`；
+    /// 否则返回 worker 句柄。收敛「`worker.clone()` + `doc_id==0` + 文案」双查样板（文案
+    /// 逐字保留；worker None 与 doc_id==0 两分支原本记同一文案、随后同样返回，合并等价）。
+    /// 个别调用方在失败后仍有额外清理（批删/拆分/合并复位「保持网格」待办位），在
+    /// `let Some(..) else` 分支内补，顺序 = 现状（记错 → 额外清理 → 返回）。
+    fn ensure_loaded(&mut self) -> Option<PdfWorker> {
+        if self.worker.is_none() || self.doc_id == 0 {
+            self.last_modify_error = Some("文档尚未加载".into());
+            return None;
+        }
+        self.worker.clone()
+    }
+
+    /// 后台页操作**公共样板**（submit_mem_op / reorder / rotate / batch_delete / split /
+    /// merge 六处共用，2026 方案包 F 收敛）：`worker` + `doc_id` 由调用方
+    /// [`Self::ensure_loaded`] 提取；`op` 在后台执行器运行、回传结果。成功 → `on_ok`
+    /// （各操作特有处理：shift 平移/撤销快照/anchor/独立状态置位逐字保留）；失败 → 公共
+    /// Err 尾（`last_modify_error` + 复位「保持网格」待办位 + `notify`，逐字对齐各调用点
+    /// 现状），操作特有清理经 `on_err` 钩子前置（如旋转清 `pending_rotation`）。
+    /// ⚠️ 必须 `.detach()`（K37）：不 detach 句柄在 drop 即取消，页操作静默不执行。
+    fn submit_async_op<T, F, K, E>(
+        &mut self,
+        worker: PdfWorker,
+        doc_id: DocId,
+        op: F,
+        mut on_ok: K,
+        mut on_err: E,
+        cx: &mut Context<Self>,
+    ) where
+        T: Send + 'static,
+        F: FnOnce(PdfWorker, DocId) -> Result<T, anyhow::Error> + Send + 'static,
+        K: FnMut(&mut Self, T, &mut Context<Self>) + Send + 'static,
+        E: FnMut(&mut Self, &mut Context<Self>) + Send + 'static,
+    {
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { op(worker, doc_id) })
+                .await;
+            let _ = this.update(cx, move |v, cx| match res {
+                Ok(t) => on_ok(v, t, cx),
+                Err(e) => {
+                    v.last_modify_error = Some(format!("{e:#}"));
+                    on_err(v, cx);
+                    // R2：失败无 reload → 显式复位「保持网格」待办位，防残留波及后续无关重载。
+                    v.grid_hold_on_reload = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 提交一次**内存级**页面操作（插页/删页）：worker 只改内存工作副本、**不写盘**，
     /// 成功回传新镜像 → viewer 内存级重载；待存注释页号随后平移/丢弃；撤销栈记录
     /// 逆操作（恢复操作前字节镜像 + 注释快照）。失败记 [`Self::last_modify_error`]。
     fn submit_mem_op(&mut self, op: MemOpKind, cx: &mut Context<Self>) {
-        let Some(worker) = self.worker.clone() else {
-            self.last_modify_error = Some("文档尚未加载".into());
+        let Some(worker) = self.ensure_loaded() else {
             return;
         };
-        if self.doc_id == 0 {
-            self.last_modify_error = Some("文档尚未加载".into());
-            return;
-        }
         let doc_id = self.doc_id;
         self.last_modify_error = None;
         let anchor = match op {
@@ -61,34 +109,22 @@ impl PdfViewer {
                 }
             }),
         };
-        // ⚠️ 必须 `.detach()`（K37）：不 detach 句柄在 drop 即取消，页操作静默不执行。
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    match op {
-                        MemOpKind::Insert { at_index, w, h, .. } => {
-                            worker.mem_insert_blank_page(doc_id, at_index, w, h)
-                        }
-                        MemOpKind::Delete { index, .. } => worker.mem_delete_page(doc_id, index),
-                    }
-                })
-                .await;
-            let _ = this.update(cx, move |v, cx| match res {
-                Ok(mem) => {
-                    // 公共尾样板；anchor = 重载后定位页（插页/删页保位）。
-                    v.finish_mem_op(mem, &*shift, anchor, cx);
+        self.submit_async_op(
+            worker,
+            doc_id,
+            move |worker, doc_id| match op {
+                MemOpKind::Insert { at_index, w, h, .. } => {
+                    worker.mem_insert_blank_page(doc_id, at_index, w, h)
                 }
-                Err(e) => {
-                    v.last_modify_error = Some(format!("{e:#}"));
-                    // R2（对齐 reorder/batch_delete/split/merge 的 Err 分支）：失败无 reload →
-                    // 显式复位「保持网格」待办位，防残留波及后续无关重载意外回网格。
-                    v.grid_hold_on_reload = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+                MemOpKind::Delete { index, .. } => worker.mem_delete_page(doc_id, index),
+            },
+            move |v, mem, cx| {
+                // 公共尾样板；anchor = 重载后定位页（插页/删页保位）。
+                v.finish_mem_op(mem, &*shift, anchor, cx);
+            },
+            |_, _cx| {},
+            cx,
+        );
     }
 
     /// 在 `page_index` 之后插入一页空白页（**内存级**：只改 worker 内存工作副本并重载，
@@ -144,14 +180,9 @@ impl PdfViewer {
     /// 成功按既有 mem op 链路重载并 notify；待存注释页号按新序反查表平移；失败记
     /// [`Self::last_modify_error`]（不吞）。撤销 = 恢复操作前字节镜像（`UndoEntry::RestoreMemory`）。
     pub fn reorder_pages(&mut self, new_order: Vec<usize>, cx: &mut Context<Self>) {
-        let Some(worker) = self.worker.clone() else {
-            self.last_modify_error = Some("文档尚未加载".into());
+        let Some(worker) = self.ensure_loaded() else {
             return;
         };
-        if self.doc_id == 0 {
-            self.last_modify_error = Some("文档尚未加载".into());
-            return;
-        }
         let n = self.dims.len();
         // view 侧轻预检（worker 仍做权威校验）：长度不匹配先给中文文案。
         if new_order.len() != n {
@@ -176,35 +207,25 @@ impl PdfViewer {
                 inv[old] = pos;
             }
         }
-        // ⚠️ 必须 `.detach()`（K37）：不 detach 句柄在 drop 即取消，重排静默不执行。
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { worker.mem_reorder_pages(doc_id, new_order) })
-                .await;
-            let _ = this.update(cx, move |v, cx| match res {
-                Ok(mem) => {
-                    // 待存注释按反查表重排（页随重排落到新位置）；reorder 无 shift 变量，
-                    // 就地闭包作 shift 钩子传入（在撤销快照之后、清焦之前施加，保序）。
-                    let shift = |annots: &mut Vec<PendingAnnot>| {
-                        for a in annots.iter_mut() {
-                            if let Some(&np) = inv.get(a.page) {
-                                a.page = np;
-                            }
+        self.submit_async_op(
+            worker,
+            doc_id,
+            move |worker, doc_id| worker.mem_reorder_pages(doc_id, new_order),
+            move |v, mem, cx| {
+                // 待存注释按反查表重排（页随重排落到新位置）；reorder 无 shift 变量，
+                // 就地闭包作 shift 钩子传入（在撤销快照之后、清焦之前施加，保序）。
+                let shift = |annots: &mut Vec<PendingAnnot>| {
+                    for a in annots.iter_mut() {
+                        if let Some(&np) = inv.get(a.page) {
+                            a.page = np;
                         }
-                    };
-                    v.finish_mem_op(mem, &shift, None, cx);
-                }
-                Err(e) => {
-                    v.last_modify_error = Some(format!("{e:#}"));
-                    // wave6：重排失败不会有 reload → 显式复位「保持网格」位，防残留波及
-                    // 后续无关重载意外回网格。
-                    v.grid_hold_on_reload = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+                    }
+                };
+                v.finish_mem_op(mem, &shift, None, cx);
+            },
+            |_, _cx| {},
+            cx,
+        );
     }
 
     /// **内存级旋转页面**（wave8 切3 页操作原语；不写盘）：`pages` 为 0 基目标页数组
@@ -216,14 +237,9 @@ impl PdfViewer {
     /// 成功按既有 mem op 链路重载并 notify；待存注释快照入撤销栈（整批可撤）。失败记
     /// [`Self::last_modify_error`]（不吞）。
     pub fn rotate_pages(&mut self, pages: Vec<usize>, quarter: i32, cx: &mut Context<Self>) {
-        let Some(worker) = self.worker.clone() else {
-            self.last_modify_error = Some("文档尚未加载".into());
+        let Some(worker) = self.ensure_loaded() else {
             return;
         };
-        if self.doc_id == 0 {
-            self.last_modify_error = Some("文档尚未加载".into());
-            return;
-        }
         let n = self.dims.len();
         self.last_modify_error = None;
         if pages.is_empty() {
@@ -250,57 +266,49 @@ impl PdfViewer {
         // 替换成新显示尺寸）；`transform_targets` 供 Ok 回调变换（`targets` 被后台闭包移走）。
         let old_dims = self.dims.clone();
         let transform_targets = targets.clone();
-        // ⚠️ 必须 `.detach()`（K37）：不 detach 句柄在 drop 即取消，旋转静默不执行。
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { worker.mem_rotate_pages(doc_id, targets, quarter) })
-                .await;
-            let _ = this.update(cx, move |v, cx| match res {
-                Ok(mem) => {
-                    // 旋转特有前置：登记待确认标记（`apply_loaded` 消费）。必须在
-                    // `open_from_bytes`（helper 内）之前置——helper 入口不清本标记，旋转正靠
-                    // 它传递到 `apply_loaded`；此处独立字段，先于公共尾置位不改变行为。
-                    v.pending_rotation = Some((transform_targets.clone(), quarter));
-                    // quads 同步变换作 shift 钩子（在撤销快照之后、清焦之前施加，保序）：
-                    // 每页新显示尺寸 = 旧 dims 宽高互换（quarter 奇）或不变（偶），与重载后
-                    // dims 一致；quads 经 rotate_box_quarters 按增量 quarter 烘焙到新显示空间
-                    // （与文本 re-bake 逐点吻合；非 0 前置旋转复用同一切换表核验亦然，K190）。
-                    let shift = |annots: &mut Vec<PendingAnnot>| {
-                        let q = quarter.rem_euclid(4);
-                        for &page in &transform_targets {
-                            let (old_w, old_h) = old_dims[page];
-                            let (new_w, new_h) = if q % 2 == 1 {
-                                (old_h, old_w)
-                            } else {
-                                (old_w, old_h)
-                            };
-                            for annot in annots.iter_mut().filter(|a| a.page == page) {
-                                for quad in annot.quads_pt.iter_mut() {
-                                    let (x0, y0, x1, y1) = rotate_box_quarters(
-                                        quad.x0, quad.y0, quad.x1, quad.y1, q as u8, new_w, new_h,
-                                    );
-                                    quad.x0 = x0;
-                                    quad.y0 = y0;
-                                    quad.x1 = x1;
-                                    quad.y1 = y1;
-                                }
+        self.submit_async_op(
+            worker,
+            doc_id,
+            move |worker, doc_id| worker.mem_rotate_pages(doc_id, targets, quarter),
+            move |v, mem, cx| {
+                // 旋转特有前置：登记待确认标记（`apply_loaded` 消费）。必须在
+                // `finish_mem_op`（内含 `open_from_bytes`）之前置——helper 入口不清本标记，
+                // 旋转正靠它传递到 `apply_loaded`；此处独立字段，先于公共尾置位不改变行为。
+                v.pending_rotation = Some((transform_targets.clone(), quarter));
+                // quads 同步变换作 shift 钩子（在撤销快照之后、清焦之前施加，保序）：
+                // 每页新显示尺寸 = 旧 dims 宽高互换（quarter 奇）或不变（偶），与重载后
+                // dims 一致；quads 经 rotate_box_quarters 按增量 quarter 烘焙到新显示空间
+                // （与文本 re-bake 逐点吻合；非 0 前置旋转复用同一切换表核验亦然，K190）。
+                let shift = |annots: &mut Vec<PendingAnnot>| {
+                    let q = quarter.rem_euclid(4);
+                    for &page in &transform_targets {
+                        let (old_w, old_h) = old_dims[page];
+                        let (new_w, new_h) = if q % 2 == 1 {
+                            (old_h, old_w)
+                        } else {
+                            (old_w, old_h)
+                        };
+                        for annot in annots.iter_mut().filter(|a| a.page == page) {
+                            for quad in annot.quads_pt.iter_mut() {
+                                let (x0, y0, x1, y1) = rotate_box_quarters(
+                                    quad.x0, quad.y0, quad.x1, quad.y1, q as u8, new_w, new_h,
+                                );
+                                quad.x0 = x0;
+                                quad.y0 = y0;
+                                quad.x1 = x1;
+                                quad.y1 = y1;
                             }
                         }
-                    };
-                    v.finish_mem_op(mem, &shift, anchor, cx);
-                }
-                Err(e) => {
-                    v.last_modify_error = Some(format!("{e:#}"));
-                    // S1：失败无 reload → 清旋转待确认标记，防陈旧标记误导后续 assemble。
-                    v.pending_rotation = None;
-                    // 失败无 reload → 显式复位「保持网格」待办位，防残留波及后续无关重载。
-                    v.grid_hold_on_reload = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+                    }
+                };
+                v.finish_mem_op(mem, &shift, anchor, cx);
+            },
+            move |v, _cx| {
+                // S1：失败无 reload → 清旋转待确认标记，防陈旧标记误导后续 assemble。
+                v.pending_rotation = None;
+            },
+            cx,
+        );
     }
 
     /// **内存级批量删除页面**（wave7a 页操作原语；不写盘）：`pages` 为 0 基待删页数组
@@ -309,17 +317,11 @@ impl PdfViewer {
     /// mem op 链路重载；待存注释对删除页丢弃、其后的页号顺移；失败记 [`Self::last_modify_error`]
     /// （不吞）。撤销 = 一次恢复操作前字节镜像（整批可撤）。
     pub fn batch_delete_pages(&mut self, pages: Vec<usize>, cx: &mut Context<Self>) {
-        let Some(worker) = self.worker.clone() else {
-            self.last_modify_error = Some("文档尚未加载".into());
+        let Some(worker) = self.ensure_loaded() else {
             // R2：失败无 reload → 复位「保持网格」待办位（防残留波及后续无关重载）。
             self.grid_hold_on_reload = false;
             return;
         };
-        if self.doc_id == 0 {
-            self.last_modify_error = Some("文档尚未加载".into());
-            self.grid_hold_on_reload = false;
-            return;
-        }
         let n = self.dims.len();
         self.last_modify_error = None;
         if pages.is_empty() {
@@ -354,26 +356,17 @@ impl PdfViewer {
                 }
             })
         };
-        // ⚠️ 必须 `.detach()`（K37）：不 detach 句柄在 drop 即取消，批删静默不执行。
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { worker.mem_batch_delete_pages(doc_id, pages) })
-                .await;
-            let _ = this.update(cx, move |v, cx| match res {
-                Ok(mem) => {
-                    // 公共尾样板；批删 anchor = None（留在网格/不滚动阅读）。
-                    v.finish_mem_op(mem, &*shift, None, cx);
-                }
-                Err(e) => {
-                    v.last_modify_error = Some(format!("{e:#}"));
-                    // R2（对齐 reorder_pages Err 分支）：失败无 reload → 复位保持网格待办位。
-                    v.grid_hold_on_reload = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.submit_async_op(
+            worker,
+            doc_id,
+            move |worker, doc_id| worker.mem_batch_delete_pages(doc_id, pages),
+            move |v, mem, cx| {
+                // 公共尾样板；批删 anchor = None（留在网格/不滚动阅读）。
+                v.finish_mem_op(mem, &*shift, None, cx);
+            },
+            |_, _cx| {},
+            cx,
+        );
     }
 
     /// 把 `page_index` 页提取成独立 PDF 文件并原子写盘（源文档不变，**即时生效、不影响
@@ -389,14 +382,9 @@ impl PdfViewer {
             self.last_modify_error = Some(format!("页码越界：第 {page_index} 页"));
             return;
         }
-        let Some(worker) = self.worker.clone() else {
-            self.last_modify_error = Some("文档尚未加载".into());
+        let Some(worker) = self.ensure_loaded() else {
             return;
         };
-        if self.doc_id == 0 {
-            self.last_modify_error = Some("文档尚未加载".into());
-            return;
-        }
         // 同步预检输出路径可写性：注定失败的提取（目标目录缺失 / 目标为现有目录 /
         // 目标 == 当前文档路径 P1）在**菜单决策点即置错**，不复现「成功 toast 恒假」——
         // 否则异步写盘失败也先弹「已提取页面」、随后 observe 再补失败（自相矛盾双 toast）。
@@ -515,14 +503,9 @@ impl PdfViewer {
         out_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let Some(worker) = self.worker.clone() else {
-            self.last_modify_error = Some("文档尚未加载".into());
+        let Some(worker) = self.ensure_loaded() else {
             return;
         };
-        if self.doc_id == 0 {
-            self.last_modify_error = Some("文档尚未加载".into());
-            return;
-        }
         let n = self.dims.len();
         // view 侧轻预检（worker 仍做权威校验）：空清单 / 越界先给中文文案。
         if pages.is_empty() {
@@ -579,16 +562,10 @@ impl PdfViewer {
         out_path: PathBuf,
         cx: &mut Context<Self>,
     ) {
-        let Some(worker) = self.worker.clone() else {
-            self.last_modify_error = Some("文档尚未加载".into());
+        let Some(worker) = self.ensure_loaded() else {
             self.grid_hold_on_reload = false;
             return;
         };
-        if self.doc_id == 0 {
-            self.last_modify_error = Some("文档尚未加载".into());
-            self.grid_hold_on_reload = false;
-            return;
-        }
         let n = self.dims.len();
         let (start, end) = range;
         // view 侧轻预检（worker 仍做权威校验）。
@@ -627,27 +604,19 @@ impl PdfViewer {
             }
         });
         self.last_modify_error = None;
-        // ⚠️ 必须 `.detach()`（K37）：不 detach 句柄在 drop 即取消，拆分静默不执行。
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { worker.split_to_file(doc_id, (start, end), out_path) })
-                .await;
-            let _ = this.update(cx, move |v, cx| match res {
-                Ok((_written, mem)) => {
-                    // 拆分特有：成功信号（helper 前置位，独立字段，供壳层 observe 弹 toast）。
-                    v.last_extract_success = Some(success_msg);
-                    v.finish_mem_op(mem, &*shift, None, cx);
-                }
-                Err(e) => {
-                    v.last_modify_error = Some(format!("{e:#}"));
-                    // R2：失败无 reload → 复位保持网格待办位（防残留波及后续无关重载）。
-                    v.grid_hold_on_reload = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.submit_async_op(
+            worker,
+            doc_id,
+            move |worker, doc_id| worker.split_to_file(doc_id, (start, end), out_path),
+            move |v, (_written, mem), cx| {
+                // 拆分特有：成功信号（helper 前置位，独立字段，供壳层 observe 弹 toast）。
+                // clone：FnMut 回调不能移出捕获值（原 update 闭包只消费一次，语义不变）。
+                v.last_extract_success = Some(success_msg.clone());
+                v.finish_mem_op(mem, &*shift, None, cx);
+            },
+            |_, _cx| {},
+            cx,
+        );
     }
 
     /// **合并另一 PDF 到当前（追加）**（wave7b）：**读端**（本函数 background_executor 线程）
@@ -658,42 +627,27 @@ impl PdfViewer {
     /// 还原）；失败记 [`Self::last_modify_error`] 且当前文档/待存状态不变。
     /// 追加不搬移既有页 → 待存注释页号无需平移。
     pub fn merge_pdf_file(&mut self, src_path: PathBuf, cx: &mut Context<Self>) {
-        let Some(worker) = self.worker.clone() else {
-            self.last_modify_error = Some("文档尚未加载".into());
+        let Some(worker) = self.ensure_loaded() else {
             self.grid_hold_on_reload = false;
             return;
         };
-        if self.doc_id == 0 {
-            self.last_modify_error = Some("文档尚未加载".into());
-            self.grid_hold_on_reload = false;
-            return;
-        }
         let doc_id = self.doc_id;
         self.last_modify_error = None;
-        // ⚠️ 必须 `.detach()`（K37）：不 detach 句柄在 drop 即取消，合并静默不执行。
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    // 读端：元数据预检 + 有界读盘（真边界，超限不送字节进 worker）→ 字节消息。
-                    let src_bytes = read_merge_source_bounded(&src_path)?;
-                    worker.merge_from_bytes(doc_id, src_bytes)
-                })
-                .await;
-            let _ = this.update(cx, move |v, cx| match res {
-                Ok(mem) => {
-                    // 追加不搬移既有页 → 无页号平移（no-op shift 钩子）。
-                    v.finish_mem_op(mem, &|_annots: &mut Vec<PendingAnnot>| {}, None, cx);
-                }
-                Err(e) => {
-                    v.last_modify_error = Some(format!("{e:#}"));
-                    // R2：失败无 reload → 复位保持网格待办位（防残留波及后续无关重载）。
-                    v.grid_hold_on_reload = false;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.submit_async_op(
+            worker,
+            doc_id,
+            move |worker, doc_id| {
+                // 读端：元数据预检 + 有界读盘（真边界，超限不送字节进 worker）→ 字节消息。
+                let src_bytes = read_merge_source_bounded(&src_path)?;
+                worker.merge_from_bytes(doc_id, src_bytes)
+            },
+            move |v, mem, cx| {
+                // 追加不搬移既有页 → 无页号平移（no-op shift 钩子）。
+                v.finish_mem_op(mem, &|_annots: &mut Vec<PendingAnnot>| {}, None, cx);
+            },
+            |_, _cx| {},
+            cx,
+        );
     }
 
     // ---- 网格工具栏页操作执行 seam（wave8）：确认框/文件选择**之后**的动作，测试直调 ----
@@ -987,69 +941,13 @@ impl PdfViewer {
     /// 失败记 [`Self::last_modify_error`]，当前文档/待存状态不变。异步 fire-and-forget
     /// （壳层「另存为」对话框后调用）。
     pub fn save_as(&mut self, new_path: PathBuf, cx: &mut Context<Self>) {
-        let Some(worker) = self.worker.clone() else {
-            self.last_modify_error = Some("文档尚未加载".into());
-            return;
-        };
-        if self.doc_id == 0 {
-            self.last_modify_error = Some("文档尚未加载".into());
+        if self.ensure_loaded().is_none() {
             return;
         }
-        let doc_id = self.doc_id;
-        self.last_modify_error = None;
-        let has_annots = !self.pending_annots.is_empty();
-        let items: Vec<AnnotateItem> = self
-            .pending_annots
-            .iter()
-            .map(|a| AnnotateItem {
-                page_index: a.page,
-                kind: a.kind,
-                quads: a.quads_pt.clone(),
-            })
-            .collect();
-        let new_path_set = new_path.clone();
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move {
-                    if has_annots {
-                        // 注释合并写盘成功后，顺带读回已写文件 bytes 供 live 文档重载——
-                        // 否则另存后叠加层清掉、基础文档并不含注释，高亮会在视图中消失
-                        // 直到重开（对齐 save 路径的 read-back + open_from_bytes，P1-18）。
-                        worker
-                            .annotate(doc_id, items, new_path.clone())
-                            .map(|_| std::fs::read(&new_path).ok())
-                    } else {
-                        worker.save(doc_id, new_path.clone()).map(|_| None)
-                    }
-                })
-                .await;
-            let _ = this.update(cx, move |v, cx| match res {
-                Ok(annotated_bytes) => {
-                    v.last_modify_error = None;
-                    v.path = new_path_set;
-                    // 另存后：内容已（合并待存/含页操作后）写入新路径 → 一律清待存
-                    // （dirty 回落；worker.annotate 已顺带同步 stores 镜像）。
-                    v.pending_annots.clear();
-                    v.undo_stack.clear();
-                    v.pending_page_ops = 0;
-                    v.focused_annot = None;
-                    v.sel_card = None;
-                    // 有注释待存 → live 文档重载为「含已写注释」的新文件并保持当前页，
-                    // 叠加层清空后注释仍在基础文档里上图（对齐 save 路径语义）。
-                    if let Some(bytes) = annotated_bytes {
-                        let anchor = v.current_page().map(|(pg, _)| pg.saturating_sub(1));
-                        v.open_from_bytes(bytes, anchor, cx);
-                    }
-                    cx.notify();
-                }
-                Err(e) => {
-                    v.last_modify_error = Some(format!("{e:#}"));
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        // 体收敛自 [`Self::save_to`]（逐字保行为）：另存**无 dirty 门**——干净文档也允许
+        // 另存拷贝到新路径（与 submit_save 的关键差异，保留在 save_as 外侧）；未加载时
+        // `ensure_loaded` 已显式报错（save_to 对 worker None 是静默 None 语义，不适用另存）。
+        let _ = self.save_to(new_path, cx);
     }
 
     /// 显式保存并返回完成信号通道（关闭标签「保存并关闭」用；`None` = 无待存）。
@@ -1061,21 +959,29 @@ impl PdfViewer {
         self.submit_save(cx)
     }
 
+    /// **公共「写盘 + 读回」后台体**（`submit_save` / `save_as` 共用，2026 方案包 F 收敛）：
+    /// 有待存注释 → `worker.annotate` 合并写 `path` 并**读回已写字节**供 live 文档重载；
+    /// 无待存 → `worker.save` 重编码落盘 `path`。成功：`path` 更新为该路径（另存生效；
+    /// 普通保存则自赋值 no-op）、清待存/撤销栈/pending 页操作/灰框焦与选中卡、有读回字节
+    /// 则保持当前页重载（基础文档已含注释，叠加层清掉不高亮消失，P1-18）；失败记
+    /// [`Self::last_modify_error`]。返回完成信号通道（[`Self::save_channels`]/[`Self::save`]
+    /// 用；[`Self::save_as`] 丢弃）。
+    /// 守卫差异（机械收敛，逐字保行为）：无 worker → **静默**返回 `None`（不记错）；
+    /// `doc_id == 0` → 记「文档尚未加载」后返回 `None`。调用方按语义前置额外门
+    /// （`submit_save` 的 dirty 门、`save_as` 的显式「未加载报错」）——本 helper 不引入两者。
     #[allow(clippy::type_complexity)]
-    fn submit_save(
+    fn save_to(
         &mut self,
+        path: PathBuf,
         cx: &mut Context<Self>,
     ) -> Option<mpsc::Receiver<std::result::Result<(), String>>> {
-        if !self.is_dirty() {
-            return None;
-        }
         let worker = self.worker.clone()?;
         if self.doc_id == 0 {
             self.last_modify_error = Some("文档尚未加载".into());
             return None;
         }
         let doc_id = self.doc_id;
-        let path = self.path.clone();
+        let path_set = path.clone();
         self.last_modify_error = None;
         let items: Vec<AnnotateItem> = self
             .pending_annots
@@ -1087,6 +993,7 @@ impl PdfViewer {
             })
             .collect();
         let (tx, rx) = mpsc::channel();
+        // ⚠️ 必须 `.detach()`（K37）：不 detach 句柄在 drop 即取消，保存静默不执行。
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
@@ -1111,6 +1018,7 @@ impl PdfViewer {
             let _ = this.update(cx, move |v, cx| match res {
                 Ok(annotated_bytes) => {
                     v.last_modify_error = None;
+                    v.path = path_set;
                     v.pending_annots.clear();
                     v.undo_stack.clear();
                     v.pending_page_ops = 0;
@@ -1132,6 +1040,20 @@ impl PdfViewer {
         })
         .detach();
         Some(rx)
+    }
+
+    /// 显式保存（[`Self::save`]/[`Self::save_channels`] 共用）：待存时经 [`Self::save_to`]
+    /// 写回当前 `self.path`（逐字保行为：无 worker 静默 `None`；`doc_id == 0` → 记「文档
+    /// 尚未加载」）。
+    #[allow(clippy::type_complexity)]
+    fn submit_save(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<mpsc::Receiver<std::result::Result<(), String>>> {
+        if !self.is_dirty() {
+            return None;
+        }
+        self.save_to(self.path.clone(), cx)
     }
 
     /// 六个内存级页操作（插/删/重排/旋转/批删/拆分/合并）成功回流的**公共尾样板**：

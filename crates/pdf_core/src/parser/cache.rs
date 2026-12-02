@@ -85,10 +85,7 @@ pub fn raw_cache_budget() -> u64 {
 /// 跨簇可见性（模块重组）：`render::finalize_render` 调用 → 升 `pub(crate)`。
 pub(crate) fn cache_raw(cache: &mut Vec<RawEntry>, entry: RawEntry, budget: u64) -> bool {
     let key_same = |e: &RawEntry| {
-        e.kind == entry.kind
-            && e.page == entry.page
-            && e.row == entry.row
-            && e.col == entry.col
+        e.kind == entry.kind && e.page == entry.page && e.row == entry.row && e.col == entry.col
     };
     if let Some(i) = cache.iter().position(|e| key_same(e)) {
         if (cache[i].scale - entry.scale).abs() <= 1e-4
@@ -155,24 +152,38 @@ pub(crate) fn enforce_raw_global_budget(
     global: u64,
     floor: u64,
 ) {
+    let mut caches: Vec<(&mut Vec<RawEntry>, DocId)> =
+        raw_cache.iter_mut().map(|(id, v)| (v, *id)).collect();
+    enforce_raw_global_budget_slices(&mut caches, global, floor);
+}
+
+/// [`enforce_raw_global_budget`] 的「&mut 切片」核心（D2 方案包 B 新增）：把每个文档的 raw
+/// 缓存投影成 `(cache, doc_id)` 对遍历。raw 缓存单值化后内嵌 per-doc `DocState`，worker 不再
+/// 持有独立的 `HashMap<DocId, Vec<RawEntry>>`——`WorkerState` 用它喂本函数，同一套收敛算法
+/// 供 map 版（纯函数测试）与 worker 版共用，杜绝算法两份实现。
+pub(crate) fn enforce_raw_global_budget_slices(
+    caches: &mut [(&mut Vec<RawEntry>, DocId)],
+    global: u64,
+    floor: u64,
+) {
     fn doc_bytes(v: &[RawEntry]) -> u64 {
         v.iter().map(RawEntry::bytes).sum()
     }
-    let mut total: u64 = raw_cache.values().map(|v| doc_bytes(v)).sum();
+    let mut total: u64 = caches.iter().map(|(v, _)| doc_bytes(v)).sum();
     while total > global {
         // 选「字节 > floor 且用量最大」的文档逐出（逐到 floor 为止）。
-        let mut target: Option<DocId> = None;
+        let mut target: Option<usize> = None;
         let mut target_bytes = 0u64;
-        for (id, v) in raw_cache.iter() {
+        for (i, (v, _)) in caches.iter().enumerate() {
             let bytes = doc_bytes(v);
             if bytes > floor && (target.is_none() || bytes > target_bytes) {
-                target = Some(*id);
+                target = Some(i);
                 target_bytes = bytes;
             }
         }
         match target {
-            Some(id) => {
-                let v = raw_cache.get_mut(&id).expect("target 文档必在 map");
+            Some(i) => {
+                let v = &mut caches[i].0;
                 let dropped = v.remove(0).bytes();
                 total = total.saturating_sub(dropped);
             }

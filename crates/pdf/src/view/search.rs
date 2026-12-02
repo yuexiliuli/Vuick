@@ -25,24 +25,31 @@ impl PdfViewer {
         }
     }
 
-    /// 测试探针（shell `app::tests` 用）：**同步**把某页文本读入缓存（阻塞等 worker，
-    /// 超时/失败返回 false）。摆脱「可见页预取」时序——shell 测试定位字符盒（拖选起点）
-    /// 前先调它，保证 `char_window_pos` 对任意页可用。缺文本层的页返回 `true`（空文本）。
-    pub fn load_text_for_test(&mut self, page: usize) -> bool {
+    /// 测试探针同步装载**公共体**（文本/图片盒同构收敛，2026 方案包 F）：`is_cached` 判定
+    /// 已缓存、`request` 向 worker 请求本页数据、`cache` 落地入缓存。阻塞等 worker 结果
+    /// （超时/失败返回 false）；缺数据层/无 worker → false；已有缓存 → true（不重发）。
+    /// 行为逐字对齐原 `load_text_for_test`/`load_images_for_test`。
+    fn load_page_data_for_test<V>(
+        &mut self,
+        page: usize,
+        is_cached: impl Fn(&Self, usize) -> bool,
+        request: impl FnOnce(&PdfWorker, DocId) -> mpsc::Receiver<Option<V>>,
+        cache: impl FnOnce(&mut Self, usize, V),
+    ) -> bool {
         let Some(worker) = self.worker.clone() else {
             return false;
         };
         if page >= self.dims.len() || self.doc_id == 0 {
             return false;
         }
-        if self.text_pages.contains_key(&page) {
+        if is_cached(self, page) {
             return true;
         }
-        let rx = worker.request_text(self.doc_id, page);
+        let rx = request(&worker, self.doc_id);
         match rx.recv_timeout(std::time::Duration::from_secs(10)) {
             Ok(res) => {
-                if let Some(text) = res {
-                    self.cache_text_page(page, text);
+                if let Some(v) = res {
+                    cache(self, page, v);
                 }
                 true
             }
@@ -50,16 +57,23 @@ impl PdfViewer {
         }
     }
 
+    /// 测试探针（shell `app::tests` 用）：**同步**把某页文本读入缓存（阻塞等 worker，
+    /// 超时/失败返回 false）。摆脱「可见页预取」时序——shell 测试定位字符盒（拖选起点）
+    /// 前先调它，保证 `char_window_pos` 对任意页可用。缺文本层的页返回 `true`（空文本）。
+    pub fn load_text_for_test(&mut self, page: usize) -> bool {
+        self.load_page_data_for_test(
+            page,
+            |v, p| v.text_pages.contains_key(&p),
+            |w, id| w.request_text(id, page),
+            |v, p, text| v.cache_text_page(p, text),
+        )
+    }
+
     /// 回收已完成的在途文本结果。返回是否有**新**文本入缓存（供调用方决定是否重绘）。
+    /// 文本侧改调既有 [`collect_finished`] 泛型（与图片侧 [`Self::collect_image_results`]
+    /// 同构，逐字保行为）。
     pub(super) fn collect_text_results(&mut self) -> bool {
-        let finished: Vec<(usize, Option<PageText>)> = self
-            .pending_text
-            .iter_mut()
-            .filter_map(|(p, rx)| match rx.try_recv() {
-                Ok(res) => Some((*p, res)),
-                Err(_) => None,
-            })
-            .collect();
+        let finished = collect_finished(&mut self.pending_text, |rx| rx.try_recv());
         let mut any = false;
         for (page, res) in finished {
             self.pending_text.remove(&page);
@@ -71,29 +85,53 @@ impl PdfViewer {
         any
     }
 
-    /// 可见窗口文本预取（低优先级懒加载，封顶 [`TEXT_INFLIGHT`] 并发）：
-    /// 文本按需缓存，交互前已就绪；worker 侧调度已保证 Render 优先于 Text，
-    /// 预取不会拖慢滚动画帧。
-    pub(super) fn prefetch_texts(&mut self, start: usize, end: usize) {
+    /// 可见窗口页数据预取**公共体**（文本/图片盒同构收敛，2026 方案包 F）：`inflight` =
+    /// 并发封顶、`pending_len` = 当下在途数、`is_dup` = 已缓存或已在途判定、`spawn` = 向
+    /// worker 请求并入 pending（各侧注入）。行为逐字对齐原 `prefetch_texts`/`prefetch_images`。
+    fn prefetch_page_data(
+        &mut self,
+        start: usize,
+        end: usize,
+        inflight: usize,
+        pending_len: impl Fn(&Self) -> usize,
+        is_dup: impl Fn(&Self, usize) -> bool,
+        spawn: impl Fn(&mut Self, &PdfWorker, usize),
+    ) {
         let Some(worker) = self.worker.clone() else {
             return;
         };
-        if self.pending_text.len() >= TEXT_INFLIGHT {
+        if pending_len(self) >= inflight {
             return;
         }
-        let mut budget = TEXT_INFLIGHT - self.pending_text.len();
+        let mut budget = inflight - pending_len(self);
         let last = self.dims.len().saturating_sub(1);
         for page in start..=end.min(last) {
             if budget == 0 {
                 break;
             }
-            if self.text_pages.contains_key(&page) || self.pending_text.contains_key(&page) {
+            if is_dup(self, page) {
                 continue;
             }
-            let rx = worker.request_text(self.doc_id, page);
-            self.pending_text.insert(page, rx);
+            spawn(self, &worker, page);
             budget -= 1;
         }
+    }
+
+    /// 可见窗口文本预取（低优先级懒加载，封顶 [`TEXT_INFLIGHT`] 并发）：
+    /// 文本按需缓存，交互前已就绪；worker 侧调度已保证 Render 优先于 Text，
+    /// 预取不会拖慢滚动画帧。
+    pub(super) fn prefetch_texts(&mut self, start: usize, end: usize) {
+        self.prefetch_page_data(
+            start,
+            end,
+            TEXT_INFLIGHT,
+            |v| v.pending_text.len(),
+            |v, p| v.text_pages.contains_key(&p) || v.pending_text.contains_key(&p),
+            |v, w, p| {
+                let rx = w.request_text(v.doc_id, p);
+                v.pending_text.insert(p, rx);
+            },
+        );
     }
 
     // ---- 图片盒懒加载缓存（同文本层模式）：点击/右键命中图片 + 选中描框 + 「复制图片」----
@@ -135,50 +173,29 @@ impl PdfViewer {
     /// 可见窗口图片盒预取（低优先级懒加载，封顶 [`IMAGE_INFLIGHT`] 并发）：
     /// 与 [`Self::prefetch_texts`] 同步调用，保证用户点击/右键命中图片时盒已就绪。
     pub(super) fn prefetch_images(&mut self, start: usize, end: usize) {
-        let Some(worker) = self.worker.clone() else {
-            return;
-        };
-        if self.pending_images.len() >= IMAGE_INFLIGHT {
-            return;
-        }
-        let mut budget = IMAGE_INFLIGHT - self.pending_images.len();
-        let last = self.dims.len().saturating_sub(1);
-        for page in start..=end.min(last) {
-            if budget == 0 {
-                break;
-            }
-            if self.image_pages.contains_key(&page) || self.pending_images.contains_key(&page) {
-                continue;
-            }
-            let rx = worker.page_images(self.doc_id, page);
-            self.pending_images.insert(page, rx);
-            budget -= 1;
-        }
+        self.prefetch_page_data(
+            start,
+            end,
+            IMAGE_INFLIGHT,
+            |v| v.pending_images.len(),
+            |v, p| v.image_pages.contains_key(&p) || v.pending_images.contains_key(&p),
+            |v, w, p| {
+                let rx = w.page_images(v.doc_id, p);
+                v.pending_images.insert(p, rx);
+            },
+        );
     }
 
     /// 测试探针（shell `app::tests` 用）：**同步**把某页图片盒读入缓存（阻塞等 worker，
     /// 超时/失败返回 false）。摆脱「可见页预取」时序——shell 测试定位图盒（右键命中点）
     /// 前先调它，保证 `image_pos` 对任意页可用。页无图片 → true（空列表）。
     pub fn load_images_for_test(&mut self, page: usize) -> bool {
-        let Some(worker) = self.worker.clone() else {
-            return false;
-        };
-        if page >= self.dims.len() || self.doc_id == 0 {
-            return false;
-        }
-        if self.image_pages.contains_key(&page) {
-            return true;
-        }
-        let rx = worker.page_images(self.doc_id, page);
-        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
-            Ok(res) => {
-                if let Some(boxes) = res {
-                    self.cache_image_page(page, boxes);
-                }
-                true
-            }
-            Err(_) => false,
-        }
+        self.load_page_data_for_test(
+            page,
+            |v, p| v.image_pages.contains_key(&p),
+            |w, id| w.page_images(id, page),
+            |v, p, boxes| v.cache_image_page(p, boxes),
+        )
     }
 
     // ---- P3 全文检索：由**侧边栏搜索框**驱动（PDF 内不自建搜索框）----

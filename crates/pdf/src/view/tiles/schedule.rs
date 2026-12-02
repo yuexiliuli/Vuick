@@ -464,7 +464,6 @@ impl PdfViewer {
         window: &Window,
     ) -> Vec<(usize, u32, u32, u64)> {
         let wrap_w = self.wrap_width(window, page_width);
-        let tile_size = TILE_SIZE;
         let mut need: Vec<(usize, u32, u32, u64)> = Vec::new();
         for page in pages {
             let dim = self.dims[page];
@@ -474,11 +473,11 @@ impl PdfViewer {
             if self.degrade_frames.contains_key(&page) || self.degraded.contains(&page) {
                 continue;
             }
-            // B 线：瓦片/封面密度与可见矩形对账全部走页卡显示尺寸（分页=cell 宽×zoom，
-            // 连续=page_width）单一真源（`page_card_display_size`）。
-            let (card_w, disp_h) = self.page_card_display_size(page);
-            let scale = render_scale(card_w, scale_factor, dim.0);
-            let Some(rect) = self.page_visible_rect(page, scroll_y, viewport_h, page_width, wrap_w)
+            // B 线／K153：瓦片/封面密度与可见矩形对账全部走页卡显示尺寸（分页 = cell 宽×zoom、
+            // 连续 = page_width）单一几何链 `page_tile_window`（与 budget/evict 同源，disp_h =
+            // `page_card_display_size(page).1`，token=同参同值）。
+            let Some((card_w, _disp_h, scale, _bmp, _rect, (r0, c0, r1, c1))) =
+                self.page_tile_window(page, scroll_y, viewport_h, page_width, wrap_w, scale_factor)
             else {
                 continue;
             };
@@ -526,18 +525,6 @@ impl PdfViewer {
             if skip_covered {
                 continue;
             }
-            let bmp = page_bitmap_size(dim, scale);
-            let Some((r0, c0, r1, c1)) = visible_tile_range_axis(
-                bmp,
-                card_w,
-                disp_h,
-                rect,
-                tile_size,
-                TILE_MARGIN,
-                config::pdf::TILE_MARGIN_COL,
-            ) else {
-                continue;
-            };
             let mid_row = (r0 + r1) / 2;
             for row in r0..=r1 {
                 for col in c0..=c1 {

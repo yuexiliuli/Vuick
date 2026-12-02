@@ -73,9 +73,16 @@ impl PdfViewer {
             // fit-width（自适应宽度，默认开）：Facing cell_w = cap_w、spread 恰满内容宽；
             // env / 用户偏好关闭 → contain-fit（整页入屏、高度优先，dormant 回退）。
             let fit_width = fit_width_enabled();
-            let fp = PagedFingerprint::of(&self.dims, pvw, pvh, cols, fit_width);
+            let fp = PagedFingerprint::of(
+                self.dims_hash,
+                self.dims.len(),
+                pvw,
+                pvh,
+                cols,
+                fit_width,
+            );
             if self.paged_fingerprint != Some(fp) {
-                *self.paged_layout_cell.borrow_mut() = Some(paged_layout(
+                *self.paged_layout_cell.borrow_mut() = Some(std::sync::Arc::new(paged_layout(
                     &self.dims,
                     pvw,
                     pvh,
@@ -84,7 +91,7 @@ impl PdfViewer {
                     PAGED_GAP_Y, // 垂直行间距：上页↔下页之间（6px）
                     PAGE_PAD_X,  // 四周外白（X/Y 取齐 = PAGE_PAD_X，防分页几何不对称）
                     fit_width,
-                ));
+                )));
                 self.paged_fingerprint = Some(fp);
                 self.obs.paged_layout_rebuilds += 1;
             }
@@ -148,8 +155,9 @@ impl PdfViewer {
             let (tops, total) = compute_layout(&self.dims, pw);
             if !old_tops.is_empty() && sy_old > 0.0 {
                 let ratio = if old_pw > 0.0 { pw / old_pw } else { 1.0 };
-                let new_sy = zoom_rescroll_anchor(&self.dims, &old_tops, &tops, old_pw, ratio, sy_old)
-                    .clamp(0.0, (total - view_h).max(0.0));
+                let new_sy =
+                    zoom_rescroll_anchor(&self.dims, &old_tops, &tops, old_pw, ratio, sy_old)
+                        .clamp(0.0, (total - view_h).max(0.0));
                 if (new_sy - sy_old).abs() > 1e-3 {
                     // 保留横向偏移（放大平移态），只重锚纵向。
                     let x_off = self.scroll.offset().x;
@@ -672,21 +680,28 @@ impl PdfViewer {
         {
             let zoom = self.zoom.max(0.01);
             let k = page.min(self.dims.len().saturating_sub(1));
-            // K177：`r = page/cols`（向下取整 = 验证行号），`col = page % cols` 即 sticky。
-            let r = (k / layout.cols).min(layout.rows.saturating_sub(1));
+            // D3 簇 1 单源：`r = page_row_of(k)`、显示偏移 `sy = frac_to_offset(row_top,
+            // cell_h, frac, zoom)`（行顶 + frac·该页自身高，×zoom；与 reading_progress 分页
+            // 保存侧互逆，页内 frac 同分母）；sticky 列仍钉到 `page % cols`。
+            let r = crate::pdf::layout::page_row_of(layout, k);
             if layout.cols > 0 {
                 self.facing_anchor_col = k % layout.cols;
             }
-            let row_top = layout.row_top[r] * zoom;
+            let row_top = layout.row_top[r];
             // 页内 frac 分母用该页自身高（行内两页不等高时，行高会把 frac 失真放大；
             // 用 cell_h[page] 与 reading_progress 分页分支同分母，往返精确）。
             let cell_h = layout
                 .cell_h
                 .get(k)
                 .copied()
-                .unwrap_or_else(|| layout.row_height(r))
-                * zoom;
-            let sy = (row_top + frac.clamp(0.0, 1.0) * cell_h).clamp(0.0, self.paged_max_scroll());
+                .unwrap_or_else(|| layout.row_height(r));
+            let sy = crate::pdf::layout::frac_to_offset(
+                row_top,
+                cell_h,
+                frac.clamp(0.0, 1.0),
+                zoom,
+            )
+            .clamp(0.0, self.paged_max_scroll());
             self.scroll.set_offset(gpui::point(px(0.), px(-sy)));
             self.last_scroll_y = sy;
             true
@@ -815,17 +830,16 @@ impl PdfViewer {
                     self.grid_step_gen();
                 }
                 if let Some(w) = self.worker.clone() {
-                    let (vw, vh) = self.grid_viewport(window);
-                    let layout = grid_layout(
-                        self.grid_layout_dims(),
-                        self.grid_card_width(),
-                        GRID_GAP,
-                        GRID_PADDING,
-                        vw,
-                    );
+                    let vh = self.grid_viewport(window).1;
+                    let layout = self.grid_layout_cached(Some(window));
                     let off = f32::from(-self.grid_scroll.offset().y);
-                    let win =
-                        grid_storm_window_range(&layout, off, vh, self.grid_scroll_dir, self.dims.len());
+                    let win = grid_storm_window_range(
+                        &layout,
+                        off,
+                        vh,
+                        self.grid_scroll_dir,
+                        self.dims.len(),
+                    );
                     // 评审 REQUEST-CHANGES（2026-12-01）：**镜像 worker 窗外 drop**——worker 丢单
                     // 不通知 view → view `pending_grid` 窗外条目滞留成幽灵，回看/方向反转回滚到
                     // 这些页时 schedule 误判「在途」不再重派 → 白屏直至风暴退出（破坏 keep-window
@@ -902,14 +916,8 @@ impl PdfViewer {
         if self.dims.is_empty() {
             return;
         }
-        let (vw, vh) = self.grid_viewport(window);
-        let layout = grid_layout(
-            self.grid_layout_dims(),
-            self.grid_card_width(),
-            GRID_GAP,
-            GRID_PADDING,
-            vw,
-        );
+        let vh = self.grid_viewport(window).1;
+        let layout = self.grid_layout_cached(Some(window));
         let offset = f32::from(-self.grid_scroll.offset().y);
         let Some((start, end)) = grid_visible_range(&layout, offset, vh) else {
             return;

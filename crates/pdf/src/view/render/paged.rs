@@ -30,7 +30,13 @@ impl PdfViewer {
         page_border: Hsla,
     ) -> gpui::AnyElement {
         // 无布局快照（连续模式/尚未装配）→ 安全走连续兜底渲染。
-        let Some(layout) = self.paged_layout_cell.borrow().clone() else {
+        // O(1) Arc 快照（不再整份 clone 5×O(rows) 向量；guard 在语句末即放，后续 &mut self 调用无冲突）。
+        let Some(layout) = self
+            .paged_layout_cell
+            .borrow()
+            .as_ref()
+            .map(std::sync::Arc::clone)
+        else {
             return self.render_pdf_pages(window, cx, page_width, page_bg, page_border);
         };
         // PagedLayout 以 zoom=1（fit）口径：显示几何统一乘 zoom（均匀缩放）。
@@ -91,7 +97,7 @@ impl PdfViewer {
                     img_color,
                     page_bg,
                     page_border,
-                    Some(&layout),
+                    Some(layout.as_ref()),
                 );
             }
         }

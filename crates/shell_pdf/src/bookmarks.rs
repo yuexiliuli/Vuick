@@ -45,8 +45,11 @@ pub fn normalize_key(path: &Path) -> String {
 pub fn to_json(map: &HashMap<String, Vec<PdfBookmark>>) -> Value {
     let mut obj = serde_json::Map::new();
     for (key, bms) in map {
-        let arr: Vec<Value> = bms
-            .iter()
+        // 落盘序列按页码升序（与展示顺序一致）；对历史 / 他方写入的乱序数据同样归一。
+        let mut sorted: Vec<&PdfBookmark> = bms.iter().collect();
+        sorted.sort_by_key(|b| b.page_index);
+        let arr: Vec<Value> = sorted
+            .into_iter()
             .map(|b| {
                 json!({
                     "page": b.page_index,
@@ -92,6 +95,9 @@ pub fn from_json(v: &Value) -> HashMap<String, Vec<PdfBookmark>> {
                 title,
             });
         }
+        // 读盘同样按页码升序归一：保证模型序 == 展示序（侧栏删除按钮的下标按展示序计算，
+        // 若模型为乱序会导致删错条目）。
+        list.sort_by_key(|b| b.page_index);
         out.insert(key.clone(), list);
     }
     out
@@ -129,7 +135,11 @@ pub fn save(map: &HashMap<String, Vec<PdfBookmark>>) {
 /// 跨 crate 命名，owned 克隆语义与 `EditorApp::pdf_bookmarks_for` 一致。
 pub fn bookmarks_for(m: &AppModel, path: &Path) -> Option<Vec<PdfBookmark>> {
     let key = normalize_key(path);
-    m.pdf_bookmarks.get(&key).cloned()
+    let mut list = m.pdf_bookmarks.get(&key).cloned()?;
+    // 展示序列按页码升序（与落盘一致；对模型里可能的乱序快照也归一，
+    // 保证「展示序 == 删除按钮下标依据」一致）。
+    list.sort_by_key(|b| b.page_index);
+    Some(list)
 }
 
 /// 添加/覆盖一条书签（同页去重）：更新内存 + 原子落盘。宿主在模型借用结束后自行
@@ -149,6 +159,8 @@ pub fn add_bookmark(m: &mut AppModel, path: &Path, page_index: usize, title: Str
     } else {
         list.push(PdfBookmark { page_index, title });
     }
+    // 模型保持按页码升序（展示/落盘/删除下标共用同一序，防「展示序 ≠ 模型序」删错条目）。
+    list.sort_by_key(|b| b.page_index);
     save(&map);
     m.pdf_bookmarks = map;
 }

@@ -13,26 +13,26 @@
 //!
 //! 本簇含：自制 FPDF_FILEWRITE 回调（落盘 [`RawFileWrite`] / 内存 [`RawFileWriteVec`]）、
 //! 原子替换写盘（`save_raw_doc_to_file`）、内存工作副本操作（[`writeback_edit_mem`] /
-//! [`reorder_edit_mem`]）、多页导出/拆分/合并（[`export_pages_to_file`]）、注释写回与读回
+//! [`reorder_edit_mem`]）、多页导出/拆分/合并（[`PendingExport`]）、注释写回与读回
 //! （[`apply_annotations_raw`] / [`read_annotations`]）、书签抽取（[`extract_outline`]）。
 //!
 //! 跨簇可见性（模块重组）：除对外 API 外，被根 `run` 调用的骨架/入口升 `pub(crate)`；
 //! `fpdf_last_error`（错误码文案）仍驻根模块，本簇经 `super::fpdf_last_error` 访问。
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::os::raw::{c_int, c_ulong, c_void};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc;
 // pub(crate) 重导出：`TMP_SEQ` 与原子类型（Ordering）供 `parser/tests.rs` 经根模块
 // `use super::*` 取用（根不再直接 import 原子类型，放在本簇顺带可及）。
 pub(crate) use std::sync::atomic::{AtomicU64, Ordering};
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use pdfium_render::prelude::*;
 
 use super::{
-    AnnotKind, AnnotationInfo, AnnotateItem, DocId, PdfOutlineEntry, QuadPt, fpdf_last_error,
+    AnnotKind, AnnotateItem, AnnotationInfo, DocState, PdfOutlineEntry, QuadPt, fpdf_last_error,
 };
 
 /// 把内存 bytes 载入**自有 raw 句柄**文档（写回/提取的独立副本，不动渲染中 PdfDocument）。
@@ -42,7 +42,10 @@ pub(crate) unsafe fn load_raw_doc(
 ) -> Result<FPDF_DOCUMENT> {
     let h = unsafe { bindings.FPDF_LoadMemDocument64(bytes, None) };
     if h.is_null() {
-        return Err(anyhow!("载入 PDF 失败（FPDF_GetLastError={}）", fpdf_last_error(bindings)));
+        return Err(anyhow!(
+            "载入 PDF 失败（FPDF_GetLastError={}）",
+            fpdf_last_error(bindings)
+        ));
     }
     Ok(h)
 }
@@ -75,8 +78,7 @@ unsafe extern "C" fn raw_file_write_block(
 
 /// 写回目标「被占用/只读」时的可操作指引文案（R1 专用）：唯一判据 = 用户可读句子，
 /// 供 [`is_writeback_busy_error`] 匹配 `last_modify_error`（改措辞须同步测试与 shell 层）。
-const WRITEBACK_BUSY_INSTRUCTION: &str =
-    "PDF 正被其他程序打开或文件只读；请关闭占用它的程序后重试";
+const WRITEBACK_BUSY_INSTRUCTION: &str = "PDF 正被其他程序打开或文件只读；请关闭占用它的程序后重试";
 
 /// 判断 `last_modify_error` 文案是否属「目标文件被其他程序占用/只读」（shell 层 toast
 /// 据此补第二条路：另存为新副本）。
@@ -161,22 +163,18 @@ unsafe extern "C" fn raw_file_write_vec_block(
 /// 仅当 stores 缺失（= 文档刚 Open / 刚经 viewer 重载）时才谈得上物化；此时 `docs` 必为
 /// 最新 live 态（Open 载入 / open_from_bytes 重载后的解析结果），与「stores 本应持有的
 /// 字节」同源，不会物化出陈旧内容。
-pub(crate) fn materialize_stores(
-    stores: &mut HashMap<DocId, Arc<Vec<u8>>>,
-    docs: &HashMap<DocId, PdfDocument<'_>>,
-    doc_id: DocId,
-) -> Result<Arc<Vec<u8>>> {
-    if let Some(b) = stores.get(&doc_id) {
+pub(crate) fn materialize_stores(st: &mut DocState<'_>) -> Result<Arc<Vec<u8>>> {
+    if let Some(b) = &st.stores {
         return Ok(b.clone());
     }
-    let doc = docs
-        .get(&doc_id)
-        .ok_or_else(|| anyhow!("文档 {doc_id} 不存在（无法物化 stores）"))?;
-    let bytes = doc
+    // D2 单值化：文档必在（调用方经 `doc_states.get_mut` 判存后才调），doc/stores 同处一个
+    // `DocState`，无需再按 doc_id 双查 map；「文档不存在」错误由调用方先报（同文案）。
+    let bytes = st
+        .doc
         .save_to_bytes()
         .map_err(|e| anyhow!("物化 stores 失败（SaveAsCopy：{e}）"))?;
     let bytes = Arc::new(bytes);
-    stores.insert(doc_id, bytes.clone());
+    st.stores = Some(bytes.clone());
     Ok(bytes)
 }
 
@@ -197,12 +195,15 @@ unsafe fn save_raw_doc_to_bytes(
         bindings.FPDF_SaveAsCopy(doc_handle, (&mut w as *mut RawFileWriteVec).cast(), 0)
     };
     if !bindings.is_true(ok) {
-        return Err(anyhow!("FPDF_SaveAsCopy 失败（err={}）", fpdf_last_error(bindings)));
+        return Err(anyhow!(
+            "FPDF_SaveAsCopy 失败（err={}）",
+            fpdf_last_error(bindings)
+        ));
     }
     Ok(buf)
 }
 
-/// 计算写回临时文件路径（与 [`save_raw_doc_to_file`] / [`write_bytes_atomic`] 共用）：
+/// 计算写回临时文件路径（与 [`save_raw_doc_to_file`] / [`write_bytes_atomic_io`] 共用）：
 /// 临时文件目录须与目标**同卷**（Windows `MoveFileExW` 不跨卷，跨卷 rename 必失败）：
 /// 有父目录 → 用父目录（天然同卷）；无父目录（裸文件名，相对当前目录解析）→ 用当前目录
 /// （= 目标所在卷），不再用可能跨卷的 `temp_dir`。文件名 = 同目录 `.` 前缀隐藏文件，随进程
@@ -239,20 +240,27 @@ pub(crate) unsafe fn save_raw_doc_to_file(
     drop(file); // 释放句柄后才能 rename（Windows 语义）
     if !bindings.is_true(ok) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(anyhow!("FPDF_SaveAsCopy 失败（err={}）", fpdf_last_error(bindings)));
+        return Err(anyhow!(
+            "FPDF_SaveAsCopy 失败（err={}）",
+            fpdf_last_error(bindings)
+        ));
     }
     // rename 成功 → 临时文件随操作移走；失败（被占用/只读/磁盘满等） → commit_rename
     // 内清理临时文件并映射成用户可操作的中文文案（防 `.pid.seq.tmp.pdf` 点文件残留）。
     commit_rename(&tmp, target)
 }
 
-/// 把内存 `bytes` 原子落盘到 `target`：写**同目录临时文件**（同卷，路径由
-/// [`writeback_tmp_path`] 算）→ `write_all` → `sync_all` → 释放句柄 → [`commit_rename`]
-/// 原子替换。原子写语义与 [`save_raw_doc_to_file`] **逐字一致**（同卷 temp、commit_rename
-/// 错误映射、失败清 temp），唯一差别是字节来源为内存而非 `FPDF_SaveAsCopy` 回调——供
-/// [`writeback_edit`] 落盘后直接拿同一份 bytes 更新 stores 镜像，免 `std::fs::read` 整文件
-/// 回读。任一步失败都保留原目标文件完好（先落盘再替换）。
-unsafe fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
+/// 把内存 `bytes` 原子落盘到 `target`（**纯文件 IO，在独立 IO 线程执行**）：写**同目录
+/// 临时文件**（同卷，路径由 [`writeback_tmp_path`] 算）→ `write_all` → `sync_all` → 释放
+/// 句柄 → [`commit_rename`] 原子替换。原子写语义与 [`save_raw_doc_to_file`] **逐字一致**
+/// （同卷 temp、commit_rename 错误映射、失败清 temp），唯一差别是字节来源为内存而非
+/// `FPDF_SaveAsCopy` 回调。任一步失败都保留原目标文件完好（先落盘再替换）。
+///
+/// **禁止在 worker 线程调用**（会阻塞 pdfium 单工作线程的病根）：由 [`WriteIoDriver`]
+/// 在独立 IO 线程执行；worker 侧把「已产出的内存 bytes」经 [`WriteIoDriver::submit`]
+/// 交给 IO 线程，落盘完成（含 fsync+rename）后经完成通道回传（见 parser.rs 主循环
+/// `drain_write_io`）。成功 = fsync+rename 真正完成之后；失败 = 错误原样上抛。
+pub(crate) fn write_bytes_atomic_io(target: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = writeback_tmp_path(target);
     let write_res = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
@@ -270,6 +278,87 @@ unsafe fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
     commit_rename(&tmp, target)
 }
 
+/// 一次磁盘写回任务（worker → IO 线程）：字节已在 worker 内存产出，IO 线程只做纯文件 IO。
+pub(crate) struct WriteIoJob {
+    /// 目标写回文件路径。
+    pub(crate) target: PathBuf,
+    /// 待落盘的完整内存字节（`FPDF_SaveAsCopy` 重编码产物）。
+    pub(crate) bytes: Vec<u8>,
+}
+
+/// 磁盘写回 IO 线程驱动：把「写临时文件 + fsync + rename + 失败清理」从 worker 单线程
+/// 挪到**单一持久 IO 线程**（`spawn` 时起一条、常驻到 worker 退出）。
+///
+/// 线程模型 / 保序：worker 经 `job_tx` 提交任务，IO 线程 **FIFO 顺序** 逐个执行
+/// [`write_bytes_atomic_io`]，完成经 `done_tx` 回传 `anyhow::Result<()>`——单生产（worker）
+/// 单消费（IO 线程）→ 完成顺序 **== 提交顺序**，worker 据此与 [`PendingWriteIo`]
+/// 单槽（或 FIFO 队）一一配平，**不得引入乱序**。
+///
+/// 错误保真：IO 线程把 [`write_bytes_atomic_io`] 的 `anyhow::Error` **原样**（移动）经完成
+/// 通道回传——占用/只读指引、写盘/同步失败、rename 语义文案与现状逐字一致，绝不弄丢。
+///
+/// 自身绝不触碰 pdfium（worker 是唯一 pdfium 执行者）；线程仅做 `std::fs` 纯文件操作。
+pub(crate) struct WriteIoDriver {
+    /// 任务发送端（`None` = 关闭中/已关闭，IO 线程即将退出）。独占所有权，drop 即断通道。
+    job_tx: Option<mpsc::Sender<WriteIoJob>>,
+    /// 完成回传接收端（worker 主循环每轮 `try_recv` poll）。
+    done_rx: mpsc::Receiver<anyhow::Result<()>>,
+    /// IO 线程句柄（Drop 时 join 回收）。
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WriteIoDriver {
+    /// 启动单条持久 IO 线程。失败（线程创建）即 panic——本机正常可建，早暴露优于静默丢写。
+    pub(crate) fn spawn() -> Self {
+        let (job_tx, job_rx) = mpsc::channel::<WriteIoJob>();
+        let (done_tx, done_rx) = mpsc::channel::<anyhow::Result<()>>();
+        let thread = std::thread::Builder::new()
+            .name("pdf-write-io".into())
+            .spawn(move || {
+                // IO 线程主循环：FIFO 收任务 → 原子落盘 → 回传完成；通道断（worker 退出）
+                // 即结束（未完成任务随 worker 关闭丢弃——worker 生命周期即写回生命周期）。
+                while let Ok(job) = job_rx.recv() {
+                    let res = write_bytes_atomic_io(&job.target, &job.bytes);
+                    if done_tx.send(res).is_err() {
+                        break; // worker 侧完成接收端已关（回收线程出循环）。
+                    }
+                }
+            })
+            .expect("pdf io 线程起动失败");
+        Self {
+            job_tx: Some(job_tx),
+            done_rx,
+            thread: Some(thread),
+        }
+    }
+
+    /// 提交一宗磁盘写回（worker 侧；非阻塞，立即返回让 worker 回渲染主循环）。
+    /// 返回 `true` = 任务已入队（IO 线程会完成落盘并回传）；`false` = IO 线程已退出
+    /// （worker 生命周期内理论不可达），调用方应立即回传错误而非让 view 等待永久挂起。
+    pub(crate) fn submit(&self, target: PathBuf, bytes: Vec<u8>) -> bool {
+        match &self.job_tx {
+            Some(tx) => tx.send(WriteIoJob { target, bytes }).is_ok(),
+            None => false,
+        }
+    }
+
+    /// 非阻塞收一宗已落盘的完成（`None` = 尚无；IO 线程未完成时 worker 继续渲染，不回传）。
+    pub(crate) fn try_completion(&self) -> Option<anyhow::Result<()>> {
+        self.done_rx.try_recv().ok()
+    }
+}
+
+impl Drop for WriteIoDriver {
+    fn drop(&mut self) {
+        // 关任务发送端 → IO 线程 `recv` Err 退出；join 回收线程（未收的完成通道随本结构丢弃，
+        // worker = 唯一消费者，其退出即写回生命周期结束）。
+        self.job_tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// worker 内“载入 raw 句柄 → edit 修改 → **内存**产出新 bytes → 更新 stores 镜像”。
 ///
 /// 待保存模型（P1）的页面操作：只改 worker 内内存工作副本（stores，`FPDF_SaveAsCopy`
@@ -277,13 +366,11 @@ unsafe fn write_bytes_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
 /// 操作后新镜像，两者都由 viewer 持有/消费。T3：`before` 先经 [`materialize_stores`]
 /// 惰性取（缺镜像即从 live doc SaveAsCopy 物化一次）。
 pub(crate) fn writeback_edit_mem(
-    stores: &mut HashMap<DocId, Arc<Vec<u8>>>,
-    docs: &HashMap<DocId, PdfDocument<'_>>,
+    st: &mut DocState<'_>,
     bindings: &dyn PdfiumLibraryBindings,
-    doc_id: DocId,
     edit: impl FnOnce(&dyn PdfiumLibraryBindings, FPDF_DOCUMENT) -> Result<usize>,
 ) -> Result<MemOpResult> {
-    let before = materialize_stores(stores, docs, doc_id)?.to_vec();
+    let before = materialize_stores(st)?.to_vec();
     unsafe {
         let raw = load_raw_doc(bindings, &before)?;
         let count = match edit(bindings, raw) {
@@ -301,8 +388,12 @@ pub(crate) fn writeback_edit_mem(
             }
         };
         bindings.FPDF_CloseDocument(raw);
-        stores.insert(doc_id, Arc::new(after.clone()));
-        Ok(MemOpResult { before, after, count })
+        st.stores = Some(Arc::new(after.clone()));
+        Ok(MemOpResult {
+            before,
+            after,
+            count,
+        })
     }
 }
 
@@ -317,13 +408,11 @@ pub(crate) fn writeback_edit_mem(
 /// 目标序，例如 0 基 [2,4,1,3] → 1 基段 "3","5","2","4" 逐段 import 成 [2,4,1,3]）——
 /// 与 [`WorkerMsg::ExtractPage`] 同 fps 精度/保真口径（pdfium 重新编码，不做字节级保真）。
 pub(crate) fn reorder_edit_mem(
-    stores: &mut HashMap<DocId, Arc<Vec<u8>>>,
-    docs: &HashMap<DocId, PdfDocument<'_>>,
+    st: &mut DocState<'_>,
     bindings: &dyn PdfiumLibraryBindings,
-    doc_id: DocId,
     new_order: Vec<usize>,
 ) -> Result<MemOpResult> {
-    let before = materialize_stores(stores, docs, doc_id)?.to_vec();
+    let before = materialize_stores(st)?.to_vec();
     unsafe {
         let raw = load_raw_doc(bindings, &before)?;
         let count = bindings.FPDF_GetPageCount(raw) as usize;
@@ -336,7 +425,10 @@ pub(crate) fn reorder_edit_mem(
             return fail(
                 bindings,
                 raw,
-                anyhow!("重排页序长度应为 {count}（当前页数），实际 {}", new_order.len()),
+                anyhow!(
+                    "重排页序长度应为 {count}（当前页数），实际 {}",
+                    new_order.len()
+                ),
             );
         }
         // ② 每值 < n 且 0..n 各恰一次（全排列校验：重复或缺失都拒绝）
@@ -378,8 +470,12 @@ pub(crate) fn reorder_edit_mem(
         bindings.FPDF_CloseDocument(raw);
         // 重排只改变页序，总页数不变。
         let new_count = count;
-        stores.insert(doc_id, Arc::new(after.clone()));
-        Ok(MemOpResult { before, after, count: new_count })
+        st.stores = Some(Arc::new(after.clone()));
+        Ok(MemOpResult {
+            before,
+            after,
+            count: new_count,
+        })
     }
 }
 
@@ -392,10 +488,8 @@ pub(crate) fn reorder_edit_mem(
 /// 一致）；每页新 /Rotate = `(GetRotation + quarter).rem_euclid(4)`，恒在 0..=3。旋转不改
 /// 页数。`quarter ≡ 0 (mod 4)` = 无操作快道：/Rotate 恒不变 → 不重编码、原镜像直返。
 pub(crate) fn rotate_edit_mem(
-    stores: &mut HashMap<DocId, Arc<Vec<u8>>>,
-    docs: &HashMap<DocId, PdfDocument<'_>>,
+    st: &mut DocState<'_>,
     bindings: &dyn PdfiumLibraryBindings,
-    doc_id: DocId,
     pages: &[usize],
     quarter: i32,
 ) -> Result<MemOpResult> {
@@ -403,7 +497,7 @@ pub(crate) fn rotate_edit_mem(
     // quarter ≡ 0（mod 4）= 无操作：任何页新 /Rotate = 原值，直接原镜像直返（after == before，
     // 不触发 SaveAsCopy 重编码）。文档不存在等错误仍经 materialize_stores 上抛。
     if rot_step == 0 {
-        let before = materialize_stores(stores, docs, doc_id)?;
+        let before = materialize_stores(st)?;
         let count = unsafe {
             let raw = load_raw_doc(bindings, &before)?;
             let n = bindings.FPDF_GetPageCount(raw) as usize;
@@ -416,7 +510,7 @@ pub(crate) fn rotate_edit_mem(
             count,
         });
     }
-    writeback_edit_mem(stores, docs, bindings, doc_id, |b, raw| {
+    writeback_edit_mem(st, bindings, |b, raw| {
         let count = unsafe { b.FPDF_GetPageCount(raw) } as usize;
         // 逐页校验 + 去重（先完整校验再动手：任一非法 → 整个操作 Err、零副作用）。
         let mut target: Vec<usize> = Vec::with_capacity(pages.len());
@@ -449,6 +543,48 @@ pub(crate) fn rotate_edit_mem(
 /// 一次性 OOM。量级对齐同仓图片浏览器的 `DECODE_DISPLAY_MAX_BYTES`（512MB）。
 pub const PDF_MERGE_MAX_SRC_BYTES: u64 = 512 * 1024 * 1024;
 
+/// 把 `seq` 中自 `*next` 起的「下一段值连续升序页」经 `FPDF_ImportPages` append 进目标文档
+/// `dst`（`*dest_count` = 目标文档当前页数 = 插入位，逐段追加语义），随后 `*next` 推进到
+/// 段后、`*dest_count` 累加段长。段 = `seq` 自 `*next` 起最长「相邻值差 1」的连续段；
+/// pagerange 为 1 基页码串（单页段 "a"、多页连续段 "a-b"，升序连续段，符合
+/// `FPDF_ImportPages` 的 pagerange 语法）。
+///
+/// **分段基准 = 原整段导入（[`new_doc_importing_seq`] 与 [`PendingExport::step_import`] 共用）**
+/// ——导出步化后逐段 `FPDF_ImportPages` 的调用序列/参数与同步路径逐字节一致，保证导出
+/// 字节结果与错误语义（[`fpdf_last_error`] 文案）逐字不变。失败 Err（文案与同步路径一致）。
+fn import_one_segment(
+    bindings: &dyn PdfiumLibraryBindings,
+    dst: FPDF_DOCUMENT,
+    raw_src: FPDF_DOCUMENT,
+    seq: &[usize],
+    next: &mut usize,
+    dest_count: &mut c_int,
+) -> Result<()> {
+    let start = seq[*next];
+    let mut j = *next;
+    while j + 1 < seq.len() && seq[j + 1] == seq[j] + 1 {
+        j += 1;
+    }
+    let start1 = start + 1;
+    let end1 = seq[j] + 1;
+    let range = if start1 == end1 {
+        format!("{start1}")
+    } else {
+        format!("{start1}-{end1}")
+    };
+    let r = unsafe { bindings.FPDF_ImportPages(dst, raw_src, &range, *dest_count) };
+    if !bindings.is_true(r) {
+        return Err(anyhow!(
+            "提取导入失败（FPDF_GetLastError={}）",
+            fpdf_last_error(bindings)
+        ));
+    }
+    // 段长 = j - *next + 1（值连续升序段），已 append 进目标文档。
+    *dest_count += (j - *next + 1) as c_int;
+    *next = j + 1;
+    Ok(())
+}
+
 /// 按「0 基页数组 `seq`（目标输出序）」把 `raw_src` 的页逐「值连续的升序段」import 追加进
 /// **新建** raw 文档，成功回传新文档句柄（调用方负责 `FPDF_CloseDocument`；失败分支内部已
 /// 关闭）。`seq` 须已校验（逐值 < src 页数、去重、非空）。`FPDF_ImportPages` 的 `index` 是
@@ -464,85 +600,192 @@ pub(crate) fn new_doc_importing_seq(
         if dst.is_null() {
             return Err(anyhow!("FPDF_CreateNewDocument 失败"));
         }
-        let mut ok = true;
-        let mut i = 0usize;
+        let mut next = 0usize;
         let mut dest_count: c_int = 0;
-        while i < seq.len() {
-            let start = seq[i];
-            let mut j = i;
-            while j + 1 < seq.len() && seq[j + 1] == seq[j] + 1 {
-                j += 1;
+        // 同步路径：全部分段一次导入；失败 → 关 dst、Err 文案与步化导出逐字一致。
+        while next < seq.len() {
+            if let Err(e) =
+                import_one_segment(bindings, dst, raw_src, seq, &mut next, &mut dest_count)
+            {
+                bindings.FPDF_CloseDocument(dst);
+                return Err(e);
             }
-            // pagerange 为 1 基页码串：单页段 "a"，多页连续段 "a-b"（升序连续段，符合
-            // FPDF_ImportPages 的 pagerange 语法）。
-            let start1 = start + 1;
-            let end1 = seq[j] + 1;
-            let range = if start1 == end1 {
-                format!("{start1}")
-            } else {
-                format!("{start1}-{end1}")
-            };
-            let r = bindings.FPDF_ImportPages(dst, raw_src, &range, dest_count);
-            if !bindings.is_true(r) {
-                ok = false;
-                break;
-            }
-            // 段长 = j - i + 1（值连续升序段），已 append 进目标文档。
-            dest_count += (j - i + 1) as c_int;
-            i = j + 1;
-        }
-        if !ok {
-            bindings.FPDF_CloseDocument(dst);
-            return Err(anyhow!("提取导入失败（FPDF_GetLastError={}）", fpdf_last_error(bindings)));
         }
         Ok(dst)
     }
 }
 
-/// worker 内「多页提取到新文件」（[`WorkerMsg::ExportPages`]）：严格校验（每页 < 当前页数、
-/// 去重、非空；非法 → Err）→ 新建 raw 文档按给定序逐段 import → 落盘 `out_path`。
-/// **不改变当前文档 / 不更新 stores**（副本语义）。成功回传写入文件的页数（= 去重后页数）。
-pub(crate) fn export_pages_to_file(
-    stores: &mut HashMap<DocId, Arc<Vec<u8>>>,
-    docs: &HashMap<DocId, PdfDocument<'_>>,
-    bindings: &dyn PdfiumLibraryBindings,
-    doc_id: DocId,
-    pages: &[usize],
-    out: &Path,
-) -> Result<usize> {
-    let bytes = materialize_stores(stores, docs, doc_id)?;
-    unsafe {
-        let raw = load_raw_doc(bindings, &bytes)?;
-        let count = bindings.FPDF_GetPageCount(raw) as usize;
-        let fail = |bindings: &dyn PdfiumLibraryBindings, raw: FPDF_DOCUMENT, e: anyhow::Error| {
-            bindings.FPDF_CloseDocument(raw);
-            Err(e)
-        };
-        // 严格校验（K122/K124）：逐页 < 当前页数、去重（保留首次出现序）、非空。
-        let mut seq: Vec<usize> = Vec::with_capacity(pages.len());
-        for &p in pages.iter() {
-            if p >= count {
-                return fail(
-                    bindings,
-                    raw,
-                    anyhow!("提取页码越界：第 {p} 页（共 {count} 页）"),
-                );
+/// 导出分片阶段（[`PendingExport`]）：`Setup` = 首片待建（用登记时快照载入/校验/建目标
+/// 文档）；`Importing` = 已建、逐段 `FPDF_ImportPages` 导入中。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExportPhase {
+    Setup,
+    Importing,
+}
+
+/// 在途「导出到新文件」分片状态（[`WorkerMsg::ExportPages`] 的步骤化承载）：把原本整本
+/// 同步的「载入 raw → 逐段导入 → `FPDF_SaveAsCopy` 落盘 → 回传」拆成主循环里**按片推进**
+/// 的状态机——每片只做一件事（建状态 / 一段导入 / 收尾落盘）后回主循环 `continue`，让
+/// render/mid/thumb 瓦片在导出期间插队（长档导出不再一次饿死全部栅格化，滚动/翻页不冻结）。
+///
+/// **快照语义**：stores 快照（[`materialize_stores`]）在**登记时刻**于 drain_rest 取好，
+/// 以 [`Self::snapshot`] 持有——导出快照 = 登记时刻；登记后到达的任何写回/Close 都影响
+/// 不到本导出（用快照把导入+落盘续完），对齐旧同步路径「导出不可被打断」语义。
+///
+/// 语义锁死：**不重写导出算法**，只把既有子操作按片让出 CPU——分段基准与
+/// [`new_doc_importing_seq`] 完全相同（共用 [`import_one_segment`]，逐段 `FPDF_ImportPages`
+/// 的调用序列与参数与同步路径逐字节一致），错误文案（越界/空清单/导入失败/建新文档失败）
+/// 逐字不变，落盘仍走原子 [`save_raw_doc_to_file`]。
+///
+/// 生命周期：`raw_src`（源）/`dst`（目标新文档）两柄跨片持有，[`Drop`] 兜底关闭——任何
+/// 中止/错误路径（导入失败、落盘失败）都不泄漏句柄、目标文件不受影响。结果经 `tx` 原样
+/// 回传：成功 = 去重后页数；失败/中止 = `Err`。
+pub(crate) struct PendingExport<'a> {
+    /// 登记时刻取的 stores 快照（`Arc<Vec<u8>>` 零拷贝共享源镜像，与 `DocState::stores`
+    /// 同份 Arc）：**导出快照 = 登记时刻**，此后到达的任何写回/Close 都影响不到本导出
+    ///（本状态用快照把导入+落盘续完，对齐旧同步路径「导出不可被打断」语义）。
+    snapshot: Arc<Vec<u8>>,
+    /// pdfium 绑定（`FPDF_*` 句柄操作与 [`Drop`] 关柄共用；与 [`DocState`] 同源 borrow）。
+    bindings: &'a dyn PdfiumLibraryBindings,
+    /// 原始导出请求页数组（首片 [`Self::begin`] 严格校验/去重用）。
+    pages: Vec<usize>,
+    /// 已校验/去重后的导出页序（0 基、首次出现序）；逐段导入消费、收尾回传其长度。
+    seq: Vec<usize>,
+    /// 目标输出文件路径（收尾 [`Self::finish`] → [`save_raw_doc_to_file`] 用）。
+    out: PathBuf,
+    /// 结果回传通道（worker → view）：完成回传 `Ok(seq.len())`、中止/失败回传 `Err`。
+    pub(crate) tx: mpsc::Sender<Result<usize>>,
+    /// 已 [`load_raw_doc`] 载入的源 raw 句柄（`Drop` 时 `FPDF_CloseDocument`）。
+    raw_src: FPDF_DOCUMENT,
+    /// 新建的目标文档句柄（`FPDF_CreateNewDocument`，`Drop` 时 `FPDF_CloseDocument`）。
+    dst: FPDF_DOCUMENT,
+    /// 待导入段的游标（指向 [`seq`] 中下一「值连续升序段」的首下标）。
+    next: usize,
+    /// 已导入进 [`dst`] 的页数（= 下一段 `FPDF_ImportPages` 的插入位，追加语义）。
+    dest_count: c_int,
+    /// 当前阶段。
+    pub(crate) phase: ExportPhase,
+}
+
+impl<'a> PendingExport<'a> {
+    /// 登记一宗导出请求（零句柄、`phase = Setup`）：**快照由调用方在登记处先行取好**
+    ///（[`materialize_stores`]，见 drain_rest 的 ExportPages 分支），本函数只存快照 + 记账，
+    /// 为 O(1) 纯记账不占 pdfium 时隙；此后由主循环步骤 4.7 首片 [`Self::begin`] 用快照
+    /// 载入/校验/建目标文档后逐段导入。
+    pub(crate) fn new_request(
+        bindings: &'a dyn PdfiumLibraryBindings,
+        pages: Vec<usize>,
+        out: PathBuf,
+        tx: mpsc::Sender<Result<usize>>,
+        snapshot: Arc<Vec<u8>>,
+    ) -> Self {
+        Self {
+            snapshot,
+            bindings,
+            pages,
+            seq: Vec::new(),
+            out,
+            tx,
+            raw_src: std::ptr::null_mut(),
+            dst: std::ptr::null_mut(),
+            next: 0,
+            dest_count: 0,
+            phase: ExportPhase::Setup,
+        }
+    }
+
+    /// 执行首片（`phase = Setup`）：**用登记时刻的 [`Self::snapshot`]**（非再次物化 stores，
+    /// 见 drain_rest 登记处）→ [`load_raw_doc`] 载入自有 raw 句柄 → 严格校验（逐页 < 当前
+    /// 页数、去重保留首次出现序、非空）→ 建目标文档并转 `Importing`。失败 → 返回原样 `Err`
+    ///（文案与同步导出逐字一致；句柄已关/未开、目标文件未产生），**不向 `tx` 回传**——由
+    /// 调用方收到 `Err` 后经 `tx` 回传（本函数不消费 `tx`）。
+    pub(crate) fn begin(&mut self) -> Result<()> {
+        debug_assert_eq!(self.phase, ExportPhase::Setup);
+        let bindings = self.bindings;
+        unsafe {
+            let raw = load_raw_doc(bindings, &self.snapshot)?;
+            let count = bindings.FPDF_GetPageCount(raw) as usize;
+            // 严格校验（K122/K124）：逐页 < 当前页数、去重（保留首次出现序）、非空。
+            let mut seq: Vec<usize> = Vec::with_capacity(self.pages.len());
+            for &p in self.pages.iter() {
+                if p >= count {
+                    let e = anyhow!("提取页码越界：第 {p} 页（共 {count} 页）");
+                    bindings.FPDF_CloseDocument(raw);
+                    return Err(e);
+                }
+                if !seq.contains(&p) {
+                    seq.push(p);
+                }
             }
-            if !seq.contains(&p) {
-                seq.push(p);
+            if seq.is_empty() {
+                let e = anyhow!("提取页清单为空（须至少 1 页）");
+                bindings.FPDF_CloseDocument(raw);
+                return Err(e);
+            }
+            let dst = bindings.FPDF_CreateNewDocument();
+            if dst.is_null() {
+                let e = anyhow!("FPDF_CreateNewDocument 失败");
+                bindings.FPDF_CloseDocument(raw);
+                return Err(e);
+            }
+            self.seq = seq;
+            self.raw_src = raw;
+            self.dst = dst;
+            self.next = 0;
+            self.dest_count = 0;
+            self.phase = ExportPhase::Importing;
+            Ok(())
+        }
+    }
+
+    /// 逐段导入：仅 `Importing` 相调用，把 [`seq`] 中「下一段值连续升序页」append 进目标
+    /// 文档。返回 `false` = 全部段已导完（可 [`Self::finish`]）；`true` = 还有段，回主循环
+    /// 等下一片让瓦片插队。导入失败返回 `Err`（文案与同步路径逐字一致；调用方把它经 `tx`
+    /// 回传后本状态 Drop 关柄）。
+    pub(crate) fn step_import(&mut self) -> Result<bool> {
+        debug_assert_eq!(self.phase, ExportPhase::Importing);
+        if self.next >= self.seq.len() {
+            return Ok(false);
+        }
+        import_one_segment(
+            self.bindings,
+            self.dst,
+            self.raw_src,
+            &self.seq,
+            &mut self.next,
+            &mut self.dest_count,
+        )?;
+        Ok(true)
+    }
+
+    /// 收尾落盘（全部段导完后调用）：目标文档 `FPDF_SaveAsCopy` 原子落盘 `out` → 关两柄 →
+    /// 回传 `Ok(seq.len())`（去重后页数）。落盘失败回传原样 `Err`（文案与同步路径逐字一致）。
+    pub(crate) fn finish(&mut self) -> Result<usize> {
+        debug_assert_eq!(self.phase, ExportPhase::Importing);
+        // 收尾即关柄：先取空两柄（置 null，[`Drop`] 不再重复关），再保存+关闭。
+        let raw = std::mem::replace(&mut self.raw_src, std::ptr::null_mut());
+        let dst = std::mem::replace(&mut self.dst, std::ptr::null_mut());
+        let res = unsafe { save_raw_doc_to_file(self.bindings, dst, &self.out) };
+        unsafe {
+            self.bindings.FPDF_CloseDocument(dst);
+            self.bindings.FPDF_CloseDocument(raw);
+        }
+        res.map(|()| self.seq.len())
+    }
+}
+
+impl Drop for PendingExport<'_> {
+    fn drop(&mut self) {
+        // 兜底关柄：`finish` 已把两柄置 null（这里跳过）；其余中止/错误路径（导入失败、
+        // 落盘失败）在此释放，防句柄泄漏且目标文件不受影响。
+        unsafe {
+            if !self.dst.is_null() {
+                self.bindings.FPDF_CloseDocument(self.dst);
+            }
+            if !self.raw_src.is_null() {
+                self.bindings.FPDF_CloseDocument(self.raw_src);
             }
         }
-        if seq.is_empty() {
-            return fail(bindings, raw, anyhow!("提取页清单为空（须至少 1 页）"));
-        }
-        let dst = match new_doc_importing_seq(bindings, raw, &seq) {
-            Ok(d) => d,
-            Err(e) => return fail(bindings, raw, e),
-        };
-        let res = save_raw_doc_to_file(bindings, dst, out);
-        bindings.FPDF_CloseDocument(dst);
-        bindings.FPDF_CloseDocument(raw);
-        res.map(|()| seq.len())
     }
 }
 
@@ -558,25 +801,26 @@ pub struct MemOpResult {
     pub count: usize,
 }
 
-/// worker 内“载入 raw 句柄 → edit 修改 → 落盘 → 收尾”的统一骨架。
+/// worker 内“载入 raw 句柄 → edit 修改 → 重编码内存 bytes（**零磁盘**）”的统一骨架。
+///
+/// 仅产出内存产物 `(new_bytes, count)`，**不落盘、不动 stores**——磁盘写 + stores 更新 +
+/// view 回传由 parser 侧在独立 IO 线程落盘完成后统一收口（见 [`WriteIoDriver`] 与
+/// parser.rs `drain_write_io`）。语义与旧同步 `writeback_edit` **逐字节一致**：
+/// `new_bytes` = 同一份 `save_raw_doc_to_bytes` 重编码产物，写出的文件字节不变；只是
+/// 「落盘成功才更新 stores / 才回传 Ok」的现状语义被推迟到 IO 完成那一刻执行。
 ///
 /// - `edit` 闭包在 raw 句柄上做修改并返回「结果数」（注释条数 / 新页数）；
-/// - 成功路径：先经 [`save_raw_doc_to_bytes`] 在 raw 仍活时把新内容重编码成内存 bytes，
-///   再经 [`write_bytes_atomic`] 原子落到 `output_path`（同卷 temp + commit_rename），
-///   最后用**同一份 bytes** 更新内存镜像（后续操作基于新内容）——免落盘后 `std::fs::read`
-///   整文件回读；
-/// - 失败路径：关闭 raw 句柄后原样上抛，目标文件不受影响。
+/// - 成功：raw 仍活时经 [`save_raw_doc_to_bytes`] 重编码成内存 bytes（SaveAsCopy 须在
+///   CloseDocument 前调用），返回 `(bytes, count)`；
+/// - 失败路径：关闭 raw 句柄后原样上抛，stores / 目标文件不受影响。
 ///
 /// T3：源镜像先经 [`materialize_stores`] 惰性取（缺镜像即从 live doc SaveAsCopy 物化一次）。
-pub(crate) fn writeback_edit(
-    stores: &mut HashMap<DocId, Arc<Vec<u8>>>,
-    docs: &HashMap<DocId, PdfDocument<'_>>,
+pub(crate) fn writeback_edit_prepare(
+    st: &mut DocState<'_>,
     bindings: &dyn PdfiumLibraryBindings,
-    doc_id: DocId,
-    output_path: &Path,
     edit: impl FnOnce(&dyn PdfiumLibraryBindings, FPDF_DOCUMENT) -> Result<usize>,
-) -> Result<usize> {
-    let bytes = materialize_stores(stores, docs, doc_id)?;
+) -> Result<(Vec<u8>, usize)> {
+    let bytes = materialize_stores(st)?;
     unsafe {
         let raw = load_raw_doc(bindings, &bytes)?;
         let result_out = match edit(bindings, raw) {
@@ -589,22 +833,147 @@ pub(crate) fn writeback_edit(
                         return Err(e);
                     }
                 };
-                // 原子落盘（同卷 temp + commit_rename，语义与 save_raw_doc_to_file 逐字一致）。
-                if let Err(e) = write_bytes_atomic(output_path, &new_bytes) {
-                    bindings.FPDF_CloseDocument(raw);
-                    return Err(e);
-                }
-                // 直接用同一份 bytes 更新内存镜像（后续写回/重载基于新内容），免整文件回读。
-                stores.insert(doc_id, Arc::new(new_bytes));
-                n
+                bindings.FPDF_CloseDocument(raw);
+                (new_bytes, n)
             }
             Err(e) => {
                 bindings.FPDF_CloseDocument(raw);
                 return Err(e);
             }
         };
-        bindings.FPDF_CloseDocument(raw);
         Ok(result_out)
+    }
+}
+
+/// worker 内“保存”（[`WorkerMsg::Save`]）的**内存准备**：惰性物化 stores → 载入自有 raw
+/// 句柄 → `FPDF_SaveAsCopy` 重编码成内存 bytes（等价旧同步路径写出的字节，零磁盘）。
+/// 不动 stores、不落盘；落盘由 parser 侧经 IO 线程完成。
+pub(crate) fn writeback_save_prepare(
+    st: &mut DocState<'_>,
+    bindings: &dyn PdfiumLibraryBindings,
+) -> Result<Vec<u8>> {
+    let bytes = materialize_stores(st)?;
+    unsafe {
+        let raw = load_raw_doc(bindings, &bytes)?;
+        let out = save_raw_doc_to_bytes(bindings, raw);
+        bindings.FPDF_CloseDocument(raw);
+        out
+    }
+}
+
+/// worker 内“提取单页”（[`WorkerMsg::ExtractPage`]）的**内存准备**：物化 stores → 载入
+/// 自有 raw 文档 → 新建目标文档并 `FPDF_ImportPages` 单页 → 重编码成内存 bytes（等价旧
+/// 同步路径写出的字节，零磁盘）。不动 stores、不落盘。
+pub(crate) fn writeback_extract_prepare(
+    st: &mut DocState<'_>,
+    bindings: &dyn PdfiumLibraryBindings,
+    index: usize,
+) -> Result<Vec<u8>> {
+    let bytes = materialize_stores(st)?;
+    unsafe {
+        let raw_src = load_raw_doc(bindings, &bytes)?;
+        let raw_dst = bindings.FPDF_CreateNewDocument();
+        if raw_dst.is_null() {
+            bindings.FPDF_CloseDocument(raw_src);
+            return Err(anyhow!("FPDF_CreateNewDocument 失败"));
+        }
+        // pagerange 为 1 基页码串；index=0 表示插入到新文档开头
+        let range = (index + 1).to_string();
+        let ok = bindings.FPDF_ImportPages(raw_dst, raw_src, &range, 0);
+        if !bindings.is_true(ok) {
+            bindings.FPDF_CloseDocument(raw_dst);
+            bindings.FPDF_CloseDocument(raw_src);
+            return Err(anyhow!("提取第 {index} 页失败"));
+        }
+        let out = save_raw_doc_to_bytes(bindings, raw_dst);
+        bindings.FPDF_CloseDocument(raw_dst);
+        bindings.FPDF_CloseDocument(raw_src);
+        out
+    }
+}
+
+/// worker 内“拆分”（[`WorkerMsg::SplitToFile`]）的**内存准备**：物化 stores → 载入自有 raw
+/// 句柄 → 校验 → 建目标文档并逐段导入拆分区间 → 重编码成 `extracted`（等价旧
+/// `save_raw_doc_to_file(dst, out)` 写出的字节）→ 从 raw 移除区间 → 重编码出 `after` 镜像。
+///
+/// 全部 FPDF 工作在 worker 完成、**零磁盘**；返回 `(extracted, written, mem)`：
+/// - `extracted` = 拆分出的区段内容（待经 IO 线程落盘 `out`）；
+/// - `written` = 区段页数（IO 成功后回传 view 用）；
+/// - `mem` = 当前文档移除区间后的 `MemOpResult`（`before`/`after`/`count`，IO 成功后才
+///   提交 stores 并把 `after` 回传 view——保证「拆出文件真正落盘后当前文档才更新」语义，
+///   与旧同步路径「文件写失败 → 整个操作 Err、当前文档不变」逐字一致）。
+pub(crate) fn writeback_split_prepare(
+    st: &mut DocState<'_>,
+    bindings: &dyn PdfiumLibraryBindings,
+    start: usize,
+    end: usize,
+) -> Result<(Vec<u8>, usize, MemOpResult)> {
+    let before = materialize_stores(st)?.to_vec();
+    unsafe {
+        let raw = load_raw_doc(bindings, &before)?;
+        // 严格校验第一步（先校验后动手，防越界/空区间做无用功）：
+        let fail = |raw: FPDF_DOCUMENT, e: anyhow::Error| -> Result<(Vec<u8>, usize, MemOpResult)> {
+            bindings.FPDF_CloseDocument(raw);
+            Err(e)
+        };
+        let count = bindings.FPDF_GetPageCount(raw) as usize;
+        if start > end {
+            return fail(raw, anyhow!("拆分区间起点 {start} 不能大于终点 {end}"));
+        }
+        if end >= count {
+            return fail(
+                raw,
+                anyhow!("拆分区间越界：{start}..={end}（共 {count} 页）"),
+            );
+        }
+        let len = end - start + 1;
+        if len >= count {
+            return fail(
+                raw,
+                anyhow!("拆分将移除全部 {count} 页（须保留至少 1 页）"),
+            );
+        }
+        // ① 区间页按原序（升序连续段）建目标文档并重编码成内存 bytes（等价旧同步路径
+        //    `save_raw_doc_to_file(dst, out)` 写出的字节，零磁盘）。
+        let seq: Vec<usize> = (start..=end).collect();
+        let dst = match new_doc_importing_seq(bindings, raw, &seq) {
+            Ok(d) => d,
+            Err(e) => return fail(raw, e),
+        };
+        let extracted = match save_raw_doc_to_bytes(bindings, dst) {
+            Ok(b) => b,
+            Err(e) => {
+                bindings.FPDF_CloseDocument(dst);
+                return fail(raw, e);
+            }
+        };
+        bindings.FPDF_CloseDocument(dst);
+        // ② 从当前移除该区间：降序删（先删高位，低位下标不受已删高位位移影响——升序删会因
+        //    下标位移错删）。
+        let mut idx = end as c_int;
+        loop {
+            bindings.FPDFPage_Delete(raw, idx);
+            if idx == start as c_int {
+                break;
+            }
+            idx -= 1;
+        }
+        // ③ 剩余内容重编码成 after 镜像（= 旧 writeback_edit_mem 的 `after`，逐字节一致）。
+        let after = match save_raw_doc_to_bytes(bindings, raw) {
+            Ok(b) => b,
+            Err(e) => return fail(raw, e),
+        };
+        let new_count = bindings.FPDF_GetPageCount(raw) as usize;
+        bindings.FPDF_CloseDocument(raw);
+        Ok((
+            extracted,
+            seq.len(),
+            MemOpResult {
+                before,
+                after,
+                count: new_count,
+            },
+        ))
     }
 }
 
@@ -655,7 +1024,10 @@ pub(crate) fn apply_annotations_raw(
         if !(left.is_finite() && right.is_finite() && bottom.is_finite() && top.is_finite()) {
             unsafe { bindings.FPDFPage_CloseAnnot(annot) };
             unsafe { bindings.FPDF_ClosePage(page) };
-            return Err(anyhow!("写回注释：quad 坐标非法（第 {} 页）", item.page_index));
+            return Err(anyhow!(
+                "写回注释：quad 坐标非法（第 {} 页）",
+                item.page_index
+            ));
         }
         let rect = FS_RECTF {
             left,
@@ -667,10 +1039,14 @@ pub(crate) fn apply_annotations_raw(
             bindings.FPDFAnnot_SetRect(annot, &rect);
             for q in &item.quads {
                 let qp = FS_QUADPOINTSF {
-                    x1: q.x0, y1: q.y0, // 左下
-                    x2: q.x1, y2: q.y0, // 右下
-                    x3: q.x1, y3: q.y1, // 右上
-                    x4: q.x0, y4: q.y1, // 左上
+                    x1: q.x0,
+                    y1: q.y0, // 左下
+                    x2: q.x1,
+                    y2: q.y0, // 右下
+                    x3: q.x1,
+                    y3: q.y1, // 右上
+                    x4: q.x0,
+                    y4: q.y1, // 左上
                 };
                 bindings.FPDFAnnot_AppendAttachmentPoints(annot, &qp);
             }
@@ -731,7 +1107,10 @@ pub(crate) fn apply_annotations_raw(
                 bindings.FPDFPage_CloseAnnot(annot);
                 bindings.FPDF_ClosePage(page);
             }
-            return Err(anyhow!("写回注释：FPDFAnnot_SetAP 失败（第 {} 页）", item.page_index));
+            return Err(anyhow!(
+                "写回注释：FPDFAnnot_SetAP 失败（第 {} 页）",
+                item.page_index
+            ));
         }
         unsafe {
             bindings.FPDFPage_CloseAnnot(annot);
@@ -759,7 +1138,10 @@ const APOBJ_HIGHLIGHT_A: u32 = 110;
 
 /// 读回某页注释（only-read，走 pdfium-render 高层 `page.annotations()`；供测试断言/Phase B）。
 /// 只摘 Highlight/Underline/Strikeout 的几何：每个附件点多边形折算成 quad 包围盒（PDF 点）。
-pub(crate) fn read_annotations(doc: &PdfDocument<'_>, page_index: usize) -> Option<Vec<AnnotationInfo>> {
+pub(crate) fn read_annotations(
+    doc: &PdfDocument<'_>,
+    page_index: usize,
+) -> Option<Vec<AnnotationInfo>> {
     use PdfPageAnnotationType as T;
     let page = doc.pages().get(page_index as i32).ok()?;
     let mut out = Vec::new();
@@ -772,8 +1154,14 @@ pub(crate) fn read_annotations(doc: &PdfDocument<'_>, page_index: usize) -> Opti
         };
         let mut quads = Vec::new();
         for qp in a.attachment_points().iter() {
-            let (l, r) = (qp.left().value.min(qp.right().value), qp.left().value.max(qp.right().value));
-            let (b, t) = (qp.bottom().value.min(qp.top().value), qp.bottom().value.max(qp.top().value));
+            let (l, r) = (
+                qp.left().value.min(qp.right().value),
+                qp.left().value.max(qp.right().value),
+            );
+            let (b, t) = (
+                qp.bottom().value.min(qp.top().value),
+                qp.bottom().value.max(qp.top().value),
+            );
             quads.push(QuadPt {
                 x0: l,
                 y0: b,

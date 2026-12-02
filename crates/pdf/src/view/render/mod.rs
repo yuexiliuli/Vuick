@@ -88,6 +88,83 @@ pub(crate) fn page_base_image(
         .cloned()
 }
 
+/// [`page_base_chain`] 的选择结果（continuous 与 switch 单源共享，K153）：三态——
+/// - `base = Some`：单张整页底图（连续与切换覆盖层都直接显示同一 Arc）；
+/// - `base = None ∧ zoom_base_active`：`slot.zoom_base` 马赛克接管——**连续 body** 侧铺无缝
+///   马赛克；切换覆盖层结构只画单张整页图、不可画多片马赛克 → switch **不随本 base 降级
+///   None**，落到低于 cover 的首个在档图（中清 → 缩略，宁糊不白；overlay 是不透明遮罩、盖住
+///   body 无双影），见 `view/switch.rs::switch_body_base`；
+/// - `base = None ∧ ¬zoom_base_active`：全空（显示占位）。
+pub(crate) struct PageBaseSel {
+    /// 单张整页底图（cover_now → [zoom_base 马赛克不用] → cover_stale → prefetch → mid →
+    /// thumb；马赛克接管时 = None）。
+    pub base: Option<Arc<RenderImage>>,
+    /// 当前密度封面是否在位（`tiles_layer_allowed` 的 cover_now 门 / 马赛克接管判定用）。
+    pub cover_now: bool,
+    /// `slot.zoom_base` 是否非空（D2 高倍过渡活基；连续侧据此改铺马赛克）。
+    pub zoom_base_active: bool,
+}
+
+/// 页卡底图选择**全链**（D3 簇 2 单源）：把 continuous.rs `build_visible_page_cards` 的
+/// `slot_cover → prev_cover/cover_stale → prefetch_cover → mid → thumb` 选择与 **D2
+/// zoom_base 马赛克接管**判定收敛到一处——continuous 与 switch_body_base 都调用本函数，
+/// 防两路各自实现分叉（K153）。zoom_base 语义（既有 continuous 行为逐值保留）：
+/// zoom_base 非空**且当前密度 cover 缺失**时 `base = None`（马赛克接管，优先级高于
+/// cover_stale/prefetch/mid/thumb）；否则 `base` = 普通单张链。switch 对「接管」态
+/// **不再随 chain 降级 None**——落到低于 cover 的首个在档图（宁糊不白：overlay 不透明遮罩
+/// 无双影；见 `view/switch.rs::switch_body_base`）。
+pub(crate) fn page_base_chain(
+    slot: &Slot,
+    scale: f32,
+    card_w: f32,
+    dim: (f32, f32),
+    sf: f32,
+) -> PageBaseSel {
+    // D1 渲染门同源：cover_now 判定与派发侧同用 `cover_serves_scale`（cap 截断糊封面不当
+    // 当前密度），continuous 与 switch 共用——K153 防两路分叉。
+    let slot_cover = if cover_serves_current_density(slot.cover_scale, scale) {
+        slot.cover.clone()
+    } else {
+        None
+    };
+    // P1 ③（邻居降档封面入视防闪白）：密度不符但在位的低档封面与 prev_cover 同角色。
+    let slot_cover_stale = if slot_cover.is_some() || slot.cover_scale.abs() <= 1e-4 {
+        None
+    } else {
+        slot.cover.clone()
+    };
+    // F4 走廊预取过滤：仅**当前 cscale 密度** cover 在位才隐藏（与 collect_prefetch_cover_results
+    // 的「仅当前密度 cover 才弃」对称，让原地连续多档缩放的可见页能吃到 preview）。
+    let slot_prefetch = slot.prefetch_cover.clone().filter(|_| {
+        slot.cover.is_none() || (slot.cover_scale - cover_scale(dim, card_w, sf)).abs() > 1e-4
+    });
+    let cover_stale = slot.prev_cover.as_ref().or(slot_cover_stale.as_ref());
+    let cover_now = slot_cover.is_some();
+    let zoom_base_active = !slot.zoom_base.is_empty();
+    // 底图选择提前（本帧「同帧不混叠」门控的输入之一）：当前密度封面 → 旧密度封面拉伸兜底
+    // （prev_cover 平移过渡桥 / P1 ③ 低档在位封面）→ 空闲预取走廊封面 → 中清 → 缩略图。
+    // **zoom_base 接管**：armed 首帧把上一档真密度瓦片挪进 `zoom_base`（见 `harvest_zoom_base`），
+    // 过渡期屏显底 = 该**无缝马赛克**（密度 = 上一档 render_scale）——比 cap 4.0 的 cover_stale
+    // 更锐；此时不再让 page_base_image 选择 cover_stale/prefetch/mid/thumb（其各档 ≤4.0 密度），
+    // 故 `base = None`（连续侧改铺马赛克）。
+    let base = if zoom_base_active && slot_cover.is_none() {
+        None
+    } else {
+        page_base_image(
+            slot_cover.as_ref(),
+            cover_stale,
+            slot_prefetch.as_ref(),
+            slot.mid.as_ref(),
+            slot.thumb.as_ref(),
+        )
+    };
+    PageBaseSel {
+        base,
+        cover_now,
+        zoom_base_active,
+    }
+}
+
 /// 未就绪页占位底色 = **重着色后纸色**（2026-12-01 用户反馈 1）：与就绪内容**零亮度跳变**
 /// （占位与重着色画布色同源——深档滚入新页不再白块「闪」）；无重着色 = 白纸
 /// （[`ui::content_colors::PDF_PAPER_BG_LIGHT`]，Folio 一致——PDF 内容本体恒白）。

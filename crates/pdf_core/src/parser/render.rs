@@ -1,16 +1,17 @@
 //! 渲染簇：统一着色出口（[`finalize_render`]）+ `render_page / render_tile / render_mid /
 //! render_thumb` + 重着色刷新（[`recolored_entries`] / [`PendingRefresh`] /
-//! [`start_recolor_refresh`] / [`RECOLOR_BATCH_BYTES`]）+ worker 侧计时探针 [`timing`]。
+//! [`RECOLOR_BATCH_BYTES`]）+ worker 侧计时探针 [`timing`]（`RecolorRefresh` 登记逻辑随
+//! D2 单值化迁为 [`super::WorkerState::start_recolor_refresh`] 方法）。
 //!
 //! 跨簇可见性（模块重组）：根 `run` 调用 `render_page/render_tile/render_mid/render_thumb/
-//! recolored_entries/start_recolor_refresh` 与读取 `PendingRefresh` 字段、`RECOLOR_BATCH_BYTES`、
+//! recolored_entries` 与读取 `PendingRefresh` 字段、`RECOLOR_BATCH_BYTES`、
 //! `timing`（Open 计时）→ 以上升 `pub(crate)`；`render_page` 亦被 `grid::render_grid` 复用。
 //! `RawEntry`/`cache_raw`/`raw_cache_budget`（`cache` 簇）与交换数据型（`types` 簇）经根重导出。
 
 // 渲染内核逐参数传参 → 放行
 #![allow(clippy::too_many_arguments)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::sync::mpsc;
 
 use pdfium_render::prelude::*;
@@ -195,32 +196,9 @@ pub(crate) struct PendingRefresh {
     pub(crate) params: Option<RecolorParams>,
 }
 
-/// `RecolorRefresh` 的登记（sweep 与空闲 `rx.recv` 两处共用）：挂到 `pending_refresh`，
-/// 主循环随后按批分帧回传。**同参短路（worker 端双保险）**：与上次**已完成**的刷新参数
-/// 一致时直接断开通道（不重复回传同样内容）——view 侧同参已短路，此处防重复派发冗余。
-///
-/// 跨簇可见性（模块重组）：根 `run` 调用 → 升 `pub(crate)`。
-pub(crate) fn start_recolor_refresh(
-    pending_refresh: &mut Option<PendingRefresh>,
-    last_refreshed: &mut HashMap<DocId, Option<RecolorParams>>,
-    recolor: &HashMap<DocId, Option<RecolorParams>>,
-    doc_id: DocId,
-    keys: Vec<RecolorKey>,
-    tx: mpsc::Sender<RecolorEntry>,
-) {
-    let params = recolor.get(&doc_id).copied().flatten();
-    if last_refreshed.get(&doc_id).copied().flatten() == params {
-        // 同参短路：上次已用同参数完成过刷新 → 无新内容可回传。
-        drop(tx);
-        return;
-    }
-    *pending_refresh = Some(PendingRefresh {
-        doc_id,
-        keys: keys.into(),
-        tx,
-        params,
-    });
-}
+/// `RecolorRefresh` 的登记逻辑已随 D2 单值化**收进 [`super::WorkerState::start_recolor_refresh`]**
+/// （原 free fn 因 `recolor`/`last_refreshed` 内嵌 per-doc `DocState` 而迁为状态方法，
+/// sweep 与真空闲 `rx.recv` 经 [`super::WorkerState::apply_control_msg`] 单一入口调用）。
 
 /// worker 线程局部的「当前活跃页」缓存：持有最近一次渲染用过的 `(doc, page)` 的
 /// [`PdfPage`]，同键连续渲染（单页多瓦片 / 整页 / 缩略图）复用同一个已 `FPDF_LoadPage`
@@ -324,22 +302,8 @@ pub(crate) fn render_page(
     let luma = crate::recolor::luma_gate_active(recolor, gpu);
     // 未着色原图入缓存（单真值）+ 出口着色副本（切档可基于缓存 raw 重着色，不重调 pdfium）。
     let bgra = finalize_render(
-        cache,
-        kind,
-        req.page,
-        0,
-        0,
-        0,
-        0,
-        w as u32,
-        h as u32,
-        w as u32,
-        h as u32,
-        req.scale,
-        bgra,
-        recolor,
-        gpu,
-        luma,
+        cache, kind, req.page, 0, 0, 0, 0, w as u32, h as u32, w as u32, h as u32, req.scale, bgra,
+        recolor, gpu, luma,
     );
     if timing() {
         eprintln!(

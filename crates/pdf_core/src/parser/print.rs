@@ -10,13 +10,10 @@
 //! GetProcAddress 动态解析；
 //! StartDocW / DeleteDC / GetDeviceCaps 静态链接。
 
-use std::collections::HashMap;
-use std::sync::Arc;
-
 use anyhow::{Result, anyhow};
 use pdfium_render::prelude::*;
 
-use super::{DocId, PdfDocument};
+use super::{DocId, DocState};
 
 #[cfg(windows)]
 use std::os::raw::{c_int, c_void};
@@ -38,8 +35,7 @@ use crate::print::{PrintGeom, PrintTarget, compute_print_geometry, device_caps};
 /// 自有临时 raw doc（不动渲染中的 `PdfDocument`）。逐页查 `PrintCaps` → contain-fit 居中
 /// 几何 → 渲染 → `StartPage`/`EndPage`。`idx >= page_count` 守卫。
 pub(super) fn print_doc(
-    docs: &HashMap<DocId, PdfDocument<'_>>,
-    stores: &mut HashMap<DocId, Arc<Vec<u8>>>,
+    st: &mut DocState<'_>,
     fpdf: &dyn PdfiumLibraryBindings,
     doc_id: DocId,
     target: &PrintTarget,
@@ -47,26 +43,25 @@ pub(super) fn print_doc(
 ) -> Result<usize> {
     #[cfg(windows)]
     {
-        print_doc_win(docs, stores, fpdf, doc_id, target, pages)
+        print_doc_win(st, fpdf, doc_id, target, pages)
     }
     #[cfg(not(windows))]
     {
-        let _ = (docs, stores, fpdf, doc_id, target, pages);
+        let _ = (st, fpdf, doc_id, target, pages);
         Err(anyhow!("printing unsupported"))
     }
 }
 
 #[cfg(windows)]
 fn print_doc_win(
-    docs: &HashMap<DocId, PdfDocument<'_>>,
-    stores: &mut HashMap<DocId, Arc<Vec<u8>>>,
+    st: &mut DocState<'_>,
     fpdf: &dyn PdfiumLibraryBindings,
     doc_id: DocId,
     target: &PrintTarget,
     pages: &[usize],
 ) -> Result<usize> {
     // 取镜像（stores 优先，缺失从 live doc 物化）。
-    let bytes = materialize_stores(stores, docs, doc_id)?;
+    let bytes = materialize_stores(st)?;
     // 载入自有临时 raw doc；RawGuard 保证所有返回路径都关闭它（防句柄泄漏）。
     let raw = unsafe { load_raw_doc(fpdf, &bytes)? };
     struct RawGuard<'a>(&'a dyn PdfiumLibraryBindings, FPDF_DOCUMENT);

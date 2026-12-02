@@ -35,14 +35,8 @@ impl PdfViewer {
         let Some(worker) = self.worker.clone() else {
             return;
         };
-        let (vw, vh) = self.grid_viewport(window);
-        let layout = grid_layout(
-            self.grid_layout_dims(),
-            self.grid_card_width(),
-            GRID_GAP,
-            GRID_PADDING,
-            vw,
-        );
+        let vh = self.grid_viewport(window).1;
+        let layout = self.grid_layout_cached(Some(window));
         let offset = f32::from(-self.grid_scroll.offset().y);
         let Some((start, end)) = grid_visible_range(&layout, offset, vh) else {
             self.obs.grid_dispatch_order.clear();
@@ -308,14 +302,8 @@ impl PdfViewer {
             self.clear_grid_resources();
             return;
         }
-        let (vw, vh) = self.grid_viewport(window);
-        let layout = grid_layout(
-            self.grid_layout_dims(),
-            self.grid_card_width(),
-            GRID_GAP,
-            GRID_PADDING,
-            vw,
-        );
+        let vh = self.grid_viewport(window).1;
+        let layout = self.grid_layout_cached(Some(window));
         let offset = f32::from(-self.grid_scroll.offset().y);
         let band = grid_visible_range(&layout, offset, vh);
         let Some((start, end)) = band else {
@@ -405,15 +393,8 @@ impl PdfViewer {
             }
             return;
         }
-        let bw = f32::from(self.grid_scroll.bounds().size.width).max(1.0);
         let bh = f32::from(self.grid_scroll.bounds().size.height).max(1.0);
-        let layout = grid_layout(
-            self.grid_layout_dims(),
-            self.grid_card_width(),
-            GRID_GAP,
-            GRID_PADDING,
-            bw,
-        );
+        let layout = self.grid_layout_cached(None);
         let offset = f32::from(-self.grid_scroll.offset().y);
         let Some((k_start, k_end)) = grid_keep_range(&layout, offset, bh) else {
             // 视口在内容外/空布局：无保留窗可判 → 全留（重建后仍可复用）；在途/风暴照清。

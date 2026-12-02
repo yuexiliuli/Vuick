@@ -5,12 +5,20 @@ use super::super::*;
 
 impl PdfViewer {
     /// 设置阅读画布背景色。
+    ///
+    /// **notify 契约**：纯状态 setter，**不自 `notify`**（与 [`Self::set_recolor`] 的自
+    /// notify 不对称是有意的——本方法常与 `set_recolor` / 调用方手动 `cx.notify()` 成批
+    /// 配合，自 notify 会造成重复重绘）。调用方须自行触发重绘（如 `shell_pdf::bg::
+    /// apply_background` 内 `set_background`/`clear_background` + `set_recolor` 后统一
+    /// `cx.notify()`）。
     pub fn set_background(&mut self, bg: Hsla) {
         self.bg = Some(bg);
     }
     /// 清空显式画布背景（回退默认）：`bg` 置 `None` → render 回落 [`Self::default_canvas`]
     /// （= 跟随主题 `window_bg`）。PDF 右键「背景色 → 默认」用；主题切换时 default 档也
     /// 走它保持跟随（显式档跳过，见 chrome.rs `refresh_theme_ui` 守卫）。
+    /// **notify 契约**：同 [`Self::set_background`]（纯状态 setter，不自 notify，调用方
+    /// 自行触发重绘）。
     pub fn clear_background(&mut self) {
         self.bg = None;
     }

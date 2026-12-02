@@ -120,6 +120,9 @@ impl PdfViewer {
             return;
         }
         let from_view = self.switch_view(); // 调用方保证翻转前（旧态）
+        // 进网格 `from_opacity` 在捕捉期定（`from_rect ∩ 阅读视口`，全帧不变，K153）——
+        // pump 不再逐帧重算该不变量、只算 target 变项，几何逐字节不变。
+        let reading_vp = self.reading_viewport();
         let mut pages = Vec::new();
         if all_pages {
             // Folio 进网格：全部文档页（页序原样，无重映射），from = 旧阅读版式矩形。
@@ -128,13 +131,19 @@ impl PdfViewer {
                     continue;
                 };
                 let img = self.switch_body_base(page);
+                // Folio from_opacity：浏览页（from 落阅读视口）恒 1、其余 0，捕捉期即定。
+                let from_opacity = if rect_intersects(from_rect, reading_vp) {
+                    1.0
+                } else {
+                    0.0
+                };
                 pages.push(SwitchPage {
                     page,
                     from_rect,
                     to_rect: from_rect,
                     cur: from_rect,
                     img,
-                    from_opacity: 0.0, // 首 pump 按 from ∩ 阅读视口定
+                    from_opacity,
                     alpha: 0.0,
                 });
             }
@@ -214,39 +223,39 @@ impl PdfViewer {
             w: wb.size.width.as_f32(),
             h: wb.size.height.as_f32(),
         };
-        // Folio `from_opacity` 阅读视口：旧态页在**阅读滚动容器**内才可见（进网格后阅读容器
-        // 不重排 → bounds 保留；未布局回退窗口）。
-        let (rw, rh) = {
-            let bw = f32::from(self.scroll.bounds().size.width);
-            let bh = f32::from(self.scroll.bounds().size.height);
-            (
-                if bw > 0.0 { bw } else { wb.size.width.as_f32() },
-                if bh > 0.0 { bh } else { wb.size.height.as_f32() },
-            )
-        };
-        let reading_vp = Rect {
-            x: 0.0,
-            y: 0.0,
-            w: rw.max(1.0),
-            h: rh.max(1.0),
-        };
         let grid_entry = matches!(view, SwitchView::Grid);
+        // 重影/对不齐修复（2026-12-02）：`restore_pending` 置位期（翻转首帧 pump 先于
+        // `apply_restore_pending` 落地，滚动仍是旧态）用「restore 投影滚动」
+        // （`restore_target_scroll_y`，与 `apply_restore_pending` 逐式一致，K153）算每页
+        // `to`/可见带 → 翻转首帧 overlay 几何 == 落地后 body 几何（终态 `to`==body，零跳）；
+        // `cur = mix(from,to,投影)` 全程单调、无非单调回跳（旧行为：`to` 首帧按旧 Facing
+        // 滚动算 ≈+17061px，restore 落地后 next 帧 `to` 校正 → `cur` 回跳 ≈−329px = 重影）。
+        // 次帧（真实 app）restore 已落地 → `restore_pending` 置 None → 回落当前滚动（==投影）。
+        let projected_scroll = self
+            .restore_pending
+            .map(|(page, frac)| self.restore_target_scroll_y(page, frac));
         // 性能（2026-12-02）：进网格全页 capture 的逐帧几何 O(N²) 修复——每帧**只算一次**网格
         // 布局，复用给本帧全部网格几何（页矩形 / band / ready / 入口锚），消掉逐页重建
         // `grid_layout`（O(N)×N）+ 逐页 `grid_entry_scroll_off` 的双重 O(N²)；入参与渲染
-        // `grid_layout_cache` 逐式一致（K153 同输入 → 同值），几何逐字节不变。
+        // `grid_layout_cache` 逐式一致（K153 同输入 → 同值），几何逐字节不变。`from_opacity`
+        // 已在捕捉期按 `from_rect ∩ 阅读视口` 定（全帧不变），pump 只算 target 变项。
         let grid_layout_ctx = if grid_entry {
             Some(self.grid_layout_for(Some(window)))
         } else {
             None
         };
+        // 网格滚动偏移每帧只算一次（同输入同值，K153）逐页复用——免逐页再走
+        // `grid_band_offset_with`（其内含 `grid_entry_scroll_off_with` 的 O(N)），几何逐字节不变。
+        let grid_off = grid_layout_ctx
+            .as_ref()
+            .map(|layout| self.grid_band_offset_with(layout, Some(window)));
         for sp in &mut ov.pages {
-            let to = match &grid_layout_ctx {
-                Some(layout) => self
-                    .switch_page_rect_grid_with(layout, Some(window), sp.page)
+            let to = match (&grid_layout_ctx, grid_off) {
+                (Some(layout), Some(off)) => self
+                    .switch_page_rect_grid_off(layout, off, sp.page)
                     .unwrap_or(sp.from_rect),
-                None => self
-                    .switch_page_rect_v(view, Some(window), sp.page)
+                _ => self
+                    .switch_page_rect_v_with_scroll(view, Some(window), projected_scroll, sp.page)
                     .unwrap_or(sp.from_rect),
             };
             sp.to_rect = to;
@@ -258,9 +267,8 @@ impl PdfViewer {
             // Folio 透明度（transition.rs:127-131 逐式）：
             // alpha = from_opacity + (target − from_opacity)·p，target = to∩视口 ? 1 : 0（每帧判）。
             // 进网格 = 浏览页恒 1、视口外页 0 淡入到格、格位在网格视口外的页随滑出淡出；
-            // 阅读 / 退网格 = 恒 1（现状不变）。
+            // 阅读 / 退网格 = 恒 1（现状不变）。`from_opacity` 捕捉期已定 → pump 只算 target。
             if grid_entry {
-                sp.from_opacity = if rect_intersects(sp.from_rect, reading_vp) { 1.0 } else { 0.0 };
                 let target = if rect_intersects(sp.to_rect, ov.viewport) { 1.0 } else { 0.0 };
                 sp.alpha = sp.from_opacity + (target - sp.from_opacity) * s;
             } else {
@@ -271,28 +279,61 @@ impl PdfViewer {
         // A3（保留；**仅阅读态**）续拍段 merge 新带页进 overlay：目标带每帧重算（帧 2+ 布局
         // 已就位）→ 把「不在 ov.pages」的页以新模式几何 + 新态活底图追加（宁糊不白）——阅读
         // 翻转/退网格 to 带新进页提前可见；进网格全页 capture 已含、不跑。
-        if matches!(view, SwitchView::Reading(_)) {
-            if let Some((bs, be)) = self.switch_visible_band_v(view, Some(window)) {
-                for p in bs..=be {
-                    if p >= self.dims.len() {
-                        break;
+        // **A3 白帧守卫（2026-12-02 诊断机制①）**：翻转首帧 `restore_pending` 尚未被
+        // `apply_restore_pending`（ensure.rs，本帧 pump 之后）落地 → 滚动仍是旧 Facing 态，
+        // `switch_visible_band(Continuous)` 按旧滚动算出「非目标带、从未渲染」的页 → 其
+        // img=None → overlay 纸白块盖窗顶 1 帧。判定 = **restore 投影后带 ≠ 当前带**（restore
+        // 真会移动可见带）才跳帧；==（restore 不移动带，如已贴目标 / worker=None 合成夹具
+        // restore 永不落地但滚动本就正确）照常 merge——按带比对而非滚动像素比对，防 PAGE_PAD
+        // 级微差误判。跳帧后次帧 restore 已落地 → A3 按正确带 merge（滑动 400ms 内 1 帧
+        // 不可感知）。
+        if let Some(mode) = match view {
+            SwitchView::Reading(m) => Some(m),
+            SwitchView::Grid => None, // 进网格全页 capture 已含 → 不跑 A3
+        } {
+            let a3_stale = self.restore_pending.map_or(false, |(page, frac)| {
+                match (
+                    self.switch_visible_band(mode),
+                    self.switch_visible_band_with_scroll(
+                        mode,
+                        Some(self.restore_target_scroll_y(page, frac)),
+                    ),
+                ) {
+                    // 当前带可算且投影带不同 → 旧滚动将带算错，本帧跳过 A3。
+                    (Some(cur), Some(proj)) => cur != proj,
+                    // 当前带不可算（布局未装配）→ A3 本就 no-op，无需跳过。
+                    (None, _) => false,
+                    // 防呆：投影不可算（防御）→ 跳过（宁缺勿白）。
+                    (Some(_), None) => true,
+                }
+            });
+            if !a3_stale {
+                // 用投影/当前滚动算新带（restore 置位期 = 投影带，落地后 = 当前带；二者在
+                // pump 语义下同源，K153），新页 `to` 同用投影滚动——与主循环 `to` 同一几何源。
+                if let Some((bs, be)) = self.switch_visible_band_with_scroll(mode, projected_scroll) {
+                    for p in bs..=be {
+                        if p >= self.dims.len() {
+                            break;
+                        }
+                        if ov.pages.iter().any(|sp| sp.page == p) {
+                            continue;
+                        }
+                        let Some(to) = self
+                            .switch_page_rect_v_with_scroll(view, Some(window), projected_scroll, p)
+                        else {
+                            continue;
+                        };
+                        let img = self.switch_live_base_v(view, p);
+                        ov.pages.push(SwitchPage {
+                            page: p,
+                            from_rect: to,
+                            to_rect: to,
+                            cur: to,
+                            img,
+                            from_opacity: 1.0,
+                            alpha: 1.0,
+                        });
                     }
-                    if ov.pages.iter().any(|sp| sp.page == p) {
-                        continue;
-                    }
-                    let Some(to) = self.switch_page_rect_v(view, Some(window), p) else {
-                        continue;
-                    };
-                    let img = self.switch_live_base_v(view, p);
-                    ov.pages.push(SwitchPage {
-                        page: p,
-                        from_rect: to,
-                        to_rect: to,
-                        cur: to,
-                        img,
-                        from_opacity: 1.0,
-                        alpha: 1.0,
-                    });
                 }
             }
         }
@@ -369,8 +410,19 @@ impl PdfViewer {
 
     /// 阅读模式可见带（闭区间页下标）：Continuous = `keep_window`（页列虚拟化 ±MARGIN 窗）；
     /// Facing = `paged_visible_pages`（负偏移换算回布局坐标 ÷zoom）。滚动容器未布局
-    /// （`scroll.bounds()` 为 0）→ `None`（不建会话 / 不算就绪）。
+    /// （`scroll.bounds()` 为 0）→ `None`（不建会话 / 不算就绪）。用当前 `scroll` 偏移。
     fn switch_visible_band(&self, mode: PageMode) -> Option<(usize, usize)> {
+        self.switch_visible_band_with_scroll(mode, None)
+    }
+
+    /// 同 [`Self::switch_visible_band`]，但滚动偏移可覆写——`scroll_y_override` = 用给定
+    /// 滚动（A3 白帧守卫算「restore 投影后带」用）；`None` = 当前 `scroll` 偏移。两分支
+    /// 其余口径与当前滚动版逐式一致（K153 同函数同输入 → 同值）。
+    fn switch_visible_band_with_scroll(
+        &self,
+        mode: PageMode,
+        scroll_y_override: Option<f32>,
+    ) -> Option<(usize, usize)> {
         if self.dims.is_empty() {
             return None;
         }
@@ -379,7 +431,8 @@ impl PdfViewer {
                 if f32::from(self.scroll.bounds().size.height) <= 0.0 {
                     return None;
                 }
-                let scroll_y = f32::from(-self.scroll.offset().y);
+                let scroll_y =
+                    scroll_y_override.unwrap_or_else(|| f32::from(-self.scroll.offset().y));
                 let vh = f32::from(self.scroll.bounds().size.height);
                 let pw = self.page_width();
                 let (s, e) = keep_window(&self.dims, &self.page_tops, pw, scroll_y, vh);
@@ -395,12 +448,42 @@ impl PdfViewer {
                     return None;
                 }
                 let zoom = self.zoom.max(0.01);
-                let scroll_y = f32::from(-self.scroll.offset().y);
+                let scroll_y =
+                    scroll_y_override.unwrap_or_else(|| f32::from(-self.scroll.offset().y));
                 let vh = f32::from(self.scroll.bounds().size.height);
                 let scroll_y_fit = -(scroll_y.max(0.0) / zoom);
                 let vh_fit = vh / zoom;
                 crate::pdf::layout::paged_visible_pages(layout, scroll_y_fit, vh_fit, self.dims.len())
             }
+        }
+    }
+
+    /// `(page, frac)` 阅读进度恢复的**目标滚动 sy**（A3 白帧守卫算「restore 投影后可见带」
+    /// 用）。连续/分页两分支与 `ensure.rs::apply_restore_pending` **逐式一致**——本函数因
+    /// 改动文件范围限制留在 switch.rs（镜像 ensure 侧换算；若后续改动 ensure 侧公式须同步
+    /// 两处，K153）。paged 分支 `r = page_row_of(k)`、`sy = frac_to_offset(row_top, cell_h[k],
+    /// frac, zoom)`（行顶 + frac·该页自身高，×zoom，与 reading_progress 保存侧互逆，
+    /// `paged_max_scroll` 夹）；连续分支 `sy = top[k] + frac·disp_h[k]`（`total_height` 夹）。
+    fn restore_target_scroll_y(&self, page: usize, frac: f32) -> f32 {
+        let k = page.min(self.dims.len().saturating_sub(1));
+        if self.paged_mode_active()
+            && let Some(layout) = self.paged_layout_cell.borrow().as_ref()
+            && layout.cols > 0
+        {
+            let zoom = self.zoom.max(0.01);
+            let r = crate::pdf::layout::page_row_of(layout, k);
+            let row_top = layout.row_top[r];
+            let cell_h = layout
+                .cell_h
+                .get(k)
+                .copied()
+                .unwrap_or_else(|| layout.row_height(r));
+            crate::pdf::layout::frac_to_offset(row_top, cell_h, frac.clamp(0.0, 1.0), zoom)
+                .clamp(0.0, self.paged_max_scroll())
+        } else {
+            let disp_h = display_height(self.dims[k], self.page_width()).max(1.0);
+            let top = self.page_tops.get(k).copied().unwrap_or(0.0);
+            (top + frac.clamp(0.0, 1.0) * disp_h).min(self.total_height.max(0.0))
         }
     }
 
@@ -410,17 +493,10 @@ impl PdfViewer {
     /// 每帧只算一次，页矩形 / band / ready / 入口锚全帧共享——消除逐页重建 `grid_layout`
     /// 造成的 O(N²)。
     fn grid_layout_for(&self, window: Option<&Window>) -> GridLayout {
-        let vw = match window {
-            Some(w) => self.grid_viewport(w).0,
-            None => f32::from(self.grid_scroll.bounds().size.width).max(1.0),
-        };
-        grid_layout(
-            self.grid_layout_dims(),
-            self.grid_card_width(),
-            GRID_GAP,
-            GRID_PADDING,
-            vw,
-        )
+        // 并入网格布局单源访问器（方案包 A/D）：与渲染/调度共享 `grid_layout_cache`，
+        // vw 口径（Some → grid_viewport(w).0 / None → grid_scroll bounds 宽）与访问器
+        // 逐式一致（K153 同输入 → 同值，pump 每帧不再单独建布局）。
+        self.grid_layout_cached(window)
     }
 
     /// 网格可见带（闭区间页下标，B5）：`grid_layout_for`（当前视口/卡宽/`grid_layout_dims`）+
@@ -475,6 +551,20 @@ impl PdfViewer {
         }
     }
 
+    /// 阅读滚动视口矩形（捕捉期定 `from_opacity` 用）：滚动容器已布局 → 真实 bounds；
+    /// 未布局（bounds=0，进网格捕捉无窗口句柄、无窗口兜底可用）→ 回落 1×1（无页可交，
+    /// from_opacity 恒 0）。bounds > 0 时与 pump 旧公式逐式一致（K153 同输入 → 同值）。
+    fn reading_viewport(&self) -> Rect {
+        let bw = f32::from(self.scroll.bounds().size.width);
+        let bh = f32::from(self.scroll.bounds().size.height);
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            w: bw.max(1.0),
+            h: bh.max(1.0),
+        }
+    }
+
     /// 视图分派：可见带。
     fn switch_visible_band_v(
         &self,
@@ -487,15 +577,32 @@ impl PdfViewer {
         }
     }
 
-    /// 页在指定视图的 root 覆盖层坐标显示矩形（视图分派）。
+    /// 页在指定视图的 root 覆盖层坐标显示矩形（视图分派；阅读滚动偏移 = 当前 `scroll`）。
     fn switch_page_rect_v(
         &self,
         view: SwitchView,
         window: Option<&Window>,
         page: usize,
     ) -> Option<Rect> {
+        self.switch_page_rect_v_with_scroll(view, window, None, page)
+    }
+
+    /// 同 [`Self::switch_page_rect_v`]，但**阅读模式**的滚动偏移可覆写——`scroll_y_override` =
+    /// 用给定滚动（pump 在 `restore_pending` 置位期算「restore 投影几何」用，镜像
+    /// `apply_restore_pending` 落地后 body 几何；`None` = 当前 `scroll` 偏移）。网格态忽略覆写、
+    /// 恒用网格滚动（`restore_pending` 只由阅读翻转 `set_page_mode` 置位，进网格不置位）。
+    /// 其余口径与当前滚动版逐式一致（K153 同函数同输入 → 同值）。
+    fn switch_page_rect_v_with_scroll(
+        &self,
+        view: SwitchView,
+        window: Option<&Window>,
+        scroll_y_override: Option<f32>,
+        page: usize,
+    ) -> Option<Rect> {
         match view {
-            SwitchView::Reading(mode) => self.switch_page_rect(mode, page),
+            SwitchView::Reading(mode) => {
+                self.switch_page_rect_with_scroll(mode, scroll_y_override, page)
+            }
             SwitchView::Grid => self.switch_page_rect_grid(window, page),
         }
     }
@@ -504,8 +611,21 @@ impl PdfViewer {
     /// 连续 = `column_left + x_zoom_offset + offset.x`、`y = [snap(content_y + scroll_y)
     /// − scroll_y] + offset.y`（snap 与渲染同式，防摘罩 ±0.5px pop）、`w = page_width`、
     /// `h = display_height`；Facing = `paged_display_rect`（水平按视口重算居中、含
-    /// x_zoom_offset）+ 同式 scroll 平移。
-    fn switch_page_rect(&self, mode: PageMode, page: usize) -> Option<Rect> {
+    /// x_zoom_offset）+ 同式 scroll 平移。`scroll_y_override` = 给定滚动偏移（正向下；
+    /// `None` = 当前 `scroll` 偏移——`scroll_y = −offset().y`、`offy = −scroll_y`，两分支其余
+    /// 逐式一致）。pump 在 `restore_pending` 置位期传投影滚动，使翻转首帧 `to`/可见带的
+    /// 几何 == `apply_restore_pending` 落地后 body 几何（重影/对不齐修复，2026-12-02）。
+    fn switch_page_rect_with_scroll(
+        &self,
+        mode: PageMode,
+        scroll_y_override: Option<f32>,
+        page: usize,
+    ) -> Option<Rect> {
+        // 覆写滚动或当前滚动换算；`offy` 与滚动位移成对替换（`None` 时与当前滚动版逐字节
+        // 相等：`offy = −(−offset().y) = offset().y`）。
+        let scroll_y = scroll_y_override.unwrap_or_else(|| f32::from(-self.scroll.offset().y));
+        let offx = f32::from(self.scroll.offset().x);
+        let offy = -scroll_y;
         match mode {
             PageMode::Continuous => {
                 let dim = *self.dims.get(page)?;
@@ -515,9 +635,6 @@ impl PdfViewer {
                 let content_y = *self.page_tops.get(page)?;
                 let w = pw;
                 let h = display_height(dim, pw);
-                let offx = f32::from(self.scroll.offset().x);
-                let offy = f32::from(self.scroll.offset().y);
-                let scroll_y = -offy;
                 let dom_top =
                     crate::pdf::layout::snap_to_device(content_y + scroll_y, self.scale_factor)
                         - scroll_y;
@@ -530,9 +647,6 @@ impl PdfViewer {
             }
             PageMode::Facing => {
                 let rect = self.paged_display_rect(page)?;
-                let offx = f32::from(self.scroll.offset().x);
-                let offy = f32::from(self.scroll.offset().y);
-                let scroll_y = -offy;
                 let dom_top =
                     crate::pdf::layout::snap_to_device(rect.y + scroll_y, self.scale_factor)
                         - scroll_y;
@@ -569,9 +683,20 @@ impl PdfViewer {
         window: Option<&Window>,
         page: usize,
     ) -> Option<Rect> {
-        let (x, y, w, h) = layout.cell_rect(page)?;
-        // 滚动偏移：与带计算同源（grid_band_offset_with）——entry 待消费用前瞻锚，首帧=次帧同几何防跳。
         let grid_off = self.grid_band_offset_with(layout, window);
+        self.switch_page_rect_grid_off(layout, grid_off, page)
+    }
+
+    /// **共享布局 + 共享网格滚动偏移变体**（pump 用，K153）：`grid_off` 由 pump 每帧
+    /// `grid_band_offset_with` 只算一次、逐页复用（下述 cell_rect 后的 y 偏移同一公式
+    /// 同输入 → 同值，几何逐字节不变），免逐页再调 `grid_band_offset_with`。
+    fn switch_page_rect_grid_off(
+        &self,
+        layout: &GridLayout,
+        grid_off: f32,
+        page: usize,
+    ) -> Option<Rect> {
+        let (x, y, w, h) = layout.cell_rect(page)?;
         Some(Rect {
             x,
             y: y + GRID_TOOLBAR_H - grid_off,
@@ -594,42 +719,43 @@ impl PdfViewer {
         }
     }
 
-    /// 页在**指定阅读模式**的 body 此刻显示底图（读侧 `page_base_image` 优先级链的逐字节
-    /// 复刻——与 body 页卡渲染**同一 Arc**，含 `slot_cover` 密度判定（D1 渲染门同源）与 F4
-    /// 走廊预取过滤）：①当前密度封面 → ②旧密度封面拉伸兜底（prev_cover 或 stale cover）→
-    /// ③空闲预取走廊封面 → ④中清 → ⑤缩略。**宁糊不白**：任何档有图即返回；仅五档全空
-    /// 才 `None`（纸白兜底，与 body 占位一致）。
+    /// 页在**指定阅读模式**的 body 此刻显示底图（与 body 页卡渲染**同一 Arc**，D3 簇 2
+    /// **单源 `page_base_chain`**——含 `slot_cover` 密度判定（D1 渲染门同源）与 F4 走廊预取
+    /// 过滤，与 continuous.rs `build_visible_page_cards` 共用一个纯函数，防 K153 两路分叉）。
+    /// ①当前密度封面 → ②旧密度封面拉伸兜底（prev_cover 或 stale cover）→ ③空闲预取走廊封面
+    /// → ④中清 → ⑤缩略。**宁糊不白**：任何档有图即返回；仅全空才 `None`（纸白兜底）。
+    /// **zoom_base 马赛克接管（2026-12-02 修复，D3 簇 2）**：`page_base_chain` 对**连续 body**
+    /// 的 armed 过渡期返回 `base = None ∧ zoom_base_active`（把上一档真密度瓦片挪进
+    /// `slot.zoom_base` 铺**无缝马赛克**当屏显底，比 cap 4.0 糊封面拉伸更锐）——那是连续侧
+    /// `has_base`/`zoom_base` 的马赛克语义（continuous.rs 独立处理，不受本函数影响）。**overlay
+    /// 覆盖层 = 不透明遮罩**（盖住 body，不存在 D3 担心的「body 马赛克双影」），且只能画单张整页
+    /// 图 → 此处**不随 chain 降级 None**，落到低于 cover 的首个在档图（中清 → 缩略 → 纸白），
+    /// 恢复「宁糊不白」——用户缩放过残留 zoom_base 再 Facing↔Continuous，overlay 页不再被降成
+    /// 纸白闪（HEAD 旧链不看 zoom_base、返回 `Some(mid)`）。对拍红测
+    /// `switch_mosaic_takeover_explicit_degrade_matches_chain`。
     fn switch_body_base(&self, page: usize) -> Option<Arc<RenderImage>> {
         let slot = self.slots.get(page)?;
         let dim = *self.dims.get(page)?;
         let card_w = self.page_card_display_w(page);
         let sf = self.scale_factor;
-        // 与 build_visible_page_cards 逐行同式（continuous.rs）：cover_now 判定与
-        // continuous.rs `slot_cover` 同用 `cover_serves_scale`（D1 渲染门同源，防 K153
-        // 两路分叉）——高倍 cap 截断糊封面不当作当前密度（见 `cover_serves_current_density`）。
         let scale = render_scale(card_w, sf, dim.0);
-        let slot_cover = if super::render::cover_serves_current_density(slot.cover_scale, scale) {
-            slot.cover.clone()
-        } else {
-            None
-        };
-        let slot_cover_stale = if slot_cover.is_some() || slot.cover_scale.abs() <= 1e-4 {
-            None
-        } else {
-            slot.cover.clone()
-        };
-        let slot_prefetch = slot.prefetch_cover.clone().filter(|_| {
-            slot.cover.is_none()
-                || (slot.cover_scale - cover_scale(dim, card_w, sf)).abs() > 1e-4
-        });
-        let cover_stale = slot.prev_cover.as_ref().or(slot_cover_stale.as_ref());
-        super::render::page_base_image(
-            slot_cover.as_ref(),
-            cover_stale,
-            slot_prefetch.as_ref(),
-            slot.mid.as_ref(),
-            slot.thumb.as_ref(),
-        )
+        let pbs = super::render::page_base_chain(slot, scale, card_w, dim, sf);
+        if let Some(base) = pbs.base {
+            // 非接管 / cover 在位：与 continuous body 同一 Arc（单源核心断言）。
+            return Some(base);
+        }
+        if pbs.zoom_base_active {
+            // zoom_base 马赛克接管（chain.base = None）→ overlay 落到低于 cover 的首个在档图
+            // （中清 → 缩略；宁糊不白。覆盖层不透明盖住 body 无双影、连续侧马赛克不受影响）。
+            return super::render::page_base_image(
+                None,
+                None,
+                None,
+                slot.mid.as_ref(),
+                slot.thumb.as_ref(),
+            );
+        }
+        None
     }
 
     /// **测试访问器**（只读）：阅读模式可见带闭区间——让 `view::tests` 断言「新带页被
@@ -648,7 +774,15 @@ impl PdfViewer {
         mode: PageMode,
         page: usize,
     ) -> Option<Rect> {
-        self.switch_page_rect(mode, page)
+        self.switch_page_rect_with_scroll(mode, None, page)
+    }
+
+    /// **测试访问器**（只读）：页在阅读视图的 body 活底图（`switch_body_base` 私有、测试不可
+    /// 直调）——D3 簇 2 对拍红测 assert「zoom_base 接管 → switch 显式降级档 / 非接管 → 与
+    /// `page_base_chain` 同 Arc」用（与上面两个访问器同姿势）。
+    #[cfg(test)]
+    pub(super) fn switch_body_base_for_test(&self, page: usize) -> Option<Arc<RenderImage>> {
+        self.switch_body_base(page)
     }
 }
 

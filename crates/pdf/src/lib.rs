@@ -34,8 +34,6 @@ pub mod test_support;
 pub mod view;
 
 pub use pdf_core::*;
-pub use pdf_core::{layout, parser, recolor};
-#[allow(unused_imports)]
 pub use view::PdfViewer;
 
 #[cfg(test)]

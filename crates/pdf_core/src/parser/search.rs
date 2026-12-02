@@ -7,12 +7,9 @@
 //! 跨簇可见性（模块重组）：`PendingSearch` / `search_slice` 被根 `run` 消费 → 结构+字段
 //! 与函数升 `pub(crate)`；`extract_page_text`（来自 `extract` 簇）被分片检索调用。
 
-use std::collections::HashMap;
 use std::sync::mpsc;
 
-use pdfium_render::prelude::*;
-
-use super::{DocId, PageText, PageTextCache, cached_page_text};
+use super::{DocId, DocState, PageText, PageTextCache, cached_page_text};
 
 /// 一次文档级检索的命中：页号 + 页内**原始字符区间**（`[start, end)`，与
 /// [`PageText::chars`](PageText) 下标一致）+ 就地生成的**上下文片段**
@@ -138,39 +135,29 @@ fn search_one_page_into(
 }
 
 /// 主循环调用的“一片检索”：最多扫 [`SEARCH_SLICE_PAGES`] 页、耗时不超过
-/// [`SEARCH_SLICE_TIMEOUT`]，随后返回让其它消息处理。文档被 Close → 置为结束。
+/// [`SEARCH_SLICE_TIMEOUT`]，随后返回让其它消息处理。文档被 Close → 由调用方
+/// （run 4 步，`doc_states.get_mut` 为 None 时）置为结束。
 /// 页文本经 worker 侧缓存 [`cached_page_text`] 取：同文档多查询复用，第二次起不重提取
 /// （`extract_page_text` 的 LoadPage/Text_LoadPage/每字符 FFI 是每查询全量重付的大头）。
 ///
-/// 跨簇可见性（模块重组）：根 `run` 调用 → 升 `pub(crate)`。
-pub(crate) fn search_slice(
-    docs: &mut HashMap<DocId, PdfDocument<'_>>,
-    cache: &mut PageTextCache,
-    ps: &mut PendingSearch,
-) {
+/// 跨簇可见性（模块重组）：根 `run` 调用 → 升 `pub(crate)`；`st` 为 per-doc 单值化后的
+/// [`DocState`]（D2 方案包 B，文档存在性已由调用方判定）。
+pub(crate) fn search_slice(st: &DocState<'_>, cache: &mut PageTextCache, ps: &mut PendingSearch) {
     let start = std::time::Instant::now();
     for _ in 0..SEARCH_SLICE_PAGES {
         if ps.is_done() || start.elapsed() > SEARCH_SLICE_TIMEOUT {
             return;
         }
-        match docs.get(&ps.doc_id) {
-            Some(doc) => {
-                if let Some(text) = cached_page_text(cache, doc, ps.doc_id, ps.next_page) {
-                    search_one_page_into(
-                        ps.next_page,
-                        &text,
-                        &ps.needle,
-                        &mut ps.hits,
-                        &mut ps.truncated,
-                    );
-                }
-                ps.next_page += 1;
-            }
-            None => {
-                // 文档已被 Close：收尾（返回已扫到的部分结果）
-                ps.page_count = ps.next_page;
-                return;
-            }
+        // D2 单值化：文档必在（调用方经 `doc_states.get_mut` 判空后才调），直读 `st.doc`。
+        if let Some(text) = cached_page_text(cache, &st.doc, ps.doc_id, ps.next_page) {
+            search_one_page_into(
+                ps.next_page,
+                &text,
+                &ps.needle,
+                &mut ps.hits,
+                &mut ps.truncated,
+            );
         }
+        ps.next_page += 1;
     }
 }

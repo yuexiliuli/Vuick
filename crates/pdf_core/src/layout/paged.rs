@@ -57,7 +57,7 @@ impl PagedLayout {
     pub fn row_height(&self, r: usize) -> f32 {
         let s = self.row_page_start[r];
         let e = self.row_page_start[r + 1];
-        self.cell_h[s..e].iter().copied().fold(0.0f32, f32::max)
+        super::row_height_max(&self.cell_h, s, e)
     }
 
     /// 第 `page` 页的放置矩形 `(x, y, w, h)`（内容坐标系，见 [`PagedLayout`]）；越界/空布局 → `None`。
@@ -89,62 +89,22 @@ impl PagedLayout {
     /// 行 r 可见 ⇔ `row_bottom > −scroll_y ∧ row_top < −scroll_y + viewport_h`
     /// ⇔ `row_top[r] + scroll_y + row_h[r] > 0 ∧ row_top[r] + scroll_y < viewport_h`。
     pub fn first_visible_row(&self, scroll_y: f32, viewport_h: f32) -> Option<(usize, usize)> {
-        if self.rows == 0 {
-            return None;
-        }
         let vh = if viewport_h > 1.0 { viewport_h } else { 720.0 };
         let top = (-scroll_y).max(0.0); // 视口顶内容 y（负偏移；钳掉"滚过头顶"）
         let bottom = top + vh;
-
-        // 首行 = 第一个「行底 > 视口顶」的行（`row_top` 严格递增 → 行底单调，可二分）。
-        let mut lo = 0usize;
-        let mut hi = self.rows;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.row_top[mid] + self.row_height(mid) <= top {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo == self.rows {
-            return None; // 已滚过末行：视口完全在内容之下
-        }
-        let first = lo;
-
-        // 末行 = 最后一个「行顶 < 视口底」的行。
-        let mut lo = 0usize;
-        let mut hi = self.rows;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.row_top[mid] < bottom {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        if lo == 0 || lo - 1 < first {
-            return None; // 视口完全在内容之上，或仅悬在行间 gap 里（无任何行相交）
-        }
-        Some((first, lo - 1))
+        super::first_visible_row_range(
+            &self.row_top,
+            &self.cell_h,
+            &self.row_page_start,
+            top,
+            bottom,
+        )
     }
 
     /// 行二分原语：最后一个「行顶 ≤ y」的行下标（`row_top` 严格递增可二分）；0 行 → `None`。
+    /// 共享二分体见 [`super::bisect_row_at_y`]（本方法保持 `Option` 契约：空布局 → `None`）。
     pub fn row_index_at_y(&self, y: f32) -> Option<usize> {
-        if self.rows == 0 {
-            return None;
-        }
-        let mut lo = 0usize;
-        let mut hi = self.rows;
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if self.row_top[mid] <= y {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        Some(lo.saturating_sub(1))
+        super::bisect_row_at_y(&self.row_top, y)
     }
 
     /// 命中定位：内容坐标 (x, y) → `(页号, 页内局部 x, 页内局部 y)`；间隙/留白/越界/空布局 → `None`。
@@ -228,25 +188,21 @@ pub struct PagedFingerprint {
 }
 
 impl PagedFingerprint {
-    /// 由布局输入压实（纯 u64/u32 归并，无分配）：`pages` 逐页 (w,h) 的
-    /// `f32::to_bits` 混入 FNV-1a，`viewport_w/h` 与 `cols` 直接并入尾项。
+    /// 由布局输入压实（纯 u64/u32 归并，无分配）：`dims_hash`/`dims_len` 由调用方在
+    /// `dims` 变动时**一次性**算好传入（`view::dims_fnv_hash`；等价输入 → 同哈希）；
+    /// `viewport_w/h`、`cols`、`fit_width` 直接并入尾项。指纹值与原「每帧对全量
+    /// `pages` 重哈希」版本逐字段一致，仅把 O(N) 哈希计算点外提（每帧只读字段）。
     pub fn of(
-        pages: &[(f32, f32)],
+        dims_hash: u64,
+        dims_len: usize,
         viewport_w: f32,
         viewport_h: f32,
         cols: usize,
         fit_width: bool,
     ) -> Self {
-        let mut h = 0xcbf2_9ce4_8422_2325u64;
-        for &(w, hh) in pages {
-            h ^= w.to_bits() as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-            h ^= hh.to_bits() as u64;
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
         Self {
-            dims_len: pages.len(),
-            dims_hash: h,
+            dims_len,
+            dims_hash,
             viewport_w_bits: viewport_w.to_bits(),
             viewport_h_bits: viewport_h.to_bits(),
             cols,
@@ -457,6 +413,48 @@ pub fn paged_render_window(
         return None;
     }
     Some((start, end))
+}
+
+// ---- 分页「行 ↔ 列 ↔ 页 + 页内比例」纯换算单源（D3 簇 1，K32 一处实现）----
+//
+// view 侧 scroll_to_page / scroll_to_page_centered / reading_progress / current_page /
+// page_reading_geometry / ensure::apply_restore_pending 6 处原各自实现同一换算（逐值一致），
+// 现统一收敛到以下纯函数，防 K153 两路分叉、防改一处忘改他处。边界语义（末行 ragged、空布局、
+// page ≥ len clamp）以既有调用点的处理为准：`anchor_col`（sticky `page % cols`）语义保留在
+// 调用点。
+
+/// 第 `page` 页所在行：`r = page / cols`（页行直排，向下取整），并夹到末行（`page` 越界 /
+/// `page ≥ rows·cols` 时）。空布局（rows=0）→ 0（调用侧先判 `rows > 0`，此处仅防御）。
+pub fn page_row_of(layout: &PagedLayout, page: usize) -> usize {
+    (page / layout.cols.max(1)).min(layout.rows.saturating_sub(1))
+}
+
+/// 行 `row` 内 `anchor_col` 列对应的页下标：页号 = `row_page_start[row] + anchor_col`，并夹到
+/// 该行末页（末行 ragged 仅 1 页时 anchor_col 越界自动夹回末页）。`row` 须合法
+/// （0 ≤ row < rows）；空布局 → 0。
+pub fn row_page_of(layout: &PagedLayout, row: usize, anchor_col: usize) -> usize {
+    let base = layout.row_page_start.get(row).copied().unwrap_or(0);
+    let last = layout
+        .row_page_start
+        .get(row + 1)
+        .copied()
+        .unwrap_or(base)
+        .saturating_sub(1);
+    base.saturating_add(anchor_col).min(last)
+}
+
+/// 页内比例 → 显示像素偏移：`sy = (row_top + frac·cell_h)·zoom`（行顶与页高为**布局口径**
+/// （zoom=1），×zoom 得显示口径；与 [`offset_to_frac`] 互逆）。`frac` 由调用侧先 clamp，本
+/// 函数不夹（与既有 restore 侧「先 clamp 再乘」语义一致）。
+pub fn frac_to_offset(row_top: f32, cell_h: f32, frac: f32, zoom: f32) -> f32 {
+    (row_top + frac * cell_h) * zoom
+}
+
+/// 显示内容顶 → 页内比例：`frac = ((content_top / zoom − row_top) / cell_h).clamp(0, 1)`
+/// （内容顶/行顶/页高同除 zoom 折回布局口径后相除；与 [`frac_to_offset`] 互逆）。`cell_h` 为
+/// 布局口径页高；内部再夹 `f32::EPSILON` 防除零（调用侧已有同款夹取时幂等）。
+pub fn offset_to_frac(content_top: f32, row_top: f32, cell_h: f32, zoom: f32) -> f32 {
+    ((content_top / zoom - row_top) / cell_h.max(f32::EPSILON)).clamp(0.0, 1.0)
 }
 
 /// 内容列坐标 (cx, cy) → (页号, 页内局部 x, 页内局部 y)。

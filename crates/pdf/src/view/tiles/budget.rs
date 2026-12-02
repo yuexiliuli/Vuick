@@ -78,24 +78,11 @@ impl PdfViewer {
         }
         let mut pins: Vec<(usize, Pin)> = Vec::new();
         for page in vis_first..=vis_last {
-            let dim = self.dims[page];
-            // B 线：钉住几何/密度走页卡显示尺寸（连续=page_width，行为不变）。
-            let (card_w, disp_h) = self.page_card_display_size(page);
-            let scale = render_scale(card_w, scale_factor, dim.0);
-            let bmp = page_bitmap_size(dim, scale);
-            let Some(rect) = self.page_visible_rect(page, scroll_y, viewport_h, page_width, wrap_w)
+            // B 线：钉住几何/密度走页卡显示尺寸（分页 = paged_display_rect、连续 = page_width），
+            // 与 schedule/evict 共用 `page_tile_window` 单一几何链（K153，disp_h 同一真源）。
+            let Some((_, _, _, _, _, (r0, c0, r1, c1))) =
+                self.page_tile_window(page, scroll_y, viewport_h, page_width, wrap_w, scale_factor)
             else {
-                continue;
-            };
-            let Some((r0, c0, r1, c1)) = visible_tile_range_axis(
-                bmp,
-                card_w,
-                disp_h,
-                rect,
-                TILE_SIZE,
-                TILE_MARGIN,
-                config::pdf::TILE_MARGIN_COL,
-            ) else {
                 continue;
             };
             let cells = (r1 - r0 + 1) as u64 * (c1 - c0 + 1) as u64;
@@ -118,26 +105,19 @@ impl PdfViewer {
             let mut mid_rows = HashMap::new();
             for &(page, pin) in &pins {
                 mid_rows.insert(page, pin.mid_row);
-                let dim = self.dims[page];
-                let (card_w, disp_h) = self.page_card_display_size(page);
-                let scale = render_scale(card_w, scale_factor, dim.0);
-                let bmp = page_bitmap_size(dim, scale);
-                if let Some(rect) =
-                    self.page_visible_rect(page, scroll_y, viewport_h, page_width, wrap_w)
-                    && let Some((r0, c0, r1, c1)) = visible_tile_range_axis(
-                        bmp,
-                        card_w,
-                        disp_h,
-                        rect,
-                        TILE_SIZE,
-                        TILE_MARGIN,
-                        config::pdf::TILE_MARGIN_COL,
-                    )
-                {
-                    for row in r0..=r1 {
-                        for col in c0..=c1 {
-                            pinned.insert((page, row, col));
-                        }
+                let Some((_, _, _, _, _, (r0, c0, r1, c1))) = self.page_tile_window(
+                    page,
+                    scroll_y,
+                    viewport_h,
+                    page_width,
+                    wrap_w,
+                    scale_factor,
+                ) else {
+                    continue;
+                };
+                for row in r0..=r1 {
+                    for col in c0..=c1 {
+                        pinned.insert((page, row, col));
                     }
                 }
             }
@@ -201,26 +181,14 @@ impl PdfViewer {
                 continue;
             }
             mid_rows.insert(page, pin.mid_row);
-            let dim = self.dims[page];
-            let (card_w, disp_h) = self.page_card_display_size(page);
-            let scale = render_scale(card_w, scale_factor, dim.0);
-            let bmp = page_bitmap_size(dim, scale);
-            if let Some(rect) =
-                self.page_visible_rect(page, scroll_y, viewport_h, page_width, wrap_w)
-                && let Some((r0, c0, r1, c1)) = visible_tile_range_axis(
-                    bmp,
-                    card_w,
-                    disp_h,
-                    rect,
-                    TILE_SIZE,
-                    TILE_MARGIN,
-                    config::pdf::TILE_MARGIN_COL,
-                )
-            {
-                for row in r0..=r1 {
-                    for col in c0..=c1 {
-                        pinned.insert((page, row, col));
-                    }
+            let Some((_, _, _, _, _, (r0, c0, r1, c1))) =
+                self.page_tile_window(page, scroll_y, viewport_h, page_width, wrap_w, scale_factor)
+            else {
+                continue;
+            };
+            for row in r0..=r1 {
+                for col in c0..=c1 {
+                    pinned.insert((page, row, col));
                 }
             }
         }

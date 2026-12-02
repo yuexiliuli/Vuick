@@ -135,6 +135,7 @@ impl PdfViewer {
             worker: None,
             doc_id: 0,
             dims: Vec::new(),
+            dims_hash: super::dims_fnv_hash(&[]),
             page_layout_dims: Vec::new(),
             pending_rotation: None,
             page_tops: Vec::new(),
@@ -366,6 +367,9 @@ impl PdfViewer {
         self.worker = Some(worker);
         self.doc_id = doc_id;
         self.dims = dims;
+        // `dims` 变更一次性重算 FNV 哈希（`PagedFingerprint` 的 `dims_hash` 失效源）——
+        // 此后 `ensure_window` 每帧指纹比对直接读字段，不再对全量 dims 重哈希（O(N) → O(1)）。
+        self.dims_hash = super::dims_fnv_hash(&self.dims);
         // S1 网格稳定纵横比锚：旋转 reload（rot 置位且页数不变）**保留**锚（旋转不改格的
         // 纵横比/行高/总高）；结构性 / 磁盘新开把锚刷新为当前 dims（阅读/文件流仍用旋转
         // 后 `dims` 显示尺寸，仅网格布局走锚）。
@@ -508,7 +512,7 @@ impl PdfViewer {
         // 跳页 = 确定性锚事件：复位非溢出水平偏移/沟槽兜底锚（回中，见复位规则）。
         self.reset_x_zoom();
         if self.paged_mode_active()
-            && let Some(layout) = self.paged_layout_cell.borrow().clone()
+            && let Some(layout) = self.paged_layout_cell.borrow().as_ref()
             && layout.rows > 0
         {
             // 目录/导航跳页 = 确定性锚事件：把 sticky 列钉到所跳之页所在的列
@@ -518,8 +522,11 @@ impl PdfViewer {
             if layout.cols > 0 {
                 self.facing_anchor_col = page_index % layout.cols;
             }
-            let r = (page_index / layout.cols).min(layout.rows - 1);
-            let mag = (layout.row_top[r] * self.zoom.max(0.01)).clamp(0.0, self.paged_max_scroll());
+            // D3 簇 1 单源：行 = `page_row_of`；目标行顶显示像素 = `frac_to_offset(…, frac=0)`。
+            let r = crate::pdf::layout::page_row_of(layout, page_index);
+            let zoom = self.zoom.max(0.01);
+            let mag = crate::pdf::layout::frac_to_offset(layout.row_top[r], 0.0, 0.0, zoom)
+                .clamp(0.0, self.paged_max_scroll());
             self.scroll.set_offset(gpui::point(px(0.), px(-mag)));
             return;
         }
@@ -545,22 +552,24 @@ impl PdfViewer {
         // 跳页 = 确定性锚事件：复位非溢出水平偏移/沟槽兜底锚（回中，同 scroll_to_page）。
         self.reset_x_zoom();
         if self.paged_mode_active()
-            && let Some(layout) = self.paged_layout_cell.borrow().clone()
+            && let Some(layout) = self.paged_layout_cell.borrow().as_ref()
             && layout.rows > 0
         {
             if layout.cols > 0 {
                 self.facing_anchor_col = page_index % layout.cols;
             }
-            let r = (page_index / layout.cols).min(layout.rows - 1);
             // 演算（K177）：视口高 = scroll.bounds().size.height（显示 px，同 reading_progress
             // 分页分支的 vh 源）。目标内容顶 = 行顶×zoom −（视口高 − 该页显示高 cell_h[page]×zoom）/2
             // —— cell_h 按页索引（每页自身高，行内两页不等高时以目标页自身高居中，与该页
-            // reading_progress 的 frac 同分母语义）。clamp 进分页纵向量程 paged_max_scroll。
+            // reading_progress 的 frac 同分母语义）。行 = `page_row_of`（D3 簇 1 单源）、
+            // 行顶 = `frac_to_offset(row_top, cell_h, frac=0)`。clamp 进分页纵向量程。
             let zoom = self.zoom.max(0.01);
             let vh = f32::from(self.scroll.bounds().size.height);
+            let r = crate::pdf::layout::page_row_of(layout, page_index);
             let cell_h = layout.cell_h.get(page_index).copied().unwrap_or(0.0);
-            let row_top_z = layout.row_top[r] * zoom;
-            let mag = (row_top_z - (vh - cell_h * zoom) / 2.0).clamp(0.0, self.paged_max_scroll());
+            let row_top_z = crate::pdf::layout::frac_to_offset(layout.row_top[r], cell_h, 0.0, zoom);
+            let cell_h_z = cell_h * zoom;
+            let mag = (row_top_z - (vh - cell_h_z) / 2.0).clamp(0.0, self.paged_max_scroll());
             self.scroll.set_offset(gpui::point(px(0.), px(-mag)));
             return;
         }
@@ -597,9 +606,11 @@ impl PdfViewer {
             && layout.rows > 0
         {
             let zoom = self.zoom.max(0.01);
-            let r = (page / layout.cols).min(layout.rows.saturating_sub(1));
-            let top = layout.row_top[r] * zoom;
-            let h = layout.cell_h.get(page).copied().unwrap_or(0.0) * zoom;
+            // D3 簇 1 单源：行 = `page_row_of`；行顶显示 = `frac_to_offset(…, frac=0)`。
+            let r = crate::pdf::layout::page_row_of(layout, page);
+            let cell_h = layout.cell_h.get(page).copied().unwrap_or(0.0);
+            let top = crate::pdf::layout::frac_to_offset(layout.row_top[r], cell_h, 0.0, zoom);
+            let h = cell_h * zoom;
             return Some((scroll_y, vh, top, h));
         }
         let top = self.page_tops.get(page)?;
@@ -659,20 +670,20 @@ impl PdfViewer {
             let scroll_y_fit = -(content_top / zoom);
             if let Some((r0, _)) = layout.first_visible_row(scroll_y_fit, vh) {
                 let row_top = layout.row_top[r0];
-                // 页解析（K177 演算）：行页区间 `[row_page_start[r0], row_page_start[r0+1])`，
-                // 列 = sticky `facing_anchor_col`（0/1），末行 ragged 仅 1 页 → 夹回列 0。
-                let pages_in_row = layout.row_page_start[r0 + 1] - layout.row_page_start[r0];
-                let col = self.facing_anchor_col.min(pages_in_row.saturating_sub(1));
-                let page = layout.row_page_start[r0] + col;
-                // 页内比例：分母 = 该页自身高 `cell_h[page]`（非行高）——与 ensure_window
-                // 分页 restore 同分母，行内两页不等高时把「页内»行内」换算收进该页自身。
+                // 页解析（D3 簇 1 单源 `row_page_of`）：行内 anchor_col 列（sticky
+                // `facing_anchor_col`，0/1）对应页下标，末行 ragged 仅 1 页自动夹回末页。
+                let page = crate::pdf::layout::row_page_of(layout, r0, self.facing_anchor_col);
+                // 页内比例（D3 簇 1 单源 `offset_to_frac`）：分母 = 该页自身高 `cell_h[page]`
+                // （非行高）——与 ensure_window 分页 restore 同分母，行内两页不等高时把
+                // 「页内»行内」换算收进该页自身；内容顶/行顶/页高同为显示口径，zoom 约掉。
                 let cell_h = layout
                     .cell_h
                     .get(page)
                     .copied()
                     .unwrap_or(1.0)
                     .max(f32::EPSILON);
-                let frac = ((content_top / zoom - row_top) / cell_h).clamp(0.0, 1.0);
+                let frac =
+                    crate::pdf::layout::offset_to_frac(content_top, row_top, cell_h, zoom);
                 return Some((page, frac, self.zoom));
             }
         }
@@ -748,7 +759,8 @@ impl PdfViewer {
             let vh = f32::from(self.scroll.bounds().size.height) / zoom;
             let scroll_y_fit = -(content_top / zoom);
             if let Some((r0, _)) = layout.first_visible_row(scroll_y_fit, vh) {
-                let page = layout.row_page_start[r0] + 1;
+                // D3 簇 1 单源：列 0（行首页）→ 页下标，再 +1 转 1 基。
+                let page = crate::pdf::layout::row_page_of(layout, r0, 0) + 1;
                 return Some((page, self.dims.len()));
             }
         }
@@ -821,9 +833,7 @@ impl PdfViewer {
         // `reading_progress` 走连续分支、读到的正是「进入网格前」的阅读位——必须捕获再
         // 交给下方 `set_grid_mode(false)`，否则跨网格锚丢弃、新模式错锚深页（26→85）。
         // `real_flip==false`（页拍同模式退出网格）不捕获、保持滚动位原样。
-        if real_flip
-            && let Some((page, frac, _zoom)) = self.reading_progress()
-        {
+        if real_flip && let Some((page, frac, _zoom)) = self.reading_progress() {
             self.restore_pending = Some((page, frac));
         }
         if self.grid_mode {
@@ -884,7 +894,10 @@ impl PdfViewer {
         if let Some(layout) = self.paged_layout_cell.borrow().as_ref() {
             let r = page / layout.cols;
             if let Some(&w) = layout.cell_w_per_row.get(r) {
-                return crate::pdf::layout::snap_to_device(w * self.zoom.max(0.01), self.scale_factor);
+                return crate::pdf::layout::snap_to_device(
+                    w * self.zoom.max(0.01),
+                    self.scale_factor,
+                );
             }
         }
         self.page_width()

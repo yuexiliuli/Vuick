@@ -114,6 +114,54 @@ pub fn notify_last_error(
     }
 }
 
+/// current_page 守卫：无当前页 / 文档未加载（total==0）→ `None`。
+/// 打印 / 插入 / 删除 / 提取 等「需当前页且文档非空」的页操作共用（total==0 时
+/// `current_page()` 本就返回 `None`，此检查为防御性兜底，语义不变）。
+fn page1_total(pdf: &Entity<PdfViewer>, cx: &App) -> Option<(usize, usize)> {
+    let (page1, total) = pdf.read(cx).current_page()?;
+    if total == 0 {
+        return None;
+    }
+    Some((page1, total))
+}
+
+/// 两确认型页操作（插入 / 删除）共用的**确认骨架**：`window.prompt` 确认 →
+/// 异步 `update_window_entity` 再入宿主执行 `op`（一次性 viewer 修改）→
+/// 失败经 `last_modify_error` + `pdf_modify_error_msg` toast。仅确认文案 / 按钮 /
+/// 页下标与实体操作不同，其余骨架逐字一致（原 `insert_page_action` /
+/// `delete_page_action` 的近同构体抽离）。
+fn confirm_page_op<H: PdfHost, F>(
+    window: &mut Window,
+    pdf: &Entity<PdfViewer>,
+    title: &'static str,
+    detail: String,
+    answers: &'static [&'static str],
+    fail_title: &'static str,
+    op: F,
+    cx: &mut Context<H>,
+) where
+    F: FnOnce(&mut PdfViewer, &mut Context<PdfViewer>) + 'static,
+{
+    let entity = cx.entity();
+    let pdf2 = pdf.clone();
+    let answer = window.prompt(PromptLevel::Warning, title, Some(&detail), answers, cx);
+    window
+        .spawn(cx, async move |cx| {
+            if !matches!(answer.await, Ok(0)) {
+                return;
+            }
+            let _ = cx.update_window_entity(&entity, |this, _window, cx| {
+                // 原两函数相同姿势：`Entity::update` 闭包收到的是 `Context<PdfViewer>`
+                // （gpui 固定第二个实参），op 直接以该 Context 调用 viewer 方法。
+                pdf2.update(cx, |v, cx| op(v, cx));
+                if let Some(err) = pdf2.read(cx).last_modify_error() {
+                    this.pdf_host_toast(fail_title, pdf_modify_error_msg(err));
+                }
+            });
+        })
+        .detach();
+}
+
 /// 「插入页面」动作：确认框（插入页为待存、消除「覆盖原文件」措辞）→
 /// `insert_blank_page_after`（内存级）。成功由页数变化/重载呈现；失败经
 /// `last_modify_error`（即时或 `_pdf_sub` 变化时）toast（toast 经宿主 [`PdfHost`]）。
@@ -122,39 +170,20 @@ pub fn insert_page_action<H: PdfHost>(
     pdf: &Entity<PdfViewer>,
     cx: &mut Context<H>,
 ) {
-    let Some((page1, total)) = pdf.read(cx).current_page() else {
+    let Some((page1, _)) = page1_total(pdf, cx) else {
         return;
     };
-    if total == 0 {
-        return;
-    }
     let page_index = page1.saturating_sub(1);
-    let entity = cx.entity();
-    let pdf2 = pdf.clone();
-    let answer = window.prompt(
-        PromptLevel::Warning,
+    confirm_page_op(
+        window,
+        pdf,
         "插入页面",
-        Some(&format!(
-            "将在第 {page1} 页后插入一页空白页（尚未保存，保存时方写回原文件）。继续？"
-        )),
+        format!("将在第 {page1} 页后插入一页空白页（尚未保存，保存时方写回原文件）。继续？"),
         &["插入", "取消"],
+        "插入页面失败",
+        move |v, cx| v.insert_blank_page_after(page_index, cx),
         cx,
     );
-    window
-        .spawn(cx, async move |cx| {
-            if !matches!(answer.await, Ok(0)) {
-                return;
-            }
-            let _ = cx.update_window_entity(&entity, |this, _window, cx| {
-                // pdf2 为外层 async move 捕获的 owned clone；`Entity::update`/`read` 均取
-                // `&self`，直接调用即可，无需再 clone（去掉冗余内层 clone）。
-                pdf2.update(cx, |v, cx| v.insert_blank_page_after(page_index, cx));
-                if let Some(err) = pdf2.read(cx).last_modify_error() {
-                    this.pdf_host_toast("插入页面失败", pdf_modify_error_msg(err));
-                }
-            });
-        })
-        .detach();
 }
 
 /// 「打印」动作：在**后台线程**弹出 Win32 打印对话框（K167：模态对话框移出事件帧，防 gpui
@@ -169,12 +198,9 @@ pub fn print_action<H: PdfHost>(
     owner: isize,
     cx: &mut Context<H>,
 ) {
-    let Some((cur, total)) = pdf.read(cx).current_page() else {
+    let Some((cur, total)) = page1_total(pdf, cx) else {
         return;
     };
-    if total == 0 {
-        return;
-    }
     let cur = cur as u32;
     let total = total as u32;
     let diag = std::env::var("VUICK_DIAG").is_ok();
@@ -223,39 +249,21 @@ pub fn delete_page_action<H: PdfHost>(
     pdf: &Entity<PdfViewer>,
     cx: &mut Context<H>,
 ) {
-    let Some((maybe_page1, total)) = pdf.read(cx).current_page() else {
+    let Some((maybe_page1, total)) = page1_total(pdf, cx) else {
         return;
     };
-    if total == 0 {
-        return;
-    }
     let page1 = maybe_page1.min(total);
     let page_index = page1.saturating_sub(1);
-    let entity = cx.entity();
-    let pdf2 = pdf.clone();
-    let answer = window.prompt(
-        PromptLevel::Warning,
+    confirm_page_op(
+        window,
+        pdf,
         "删除页面",
-        Some(&format!(
-            "确定删除第 {page1} 页？（尚未保存，保存时方写回原文件）"
-        )),
+        format!("确定删除第 {page1} 页？（尚未保存，保存时方写回原文件）"),
         &["删除", "取消"],
+        "删除页面失败",
+        move |v, cx| v.delete_page(page_index, cx),
         cx,
     );
-    window
-        .spawn(cx, async move |cx| {
-            if !matches!(answer.await, Ok(0)) {
-                return;
-            }
-            let _ = cx.update_window_entity(&entity, |this, _window, cx| {
-                // 同上：pdf2 为 owned clone，update/read 取 &self，去掉冗余内层 clone。
-                pdf2.update(cx, |v, cx| v.delete_page(page_index, cx));
-                if let Some(err) = pdf2.read(cx).last_modify_error() {
-                    this.pdf_host_toast("删除页面失败", pdf_modify_error_msg(err));
-                }
-            });
-        })
-        .detach();
 }
 
 /// 「提取页面」动作：另存为对话框选目标路径 → `extract_page_to`（源文档不变）。
@@ -267,7 +275,7 @@ pub fn extract_page_action<H: PdfHost>(
     pdf: &Entity<PdfViewer>,
     cx: &mut Context<H>,
 ) {
-    let Some((page1, _)) = pdf.read(cx).current_page() else {
+    let Some((page1, _)) = page1_total(pdf, cx) else {
         return;
     };
     let page_index = page1.saturating_sub(1);

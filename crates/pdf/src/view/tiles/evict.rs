@@ -31,6 +31,16 @@ impl PdfViewer {
         {
             let mut drops: Vec<Arc<RenderImage>> = Vec::new();
             for p in 0..self.slots.len() {
+                // 空槽早退（性能税，2026-12-02）：无瓦片字节 + 无封面 / 过渡封面 → 本槽无可
+                // 清扫（redundant/stale 进入也只 drain 空 tiles、账面零变动）——跳过
+                // `page_card_display_w` + `render_scale` 的每帧密度计算（分页
+                // `paged_display_rect` 布局读取，大文档全槽每帧空转）。语义与不早退逐值一致。
+                if self.slots[p].tile_bytes == 0
+                    && self.slots[p].cover.is_none()
+                    && self.slots[p].prev_cover.is_none()
+                {
+                    continue;
+                }
                 // B 线：当前密度按页卡显示宽（分页=cell 宽），防分页过采样档误判冗余/过期。
                 let cur = render_scale(self.page_card_display_w(p), scale_factor, self.dims[p].0);
                 let slot = &mut self.slots[p];
@@ -263,8 +273,10 @@ impl PdfViewer {
         let mut drops: Vec<Arc<RenderImage>> = Vec::new();
         for page in start..=end {
             let dim = self.dims[page];
-            // B 线：S5 回收判定（cover 截断差 / 瓦片密度 / 可见矩形对账）走页卡显示尺寸。
-            let (card_w, disp_h) = self.page_card_display_size(page);
+            // B 线：S5 回收判定（cover 截断差 / 瓦片密度 / 可见矩形对账）走页卡显示尺寸
+            // 单一几何链 `page_tile_window`（与 budget/schedule/evict 组齐同源：disp_h =
+            // `page_card_display_size(page).1`）。
+            let card_w = self.page_card_display_w(page);
             let cur = render_scale(card_w, scale_factor, dim.0);
             let cscale = cover_scale(dim, card_w, scale_factor);
             if self.slots[page].cover.is_none() {
@@ -276,20 +288,13 @@ impl PdfViewer {
                 && cur > cscale * config::pdf::COVER_RETIRE_MIN_RATIO
                 && (self.slots[page].tile_scale - cur).abs() <= 1e-4
             {
-                let Some(rect) =
-                    self.page_visible_rect(page, scroll_y, viewport_h, page_width, wrap_w)
-                else {
-                    continue;
-                };
-                let bmp = page_bitmap_size(dim, cur);
-                let Some((r0, c0, r1, c1)) = visible_tile_range_axis(
-                    bmp,
-                    card_w,
-                    disp_h,
-                    rect,
-                    TILE_SIZE,
-                    TILE_MARGIN,
-                    config::pdf::TILE_MARGIN_COL,
+                let Some((_, _, _, _, _, (r0, c0, r1, c1))) = self.page_tile_window(
+                    page,
+                    scroll_y,
+                    viewport_h,
+                    page_width,
+                    wrap_w,
+                    scale_factor,
                 ) else {
                     continue;
                 };
@@ -433,31 +438,22 @@ impl PdfViewer {
             if slot.zoom_base.is_empty() {
                 continue;
             }
-            let dim = self.dims[page];
-            let card_w = self.page_card_display_w(page);
-            let scale = render_scale(card_w, scale_factor, dim.0);
+            // B 线／K153：组齐判定与 budget/schedule **同源**——整链走 `page_tile_window`
+            // （disp_h = `page_card_display_size(page).1`：分页 = `paged_display_rect.h`、含
+            // contain-fit 封顶的 `cell_h`；连续 = display_height）。旧自推
+            // `display_height(dim, card_w)` 只按宽轴 snap 量化推导、与分页表达层的 `cell_h`
+            // 分道 → 纵轴窗口错位（红测 `evict_zoom_base_group_complete_uses_schedule_disp_h`
+            // 锁两路逐值一致，撤修复=红）。
+            let Some((_card_w, _disp_h, scale, _bmp, _rect, (r0, c0, r1, c1))) =
+                self.page_tile_window(page, scroll_y, viewport_h, page_width, wrap_w, scale_factor)
+            else {
+                continue;
+            };
             // 新全密瓦片必须在槽且密度匹配（settle 后 schedule_tiles 重派）——armed 期无新
             // 瓦片、tile_scale 仍是旧档 → 不清（屏显仍由 zoom_base 供底）。
             if (slot.tile_scale - scale).abs() > 1e-4 || slot.tiles.is_empty() {
                 continue;
             }
-            let Some(rect) = self.page_visible_rect(page, scroll_y, viewport_h, card_w, wrap_w)
-            else {
-                continue;
-            };
-            let disp_h = display_height(dim, card_w);
-            let bmp = page_bitmap_size(dim, scale);
-            let Some((r0, c0, r1, c1)) = visible_tile_range_axis(
-                bmp,
-                card_w,
-                disp_h,
-                rect,
-                TILE_SIZE,
-                TILE_MARGIN,
-                config::pdf::TILE_MARGIN_COL,
-            ) else {
-                continue;
-            };
             if !crate::pdf::layout::tile_range_all_in_slot(&slot.tiles, r0, c0, r1, c1) {
                 continue;
             }

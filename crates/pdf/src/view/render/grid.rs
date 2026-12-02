@@ -46,20 +46,10 @@ impl PdfViewer {
         if self.grid_zoom < z_min - 1e-4 || self.grid_zoom > z_max + 1e-4 {
             self.set_grid_zoom(self.grid_zoom.clamp(z_min, z_max), cx);
         }
-        // 网格布局缓存：按输入指纹 (dims 长度/内容, card_w, vw) 门控——命中则 move 出复用
-        // （零 O(行数) 向量分配），指纹变/首帧才 `grid_layout` 重建。move 出后本帧用引用，
-        // 用毕（content 建好）再 move 回缓存供下帧复用（纯滚动/静止帧零重建，几何同源逐字
-        // 不变；对齐 `paged_layout_cell` 指纹门控范式）。
-        let grid_dims = self.grid_layout_dims();
-        let card_w = self.grid_card_width();
-        let fp = GridFingerprint::of(grid_dims, card_w, vw);
-        let layout = {
-            let mut cache = self.grid_layout_cache.borrow_mut();
-            match cache.take() {
-                Some((cached_fp, cached_layout)) if cached_fp == fp => cached_layout,
-                _ => grid_layout(grid_dims, card_w, GRID_GAP, GRID_PADDING, vw),
-            }
-        };
+        // 网格布局单源访问器（2026-12-02 方案包 A/D）：与 ensure/open/tiles/switch 消费点
+        // 共享 `grid_layout_cache` 指纹缓存（K153 同一输入 → 同一值）——本帧命中零 O(行数)
+        // 重算/分配，miss 才 `grid_layout` 重建并写回；`grid_layout_cell` 拖拽快照照旧克隆。
+        let layout = self.grid_layout_cached(Some(window));
         // wave6：**仅拖拽态**把布局快照抄入拖拽命中槽——未拖拽时消费者为空（`grid_drag_move`
         // 只在拖拽中读上一帧布局算插入位），避免每帧全量 `clone` 一份 GridLayout；
         // 进入拖拽后下一帧自会重新写入（on_drag 建立拖拽态 → 本帧/下帧写快照）。
@@ -109,8 +99,6 @@ impl PdfViewer {
             // 滚动容器垂直滚动。与单列 `pdf-column-wrap` 的挂载姿势一致。
             .on_scroll_wheel(cx.listener(Self::on_scroll_wheel))
             .children(cards);
-        // 布局用毕（content 已建，后续不再读 layout）→ move 回缓存供下帧复用（命中下帧零分配）。
-        *self.grid_layout_cache.borrow_mut() = Some((fp, layout));
         div()
             .id("pdf-grid-root")
             .debug_selector(|| "pdf-grid-root".into())

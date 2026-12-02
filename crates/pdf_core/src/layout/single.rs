@@ -133,11 +133,7 @@ pub fn min_ar(dims: &[(f32, f32)]) -> f32 {
             min_ar = min_ar.min(w / h);
         }
     }
-    if min_ar.is_finite() {
-        min_ar
-    } else {
-        1.0
-    }
+    if min_ar.is_finite() { min_ar } else { 1.0 }
 }
 
 /// Z1 缩放锚点重锚（纯函数契约）：返回缩放后应保持「锚点页 K 的页内相对位置」的滚动 y。
@@ -437,10 +433,10 @@ pub fn snap_to_device_rect(
 ) -> (f32, f32, f32, f32) {
     let sf = scale_factor.max(0.01);
     (
-        (left * sf).round() / sf,
-        (top * sf).round() / sf,
-        (right * sf).round() / sf,
-        (bottom * sf).round() / sf,
+        snap_to_device(left, sf),
+        snap_to_device(top, sf),
+        snap_to_device(right, sf),
+        snap_to_device(bottom, sf),
     )
 }
 
@@ -680,7 +676,10 @@ mod tests {
     #[test]
     fn zoom_cover_serves_scale_no_wing_flip() {
         let cap = config::pdf::COVER_SCALE_CAP;
-        assert!((cap - 4.0).abs() < 1e-6, "本测试依赖 COVER_SCALE_CAP==4.0，实际 {cap}");
+        assert!(
+            (cap - 4.0).abs() < 1e-6,
+            "本测试依赖 COVER_SCALE_CAP==4.0，实际 {cap}"
+        );
         let eps = config::pdf::COVER_DENSITY_EPS_ZOOM;
         assert!(eps > cap, "区带上界须高于 cap：{eps}");
         // brief 序列 3.99 / 4.0 / 4.06 / 4.07：F,T,T,F——只有边界两处翻转变迁，无离-回。
@@ -704,8 +703,14 @@ mod tests {
             );
         }
         // 缩回方向：一档回到区带内立即 T（到达放行域不振荡）；超区带确凿 1:1 瓦片。
-        assert!(cover_serves_scale(cap, eps - 0.001), "缩回区带应即翻转回 cover-served");
-        assert!(!cover_serves_scale(cap, eps + 0.001), "超区带应确凿转瓦片档");
+        assert!(
+            cover_serves_scale(cap, eps - 0.001),
+            "缩回区带应即翻转回 cover-served"
+        );
+        assert!(
+            !cover_serves_scale(cap, eps + 0.001),
+            "超区带应确凿转瓦片档"
+        );
         // 精确同密度恒 cover-served（非 cap 路径不受本函数影响）。
         assert!(cover_serves_scale(1.4, 1.4));
         assert!(!cover_serves_scale(1.4, 1.5));

@@ -377,4 +377,59 @@ impl PdfViewer {
         }
         img
     }
+
+    /// （K153 密度/几何链单源，2026-12-02）：瓦片调度（`plan_tiles_in_window`）、预算钉住
+    /// （`update_tile_budget_and_degrade`）、evict 组齐对账（`clear_zoom_bases_when_group_complete`）
+    /// 共用的**页瓦片窗口**整链——`page_card_display_size → render_scale → page_bitmap_size →
+    /// page_visible_rect → visible_tile_range_axis` 一次收口。各段均为纯函数、输入一致 →
+    /// 输出逐值一致，天然 token=同参同值。
+    ///
+    /// **分页表达层（`paged_display_rect` / contain-fit 封顶的 `cell_h`）由
+    /// `page_card_display_size` 唯一携带**——调用方禁止自推 `disp_h`（旧 evict 的
+    /// `display_height(dim, card_w)` 自推与分页封顶后的 `cell_h` 分道，见红测
+    /// `evict_zoom_base_group_complete_uses_schedule_disp_h`）。
+    ///
+    /// 返回 `Some((card_w, disp_h, scale, bmp, rect, (r0, c0, r1, c1)))`；页不可见 / 窗口退化
+    /// → `None`。边距常量固定取 [`TILE_SIZE`]/[`TILE_MARGIN`]/
+    /// [`config::pdf::TILE_MARGIN_COL`]（各消费方本就用同套常量）。`page_width` = 连续模式
+    /// 页列宽（分页模式 `page_visible_rect` 走 `paged_display_rect`、不使用它，仅连续分支用）。
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn page_tile_window(
+        &self,
+        page: usize,
+        scroll_y: f32,
+        viewport_h: f32,
+        page_width: f32,
+        wrap_w: f32,
+        scale_factor: f32,
+    ) -> Option<(
+        f32,
+        f32,
+        f32,
+        (u32, u32),
+        (f32, f32, f32, f32),
+        (u32, u32, u32, u32),
+    )> {
+        // ① 页卡显示尺寸（单一真源：分页 = paged_display_rect 的卡宽/卡高——Paged 表达层含
+        //    contain-fit 封顶的 `cell_h`；连续 = (page_width, display_height)）。
+        let dim = self.dims.get(page)?;
+        let (card_w, disp_h) = self.page_card_display_size(page);
+        // ② 瓦片/封面密度（px/pt，卡宽驱动）。
+        let scale = render_scale(card_w, scale_factor, dim.0);
+        // ③ 页位图（物理像素）尺寸。
+        let bmp = page_bitmap_size(*dim, scale);
+        // ④ 页卡局部可见矩形（与 render/命中同源）。
+        let rect = self.page_visible_rect(page, scroll_y, viewport_h, page_width, wrap_w)?;
+        // ⑤ 可见瓦片网格区间（含 TILE_MARGIN 缓冲）。
+        let range = visible_tile_range_axis(
+            bmp,
+            card_w,
+            disp_h,
+            rect,
+            TILE_SIZE,
+            TILE_MARGIN,
+            config::pdf::TILE_MARGIN_COL,
+        )?;
+        Some((card_w, disp_h, scale, bmp, rect, range))
+    }
 }
