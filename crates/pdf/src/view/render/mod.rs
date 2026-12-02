@@ -207,19 +207,25 @@ impl PdfViewer {
     }
 
     /// 模式切换轻过渡**根覆盖层**：`div#pdf-switch-overlay`（absolute inset_0 overflow_hidden，
-    /// root 覆盖层坐标）内逐页 `div#pdf-switch-page-{i}`（absolute left/top/w/h = **静态捕捉
-    /// from-rect**——无飞行/无插值，切换瞬间钉住旧内容）+ 内容（`img(ImageSource::Render)`，
-    /// `object-fit: contain` 等比居中 + 重着色参数；或**纸白兜底** `div#pdf-switch-ph-{i}`）。
+    /// root 覆盖层坐标）内逐页 `div#pdf-switch-page-{i}`（absolute left/top/w/h = **当前插值
+    /// 矩形 `cur`**——Path-K 滑动中 = `mix(from,to,smoothstep)`，pump 每帧预存、渲染只读不
+    /// 重算）+ 内容（`img(ImageSource::Render)`，`object-fit: contain` 等比居中 + 重着色参数；
+    /// 或**纸白兜底** `div#pdf-switch-ph-{i}`）。每页盒下垫 **body 同源纸色**（Path-K B4）——
+    /// letterbox 区（contain 留白）也显示纸色而非画布色，与 body 占位同源。
     ///
-    /// **内容恒为图（宁糊不白，Folio 语义翻转）**：每页内容 = 切换时读侧 `page_base_image`
-    /// 链位图（cover→prev_cover→prefetch→mid→thumb，**低清 > 白卡**，任何档有图即画）；
-    /// 仅当该页任何档都无图（首开/极速新页）才回 `placeholder_paper_bg`（= 与 body 占位同源
-    /// 同色，非新增白卡——旧 morph 的「img=None 白卡占位条目」是败笔，已退役）。
+    /// **内容恒为图（宁糊不白，Folio 语义翻转）**：每页内容 = 当前活底图（旧态捕捉快照 +
+    /// 新态原位升级的读侧 `page_base_image` / 网格位图链，**低清 > 白卡**，任何档有图即画）；
+    /// 仅当该页任何档都无图才回 `placeholder_paper_bg`（= 与 body 占位同源同色，非新增白卡
+    /// ——旧 morph 的「img=None 白卡占位条目」是败笔，已退役）。
     ///
     /// **不透明遮罩（单影）**：body 恒渲染（从不抑制），本覆盖层 = 不透明画布底 + 快照页图，
-    /// 把重排中的 body 盖住；目标带 body 同链重绑后（或 `SWITCH_HOLD_MS` cap 到点）整层硬摘。
-    /// 覆盖层零监听 → 事件透传（K15）。id 前缀不与底层 `pdf-page-{i}` 祖先链冲突。无会话 /
-    /// 空页 → `None`（不生成）。
+    /// 把重排中的 body 盖住；滑动到位且目标带 body 同链就绪（或 `SLIDE+UNVEIL` 静候到点）
+    /// 后整层硬摘。覆盖层零监听 → 事件透传（K15）。id 前缀不与底层 `pdf-page-{i}` 祖先链
+    /// 冲突。无会话 / 空页 → `None`（不生成）。
+    ///
+    /// **Folio 进网格（2026-12-03）**：每页盒叠 `.opacity(pg.alpha)`（浏览页恒 1、视口外页
+    /// 0 淡入到格）；只画 `cur ∩ ov.viewport` 的页（全页 capture 时视口外页不绘，防大头白
+    /// 白绘制）——viewport 由 pump 每帧写（root 坐标 = 窗口）。
     fn switch_overlay_element(&self, _cx: &App, canvas: Hsla) -> Option<gpui::AnyElement> {
         let ov = self.switch_overlay.as_ref()?;
         if ov.pages.is_empty() {
@@ -232,6 +238,8 @@ impl PdfViewer {
         } else {
             None
         };
+        // B4（Path-K）：每页盒下垫 body 同源纸色（letterbox 区不露画布），再叠 img/占位。
+        let paper = placeholder_paper_bg(self.recolor);
         let mut container = div()
             .id("pdf-switch-overlay")
             .debug_selector(|| "pdf-switch-overlay".into())
@@ -240,7 +248,16 @@ impl PdfViewer {
             .overflow_hidden()
             .bg(canvas);
         for pg in &ov.pages {
-            let r = pg.rect;
+            let r = pg.cur;
+            // Folio：只画 cur 与视口相交的页（进网格全页 capture 的出路；阅读/退网格带
+            // capture 页都在视口内 → 该裁全为 no-op）。视口未初始化（w/h 0）→ 不裁（直画，
+            // 与既有行为一致；正常 pump 必先写）。
+            if ov.viewport.w > 0.0
+                && ov.viewport.h > 0.0
+                && !super::switch::rect_intersects(r, ov.viewport)
+            {
+                continue;
+            }
             let content: gpui::AnyElement = match &pg.img {
                 Some(image) => img(ImageSource::Render(image.clone()))
                     .w(px(r.w))
@@ -271,6 +288,9 @@ impl PdfViewer {
                     .w(px(r.w))
                     .h(px(r.h))
                     .overflow_hidden()
+                    .bg(paper)
+                    // Folio 进网格透明度（浏览页恒 1、视口外页淡入）；阅读/退网格恒 1。
+                    .opacity(pg.alpha)
                     .child(content),
             );
         }

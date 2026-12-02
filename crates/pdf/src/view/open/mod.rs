@@ -491,6 +491,8 @@ impl PdfViewer {
         if page_index >= self.dims.len() {
             return;
         }
+        // A4：目录/导航/双击跳页撤销切换期轻过渡覆盖层（交互即取消；跳页立即重排）。
+        self.cancel_switch_overlay();
         // 跳页 = 确定性锚事件：复位非溢出水平偏移/沟槽兜底锚（回中，见复位规则）。
         self.reset_x_zoom();
         if self.paged_mode_active()
@@ -769,13 +771,14 @@ impl PdfViewer {
         }
         // 真实阅读模式翻转（非网格态）：翻转前捕获，供页对应重锚。
         let real_flip = self.page_mode != mode;
-        // 切换轻过渡覆盖层（B1, 2026-12-01）：非网格真实翻转时，翻转前按当前模式可见带
-        // 捕捉内容快照（读侧 page_base_image 链，宁糊不白），覆盖层钉住旧画面直到目标带
-        // body 同链就绪 / `SWITCH_HOLD_MS` cap 后摘除——防「单↔双切换 to 带新页白卡 15-70ms」
-        // （真机实证）。网格互斥路径（grid 中选新页拍）、网格切换 / reduce_motion / 加载中 →
-        // 不建（直切，B2 再扩网格单密度）。restore_pending 首帧施加目标滚动 → 摘罩即新布局。
-        if real_flip && !self.grid_mode {
-            self.begin_switch_overlay(cx);
+        // 切换轻过渡覆盖层（B1/Path-K, 2026-12-01/02）：**真实翻转**（非网格 = 阅读旧态、
+        // 网格态 = 网格旧态）翻转前捕捉内容快照（旧态活底图，宁糊不白），覆盖层钉住旧画面
+        // 并滑动插值到目标态直到目标带就绪 / `SLIDE+UNVEIL` 静候到点后摘除——防「单↔双↔网格
+        // 切换 to 带新页白卡 15-70ms」（真机实证）。`reduce_motion` / 加载中 → 不建（直切，
+        // Path-K 再扩网格单密度）。restore_pending 首帧施加目标滚动 → 摘罩即新布局。
+        if real_flip {
+            // 阅读翻转 / 网格态退网格：带捕捉（现状；进网格全页捕捉只由 set_grid_mode(true) 专走）。
+            self.capture_switch_overlay(cx, false);
         }
         // 模式切换 = 非「鼠标缩放」水平位移 → 复位非溢出水平偏移（回中，见复位规则）。
         self.reset_x_zoom();

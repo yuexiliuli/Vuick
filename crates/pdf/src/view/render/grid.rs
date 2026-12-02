@@ -417,6 +417,8 @@ impl PdfViewer {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _: &MouseDownEvent, _w, cx| {
+                            // B7（Path-K）：切换期交互（点卡/勾选）即取消滑动画覆盖层。
+                            this.cancel_switch_overlay();
                             this.grid_toggle_select(i, cx);
                             cx.stop_propagation();
                         }),
@@ -462,6 +464,9 @@ impl PdfViewer {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _w, _cx| {
+                        // B7（Path-K）：切换期交互（点卡按下）即取消滑动画覆盖层（事件先到
+                        // 本卡监听——覆盖层零监听透传，K15）。
+                        this.cancel_switch_overlay();
                         this.grid_press = Some(GridPress {
                             page: i,
                             modifiers: ev.modifiers,

@@ -30,10 +30,6 @@ impl PdfViewer {
     /// 视口 [grid_viewport]）。由 `ensure_window_grid` 在网格滚动容器布局就绪后消费；空档/页
     /// 越界 → `None`（消费方回落 0 = 顶部）。
     pub(crate) fn grid_entry_scroll_off(&self, window: &Window) -> Option<f32> {
-        let page = self.grid_pending_entry_page?;
-        if self.dims.is_empty() {
-            return None;
-        }
         let (vw, vh) = self.grid_viewport(window);
         let layout = grid_layout(
             self.grid_layout_dims(),
@@ -42,6 +38,16 @@ impl PdfViewer {
             GRID_PADDING,
             vw,
         );
+        self.grid_entry_scroll_off_with(&layout, vh)
+    }
+    /// `grid_entry_scroll_off` 的**共享布局变体**（2026-12-02 性能修复）：pump 进网格每帧已算好
+    /// 一次 `grid_layout`，把 `layout` + 视口高传进来即免逐页重建（K153——同一公式同输入 → 同值，
+    /// 滑动过渡全帧共享该布局，字节一致）。`ensure_window_grid` 仍走原入口（自算布局，语义不变）。
+    pub(crate) fn grid_entry_scroll_off_with(&self, layout: &GridLayout, viewport_h: f32) -> Option<f32> {
+        let page = self.grid_pending_entry_page?;
+        if self.dims.is_empty() {
+            return None;
+        }
         if layout.rows == 0 {
             return None;
         }
@@ -50,8 +56,8 @@ impl PdfViewer {
         let s = layout.row_page_start[r];
         let e = layout.row_page_start[r + 1];
         let row_h = layout.cell_h[s..e].iter().copied().fold(0.0f32, f32::max);
-        let off = (row_top + row_h / 2.0 - vh / 2.0)
-            .clamp(0.0, (layout.total_height - vh).max(0.0));
+        let off = (row_top + row_h / 2.0 - viewport_h / 2.0)
+            .clamp(0.0, (layout.total_height - viewport_h).max(0.0));
         Some(off)
     }
     /// 网格**请求卡宽**（逻辑 px）：由**独立网格缩放 `grid_zoom`** 派生（`GRID_CARD_WIDTH ×
@@ -225,6 +231,27 @@ impl PdfViewer {
                 .cloned()
         })
     }
+    /// A5（2026-12-01）网格 **QUICK 守卫**：读侧封面密度是否**已服务网格卡密度**
+    /// （`≥` = 下采样锐，即服务；与 A1 的「服务当前密度」等式语义**不同**）。读侧阅读封面
+    /// 通常远锐于网格卡（卡宽 140px → 栅格密度常被钳到 0.5 下限）——进入网格/风暴滚动时
+    /// 若再派 QUICK（1/4 面积低清）把它替换，就会出现「进网格先糊后清」降档（QUICK 到达把
+    /// 更锐读侧桥图替换成糊，段B FULL 才升回）。守卫 = `cover` 在位且 `cover_scale ≥` 网格卡
+    /// 密度 → 不派 QUICK（保持读侧更锐桥显示，由 idle 段B 直接 FULL 建网格缓存）；
+    /// 无 cover / 页越界 → `false`（冷页照常派 QUICK 铺满）。
+    pub(crate) fn grid_cover_serves_grid_density(&self, page: usize) -> bool {
+        let Some(slot) = self.slots.get(page) else {
+            return false;
+        };
+        let Some(&dim) = self.dims.get(page) else {
+            return false;
+        };
+        let grid_density = render_scale(
+            self.grid_card_width(),
+            self.scale_factor.max(1.0),
+            dim.0,
+        );
+        slot.cover.is_some() && slot.cover_scale + 1e-4 >= grid_density
+    }
     /// 网格卡「此页可否上屏」**统一判据**（B2a，Folio organizer 语义「凡有图即上屏」；body
     /// build 网格卡 `build_grid_cards` 唯一消费——K153 防两路分叉）：`grid_thumbs` 缓存有该页
     /// 缩略图（QUICK 低清或 FULL 满密皆可）**或**读侧 `slots[i]` 底图桥任档有图，即**恒上屏**——
@@ -243,16 +270,30 @@ impl PdfViewer {
     /// - **进入**：网格独立滚动归零（从顶部开始，简单确定；后续 wave 若需可改为「滚动到
     ///   当前页所在行」——非本次范围）。卡宽由 `Self::grid_card_width()`（= GRID_CARD_WIDTH ×
     ///   grid_zoom，独立缩放字段，与阅读 `self.zoom` 无关）派生，进入时不另存固定宽度。
-    /// - **退出**：全部网格缩略图与在途请求清理（旧卡图转 `pending_drops` 下帧集中
-    ///   `drop_image` 下线 GPU 纹理，不留残留引用；与 `release`/`apply_loaded` 同姿势）。
+    /// - **退出**：**保留网格缩略图缓存**（Path-K B6 P1）——`compact_grid_cache` 只按退出
+    ///   可视带 ±行 + 字节预算收窄 `grid_thumbs`/`grid_bytes`（不清空），重入直接命中缓存
+    ///   零重派（Folio 网格 LRU 保留）；在途请求清（结果不落显示）；风/storm 窗移除。
+    ///   真全清（含纹理 `drop_image` 下线）保留给重载/关档/全退（`apply_loaded`/`release`）。
+    ///   退出同时**滑动过渡到阅读**（Path-K delta，2026-12-02）：`capture_switch_overlay`
+    ///   捕捉网格旧态 → 翻转 → 网格卡矩形滑到阅读旧位（toggle）或目标页（双击已先定位）。
     ///
-    /// 单列 `scroll` 偏移保持原样——切模式互不干扰，读者退出网格后回到离开时的阅读位置。
+    /// 单列 `scroll` 偏移保持原样——切模式互不干扰，读者退出网格后回到离开时的阅读位置
+    /// （toggle 退出 to-rect 即此；双击退出由 `grid_click_commit` 先 `scroll_to_page` 定位）。
     pub fn set_grid_mode(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.grid_mode == enabled {
             return;
         }
         // 进出网格 = 非「鼠标缩放」水平位移 → 复位非溢出水平偏移（回中，见复位规则）。
         self.reset_x_zoom();
+        // Path-K（2026-12-01/02 Folio 进网格路径，2026-12-03 全页归位）：进出网格都建三态
+        // 统一滑动过渡（`capture_switch_overlay` 内部按 `self.grid_mode` 分派旧态视图）——
+        // **进**（`all_pages=true`）= Folio 真机制：捕捉**全部文档页**（from=阅读版式矩形、
+        // from_opacity=浏览页 1/其余 0 → to=网格格，全部同时归位）；**退**（toggle 状态栏/
+        // 快捷键、双击卡都经本函数） = 网格旧态带捕捉（from=网格 cell → to=阅读 rect；toggle
+        // 回阅读旧位、双击已由 grid_click_commit 先 `scroll_to_page` 定位目标页）。双向 guard：
+        // `self.grid_mode == enabled` 早退 → `set_grid_mode(false)` 只在网格态调用时才建
+        // （幂等，不会重复建过渡）。
+        self.capture_switch_overlay(cx, enabled);
         self.grid_mode = enabled;
         if enabled {
             // 本线 A：进入网格 =「以当前阅读页为焦点」——不再无条件滚顶，改记 pending 目标页
@@ -281,7 +322,11 @@ impl PdfViewer {
                 self.push_grid_prewarm(None);
             }
         } else {
-            self.clear_grid_resources();
+            // Path-K B6（P1）：退出网格**保留缓存**（`compact_grid_cache` 只按退出可视带
+            // ±行 + 字节预算收窄，不清 `grid_thumbs`/`grid_bytes`）——重入直接命中缓存零
+            // 重派（Folio 网格 LRU 保留）。旧 `clear_grid_resources`（真全清 + 纹理下线）保留
+            // 给 重载/关档/全退（`apply_loaded`/`release`）。
+            self.compact_grid_cache();
             // 本线 A：退出网格清 pending（未消费的待定位目标不再延时生效）。
             self.grid_pending_entry_page = None;
         }
@@ -481,9 +526,15 @@ impl PdfViewer {
         } else if press.modifiers.shift {
             self.grid_select_range(press.page, cx);
         } else if press.click_count >= 2 {
-            // 双击：退出网格 + 单列滚动到该页（wave3 跳页语义迁到双击）。
-            self.set_grid_mode(false, cx);
+            // 双击：退出网格 + 单列滚动到该页（wave3 跳页语义迁到双击）+ **滑动过渡**（Path-K
+            // delta）。**先 `scroll_to_page` 定位阅读滚动到目标页、再 `set_grid_mode(false)`**：
+            // 前者在网格态下直接写 reading scroll（分页快照缺失回退连续口径，与既有跳页语义
+            // 一致）→ 退出翻转后首个 pump 的 to-rect 即该页阅读 rect（不先翻转后跳页造成滑动
+            // 中途跳变）；后者内部 capture 网格旧态 → flip → 网格卡滑到目标页阅读位。
+            // `scroll_to_page` 的 A4 取消只作用于「此前旧过渡」（如入场残留——用户交互本应
+            // 取消），本退出过渡在之后才建，不受误杀。
             self.scroll_to_page(press.page);
+            self.set_grid_mode(false, cx);
             cx.notify();
         } else {
             // 普通单击：切换该页选中态，**留在网格**（不退出、不跳页）。

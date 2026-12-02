@@ -117,6 +117,11 @@ impl PdfViewer {
                     if self.pending_grid.contains_key(&i) || self.grid_thumbs.contains_key(&i) {
                         continue;
                     }
+                    // A5：读侧封面已服务网格卡密度（更锐/等效）→ 风暴期不派 QUICK 降档——
+                    // 其读侧桥本就比 QUICK 清晰（凡有图即上屏），QUICK 到达反把桥替换成糊。
+                    if self.grid_cover_serves_grid_density(i) {
+                        continue;
+                    }
                     let rx = worker.request_grid(
                         self.doc_id,
                         i,
@@ -151,6 +156,11 @@ impl PdfViewer {
                 if self.pending_grid.contains_key(&i) || self.grid_thumbs.contains_key(&i) {
                     continue;
                 }
+                // A5：读侧封面已服务网格卡密度 → 段A 不派 QUICK（不进网格降档）——保持读侧
+                // 更锐桥显示，下方段B 按「桥」直接派 FULL 建网格缓存（防跳过页永不进缓存）。
+                if self.grid_cover_serves_grid_density(i) {
+                    continue;
+                }
                 let rx = worker.request_grid(
                     self.doc_id,
                     i,
@@ -176,8 +186,11 @@ impl PdfViewer {
                     continue;
                 }
                 let bridge = match self.grid_thumbs.get(&i) {
-                    Some(t) if t.bucket != full_bucket => true,
-                    _ => false,
+                    Some(t) => t.bucket != full_bucket,
+                    // A5：段A 守卫跳过的「读侧已有更锐 cover」页 → `grid_thumbs` 缺席但读侧
+                    // 底图桥有图 → 仍视作「桥 → 派 FULL 建网格缓存（期间读侧更锐桥显示）」，
+                    // 防「跳过 QUICK 的页永不进网格缓存」（冷页照旧 QUICK→FULL 两段式）。
+                    None => self.grid_slot_base(i).is_some(),
                 };
                 if !bridge {
                     continue;
@@ -372,8 +385,75 @@ impl PdfViewer {
         }
     }
 
-    /// 清空全部网格缩略图与在途请求（退出网格 / 文档重载 / 释放共用）：卡图全部转
-    /// `pending_drops` 下帧集中 `drop_image` 下线，在途通道丢弃。
+    /// Path-K B6（P1）**退出网格缓存紧凑（保留）**：退出网格**不复位** `grid_thumbs`/
+    /// `grid_bytes`——重入直接命中缓存零重派（Folio 网格 LRU 保留）。只做两件事：
+    /// - **按退出时可视带 ±[`GRID_KEEP_ROWS`] 行**（`grid_keep_range`，`grid_scroll`
+    ///   bounds()/offset 复算，与 `evict_grid_thumbs` 保留窗同式）把**窗外**卡逐出；
+    /// - 逐出仅当 `grid_bytes` 超 [`config::pdf::GRID_VIEW_BUDGET_BYTES`]（复用 evict 第二闸
+    ///   语义：按距可视中心最远先逐）——常规文档整本 < 预算、保留窗全部卡驻留，滚回再入
+    ///   零重栅。
+    ///
+    /// 网格滚动**未布局**（bounds=0，首帧前/冷启动进网格即退）→ 无几何可判、**全留跳过**。
+    /// 在途请求退出即清（结果不落显示）+ 风暴窗移除（同 `clear_grid_resources` 现有）。
+    pub(crate) fn compact_grid_cache(&mut self) {
+        if f32::from(self.grid_scroll.bounds().size.height) <= 0.0 {
+            // 未布局：全留跳过（保留逐出预算下半场由 `evict_grid_thumbs` 兜底）；在途/风暴
+            // 照清（退出网格 = 新会话）。
+            self.pending_grid.clear();
+            if let Some(w) = self.worker.clone() {
+                w.set_grid_storm_window(self.doc_id, None);
+            }
+            return;
+        }
+        let bw = f32::from(self.grid_scroll.bounds().size.width).max(1.0);
+        let bh = f32::from(self.grid_scroll.bounds().size.height).max(1.0);
+        let layout = grid_layout(
+            self.grid_layout_dims(),
+            self.grid_card_width(),
+            GRID_GAP,
+            GRID_PADDING,
+            bw,
+        );
+        let offset = f32::from(-self.grid_scroll.offset().y);
+        let Some((k_start, k_end)) = grid_keep_range(&layout, offset, bh) else {
+            // 视口在内容外/空布局：无保留窗可判 → 全留（重建后仍可复用）；在途/风暴照清。
+            self.pending_grid.clear();
+            if let Some(w) = self.worker.clone() {
+                w.set_grid_storm_window(self.doc_id, None);
+            }
+            return;
+        };
+        // 字节预算第二闸（同 evict_grid_thumbs 闸 2）：超预算才把「保留窗外距可视中心最远」
+        // 逐出到回落预算内（可视带 + 保留窗永不逐）。常规文档不触发，保留窗行为不变。
+        if self.grid_bytes > config::pdf::GRID_VIEW_BUDGET_BYTES {
+            let center = k_start + (k_end - k_start) / 2;
+            let mut candidates: Vec<usize> = self
+                .grid_thumbs
+                .keys()
+                .copied()
+                .filter(|&p| p < k_start || p > k_end)
+                .collect();
+            candidates.sort_by_key(|&p| std::cmp::Reverse(p.abs_diff(center)));
+            for p in candidates {
+                if self.grid_bytes <= config::pdf::GRID_VIEW_BUDGET_BYTES {
+                    break;
+                }
+                if let Some(t) = self.grid_thumbs.remove(&p) {
+                    self.pending_drops.push(t.image);
+                    self.grid_bytes = self.grid_bytes.saturating_sub(t.bytes);
+                }
+            }
+        }
+        // 退出网格：在途请求清（结果不落显示）+ 风暴窗移除（同 clear 现有，新会话几何）。
+        self.pending_grid.clear();
+        if let Some(w) = self.worker.clone() {
+            w.set_grid_storm_window(self.doc_id, None);
+        }
+    }
+
+    /// 清空全部网格缩略图与在途请求（**重载 / 关档 / 全退** 共用；退出网格由
+    /// [`Self::compact_grid_cache`] 接管——保留缓存重入零重派）：卡图全部转 `pending_drops`
+    /// 下帧集中 `drop_image` 下线，在途通道丢弃。
     pub(crate) fn clear_grid_resources(&mut self) {
         // S2：旋转动画随网格资源一并清（退出网格/结构性重载/释放；动画纹理转 pending_drops）。
         self.clear_grid_rotate_anim();

@@ -133,6 +133,9 @@ impl PdfViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A4：任何滚轮（普通滚动 / 网格缩放 / Ctrl 缩放）都撤销切换期轻过渡覆盖层——
+        // 交互即取消（Folio 对齐）；覆盖层零监听透传、事件先到本监听（body 恒渲染）。
+        self.cancel_switch_overlay();
         // 仅 Ctrl+滚轮缩放；普通滚轮不拦截（交给滚动容器）。
         //
         // Ctrl 判定 = 事件自带修饰键 ∪ 窗口侧当前修饰键 ∪ Windows 实时硬件键（三重并集）：
@@ -260,6 +263,8 @@ impl PdfViewer {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        // A4：Ctrl+滚轮缩放落地撤销切换期轻过渡覆盖层（交互即取消；缩放立即重排布局）。
+        self.cancel_switch_overlay();
         self.zoom_target_mouse(self.zoom * factor, focus, window, cx);
     }
 
@@ -485,6 +490,8 @@ impl PdfViewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // A4：鼠标按下撤销切换期轻过渡覆盖层（交互即取消；点击落在覆盖层下方的 body）。
+        self.cancel_switch_overlay();
         self.focus_handle.focus(window, cx);
         self.sel_card = None;
         if event.button != MouseButton::Left {

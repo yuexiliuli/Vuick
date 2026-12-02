@@ -719,6 +719,16 @@ impl PdfViewer {
             // 消费后几何已变：旧 key 顶部带作废 → 下方以新几何重推带宽预熟。
             self.grid_prewarm_pushed = None;
         }
+        // B7（Path-K, 2026-12-02）：网格滚动条拖拽 / 键盘 / 程序化滚动 = **交互即取消**滑动
+        // 过渡覆盖层（Folio 对齐；滚轮路径已由 `on_scroll_wheel` 取消，本处兜滚动条拖拽等
+        // 不经滚轮监听的滚动源）。**跳过入口消费帧**（`grid_pending_entry_page` 消费落
+        // offset 的帧）——翻转本身正在落位，防入场过渡被自身滚动画偏移误杀；快照每帧刷新
+        // （含 entry 帧），次帧无变化不误触发。
+        let grid_off_y = f32::from(self.grid_scroll.offset().y);
+        if !skip_entry_band && grid_off_y != self.obs.grid_scroll_snapshot_y {
+            self.cancel_switch_overlay();
+        }
+        self.obs.grid_scroll_snapshot_y = grid_off_y;
         // 滚动风暴检测（首行）：相邻帧滚动偏移差 ≥ GRID_STORM_CHANGE_PX → 风暴态（快滚期
         // 低清派发 + 占位弱化）；连续 GRID_STORM_IDLE_FRAMES 帧几乎静止 → 退出（idle 升级
         // 接管）。风暴标志本帧即被 schedule_grid_thumbs / build_grid_cards 同帧读取。

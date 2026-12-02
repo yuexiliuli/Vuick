@@ -404,9 +404,9 @@ mod search;
 mod switch;
 mod tiles;
 
-// 模式切换轻过渡覆盖层（B1, 2026-12-01）：字段/渲染元素类型经子模块 `switch` 定义，
-// 在此随用随见（`view.rs` 与 `ensure`/`render` 直接读写 `self.switch_overlay`）。
-pub(crate) use switch::{SWITCH_HOLD_MS, SwitchOverlay, SwitchPage};
+// 模式切换轻过渡覆盖层（B1/Path-K, 2026-12-01/02）：字段/渲染元素类型经子模块 `switch`
+// 定义，在此随用随见（`view.rs` 与 `ensure`/`render` 直接读写 `self.switch_overlay`）。
+pub(crate) use switch::{SWITCH_HOLD_MS, SWITCH_UNVEIL_MS, SwitchOverlay, SwitchPage};
 
 /// R1-R3 动态瓦片预算与钉住集的**本帧快照**（由 `update_tile_budget_and_degrade` 计算、
 /// `evict_tiles` 消费——同一帧两处共用同一几何，杜绝「预算算一套、淘汰用另一套」漂移）：
@@ -802,6 +802,9 @@ pub(crate) struct ObsCounters {
     pub(crate) last_grid_thumb_recolor: std::cell::Cell<bool>,
     /// 网格滚动风暴检测：上一帧的内容滚动偏移 y（px）。
     pub(crate) grid_last_offset: f32,
+    /// B7（Path-K）：上一帧 `grid_scroll` 偏移 y 快照——`ensure_window_grid` 每帧比对，
+    /// 变化（滚动条拖拽/键盘/程序化滚动）→ `cancel_switch_overlay`（网格入口消费帧跳过）。
+    pub(crate) grid_scroll_snapshot_y: f32,
     /// 网格本帧实际派发页序（方向预取可观测性；每帧覆盖写、非累积）。
     pub(crate) grid_dispatch_order: Vec<usize>,
     /// 分页快照实际重建次数（`ensure_window` 指纹变化分支 +1）。
@@ -1204,12 +1207,13 @@ pub struct PdfViewer {
     /// 仅**有旧图的可视带内被转页**进入（无旧图页走 S1 占位从一开始）；新栅格替换逐页
     /// 摘除，全摘除后整会话移除。见 [`Self::prepare_grid_rotate`]/[`Self::pump_grid_rotate_anim`]。
     pub(crate) grid_rotate_anim: Option<GridRotateAnim>,
-    // ---- 模式切换轻过渡覆盖层（B1, 2026-12-01）：Continuous↔Facing 直切防白 ----
-    /// 阅读模式切换（非网格 real_flip）的轻过渡覆盖层会话（`Some` = 过渡中；`None` = 直切）。
-    /// 由 `begin_switch_overlay`（`set_page_mode` 翻转前）建会话、`ensure_window` 顶部
-    /// `pump_switch_overlay` 每帧检查「目标带就绪早退 ∨ `SWITCH_HOLD_MS` cap」后摘除；
-    /// reduce_motion / 网格切换 / 加载中 → 不建（直切）。内容恒为读侧 `page_base_image`
-    /// 链位图（宁糊不白），全 None 才回纸白兜底（与 body 占位同源同色）。
+    // ---- 模式切换轻过渡覆盖层（B1/Path-K, 2026-12-01/02）：三态统一滑动过渡 ----
+    /// 模式切换（阅读/网格三态）轻过渡覆盖层会话（`Some` = 过渡中；`None` = 直切/已摘）。
+    /// 由 `capture_switch_overlay`（翻转前捕捉旧态）建会话、`ensure_window` 顶部
+    /// `pump_switch_overlay` 每帧滑动插值（`cur = mix(from,to,smoothstep)`）+ 原位置升级活图
+    /// 并按「滑动到位 ∧ 就绪早退/`SLIDE+UNVEIL` 静候」摘除；reduce_motion / 加载中 → 不建
+    /// （直切）。内容恒为活底图（读侧 `page_base_image` 链 / 网格缩略图，宁糊不白），全 None
+    /// 才回纸白兜底（与 body 占位同源同色）。
     pub(crate) switch_overlay: Option<SwitchOverlay>,
     // ---- 网格多选（wave5）：选中集模型 + Shift 范围锚点 ----
     /// 当前网格**选中页下标集**（`HashSet` 提供 O(1) 存在查询；页数为千级时全选集内存
@@ -1340,6 +1344,16 @@ impl PdfViewer {
         self.switch_overlay.is_some()
     }
 
+    /// 模式切换轻过渡覆盖层**测试访问器**：当前覆盖层会话的**各页下标**（按入册顺序）——
+    /// 供「A3 pump merge 新带页进 overlay」断言 `switch_overlay_pages()` 覆盖目标带全部页。
+    #[cfg(test)]
+    pub(crate) fn switch_overlay_pages(&self) -> Vec<usize> {
+        self.switch_overlay
+            .as_ref()
+            .map(|ov| ov.pages.iter().map(|p| p.page).collect())
+            .unwrap_or_default()
+    }
+
     /// 模式切换轻过渡覆盖层**测试访问器**：读第 `page` 页 overlay 当前**源位图 Arc**
     /// ——判别式用：有底图页 overlay 内容必须为 Image（读侧 `page_base_image` 链同 Arc，
     /// 宁糊不白），非白卡占位。
@@ -1352,6 +1366,58 @@ impl PdfViewer {
             .as_ref()
             .and_then(|ov| ov.pages.iter().find(|p| p.page == page))
             .and_then(|p| p.img.clone())
+    }
+
+    /// 模式切换轻过渡覆盖层**测试访问器**：第 `page` 页 overlay 当前**插值矩形 `cur`**
+    /// （滑动中 = `mix(from,to,smoothstep(t))`）——判别式用：Path-K 滑动插值与「渲染只读
+    /// cur」断言。无会话/页不在册 → `None`。
+    #[cfg(test)]
+    pub(crate) fn switch_overlay_page_rect(
+        &self,
+        page: usize,
+    ) -> Option<crate::pdf::layout::Rect> {
+        self.switch_overlay
+            .as_ref()
+            .and_then(|ov| ov.pages.iter().find(|p| p.page == page))
+            .map(|p| p.cur)
+    }
+
+    /// 模式切换轻过渡覆盖层**测试访问器**：第 `page` 页 overlay 的 `from-rect`（旧态捕捉 /
+    /// 中断续跑 = 旧 `cur`）——判别式用：进网格 `from == 阅读 rect`、重切续跑 `from ==
+    /// mix(旧from,旧to,旧s)` 断言。
+    #[cfg(test)]
+    pub(crate) fn switch_overlay_page_from_rect(
+        &self,
+        page: usize,
+    ) -> Option<crate::pdf::layout::Rect> {
+        self.switch_overlay
+            .as_ref()
+            .and_then(|ov| ov.pages.iter().find(|p| p.page == page))
+            .map(|p| p.from_rect)
+    }
+
+    /// 模式切换轻过渡覆盖层**测试访问器**：第 `page` 页 overlay 的 **live `to-rect`**
+    /// （新态活求矩形）——判别式用：滑动插值断言「`cur` 严格介于 from/to 之间」。
+    #[cfg(test)]
+    pub(crate) fn switch_overlay_page_to_rect(
+        &self,
+        page: usize,
+    ) -> Option<crate::pdf::layout::Rect> {
+        self.switch_overlay
+            .as_ref()
+            .and_then(|ov| ov.pages.iter().find(|p| p.page == page))
+            .map(|p| p.to_rect)
+    }
+
+    /// 模式切换轻过渡覆盖层**测试访问器**：第 `page` 页 overlay 当前**透明度 `alpha`**
+    /// （Folio 进网格：浏览页恒 1、视口外页 `from_opacity + (1−from_opacity)·s` 淡入到格；
+    /// 阅读/退网格恒 1）——判别式用：进网格视口外页中段 `alpha∈(0,1)`、首 pump ≈0。
+    #[cfg(test)]
+    pub(crate) fn switch_overlay_page_alpha(&self, page: usize) -> Option<f32> {
+        self.switch_overlay
+            .as_ref()
+            .and_then(|ov| ov.pages.iter().find(|p| p.page == page))
+            .map(|p| p.alpha)
     }
 
     /// A1 收敛十字门辅助（仅测试）：逐可见页返回 `(page, missing, total)`……
