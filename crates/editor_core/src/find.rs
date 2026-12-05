@@ -23,7 +23,7 @@ use std::ops::Range;
 use ropey::Rope;
 
 use crate::buffer::Buffer;
-use crate::rope_ext::{mem_find_byte, mem_find_byte2, mem_find_needle};
+use crate::rope_ext::{mem_find_byte, mem_find_byte2, mem_find_needle, ChunkCursor};
 
 /// 匹配收集上限：达到即停止收集（`capped=true`），导航只在上限内回绕。
 /// 200 = 首屏高频查询的实用上限：再多匹配对「跳下一个」无增益且拖慢收集/内存/绘制。
@@ -726,15 +726,20 @@ pub fn compute_matches_with(
     let cap = options.cap.unwrap_or(usize::MAX);
     let mut matches = Vec::with_capacity(64);
     let mut capped = false;
-    'outer: for row in 0..buffer.line_count() {
-        let ls = buffer.line_start(row);
-        let line = buffer.line_view(row);
-        for m in LineMatches::new(&matcher, line.as_ref(), options.whole_word) {
+    // 共享骨架顺序行源：一次 chunk 流逐行取（行首字节偏移, 行文本），替代逐行
+    // `line_start` + `line_view` 的 B-tree 树下降税（行口径 = ropey：仅 `\n` 断行、
+    // `\r` 留行内容、尾幻影空行、空文档 1 行空串）。cap 早停语义保持「第 cap 个
+    // 命中即已收满」，仅行来源变化、命中集合与字节偏移逐位不变。
+    for (_, ls, line) in ChunkCursor::new(buffer.text(), 0, 0) {
+        for m in LineMatches::new(&matcher, line.as_str(), options.whole_word) {
             matches.push(ls + m.start..ls + m.end);
             if matches.len() >= cap {
                 capped = true;
-                break 'outer;
+                break;
             }
+        }
+        if capped {
+            break;
         }
     }
     (matches, capped)
@@ -757,8 +762,9 @@ pub fn compute_matches(buffer: &Buffer, query: &str, cap: usize) -> (Vec<Range<u
 
 /// 顺序行源：[`scan_span`] 用它逐行前进，**行首字节偏移 O(1) 累计**（不逐行
 /// `line_start_offset` 树下降——126MB/3.29M 行大档 debug 全扫的主要成本正来自逐行
-/// 树下降，比行内匹配还贵）。`seek(row)` 一次下降定位到起点后，`line()` 每行只做一次
-/// `slice_line` 下降（下行首 = 上行首 + 上行长 + 换行符）。
+/// 树下降，比行内匹配还贵）。`seek(row)` 一次下降定位到起点；`line()` 的行文本
+/// 由骨架 [`ChunkCursor`] 推进（memchr 找 `\n`、单块行零拷贝；[`BufLineWalker`]
+/// 才是逐行 `slice_line` 下降的随机访问游标）。
 pub trait LineWalker {
     /// 定位下一次 `line()` 的行起点（O(log n) 一次下降；越界行 → 后续 `line()` 返回 None）。
     fn seek(&mut self, row: usize);
@@ -767,10 +773,15 @@ pub trait LineWalker {
 }
 
 /// Rope 顺序行游标（持 Rope COW 快照借用）：后台 find 全档/分块扫的行源。
+/// 行源 = 共享骨架 [`ChunkCursor`]：一次 chunk 流逐行取（行首字节偏移, 行文本），
+/// 消除逐行 `slice_line`/`line_view` 的 B-tree 树下降税；`seek` 一次 `line_start_offset`
+/// 下降重建游标定位起点，行号/行首偏移由游标推进携带（不再自累加）。
 pub struct RopeLineWalker<'a> {
     rope: &'a Rope,
+    /// 越界 seek 闩：由 `seek(row)` 写入、`line()` 只读判断「行号 ≥ 行数 → 恒 None」；
+    /// 实际行号/行首偏移由 `cursor` 内部携带（`line()` 不再自增本字段）。
     row: usize,
-    ls: usize,
+    cursor: ChunkCursor<'a>,
 }
 
 impl<'a> RopeLineWalker<'a> {
@@ -778,7 +789,7 @@ impl<'a> RopeLineWalker<'a> {
         Self {
             rope,
             row: 0,
-            ls: 0,
+            cursor: ChunkCursor::new(rope, 0, 0),
         }
     }
 }
@@ -787,24 +798,25 @@ impl LineWalker for RopeLineWalker<'_> {
     fn seek(&mut self, row: usize) {
         use crate::rope_ext::RopeExt;
         self.row = row;
-        self.ls = if row >= self.rope.lines_len() {
-            self.rope.len()
+        self.cursor = if row >= self.rope.lines_len() {
+            ChunkCursor::new(self.rope, self.rope.len(), row) // 越界：line() 恒 None
         } else {
-            self.rope.line_start_offset(row)
+            // 一次树下降定位起点（保留旧 seek 语义）；行号由游标携带。
+            ChunkCursor::new(self.rope, self.rope.line_start_offset(row), row)
         };
     }
 
     fn line(&mut self) -> Option<(usize, Cow<'_, str>)> {
         use crate::rope_ext::RopeExt;
         if self.row >= self.rope.lines_len() {
-            return None;
+            return None; // 越界 seek：与旧语义一致，后续 line() 恒 None
         }
-        // 单次 `slice_line` 下降取行文本借用；行首偏移由 `ls` 累计（不重复树下降）。
-        let t = crate::buffer::line_view(self.rope, self.row);
-        let out = (self.ls, t);
-        self.ls += out.1.len() + 1; // 下行首 = 上行首 + 上行长 + 换行符
-        self.row += 1;
-        Some(out)
+        let (_, ls, text) = self.cursor.next()?;
+        let cow = match text {
+            crate::rope_ext::LineText::Borrowed(s) => Cow::Borrowed(s),
+            crate::rope_ext::LineText::Owned(s) => Cow::Owned(s),
+        };
+        Some((ls, cow))
     }
 }
 
@@ -2246,6 +2258,29 @@ mod tests {
             let s = b.text_in_range(r.clone());
             assert_eq!(s.to_string(), "查找");
         }
+    }
+
+    #[test]
+    fn compute_chunk_cursor_cr_multibyte_phantom_and_cap_offsets() {
+        // 改造 A 判别式：`compute_matches_with` 走 ChunkCursor 顺序行源后字节区间仍逐位
+        // 等于手工推算值——覆盖 `\r` 留行内容（不按 \r\n 断行）、多字节偏移累计、尾幻影
+        // 空行、跨行 cap 截断、空文档 1 行空串。改坏骨架行首偏移口径 → 本表红。
+        let b = buf("abc\r行中🎉查找\n查找尾\nDEF");
+        let (m, _) = compute_matches(&b, "查找", FIND_MATCH_CAP);
+        // 行 0 "abc\r行中🎉查找"：abc 3B + \r 1B=4 + 行 3B=7 + 中 3B=10 + 🎉 4B=14 →
+        // "查找"@14..20；行 0 共 20B + \n=21 → 行 1 "查找尾" 行首 21 → 21..27。
+        assert_eq!(m, vec![14..20, 21..27]);
+        // 尾 `\n`：幻影空行不产生命中，扫描正常终止、偏移不受影响（"X查找\n"：
+        // 行 0 "X查找" = "X"1B + 查找6B = 7 → 查找@1..7；\n@7 后为幻影空行）。
+        let (mp, cp) = compute_matches(&buf("X查找\n"), "查找", FIND_MATCH_CAP);
+        assert_eq!(mp, vec![1..7]);
+        assert!(!cp);
+        let empty = buf("");
+        assert_eq!(compute_matches(&empty, "a", FIND_MATCH_CAP), (Vec::new(), false));
+        let many = buf("ab\nab\nab\nab\nab\nab");
+        let (mc, capped) = compute_matches(&many, "ab", 4);
+        assert_eq!(mc, vec![0..2, 3..5, 6..8, 9..11]);
+        assert!(capped, "cap=4 时前 4 个命中即截断");
     }
 
     #[test]

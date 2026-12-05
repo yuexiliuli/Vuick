@@ -501,26 +501,48 @@ impl CodeEditor {
         }
         self.scan_dirty_edit = false;
         let rope = self.buffer.text();
-        // 同步落地路径统一走共享骨架访问器（与生产整篇全扫同构）：一次 chunk 扫描
-        // 物化行序列 + 索引访问器，代替逐行 `line_shared` 的 `slice_line` 下降税；
-        // 输出集合逐位不变（fold.rs 恒等测试护）——让全部同步落地测试覆盖新路径。
-        let lines = crate::editor::rope_ext::rope_line_texts(rope);
-        let line = crate::editor::rope_ext::line_texts_accessor(&lines);
+        // 与生产 `refresh_fold_brackets`（editing.rs refresh_fold_brackets 分支）同款守卫：
+        // 仅「无待编辑段或累计多段」且「行数 ≤ 扫描上限」时才一次 chunk 物化 + 索引访问器
+        // （消除逐行 `line_shared` 的 `slice_line` 下降税）；增量单段或超限回落逐行
+        // `line_shared`（维持「增量路径绝不物化」）。输出集合逐位不变（fold.rs 恒等测试护），
+        // 让同步落地测试覆盖与生产同构的两条分支。
         let (folds, brackets, bracket_chars, nfb, npb, nfsnaps, nbsnaps, was_incremental) =
-            crate::editor::fold::compute_fold_brackets(
-                line,
-                self.row_count,
-                SCAN_LIMIT,
-                &self.fold_candidates,
-                &self.bracket_pairs,
-                &self.bracket_char_depths,
-                &self.fold_boundaries,
-                &self.bracket_boundaries,
-                &self.fold_snapshots,
-                &self.bracket_snapshots,
-                self.scan_pending_edit,
-                self.scan_multi_edit,
-            );
+            if (self.scan_pending_edit.is_none() || self.scan_multi_edit)
+                && self.row_count <= SCAN_LIMIT
+            {
+                let lines = crate::editor::rope_ext::rope_line_texts(rope);
+                let line = crate::editor::rope_ext::line_texts_accessor(&lines);
+                crate::editor::fold::compute_fold_brackets(
+                    line,
+                    self.row_count,
+                    SCAN_LIMIT,
+                    &self.fold_candidates,
+                    &self.bracket_pairs,
+                    &self.bracket_char_depths,
+                    &self.fold_boundaries,
+                    &self.bracket_boundaries,
+                    &self.fold_snapshots,
+                    &self.bracket_snapshots,
+                    self.scan_pending_edit,
+                    self.scan_multi_edit,
+                )
+            } else {
+                let line = |r: usize| crate::editor::buffer::line_shared(rope, r);
+                crate::editor::fold::compute_fold_brackets(
+                    line,
+                    self.row_count,
+                    SCAN_LIMIT,
+                    &self.fold_candidates,
+                    &self.bracket_pairs,
+                    &self.bracket_char_depths,
+                    &self.fold_boundaries,
+                    &self.bracket_boundaries,
+                    &self.fold_snapshots,
+                    &self.bracket_snapshots,
+                    self.scan_pending_edit,
+                    self.scan_multi_edit,
+                )
+            };
         self.fold_candidates = folds;
         self.fold_candidates.sort_by_key(|f| f.start);
         self.bracket_pairs = brackets;
