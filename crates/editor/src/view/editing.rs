@@ -301,11 +301,12 @@ impl CodeEditor {
             self.bracket_snapshots.clear();
         } else {
             let rope = self.buffer.text();
+            // 整篇全扫：一次 chunk 扫描物化行序列 + 索引访问器，代替逐行 `line_shared`
+            // （每行 `slice_line` B-tree 下降税）；输出集合逐位不变（fold.rs 恒等测试护）。
+            let lines = crate::editor::rope_ext::rope_line_texts(rope);
+            let line = crate::editor::rope_ext::line_texts_accessor(&lines);
             let (folds, pairs, chars, fb, pb, fsnaps, bsnaps) =
-                crate::editor::fold::full_fold_brackets(
-                    |r| crate::editor::buffer::line_shared(rope, r),
-                    self.row_count,
-                );
+                crate::editor::fold::full_fold_brackets(line, self.row_count);
             self.fold_candidates = folds;
             self.fold_candidates.sort_by_key(|f| f.start);
             self.bracket_pairs = pairs;
@@ -380,9 +381,19 @@ impl CodeEditor {
                 let (folds, brackets, bracket_chars, nfb, npb, nfsnaps, nbsnaps, was_incremental) =
                     cx.background_executor()
                         .spawn(async move {
+                            // 增量：受影响包络小，逐行 `line_shared` 即可；整篇全扫兜底
+                            // （多编辑段累积 / 无编辑描述）且行数 ≤ 阈值才一次 chunk 扫描
+                            // 物化行序列 + 索引访问器，消除逐行 `slice_line` B-tree 下降税
+                            // （行数 > 阈值时引擎短路不读行，物化白付 → 仍走 line_shared）。
+                            if (pending.is_none() || multi) && row_count <= SCAN_LIMIT {
+                                let lines = crate::editor::rope_ext::rope_line_texts(&rope);
+                                let line = crate::editor::rope_ext::line_texts_accessor(&lines);
+                                return crate::editor::fold::compute_fold_brackets(
+                                    line, row_count, SCAN_LIMIT, &folds, &pairs, &chars, &fb, &pb,
+                                    &fsnaps, &bsnaps, pending, multi,
+                                );
+                            }
                             let line = |r: usize| crate::editor::buffer::line_shared(&rope, r);
-                            // 增量：受影响包络局部重扫 + 尾部平移；前提缺失 → 整篇重扫兜底
-                            // （`was_incremental` 同时是测试探针，见 `compute_fold_brackets`）。
                             crate::editor::fold::compute_fold_brackets(
                                 line, row_count, SCAN_LIMIT, &folds, &pairs, &chars, &fb, &pb,
                                 &fsnaps, &bsnaps, pending, multi,

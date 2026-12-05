@@ -1422,6 +1422,7 @@ impl FoldMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rope_ext::RopeExt;
 
     /// 构造：total 行 + 若干折叠 `(start, end)`。
     fn fm(total: usize, folds: &[(usize, usize)]) -> FoldMap {
@@ -2043,6 +2044,54 @@ mod tests {
         }
     }
 
+    #[test]
+    fn full_scan_output_identical_between_line_shared_and_rope_line_texts() {
+        // 「fold 输出集合不得变」判别式（P2 迁移）：同一文本分别用既有 line_shared
+        // 访问器（每行 slice_line 下降）与共享骨架 `rope_line_texts` 包装的访问器
+        // 跑 `full_fold_brackets` → 七份输出逐位恒等（撤「迁移」仍绿 = 假绿）。
+        let cases = [
+            "",
+            "fn main() {\n    let a = 1;\n}\n",
+            "if x {\n  y();\n} else {\n  z();\n}\n",
+            "config {\n  a: 1,\n  b: {\n    c: [1, 2],\n  },\n}\n",
+            "pub mod foo {\n  pub fn bar() -> i32 {\n    42\n  }\n}\n",
+            "plain text no brackets\nsecond line\n",
+            "a\r\nb\r\n}",
+        ];
+        for text in cases {
+            let rope = ropey::Rope::from_str(text);
+            let lines = crate::rope_ext::rope_line_texts(&rope);
+            let new_acc = |r: usize| -> SharedString {
+                match lines.get(r) {
+                    Some(lt) => SharedString::from(lt.as_str()),
+                    None => SharedString::new_static(""),
+                }
+            };
+            let old_acc = |r: usize| crate::buffer::line_shared(&rope, r);
+            let row_count = rope.lines_len().max(1);
+            let a = full_fold_brackets(old_acc, row_count);
+            let b = full_fold_brackets(new_acc, row_count);
+            assert_eq!(a, b, "整篇全扫输出集合应逐位恒等: {text:?}");
+        }
+        // 跨叶超长行（>1024 字符）同样恒等（跨块行 Owned 拼接口径）。
+        let long = "长{".repeat(2000);
+        let rope = ropey::Rope::from_str(&format!("{}\n}}", long));
+        let lines = crate::rope_ext::rope_line_texts(&rope);
+        let new_acc = |r: usize| -> SharedString {
+            match lines.get(r) {
+                Some(lt) => SharedString::from(lt.as_str()),
+                None => SharedString::new_static(""),
+            }
+        };
+        let old_acc = |r: usize| crate::buffer::line_shared(&rope, r);
+        let row_count = rope.lines_len().max(1);
+        assert_eq!(
+            full_fold_brackets(old_acc, row_count),
+            full_fold_brackets(new_acc, row_count),
+            "跨叶长行整篇全扫应逐位恒等"
+        );
+    }
+
     /// 对拍核心：`prev`（上次落地结果，含快照网格）经一次「受影响行段描述
     /// (line_a,min_stop,delta)」的增量重算，五份输出必须与对该时点文本的**整篇扫描**
     /// 逐位一致（fold/配对/字符按 start / open_line / (line,col) 排序后比较——三者本就
@@ -2658,6 +2707,58 @@ fn after() {
             src.len() as f64 / 1e6,
             t[0],
             t[t.len() / 2],
+        );
+    }
+
+    /// P2 fold/括号全扫迁移自证（同窗交错 A/B，K101；`--release -- --ignored --nocapture` 跑）：
+    /// 合成 120k 行档案（每行含嵌套括号，触发 fold+括号全扫工作量；120k 行 <
+    /// `FOLD_CANDIDATE_FULL_MAX_LINES`=200k，引擎不短路）：
+    /// ① 语义恒等：新访问器（`rope_line_texts` + `line_texts_accessor` 物化）与旧
+    ///    `line_shared` 全扫七份输出逐位一致（撤迁移仍绿 = 假绿，K201）；
+    /// ② 性能：同进程交错 7 轮跑 `full_fold_brackets`(old) vs (new) 取中位，
+    ///    断言 new 中位 ≤ old 中位（新访问器不应慢于旧逐行下降）。
+    #[test]
+    #[ignore]
+    fn probe_fold_full_scan_new_accessor_not_slower_than_line_shared() {
+        let mut text = String::new();
+        for _ in 0..20_000 {
+            text.push_str("fn a(x) {\n    if x {\n        call(1, 2);\n    }\n}\n");
+        }
+        let rope = ropey::Rope::from_str(&text);
+        let row_count = rope.lines_len().max(1);
+        let lines = crate::rope_ext::rope_line_texts(&rope);
+        let new_acc = crate::rope_ext::line_texts_accessor(&lines);
+        let old_acc = |r: usize| crate::buffer::line_shared(&rope, r);
+        // ① 语义恒等：两访问器全扫输出逐位一致。
+        assert_eq!(
+            full_fold_brackets(old_acc, row_count),
+            full_fold_brackets(new_acc, row_count),
+            "迁移语义恒等：两访问器全扫输出须逐位一致"
+        );
+        // ② 性能：同进程交错 7 轮 A/B（K101：同窗、无 build、中位）。
+        let mut old_ms = Vec::new();
+        let mut new_ms = Vec::new();
+        for _ in 0..7 {
+            let t = std::time::Instant::now();
+            let _ = full_fold_brackets(old_acc, row_count);
+            old_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            let t = std::time::Instant::now();
+            let _ = full_fold_brackets(new_acc, row_count);
+            new_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mid = |mut v: Vec<f64>| {
+            v.sort_by(|a, b| a.total_cmp(b));
+            v[v.len() / 2]
+        };
+        let old_mid = mid(old_ms);
+        let new_mid = mid(new_ms);
+        eprintln!(
+            "[P2-Probe] 120k 行全扫 中位ms old(line_shared)={old_mid:.2} new(rope_line_texts)={new_mid:.2} ratio(new/old)={:.3}",
+            new_mid / old_mid.max(1e-9)
+        );
+        assert!(
+            new_mid <= old_mid,
+            "新访问器不应慢于旧 line_shared：old={old_mid:.2} new={new_mid:.2}"
         );
     }
 }

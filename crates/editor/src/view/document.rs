@@ -124,7 +124,6 @@ impl CodeEditor {
             scan_full_landings: Cell::new(0),
             find: crate::editor::find::FindOverlay::default(),
             find_async_inflight: false,
-            find_no_special_fold: None,
             _find_sub: None,
             find_match_bg: ui::theme::Theme::light().colors.editor_find_match_bg.into(),
             find_current_bg: ui::theme::Theme::light()
@@ -323,11 +322,9 @@ impl CodeEditor {
         self.selection = Selection::collapsed(0);
         // 整篇替换 = 文档被换掉：查找匹配表全部失效，关条清高亮（保留 last_query 不重置）。
         self.find.close_bar();
-        // 整篇替换 = 文档在光标下被换掉：find 大档「无 ſ/K」memo（键控 (buffer_id,version)）
-        // 随之失效，立即复位（后台在途扫描持 rope Arc 克隆自保，不依赖本字段）；
-        // 新文档下次含 s/k 查询再按新键惰性探针。
-        self.find_no_special_fold = None;
-        // 整篇替换 = 文档在光标下被换掉：任何进行中的鼠标拖选都失去意义，一并取消。
+        // 整篇替换 = 文档被换掉：find 大档「无 ſ/K」memo 已随 Buffer 迁入内容实体，换文档
+        // 即新 Buffer（新 id）或 replace_text_keep_id（版本推进）→ memo 自动失效，无需手动复位。
+        // 任何进行中的鼠标拖选都失去意义，一并取消。
         // （否则 `set_text` 只收拢选区、却残留 `dragging=true`，宿主切回视图后仅移动
         // 鼠标就从 anchor=0 自动扩选——见 app::tests::*wysiwyg_toggle_off* 回归。
         // 走统一生命周期钩子，与 on_mouse_up/on_blur/on_mouse_up_out 同一复位语义。）
@@ -504,9 +501,14 @@ impl CodeEditor {
         }
         self.scan_dirty_edit = false;
         let rope = self.buffer.text();
+        // 同步落地路径统一走共享骨架访问器（与生产整篇全扫同构）：一次 chunk 扫描
+        // 物化行序列 + 索引访问器，代替逐行 `line_shared` 的 `slice_line` 下降税；
+        // 输出集合逐位不变（fold.rs 恒等测试护）——让全部同步落地测试覆盖新路径。
+        let lines = crate::editor::rope_ext::rope_line_texts(rope);
+        let line = crate::editor::rope_ext::line_texts_accessor(&lines);
         let (folds, brackets, bracket_chars, nfb, npb, nfsnaps, nbsnaps, was_incremental) =
             crate::editor::fold::compute_fold_brackets(
-                |r| crate::editor::buffer::line_shared(rope, r),
+                line,
                 self.row_count,
                 SCAN_LIMIT,
                 &self.fold_candidates,

@@ -494,6 +494,45 @@ fn find_card_compact_at_top_right(cx: &mut TestAppContext) {
     let _ = input;
 }
 
+/// P2-UI 回归（用户实测「显示文字不同时输入框文本左右弹」）：`find-count` 状态区必须
+/// 固定宽度——右锚卡片的整卡宽一旦随状态文案（无匹配 ≈36px vs i/N ≈20px vs 大计数）变化，
+/// 卡片左缘即左右漂移、输入框文本抖动。修后两态下输入框位置与卡片宽逐像素一致。
+#[gpui::test]
+fn find_count_fixed_width_keeps_input_position_stable(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "aa bb aa");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+
+    // 「无匹配」（CJK 全宽 ≈36px，比 i/N ≈20px 宽）→ 修前会让卡片比 i/N 更宽。
+    type_query(&host, cx, "zzz", &input);
+    let none_x = cx
+        .debug_bounds("find-bar-input-wrap")
+        .expect("input-wrap 应渲染")
+        .origin
+        .x;
+    let none_card = cx.debug_bounds("find-bar").expect("卡片应渲染").size.width;
+
+    // 切换成有匹配 → 计数态（i/N）。
+    type_query(&host, cx, "aa", &input);
+    let some_x = cx
+        .debug_bounds("find-bar-input-wrap")
+        .expect("input-wrap 应渲染")
+        .origin
+        .x;
+    let some_card = cx.debug_bounds("find-bar").expect("卡片应渲染").size.width;
+
+    let (a, b) = (none_x.as_f32(), some_x.as_f32());
+    assert!(
+        (a - b).abs() < 0.5,
+        "输入框位置不得随状态文案漂移（find-count 固定宽）：无匹配左缘={a} vs i/N 左缘={b}"
+    );
+    let (a, b) = (none_card.as_f32(), some_card.as_f32());
+    assert!(
+        (a - b).abs() < 0.5,
+        "卡片宽不得随状态文案变化（find-count 固定宽）：无匹配={a} vs i/N={b}"
+    );
+}
+
 /// ↑↓ 按钮点击 = Shift+Enter/Enter 的鼠标等价通道：导航走同一条 `find_step`，且点击后
 /// 输入框**保持/恢复焦点**（连续查找不丢输入）。
 #[gpui::test]

@@ -23,6 +23,7 @@ use std::ops::Range;
 use ropey::Rope;
 
 use crate::buffer::Buffer;
+use crate::rope_ext::{mem_find_byte, mem_find_byte2, mem_find_needle};
 
 /// 匹配收集上限：达到即停止收集（`capped=true`），导航只在上限内回绕。
 /// 200 = 首屏高频查询的实用上限：再多匹配对「跳下一个」无增益且拖慢收集/内存/绘制。
@@ -1006,149 +1007,6 @@ pub fn scan_matches_full<S: LineWalker + ?Sized>(
 // 分支原样调用 memchr，不劣化）。探针数字（debug，128MB）：单次全扫 memchr2=316ms →
 // wa=224ms；每 40B 一个 `\n` 的换行计数 memchr 循环=1032ms → wa 循环=269ms。
 // ---------------------------------------------------------------------------
-
-/// debug 专用：word-at-a-time（u64 SWAR）字节扫描原语。全部 `#[inline(always)]`
-/// 强制内联（debug 也内联），把「找下一候选」融进扫描循环，免 memchr 每候选调用的
-/// 未优化分派开销。release 不编译本模块（走 memchr SIMD）。
-#[cfg(debug_assertions)]
-mod debug_core {
-    /// u64 SWAR 判零：8 字节块中是否含某个目标字节。
-    #[inline(always)]
-    fn has_zero(w: u64) -> bool {
-        const LO: u64 = 0x0101_0101_0101_0101;
-        const HI: u64 = 0x8080_8080_8080_8080;
-        (w.wrapping_sub(LO) & !w & HI) != 0
-    }
-
-    /// word-at-a-time 单字节查找（内联进调用方循环）。
-    #[inline(always)]
-    pub(super) fn find_byte(hay: &[u8], b: u8) -> Option<usize> {
-        let splat = (b as u64).wrapping_mul(0x0101_0101_0101_0101);
-        let len = hay.len();
-        let p = hay.as_ptr();
-        let mut i = 0usize;
-        while i + 8 <= len {
-            // SAFETY: i+8 <= len，[i..i+8) 均在界内；x86 未对齐读原生支持。
-            let w = unsafe { std::ptr::read_unaligned(p.add(i) as *const u64) };
-            if has_zero(w ^ splat) {
-                while i < len {
-                    if hay[i] == b {
-                        return Some(i);
-                    }
-                    i += 1;
-                }
-            } else {
-                i += 8;
-            }
-        }
-        while i < len {
-            if hay[i] == b {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
-    }
-
-    /// word-at-a-time 双字节查找（ByteFold 首字节两大小写变体定位）。
-    #[inline(always)]
-    pub(super) fn find_byte2(hay: &[u8], a: u8, c: u8) -> Option<usize> {
-        let splat_a = (a as u64).wrapping_mul(0x0101_0101_0101_0101);
-        let splat_c = (c as u64).wrapping_mul(0x0101_0101_0101_0101);
-        let len = hay.len();
-        let p = hay.as_ptr();
-        let mut i = 0usize;
-        while i + 8 <= len {
-            // SAFETY: 同 find_byte。
-            let w = unsafe { std::ptr::read_unaligned(p.add(i) as *const u64) };
-            if has_zero(w ^ splat_a) || has_zero(w ^ splat_c) {
-                while i < len {
-                    let b = hay[i];
-                    if b == a || b == c {
-                        return Some(i);
-                    }
-                    i += 1;
-                }
-            } else {
-                i += 8;
-            }
-        }
-        while i < len {
-            let b = hay[i];
-            if b == a || b == c {
-                return Some(i);
-            }
-            i += 1;
-        }
-        None
-    }
-
-    /// word-at-a-time 子串精确查找：首字节候选 + 逐字节比对（比 memmem 少了每次
-    /// 构造 Two-Way searcher 的未优化调用开销）。
-    #[inline(always)]
-    pub(super) fn find_needle(hay: &[u8], needle: &[u8]) -> Option<usize> {
-        debug_assert!(!needle.is_empty(), "空 needle 不会进原子串查找");
-        let first = needle[0];
-        let n = needle.len();
-        if n == 1 {
-            return find_byte(hay, first);
-        }
-        let len = hay.len();
-        if len < n {
-            return None;
-        }
-        let mut from = 0usize;
-        // 候选搜索只到 `len - n`（留足 needle 尾空间）。
-        while from + n <= len {
-            let r = find_byte(&hay[from..len - n + 1], first)?;
-            let s = from + r;
-            if &hay[s..s + n] == needle {
-                return Some(s);
-            }
-            from = s + 1;
-        }
-        None
-    }
-}
-
-/// 单字节查找：debug = 内联 word-at-a-time；release = memchr SIMD（不劣化）。
-#[inline(always)]
-fn mem_find_byte(hay: &[u8], b: u8) -> Option<usize> {
-    #[cfg(debug_assertions)]
-    {
-        debug_core::find_byte(hay, b)
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        memchr::memchr(b, hay)
-    }
-}
-
-/// 双字节查找：debug = 内联 word-at-a-time；release = memchr2 SIMD（不劣化）。
-#[inline(always)]
-fn mem_find_byte2(hay: &[u8], a: u8, c: u8) -> Option<usize> {
-    #[cfg(debug_assertions)]
-    {
-        debug_core::find_byte2(hay, a, c)
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        memchr::memchr2(a, c, hay)
-    }
-}
-
-/// 子串精确查找：debug = 首字节候选 + 逐字节比对（内联核）；release = memmem Two-Way。
-#[inline(always)]
-fn mem_find_needle(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    #[cfg(debug_assertions)]
-    {
-        debug_core::find_needle(hay, needle)
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        memchr::memmem::find(hay, needle)
-    }
-}
 
 /// 探测 rope 是否含 ſ(U+017F，UTF-8 `C5 BF`)/K(U+212A，UTF-8 `E2 84 AA`)：
 /// 这是「ASCII 折叠 ≡ Unicode 简单折叠」对 **s/k** 成立的必要充分条件（非 ASCII→ASCII
@@ -2199,9 +2057,11 @@ pub fn scan_contiguous_rope(
     }
 }
 
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rope_ext::{rope_line_texts, ChunkCursor, LineText, RopeExt};
 
     fn buf(s: &str) -> Buffer {
         Buffer::new(s)
@@ -4173,5 +4033,157 @@ mod tests {
             },
             3,
         );
+    }
+
+    #[test]
+    fn chunk_cursor_yields_ropey_lines_with_offsets() {
+        // 骨架与 ropey `lines_len`/`slice_line` 逐行一致（fold/stats 消费方的行口径）：
+        // 行号 / 行首字节偏移 / 行文本三项对齐；空文档 1 行空串；尾 `\n` → 幻影空行。
+        let cases: &[&str] = &[
+            "",
+            "a",
+            "a\n",
+            "a\nb",
+            "a\nb\n",
+            "\n",
+            "\n\n",
+            "a\n\nb\n\n",
+            "hello world\nsecond line\nlast",
+            "中文内容\n跨行测试\n尾部",
+            "abc\r\nxyz\r\nend",
+        ];
+        for text in cases {
+            let rope = ropey::Rope::from_str(text);
+            let got: Vec<(usize, usize, String)> = ChunkCursor::new(&rope, 0, 0)
+                .map(|(r, s, t)| (r, s, t.as_str().to_owned()))
+                .collect();
+            let expect_len = rope.lines_len();
+            assert_eq!(got.len(), expect_len, "行数 vs ropes lines_len: {text:?}");
+            let mut off = 0usize;
+            for (i, (row, start, text)) in got.iter().enumerate() {
+                let exp: String = rope.slice_line(i).to_string();
+                assert_eq!(*row, i, "行号: {text:?}");
+                assert_eq!(*start, off, "行首字节偏移: {text:?}");
+                assert_eq!(text, &exp, "行文本: {text:?}");
+                off += exp.len() + 1;
+            }
+            // 重建恒等：所有行按 `\n` 连接 == 原文（含尾幻影空行）。
+            let rebuilt: String = got
+                .iter()
+                .map(|(_, _, t)| t.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert_eq!(rebuilt, *text, "重建恒等: {text:?}");
+        }
+    }
+
+    #[test]
+    fn chunk_cursor_single_block_borrowed_cross_chunk_owned() {
+        // 短行（含中文）完全落在一叶内 → Borrowed 零拷贝；超长单行跨多叶 → Owned。
+        {
+            let rope = ropey::Rope::from_str("hello\n中文\nworld");
+            let mut c = ChunkCursor::new(&rope, 0, 0);
+            for expect_borrowed in [true, true, true] {
+                let (_, _, t) = c.next().expect("行");
+                assert_eq!(matches!(t, LineText::Borrowed(_)), expect_borrowed, "{t:?}");
+            }
+            assert!(c.next().is_none(), "无多余行");
+        }
+        // 6000 中文字符单行 → 跨多叶必 Owned；后续短行 Borrowed。
+        let long = "长".repeat(6000);
+        let text = format!("{long}\n尾行");
+        let rope = ropey::Rope::from_str(&text);
+        let mut c = ChunkCursor::new(&rope, 0, 0);
+        let (r0, s0, t0) = c.next().expect("行0");
+        assert_eq!((r0, s0), (0, 0));
+        assert!(matches!(t0, LineText::Owned(_)), "跨叶长行必须 Owned: {t0:?}");
+        assert_eq!(t0.as_str(), long);
+        let (r1, s1, t1) = c.next().expect("行1");
+        assert_eq!((r1, s1), (1, long.len() + 1));
+        assert_eq!(t1.as_str(), "尾行");
+        assert!(c.next().is_none(), "无多余行");
+    }
+
+    #[test]
+    fn chunk_cursor_from_mid_document() {
+        // 分块续扫姿势：从任意字节偏移（含行中途）起扫，首行 = [start, 下一个 `\n`)。
+        let text = "alpha\nbravo\ncharlie\ndelta";
+        let rope = ropey::Rope::from_str(text);
+        let mut c = ChunkCursor::new(&rope, 6, 1);
+        let (r, s, t) = c.next().expect("行");
+        assert_eq!((r, s), (1, 6));
+        assert_eq!(t.as_str(), "bravo");
+        let (r, s, t) = c.next().expect("行");
+        assert_eq!((r, s), (2, 12));
+        assert_eq!(t.as_str(), "charlie");
+        let (r, s, t) = c.next().expect("行");
+        assert_eq!((r, s), (3, 20));
+        assert_eq!(t.as_str(), "delta");
+        assert!(c.next().is_none(), "无多余行");
+    }
+
+    #[test]
+    fn chunk_cursor_cross_chunk_tail_line_owned_no_phantom() {
+        // 跨叶长行即文档末行（无尾 `\n`）→ 收尾 Owned 拼接、无幻影空行（覆盖
+        // 评审 F4：跨块行 + 无尾换行的唯一收尾分支）。
+        let long = "长".repeat(6000);
+        let rope = ropey::Rope::from_str(&long);
+        let mut c = ChunkCursor::new(&rope, 0, 0);
+        let (r, s, t) = c.next().expect("仅 1 行");
+        assert_eq!((r, s), (0, 0));
+        assert!(matches!(t, LineText::Owned(_)), "跨叶末行必须 Owned: {t:?}");
+        assert_eq!(t.as_str(), long);
+        assert!(c.next().is_none(), "无幻影空行");
+    }
+
+    #[test]
+    fn rope_line_texts_match_line_shared_semantics() {
+        // 物化序列逐行 == line_shared（`\r` 留行内容、尾幻影/空文档口径、越界空串），
+        // 即「共享骨架访问器喂搜索引擎时文本逐位一致」。
+        let cases = [
+            "",
+            "a\n",
+            "中文\r\n尾行",
+            "b\nc",
+            "hello world\nsecond\nlast\n",
+        ];
+        for text in cases {
+            let rope = ropey::Rope::from_str(text);
+            let lines = rope_line_texts(&rope);
+            assert_eq!(lines.len(), rope.lines_len(), "行数: {text:?}");
+            for r in 0..rope.lines_len() {
+                let exp = crate::buffer::line_shared(&rope, r);
+                assert_eq!(lines[r].as_str(), exp.as_ref(), "文本 {text:?} 行 {r}");
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_cursor_chunk_boundary_seams() {
+        // 深度评审 F1 护栏：把 `\n`/`\r` 精确压到 rope 叶（默认 1024 字符/叶）边界上——
+        // 块尾 `\n`、块首 `\n`、`\r` 块尾+`\n` 块首跨块、块尾 `\n`+幻影、首字节 `\n`——
+        // 逐位对拍 ropey `slice_line`/`lines_len` 与行首偏移（锁定接缝，防未来回归）。
+        let cases = [
+            format!("{}\n{}", "x".repeat(1023), "y".repeat(1023)),   // 1024 淬叶界：\n=叶末
+            format!("{}\n尾", "x".repeat(1024)),                       // \n=次叶首字节
+            format!("{}\r\n{}", "x".repeat(1023), "y".repeat(1023)),  // \r 叶末 + \n 首字节跨缝
+            format!("{}\n", "x".repeat(1023)),                        // \n 叶末 + 尾幻影
+            format!("{}{}", "\n", "x".repeat(1023)),                  // 首字节 \n（首行空行）
+        ];
+        for text in cases {
+            let rope = ropey::Rope::from_str(&text);
+            let got: Vec<(usize, usize, String)> = ChunkCursor::new(&rope, 0, 0)
+                .map(|(r, s, t)| (r, s, t.as_str().to_owned()))
+                .collect();
+            assert_eq!(got.len(), rope.lines_len(), "行数: {text:.40}");
+            let mut off = 0usize;
+            for (i, (row, start, txt)) in got.iter().enumerate() {
+                let exp = rope.slice_line(i).to_string();
+                assert_eq!(*row, i, "行号: {text:.40}");
+                assert_eq!(*start, off, "行首偏移: {text:.40}");
+                assert_eq!(txt, &exp, "行文本: {text:.40}");
+                off += exp.len() + 1;
+            }
+        }
     }
 }

@@ -154,11 +154,14 @@ pub fn line_view(rope: &Rope, line: usize) -> Cow<'_, str> {
 pub fn compute_line_stats(rope: &Rope) -> (usize, LineWidthHistogram) {
     let mut hist = LineWidthHistogram::new();
     let mut mx_chars = 0usize;
-    for i in 0..rope.lines_len() {
-        let line = rope.slice_line(i);
-        let units = line.chars().map(char_width_units).sum::<usize>();
+    // 共享骨架流式行迭代（P2）：一次 chunk 扫描取代「每行 `slice_line(i)` B-tree
+    // 下降」——单块行零拷贝、跨块行 Owned 拼接；行/宽度/字符数与 slice_line 逐位一致
+    // （`compute_line_stats_matches_slice_line_reference` 判别式护）。
+    for (_, _, line) in crate::rope_ext::ChunkCursor::new(rope, 0, 0) {
+        let s = line.as_str();
+        let units = s.chars().map(char_width_units).sum::<usize>();
         *hist.entry(units).or_insert(0) += 1;
-        mx_chars = mx_chars.max(line.chars().count());
+        mx_chars = mx_chars.max(s.chars().count());
     }
     (mx_chars, hist)
 }
@@ -237,6 +240,23 @@ pub struct Buffer {
     /// 是采样估计（×[`LINE_SAMPLE_SAFETY`] 放大），消费方应允许其后被后台
     /// [`Self::apply_stats`]（「已编辑」守卫）无缝校正。
     stats_pending: bool,
+    /// find 大档后台整档扫描的「无 ſ/K」惰性 memo（见 [`FindSpecialFoldMemo`]）：
+    /// 键 = `self.id`（Buffer 身份）+ 写入时 `version`；换文档/编辑自动失效。
+    find_no_special_fold: Option<FindSpecialFoldMemo>,
+}
+
+/// find 大档后台整档扫描的「文档无 ſ/K」惰性 memo（P2：从 CodeEditor 迁入 Buffer）：
+/// `version` = 写入时 Buffer 版本（读侧版本不一致即失效）。
+///
+/// **跨 tab 共享在当前架构不成立**：每 tab 是独立 CodeEditor + 独立 Buffer 实例
+/// （[`NEXT_BUFFER_ID`] 每实例发新 `id`），两个 tab 开同一文件 → 两个不同 `id` →
+/// 各自 miss 重探。本次迁移只取「memo 随内容实体（id/version）自然失效、换文档自愈、
+/// 不再靠视图层手动复位」的语义顺位；未来若引入「同文档共享 Buffer 实例」重构，
+/// 本 memo 将自动获得跨 tab 共享。[`crate::find::rope_no_special_fold`] 为探针值来源。
+#[derive(Clone, Copy)]
+pub struct FindSpecialFoldMemo {
+    version: u64,
+    value: bool,
 }
 
 impl Default for Buffer {
@@ -249,6 +269,7 @@ impl Default for Buffer {
             line_width_histogram: BTreeMap::new(),
             tail_append: None,
             stats_pending: false,
+            find_no_special_fold: None,
         }
     }
 }
@@ -266,6 +287,7 @@ impl Buffer {
             line_width_histogram: BTreeMap::new(),
             tail_append: None,
             stats_pending: false,
+            find_no_special_fold: None,
         };
         b.recompute_max_line();
         b
@@ -282,6 +304,7 @@ impl Buffer {
             line_width_histogram: LineWidthHistogram::new(),
             tail_append: None,
             stats_pending: false,
+            find_no_special_fold: None,
         };
         b.recompute_max_line();
         b
@@ -304,6 +327,7 @@ impl Buffer {
             line_width_histogram,
             tail_append: None,
             stats_pending: false,
+            find_no_special_fold: None,
         }
     }
 
@@ -502,6 +526,22 @@ impl Buffer {
     /// 的「同一文档」守卫（跨文档误 apply 会污染行宽直方图），见 [`NEXT_BUFFER_ID`]。
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// find 大档「无 ſ/K」惰性 memo（见 [`FindSpecialFoldMemo`]）：版本已推进（编辑/换档）
+    /// → `None` 触发下次重探；未变 → 复用探针结果。
+    pub fn find_no_special_fold(&self) -> Option<bool> {
+        let m = self.find_no_special_fold?;
+        (m.version == self.version).then_some(m.value)
+    }
+
+    /// 写回「无 ſ/K」惰性 memo（记录当前版本）。调用方须先持「`id`/`version` 未变」守卫
+    /// （`find_goto` 后台探针回写即如此），防用旧内容探针结果以新版本号占领槽位。
+    pub fn set_find_no_special_fold(&mut self, value: bool) {
+        self.find_no_special_fold = Some(FindSpecialFoldMemo {
+            version: self.version,
+            value,
+        });
     }
 
     /// 总字节数。
@@ -764,6 +804,45 @@ mod tests {
         // 越界区间钳到文本尾（字符边界）。
         let _ = b.apply_edit(3..100, "!");
         assert_eq!(b.to_string(), "ab!");
+    }
+
+    #[test]
+    fn compute_line_stats_matches_slice_line_reference() {
+        // P2 判别式：共享骨架流式行迭代 == 既有「每行 slice_line」参照（撤迁移 = 红）。
+        // 覆盖空文档 / 尾幻影 / CRLF(\r 留行内容) / 中文多字节 / 跨叶超长行（Owned）。
+        fn reference(rope: &Rope) -> (usize, LineWidthHistogram) {
+            let mut hist = LineWidthHistogram::new();
+            let mut mx = 0usize;
+            for i in 0..rope.lines_len() {
+                let line = rope.slice_line(i);
+                let units = line.chars().map(char_width_units).sum::<usize>();
+                *hist.entry(units).or_insert(0) += 1;
+                mx = mx.max(line.chars().count());
+            }
+            (mx, hist)
+        }
+        let long = "长".repeat(3000); // 跨 rope 叶（1024 字符/叶）→ 跨块行 Owned 路径
+        let cases: Vec<String> = [
+            "",
+            "a\nb",
+            "a\n",
+            "中文\r\n尾行\n",
+            "x",
+            "hello\tworld\nsecond",
+            "\n\n",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .chain([format!("{long}\n尾行"), long.clone()])
+        .collect();
+        for text in &cases {
+            let rope = Rope::from_str(text.as_str());
+            assert_eq!(
+                compute_line_stats(&rope),
+                reference(&rope),
+                "行宽统计应与 slice_line 参照逐位一致: {text:.60}"
+            );
+        }
     }
 }
 

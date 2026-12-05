@@ -8,6 +8,7 @@
 
 use std::ops::Range;
 
+use gpui::SharedString;
 use ropey::{LineType, Rope, RopeSlice};
 
 /// 行内位置：`row` 行号 + `column` **字节**列（0 基，对齐原 gpui-component `Point`）。
@@ -190,6 +191,347 @@ impl RopeExt for Rope {
         } else {
             self.ceil_char_boundary(offset)
         }
+    }
+}
+
+/// 单字节查找：debug = 内联 word-at-a-time；release = memchr SIMD（不劣化）。
+/// P2 随共享骨架从 find.rs 提升至此（rope 行级扫描的通用字节基元，find 亦复用）。
+#[inline(always)]
+pub(crate) fn mem_find_byte(hay: &[u8], b: u8) -> Option<usize> {
+    #[cfg(debug_assertions)]
+    {
+        debug_core::find_byte(hay, b)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        memchr::memchr(b, hay)
+    }
+}
+
+/// debug 专用：word-at-a-time（u64 SWAR）字节扫描原语。全部 `#[inline(always)]`
+/// 强制内联（debug 也内联），把「找下一候选」融进扫描循环，免 memchr 每候选调用的
+/// 未优化分派开销。release 不编译本模块（走 memchr SIMD）。
+#[cfg(debug_assertions)]
+mod debug_core {
+    /// u64 SWAR 判零：8 字节块中是否含某个目标字节。
+    #[inline(always)]
+    fn has_zero(w: u64) -> bool {
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        (w.wrapping_sub(LO) & !w & HI) != 0
+    }
+
+    /// word-at-a-time 单字节查找（内联进调用方循环）。
+    #[inline(always)]
+    pub(super) fn find_byte(hay: &[u8], b: u8) -> Option<usize> {
+        let splat = (b as u64).wrapping_mul(0x0101_0101_0101_0101);
+        let len = hay.len();
+        let p = hay.as_ptr();
+        let mut i = 0usize;
+        while i + 8 <= len {
+            // SAFETY: i+8 <= len，[i..i+8) 均在界内；x86 未对齐读原生支持。
+            let w = unsafe { std::ptr::read_unaligned(p.add(i) as *const u64) };
+            if has_zero(w ^ splat) {
+                while i < len {
+                    if hay[i] == b {
+                        return Some(i);
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 8;
+            }
+        }
+        while i < len {
+            if hay[i] == b {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// word-at-a-time 双字节查找（ByteFold 首字节两大小写变体定位）。
+    #[inline(always)]
+    pub(super) fn find_byte2(hay: &[u8], a: u8, c: u8) -> Option<usize> {
+        let splat_a = (a as u64).wrapping_mul(0x0101_0101_0101_0101);
+        let splat_c = (c as u64).wrapping_mul(0x0101_0101_0101_0101);
+        let len = hay.len();
+        let p = hay.as_ptr();
+        let mut i = 0usize;
+        while i + 8 <= len {
+            // SAFETY: 同 find_byte。
+            let w = unsafe { std::ptr::read_unaligned(p.add(i) as *const u64) };
+            if has_zero(w ^ splat_a) || has_zero(w ^ splat_c) {
+                while i < len {
+                    let b = hay[i];
+                    if b == a || b == c {
+                        return Some(i);
+                    }
+                    i += 1;
+                }
+            } else {
+                i += 8;
+            }
+        }
+        while i < len {
+            let b = hay[i];
+            if b == a || b == c {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// word-at-a-time 子串精确查找：首字节候选 + 逐字节比对（比 memmem 少了每次
+    /// 构造 Two-Way searcher 的未优化调用开销）。
+    #[inline(always)]
+    pub(super) fn find_needle(hay: &[u8], needle: &[u8]) -> Option<usize> {
+        debug_assert!(!needle.is_empty(), "空 needle 不会进原子串查找");
+        let first = needle[0];
+        let n = needle.len();
+        if n == 1 {
+            return find_byte(hay, first);
+        }
+        let len = hay.len();
+        if len < n {
+            return None;
+        }
+        let mut from = 0usize;
+        // 候选搜索只到 `len - n`（留足 needle 尾空间）。
+        while from + n <= len {
+            let r = find_byte(&hay[from..len - n + 1], first)?;
+            let s = from + r;
+            if &hay[s..s + n] == needle {
+                return Some(s);
+            }
+            from = s + 1;
+        }
+        None
+    }
+}
+
+/// 双字节查找：debug = 内联 word-at-a-time；release = memchr2 SIMD（不劣化）。
+/// P2 随共享骨架从 find.rs 提升至此（通用字节基元，ByteFold 首字节变体定位）。
+#[inline(always)]
+pub(crate) fn mem_find_byte2(hay: &[u8], a: u8, c: u8) -> Option<usize> {
+    #[cfg(debug_assertions)]
+    {
+        debug_core::find_byte2(hay, a, c)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        memchr::memchr2(a, c, hay)
+    }
+}
+
+/// 子串精确查找：debug = 首字节候选 + 逐字节比对（内联核）；release = memmem Two-Way。
+/// P2 随共享骨架从 find.rs 提升至此（通用字节基元）。
+#[inline(always)]
+pub(crate) fn mem_find_needle(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    #[cfg(debug_assertions)]
+    {
+        debug_core::find_needle(hay, needle)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        memchr::memmem::find(hay, needle)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 共享骨架：顺序 chunk 游标 + 按行迭代（P2，自 find.rs 提升至此——rope 行级原语的正
+// 确归属，供 find 逐行 / fold 全扫 / 行宽统计共用）。把「打开大文档仍逐行
+// `slice_line`/`line` B-tree 下降」的同类税（fold/括号扫描、`compute_line_stats` 全量）
+// 一并消除。单块行 `Borrowed` 零拷贝借用（`&'r str` 借自 rope 既有 chunk）、跨块行
+// `Owned` 拼接（`line_buf` 循环外复用单次分配）。行为与 find 的 `scan_rope_regex`
+// 行装配主路径逐字节同源（同 chunk 迭代拼行姿势），行段语义与 ropey
+// `lines_len`/`slice_line` 一致：仅 `\n` 断行、`\r` 留行内容、尾换行产生
+// 幻影空行、空文档 1 行空串（后三点是与 scan_rope_regex「消费语义」的有意差异——
+// 前者按 ropey 行口径，后者按 find 命中口径）。
+// ---------------------------------------------------------------------------
+
+/// 行文本：单块行借自 rope 既有 chunk（零拷贝，`'r` = 对 `&Rope` 的借期，可在游标
+/// 推进后继续持有）；跨块行由 [`ChunkCursor`] 拼接成自持 `String`。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LineText<'r> {
+    /// 完全落在一块内的行（借自 `&'r str` chunk，零拷贝）。
+    Borrowed(&'r str),
+    /// 跨块行的拼接结果（自持 `String`）。
+    Owned(String),
+}
+
+impl<'r> LineText<'r> {
+    /// 统一文本视图（行文本消费入口）。
+    pub fn as_str(&self) -> &str {
+        match self {
+            LineText::Borrowed(s) => s,
+            LineText::Owned(s) => s,
+        }
+    }
+}
+
+/// 字节级顺序 chunk 游标：从 `start_byte` 起按需拉 `rope.chunks_at` 块流，按行产出
+/// `(row, line_start_byte, LineText)`。`start_byte` 通常行对齐（整篇扫描 0/0）；非行首
+/// 起点时首行 = `[start_byte, 首个 \n)`（自洽、可用于分块续扫），`start_row` 为对应行号。
+pub struct ChunkCursor<'r> {
+    iter: ropey::iter::Chunks<'r>,
+    /// 当前块全局起始字节（下一块的首字节绝对偏移）。
+    cs: usize,
+    cur: Option<&'r str>,
+    /// 下一 `\n` 搜索起点（绝对字节）。
+    seek: usize,
+    /// 跨块行装配缓冲（循环外复用；单块行不占用）。
+    line_buf: Vec<u8>,
+    /// 当前行号（`start_row` 起、逐 `\n` 递增）。
+    row: usize,
+    /// 当前行首全局字节偏移。
+    line_start_abs: usize,
+    /// 已产出完（含收尾段）标记，防无限重发。
+    finished: bool,
+}
+
+impl<'r> ChunkCursor<'r> {
+    /// `start_byte`：起始全局字节偏移（**须为字符边界**；行对齐语义：`[start_byte, 首个 \n)`
+    /// 作为首行；`start_byte == rope.len()`（文档尾）按「尾中点」看待：产出
+    /// `[start_byte, len)` 段（通常为空串；非严格 ropey 幻影行——无尾换行档该段在任何
+    /// ropey 行都不存在，仅对分块续扫语义自洽。产线消费者均从 `(0,0)` 构造，此边界无害）。
+    /// `start_row`：该偏移对应的行号。
+    pub fn new(rope: &'r Rope, start_byte: usize, start_row: usize) -> Self {
+        let start = start_byte.min(rope.len());
+        let (mut iter, first_start) = rope.chunks_at(start);
+        let cur = iter.next();
+        Self {
+            iter,
+            cs: first_start,
+            cur,
+            seek: start,
+            line_buf: Vec::new(),
+            row: start_row,
+            line_start_abs: start,
+            finished: false,
+        }
+    }
+
+    /// 推进到下一块（`cs` 更新为下一块首字节绝对偏移）。
+    fn advance_chunk(&mut self) {
+        let ce = self.cs + self.cur.map_or(0, |c| c.len());
+        self.cs = ce;
+        self.cur = self.iter.next();
+    }
+
+    /// 产出下一行 `(row, line_start_byte, LineText)`；已扫完 → `None`。
+    /// 行段语义 = ropey `lines_len`/`slice_line`：仅 `\n` 断行、`\r` 留行内容、
+    /// 尾 `\n` 产生幻影空行、空文档 1 行（空串）。末行无尾 `\n` 且落单块内 → Borrowed。
+    pub fn next_line(&mut self) -> Option<(usize, usize, LineText<'r>)> {
+        if self.finished {
+            return None;
+        }
+        let out_row = self.row;
+        let out_start = self.line_start_abs;
+        loop {
+            let Some(chunk) = self.cur else {
+                // 空文档（迭代器自始为空）：1 行空串；或尾 `\n` 后的幻影空行。
+                self.finished = true;
+                return Some((
+                    out_row,
+                    out_start,
+                    LineText::Owned(
+                        String::from_utf8(std::mem::take(&mut self.line_buf))
+                            .expect("rope 为合法 UTF-8"),
+                    ),
+                ));
+            };
+            let ce = self.cs + chunk.len();
+            let bytes = chunk.as_bytes();
+            if self.seek >= ce {
+                self.advance_chunk();
+                continue;
+            }
+            let rel = self.seek - self.cs;
+            if let Some(r) = mem_find_byte(&bytes[rel..], b'\n') {
+                let ln_abs = self.cs + rel + r;
+                let text = if self.line_buf.is_empty() && self.line_start_abs >= self.cs {
+                    LineText::Borrowed(&chunk[self.line_start_abs - self.cs..rel + r])
+                } else {
+                    self.line_buf.extend_from_slice(&bytes[rel..rel + r]);
+                    LineText::Owned(
+                        String::from_utf8(std::mem::take(&mut self.line_buf))
+                            .expect("rope 为合法 UTF-8"),
+                    )
+                };
+                self.row += 1;
+                self.seek = ln_abs + 1;
+                self.line_start_abs = ln_abs + 1;
+                return Some((out_row, out_start, text));
+            } else {
+                // 本块余段无 `\n`：可能是跨块行续接，也可能是文档末行（无尾 `\n`）。
+                // 先探下一块再决定：下一块存在 → 并入缓冲续接；不存在 → 末行按
+                // 「借最后一块零拷贝（单块行）/ 拼接（跨块行）」就地收口，避免末行
+                // 白白多一次缓冲拼接分配。
+                let next = self.iter.next();
+                if let Some(next_str) = next {
+                    self.line_buf.extend_from_slice(&bytes[rel..]);
+                    self.seek = ce;
+                    self.cs = ce;
+                    self.cur = Some(next_str);
+                    continue;
+                }
+                self.cs = ce;
+                self.cur = None;
+                self.finished = true;
+                if self.line_buf.is_empty() {
+                    return Some((out_row, out_start, LineText::Borrowed(&chunk[rel..])));
+                }
+                self.line_buf.extend_from_slice(&bytes[rel..]);
+                return Some((
+                    out_row,
+                    out_start,
+                    LineText::Owned(
+                        String::from_utf8(std::mem::take(&mut self.line_buf))
+                            .expect("rope 为合法 UTF-8"),
+                    ),
+                ));
+            }
+        }
+    }
+
+    /// 按行迭代的便捷入口（`ChunkCursor` 自身即迭代器；本方法显式表达意图）。
+    pub fn lines(self) -> ChunkCursor<'r> {
+        self
+    }
+}
+
+impl<'r> Iterator for ChunkCursor<'r> {
+    type Item = (usize, usize, LineText<'r>);
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.next_line()
+    }
+}
+
+/// 整篇一次 chunk 扫描物化成「按行随机访问」的行文本序列（共享骨架的消费入口之
+/// 一）：供既有 `Fn(usize) -> SharedString` 行访问器契约的整篇扫描消费方（fold/括号
+/// 全扫）由调用方包装 `|r| SharedString::from(lines.get(r).map_or("", LineText::as_str))`
+/// ——消除每次 `line_shared` 的逐行 `slice_line` B-tree 下降税（保持
+/// `Fn(usize) -> SharedString` 接口不变、输出集合不变）。
+///
+/// 返回序列长度 = `rope.lines_len()`；越界行访问由调用侧兜底空串（与原
+/// [`crate::buffer::line_shared`] 越界语义一致）。单块行零拷贝 `Borrowed`、
+/// 跨块行 `Owned` 拼接，内存 ≈ 每行 24B 枚举 + 极少数跨块行自持串。
+pub fn rope_line_texts(rope: &Rope) -> Vec<LineText<'_>> {
+    ChunkCursor::new(rope, 0, 0).map(|(_, _, t)| t).collect()
+}
+
+/// 从 [`rope_line_texts`] 物化序列构造行访问闭包（`Fn(usize) -> SharedString + Copy`，
+/// 供 fold/括号扫描等既有 `Fn(usize) -> SharedString` 契约）：越界兜底空串（语义 =
+/// [`crate::buffer::line_shared`]）。配合物化序列一次性对整篇全扫服务，消除逐行
+/// `slice_line` B-tree 下降税；输出集合与 line_shared 逐行一致（fold.rs 恒等测试护）。
+pub fn line_texts_accessor<'a>(lines: &'a [LineText<'_>]) -> impl Fn(usize) -> SharedString + Copy + 'a {
+    move |r: usize| match lines.get(r) {
+        Some(lt) => SharedString::from(lt.as_str()),
+        None => SharedString::new_static(""),
     }
 }
 

@@ -8,7 +8,7 @@ use gpui::{AppContext, Context, HighlightStyle, Window};
 
 use crate::editor::undo::EditIntent;
 
-use super::{CodeEditor, FindSpecialFoldMemo};
+use super::CodeEditor;
 
 // -------------------------------------------------------------------------
 // 编辑区内查找（Ctrl+F / F3 / Shift+F3）——接线层：状态机在 `crate::editor::find`，
@@ -373,7 +373,7 @@ impl CodeEditor {
                         this.buffer.id(),
                         this.buffer.text().clone(),
                         this.buffer.line_count(),
-                        this.find_no_special_fold,
+                        this.buffer.find_no_special_fold(),
                     )
                 });
                 let Ok((
@@ -400,17 +400,18 @@ impl CodeEditor {
                     return;
                 }
                 // 「无 ſ/K」判据：仅 ByteFold 候选（含 s/k 的忽略大小写 ASCII 字面量）需要；
-                // 惰性 memo（同 doc+version 复用），未命中则后台探针一次（`rope_no_special_fold`
-                // 零拷贝、发现即早停），回写带 (id,version) 守卫防陈旧覆盖。其余 matcher
-                // （ByteExact / regex / 无 s/k 的 ByteFold）不消费该值，传 true 无影响。
+                // 惰性 memo 已随 Buffer 迁入内容实体（key = buffer.id + 写入时 version，版本
+                // 推进自动失效），此处快照 `Option<bool>`；未命中则后台探针一次
+                // （`rope_no_special_fold` 零拷贝、发现即早停），回写带 (id,version) 守卫防
+                // 用旧内容探针结果以新版本号占领槽位。其余 matcher（ByteExact / regex /
+                // 无 s/k 的 ByteFold）不消费该值，传 true 无影响。
                 let needs_probe = !regex
                     && !case_sensitive
                     && query.is_ascii()
                     && query.bytes().any(|b| matches!(b, b'k' | b'K' | b's' | b'S'));
                 let no_special_fold = if needs_probe {
-                    let hit = memo.filter(|m| m.buffer_id == doc_id && m.version == ver);
-                    match hit {
-                        Some(m) => m.value,
+                    match memo {
+                        Some(v) => v,
                         None => {
                             let value = cx
                                 .background_executor()
@@ -423,11 +424,7 @@ impl CodeEditor {
                                 .await;
                             let _ = this.update(cx, |this, _| {
                                 if this.buffer.id() == doc_id && this.buffer.version() == ver {
-                                    this.find_no_special_fold = Some(FindSpecialFoldMemo {
-                                        buffer_id: doc_id,
-                                        version: ver,
-                                        value,
-                                    });
+                                    this.buffer.set_find_no_special_fold(value);
                                 }
                             });
                             value
