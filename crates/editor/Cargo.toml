@@ -24,3 +24,5 @@ gpui = { workspace = true, features = ["test-support"] }
 # 视图层测试（tests/logic.rs）直接实例化 syntect ParseState 做基准校准；生产代码已不直用，
 # 只需 dev 依赖。features 对齐 workspace 定义（parsing + default-syntaxes + regex-fancy）。
 syntect = { workspace = true }
+# 性能探针（tests/big_doc_freeze_probe.rs P8c）对照 memchr 基线；复用 workspace 既有 crate。
+memchr = { workspace = true }

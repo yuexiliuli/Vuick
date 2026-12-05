@@ -79,6 +79,22 @@ const TRACK_PILL_WIDTH: f32 = 10.;
 const THUMB_GRADIENT_TAPER: f32 = 0.7;
 /// 悬停/拖拽插值的指数平滑时间常数。
 const SMOOTH_TIME: Duration = Duration::from_millis(90);
+/// 轨道内概览标尺标记高度（px）。
+const MARKER_H: f32 = 2.;
+
+/// 概览标尺标记（可选，`Scrollbar::track_markers`）：在轨道上画一枚小色块。
+///
+/// `t` 为沿轨道长轴 0..1 的位置占比（垂直条 = 顶部 0 到底部 1），由调用方按
+/// 「内容 y / 内容总高」换算——与滚动条内容量程同口径、与窗口/行高无关。色块
+/// **宽 = 轨道宽一半、水平居中**、高 `MARKER_H`，绘制在轨道胶囊之上、**拇指之下**
+/// （被拇指盖住 = VSCode 同款观感）。默认不提供 → 一个不画，存量滚动条逐位零变化。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarMarker {
+    /// 轨道长轴上的纵向占比（0..1，垂直条 = 顶部 0 到底部 1）。
+    pub t: f32,
+    /// 标记颜色（调用方一般传 `ui::theme` 语义色，如当前命中 accent、其余 fg_muted）。
+    pub color: Hsla,
+}
 
 /// 静态轨道宽度（px），与 gpui-component 的 `Scrollbar::width()` 语义一致
 /// （编辑器/预览用它预留底部滚动条厚度）。
@@ -250,6 +266,8 @@ pub struct Scrollbar<H: ScrollbarHandle + Clone> {
     track_color: Option<Hsla>,
     /// 拖拽/激活强调色（`accent_color()`，默认 None = 全局主题 accent，零变化）。
     accent_color: Option<Hsla>,
+    /// 轨道内概览标尺标记（`track_markers()`；空 = 不画，存量零行为变化）。
+    markers: Vec<ScrollbarMarker>,
 }
 
 impl<H: ScrollbarHandle + Clone + 'static> Scrollbar<H> {
@@ -272,6 +290,7 @@ impl<H: ScrollbarHandle + Clone + 'static> Scrollbar<H> {
             thumb_color: None,
             track_color: None,
             accent_color: None,
+            markers: Vec::new(),
         }
     }
 
@@ -350,6 +369,13 @@ impl<H: ScrollbarHandle + Clone + 'static> Scrollbar<H> {
     /// 拖拽/激活强调色注入（None=现全局主题 accent，保持现状）。
     pub fn accent_color(mut self, color: Option<Hsla>) -> Self {
         self.accent_color = color;
+        self
+    }
+
+    /// 轨道内概览标尺标记（VSCode 同款：标尺画在竖向滚动条轨道内、拇指之下）。
+    /// 默认空 = 不画任何标记，存量调用点零行为变化（回归断言见单测）。
+    pub fn track_markers(mut self, markers: Vec<ScrollbarMarker>) -> Self {
+        self.markers = markers;
         self
     }
 
@@ -526,6 +552,28 @@ fn resolve_colors(
     }
 }
 
+/// 标尺标记的轨道几何（纯函数，便于单测）：按 `t ∈ 0..1` 把标记**垂直中心**放在
+/// `track.top() + t × 轨道高`，色块高 `mark_h`、**宽 = 轨道宽的一半、水平居中**（不铺满、
+/// 不越出滚动条）。上下越出轨道则夹进轨道边界（t 越界或夹后高度 ≈0 → None，调用方跳过）。
+/// 垂直条专用（标记只接竖向滚动条）：`t` 一律指长轴方向（垂直即纵向），与轨道视口口径一致、
+/// 无比例漂移。
+fn marker_bounds(t: f32, track: Bounds<Pixels>, mark_h: f32) -> Option<Bounds<Pixels>> {
+    let t = t.clamp(0., 1.);
+    let center_y = track.top().as_f32() + t * track.size.height.as_f32();
+    let top = (center_y - mark_h / 2.).max(track.top().as_f32());
+    let bottom = (center_y + mark_h / 2.).min(track.bottom().as_f32());
+    if bottom - top < 0.001 {
+        return None;
+    }
+    // 演算：宽 = 1/2 轨道宽、水平居中 → 左缘 = 轨道左 + 1/4 轨道宽；右缘 = 左缘 + 半宽 ≤ 轨道右。
+    let mark_w = track.size.width / 2.;
+    let mark_left = track.left() + track.size.width / 4.;
+    Some(Bounds::new(
+        point(mark_left, px(top)),
+        size(mark_w, px(bottom - top)),
+    ))
+}
+
 /// Auto 隐藏判定纯函数（与 `Scrollbar::auto_hidden` 同源；供空闲自动隐藏定时器在后台
 /// 复读当前状态，保证判据单一事实源）。`since_last_scroll=None`（从未滚动）→ 隐藏。
 fn should_auto_hide(
@@ -623,6 +671,8 @@ pub struct PrepaintState<H> {
     thumb_color: Option<Hsla>,
     track_color: Option<Hsla>,
     accent_color: Option<Hsla>,
+    /// 轨道内概览标尺标记快照（paint 绘制用；空=不画）。
+    markers: Vec<ScrollbarMarker>,
     state: Entity<UiState>,
     view_id: EntityId,
 }
@@ -1022,6 +1072,7 @@ impl<H: ScrollbarHandle + Clone + 'static> Element for Scrollbar<H> {
             thumb_color: self.thumb_color,
             track_color: self.track_color,
             accent_color: self.accent_color,
+            markers: self.markers.clone(),
             state,
             view_id,
         }
@@ -1057,6 +1108,19 @@ impl<H: ScrollbarHandle + Clone + 'static> Element for Scrollbar<H> {
                     fill(geom.track_pill, track_bg.opacity(track_alpha))
                         .corner_radii(radius.max(px(0.))),
                 );
+            }
+        }
+
+        // 轨道内概览标尺标记：画在轨道胶囊之上、**拇指之下**（被拇指盖住 = VSCode 同款
+        // 观感）。`t` 由调用方按「内容 y / 内容总高」换算成 0..1，落点=轨道顶 + t×轨道高
+        // （与滚动条同视口口径，无比例漂移）。默认空 → 整块天然不画，存量零行为变化。
+        if !prepaint.hidden
+            && let Some(geom) = &prepaint.geom
+        {
+            for m in &prepaint.markers {
+                if let Some(b) = marker_bounds(m.t, geom.track, MARKER_H) {
+                    window.paint_quad(fill(b, m.color));
+                }
             }
         }
 
@@ -1129,6 +1193,104 @@ mod tests {
             content: size(px(200.), px(400.)),
         };
         assert!(Scrollbar::vertical(&h).geom(vp(), 0.).is_none());
+    }
+
+    // —— 概览标尺轨道内标记（track_markers）：默认空零影响 + 几何按 0..1 映射 ——
+
+    #[test]
+    fn track_markers_default_empty_zero_change() {
+        let h = FakeHandle {
+            viewport: vp(),
+            offset: point(px(0.), px(0.)),
+            content: size(px(200.), px(1600.)),
+        };
+        let sb = Scrollbar::vertical(&h);
+        assert!(sb.markers.is_empty(), "默认无标记（存量滚动条零行为变化）");
+    }
+
+    #[test]
+    fn marker_bounds_maps_t_to_track_and_stays_inside() {
+        let track = Bounds::new(point(px(184.), px(0.)), size(px(16.), px(400.)));
+        // t=0 → 顶缘（中心在轨道顶，夹出上半段仍留在轨道内）。
+        let b0 = marker_bounds(0., track, 2.).expect("t=0 应产出标记");
+        assert!(b0.top() >= track.top(), "标记不越轨道顶");
+        assert_eq!(b0.size.width, track.size.width / 2., "标记宽 = 轨道宽一半");
+        assert!(
+            (b0.center().x.as_f32() - track.center().x.as_f32()).abs() < 0.5,
+            "标记水平居中于轨道"
+        );
+        // t=1 → 底缘。
+        let b1 = marker_bounds(1., track, 2.).expect("t=1 应产出标记");
+        assert!(b1.bottom() <= track.bottom(), "标记不越轨道底");
+        // t 越界 → 夹到轨道边界、不越界（防御）。
+        let over = marker_bounds(1.5, track, 2.).expect("越界 t 应仍产出（夹到边界）");
+        assert!(over.bottom() <= track.bottom(), "越界 t 被夹住");
+        // 中位 → 标记中心在轨道中点（±1px：marker 高 2 → 中心即中点）。
+        let mid = marker_bounds(0.5, track, 2.).expect("t=0.5 应产出标记");
+        assert!(
+            (mid.center().y - track.center().y).as_f32().abs() < 1.0,
+            "t=0.5 标记中心应在轨道中点"
+        );
+        // 等比：t=0.25 的中心偏移 = 1/4 轨道高（线性映射、无比例漂移）。
+        let q = marker_bounds(0.25, track, 2.).expect("t=0.25 应产出标记");
+        let off =
+            (q.center().y.as_f32() - track.top().as_f32()) - 0.25 * track.size.height.as_f32();
+        assert!(off.abs() < 1.0, "标记位置按 t 等比线性映射（off={off}）");
+    }
+
+    /// 承载带标记 Scrollbar 的宿主：Always 模式跑 paint 全路径（空/带标记都画一帧）。
+    struct MarkerHost {
+        handle: FakeHandle,
+        markers: Vec<ScrollbarMarker>,
+    }
+
+    impl gpui::Render for MarkerHost {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            Scrollbar::vertical(&self.handle)
+                .mode(ScrollbarMode::Always)
+                .track_markers(self.markers.clone())
+        }
+    }
+
+    #[gpui::test]
+    async fn track_markers_paints_with_and_without(cx: &mut TestAppContext) {
+        // 空标记（存量路径）：渲染一帧不 panic、正常过 paint。
+        {
+            let h = FakeHandle {
+                viewport: vp(),
+                offset: point(px(0.), px(0.)),
+                content: size(px(200.), px(1600.)),
+            };
+            let (_, wcx) = cx.add_window_view(move |_, _| MarkerHost {
+                handle: h,
+                markers: Vec::new(),
+            });
+            let wcx = wcx;
+            wcx.update(|window, cx| window.draw(cx).clear(cx));
+            wcx.run_until_parked();
+        }
+        // 带标记：按 t 映射进轨道绘制路径不 panic（几何正确性由纯函数单测覆盖）。
+        let (_, wcx) = cx.add_window_view(|_, _| {
+            let h = FakeHandle {
+                viewport: vp(),
+                offset: point(px(0.), px(0.)),
+                content: size(px(200.), px(1600.)),
+            };
+            MarkerHost {
+                handle: h,
+                markers: vec![
+                    ScrollbarMarker { t: 0.25, color: gpui::rgb(0xff0000).into() },
+                    ScrollbarMarker { t: 0.75, color: gpui::rgb(0x00ff00).into() },
+                ],
+            }
+        });
+        let wcx = wcx;
+        wcx.update(|window, cx| window.draw(cx).clear(cx));
+        wcx.run_until_parked();
     }
 
     #[test]

@@ -23,12 +23,12 @@ use gpui::{
     SharedString, StatefulInteractiveElement, Styled, StyledText, Window, div, list, point,
     prelude::FluentBuilder as _, px, size,
 };
-use ui::scrollbar::{Scrollbar, ScrollbarHandle, ScrollbarMode};
+use ui::scrollbar::{Scrollbar, ScrollbarHandle, ScrollbarMarker, ScrollbarMode};
 
 use super::editing::bracket_guide_color;
 use super::{
     CARET_WIDTH_PX, CodeEditor, EditorEvent, FOLD_ARROW_SLOT_PX, FindBtn, FindToggle,
-    GUTTER_LEFT_PAD_PX, GUTTER_RIGHT_PAD_PX, MIN_VISIBLE_ROWS, RowData, RowView,
+    GUTTER_LEFT_PAD_PX, GUTTER_RIGHT_PAD_PX, HL_LOOKBACK_LINES, MIN_VISIBLE_ROWS, RowData, RowView,
 };
 use config::layout::{
     BRACKET_GUIDE_ACTIVE_WIDTH, BRACKET_GUIDE_WIDTH, BRACKET_GUIDES_MODE, BracketGuidesMode,
@@ -139,6 +139,75 @@ impl Render for CodeEditor {
             )
         });
 
+        // —— 长文档阅读导航（Sticky Scroll + 概览标尺，2026-12-04；config 布尔开关）——
+        // Sticky：由当前滚动顶所在块求「括号/缩进推断的块头行**祖先链**」
+        // （外层→内层，Monaco 直移植；源 = 折叠候选 ∪ 括号配对，见 `sticky_headers`）。
+        // 本帧快照写进 `self.sticky_chain`（命中换算 / 点击跳转 / DIAG 探针共用同一值）。
+        let sticky_chain = self.compute_sticky_chain(view_h);
+        self.sticky_chain = sticky_chain.clone();
+        let sticky_px = self.sticky_px();
+        let sticky_el = (!sticky_chain.is_empty())
+            .then(|| self.sticky_chain_element(&sticky_chain, view_h, entity.clone(), window, cx));
+
+        // 概览标尺已并入竖向滚动条轨道内（VSCode 同款：`vscrollbar_overlay` 在
+        // `OVERVIEW_RULER` 开启时把 find 命中标记喂给 `Scrollbar::track_markers`）。
+
+        // `GPUI_EDITOR_DIAG` 文本探针（仅人工冒烟取证；agent 验收以测试为准）。
+        if crate::diag::nav_enabled() {
+            let markers: Vec<ScrollbarMarker> = self.overview_markers(cx);
+            let marker_n = markers.len();
+            let t_range = if markers.is_empty() {
+                "(none)".to_string()
+            } else {
+                let ts: Vec<f32> = markers.iter().map(|m| m.t).collect();
+                let (mi, ma) = (
+                    ts.iter().cloned().fold(f32::INFINITY, f32::min),
+                    ts.iter().cloned().fold(f32::NEG_INFINITY, f32::max),
+                );
+                format!("t=[{mi:.3},{ma:.3}]")
+            };
+            let chain_str = if sticky_chain.is_empty() {
+                String::new()
+            } else {
+                sticky_chain
+                    .iter()
+                    .map(|h| h.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            eprintln!(
+                "[STICKY] chain=[{}] top_logical={} sticky_px={:.1} headers={}",
+                chain_str,
+                self.viewport_top_line(),
+                sticky_px,
+                self.sticky_headers.len(),
+            );
+            eprintln!("[RULER] markers={marker_n} in_track {t_range} view_h={view_h:.1}");
+        }
+
+        // Sticky Scroll 内容叠层：行底色/缩进线/钩线/括对竖线/文本区/行号列整组作为
+        // 「内容」下移 `sticky_px`、高度扣减同量（bottom 钉底不变）→ 钉头占用视口顶部
+        // 一段高度、内容文本不与其重叠；滚动最大量程经 ListState 视口（`view − sticky_px`）
+        // 与 `reach_px`/可见行窗口三处同步一致（无钉头时 `sticky_px=0`，几何逐位不变）。
+        let mut content_children: Vec<AnyElement> = Vec::new();
+        content_children.push(row_bg.into_any_element());
+        content_children.push(guides.into_any_element());
+        content_children.push(hooks.into_any_element());
+        if let Some(bg) = bracket_guides {
+            content_children.push(bg.into_any_element());
+        }
+        content_children.push(harea.into_any_element());
+        content_children.push(gutter.into_any_element());
+        let content_group = div()
+            .id("ce-sticky-content")
+            .debug_selector(|| "ce-sticky-content".into())
+            .absolute()
+            .top(px(sticky_px))
+            .bottom(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .children(content_children);
+
         let core = div()
             .id("code-editor")
             .debug_selector(|| "code-editor".into())
@@ -152,28 +221,17 @@ impl Render for CodeEditor {
         let core = core
             // 垂直标尺叠层：第一个子元素 → 位于文本/选区/滚动条之下（经典后台参考线）。
             .child(ruler)
-            // 折叠/光标行整行底色叠层：标尺之上、引导竖线之下（拆出行元素，见
-            // `row_bg_overlay`；竖线在折叠/光标行上清晰可见且保持原色）。
-            .child(row_bg)
-            // 缩进引导线叠层：盖在行底色叠层之上、文字/选区之下（不挡文本）。
-            .child(guides)
-            // 括号横钩线：恒挂（bracketPairsHorizontal='active'，仅严格含光标的 active
-            // 括对；Off 模式也保留），盖在缩进线之上（同列/同行交接处清晰）。
-            .child(hooks)
-            // 括号竖线可选叠加：按模式挂载（Off = 不挂载）；开启时盖在缩进线之上（同列压过，
-            // 历史规范见 docs/bracket-guide-redesign.md §8.4）。
-            .when(bracket_guides.is_some(), |this| {
-                this.child(bracket_guides.expect("已判 Some"))
+            // 内容叠层组（Sticky Scroll 可整体下移，见上 `content_group` 注释）。
+            .child(content_group)
+            // Sticky 钉头（占视口顶部一段高度，opaque 底色；点击跳回块头行）。
+            .when(sticky_el.is_some(), |this| {
+                this.child(sticky_el.expect("已判 Some"))
             })
-            .child(harea)
-            // 行号列叠层（同一绝对滚动顶）：盖在横向滚动文本区左缘，不随内容横移，
-            // 竖向滚动与文本逐行一致。
-            .child(gutter)
             // 常显滚动条（Always）：编辑器需要可随时拖动的量程正确的滚动条。
             // 用显式 Scrollbar 叠层（同 md 预览的横向条），而不是
             // `ScrollableElement::vertical_scrollbar`（默认 Scrolling 模式，
             // 空闲 2s 自动隐藏，用户误以为滚动条“时有时无/不准确”）。
-            .child(self.vscrollbar_overlay(list_state, content_w_px))
+            .child(self.vscrollbar_overlay(list_state, content_w_px, cx))
             .child(self.hscrollbar_overlay())
             // 编辑区内查找卡片（Ctrl+F 打开）：编辑区右上角内缘的紧凑悬浮卡片（输入框
             // + 计数 + 上一项/下一项/关闭按钮），盖在内容/滚动条之上；右缘避开滚动条命中
@@ -427,17 +485,12 @@ impl CodeEditor {
                 // 行 r 的上/下沿（编辑器本地 y，相对叠层顶）：上沿 = (r−top)·pitch − off，
                 // 下沿 = 上沿 + pitch。
                 let y = (r as f32 - vis_top as f32) * pitch - vis_off;
-                if top {
-                    y
-                } else {
-                    y + pitch
-                }
+                if top { y } else { y + pitch }
             };
             // col→px 走 `col_to_px`（d2 单源；下方再叠设备像素 snap，保留现状口径）。
             let guide_x = self.col_to_px(self.guide_pair_column_lite(&ap));
             let open_x = self.col_to_px(self.guide_col_prefix_units(ap.open_line, ap.open_col));
-            let close_x =
-                self.col_to_px(self.guide_col_prefix_units(ap.close_line, ap.close_col));
+            let close_x = self.col_to_px(self.guide_col_prefix_units(ap.close_line, ap.close_col));
             let vo = self.folds.visual_row(ap.open_line);
             let vc = self.folds.visual_row(ap.close_line);
             let hairline = 1.0 / sf;
@@ -535,14 +588,7 @@ impl CodeEditor {
             Vec::new()
         };
         let guide_segments = self.indentation_guide_segments_flagged(
-            vis_top,
-            vis_off,
-            lh,
-            sf,
-            harea_w,
-            view_h,
-            active,
-            &suppress,
+            vis_top, vis_off, lh, sf, harea_w, view_h, active, &suppress,
         );
         let guide_color = self.guide_color;
         // active 高亮色：光标行关联括对（`active_pair`，块体模型）→ 该括对色
@@ -611,14 +657,17 @@ impl CodeEditor {
             self.scan_dirty_edit = false;
             self.refresh_fold_brackets(cx);
         }
+        // 大文档（`Buffer::new` 抽样占位）的行宽统计后台补全：占位态才检查（O(1) 读
+        // 布尔）；单次触发 = 后台 compute_line_stats → apply_stats 校正，防守卫失败后
+        // 每帧重spawn。同 `refresh_fold_brackets` 的「render 挂后台」姿势。
+        self.ensure_stats_completed(cx);
         // 每个 render 把固定窗口对齐到用户目标（desired_scroll）：滚动条拖动只写
         // desired、由这里落窗口；滚轮/键盘/跳转的 scroll_to_px 已同步，此处为幂等兜底。
         self.apply_desired_to_window();
         // 横向滚动位置以容器（h_handle）为准（滚动条拖动直接改它）→ 回读对齐 hscroll_cols。
         if self.char_width.as_f32() > 0. {
-            self.hscroll_cols = ((-self.h_handle.offset().x.as_f32())
-                / self.char_width.as_f32())
-                .round() as usize;
+            self.hscroll_cols =
+                ((-self.h_handle.offset().x.as_f32()) / self.char_width.as_f32()).round() as usize;
         }
 
         // 可见字符数（用上一帧元素宽，首帧退回窗口宽）
@@ -793,34 +842,56 @@ impl CodeEditor {
             .child(row_bg_col)
     }
 
+    /// 概览标尺标记（`ScrollbarMarker` 输入，喂给 `Scrollbar::track_markers`）：仅
+    /// `OVERVIEW_RULER` 开启且 find 激活才产（track 内标记被删光 → 此函数空 = 判据红，
+    /// 判别式「撤掉 markers 绘制 = 标尺标记消失」）。当前命中 accent、其余 fg_muted。
+    pub(super) fn overview_markers(&self, cx: &mut Context<Self>) -> Vec<ScrollbarMarker> {
+        if !(config::layout::OVERVIEW_RULER && self.find.is_active(self.buffer.version())) {
+            return Vec::new();
+        }
+        let nav_colors = ui::theme::Theme::global(cx).colors;
+        let cur_col: Hsla = nav_colors.accent.into();
+        let other_col: Hsla = nav_colors.fg_muted.into();
+        self.ruler_markers()
+            .into_iter()
+            .map(|(t, is_cur)| ScrollbarMarker {
+                t,
+                color: if is_cur { cur_col } else { other_col },
+            })
+            .collect()
+    }
+
     /// 竖直滚动条叠层（Always 常显）：量程 = 全文条目数 × 行高（含底部预留），
-    /// 与编辑器 `scroll_to_px` 共享同一份「全文量程」。
+    /// 与编辑器 `scroll_to_px` 共享同一份「全文量程」。`OVERVIEW_RULER` 开启时把 find
+    /// 命中标记喂给 `Scrollbar::track_markers`（VSCode 同款：标尺画在轨道内、拇指之下，
+    /// 不再有滚动条左侧的独立细竖带）。标记按 `ruler_markers` 的文档位置分数 t 映射进
+    /// 轨道高（与滚动条同视口口径、无比例漂移）。
     fn vscrollbar_overlay(
         &self,
         list_state: ListState,
         content_w_px: f32,
+        cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
+        let v = VerticalScrollHandle {
+            state: list_state,
+            content_width: content_w_px,
+            // 量程 = **全文**条目数 × 行高（含底部预留空行，见 pad_row_count）
+            // ——与窗口大小无关，thumb 始终反映全文可滚范围。
+            content_height: self.scroll_item_count() as f32 * self.line_height.as_f32().max(1.),
+            desired_scroll: self.desired_scroll.clone(),
+            // 单一来源：与编辑器 scroll_to_px 同一份「全文量程」。
+            reach_px: self.reach_px(),
+        };
+        let sb = Scrollbar::vertical(&v)
+            .mode(ScrollbarMode::Always)
+            .viewport_from_layout()
+            .track_markers(self.overview_markers(cx));
         div()
             .id("ce-vscrollbar-overlay")
             .debug_selector(|| "ce-vscrollbar-overlay".into())
             .absolute()
             .inset_0()
-            .child({
-                let v = VerticalScrollHandle {
-                    state: list_state,
-                    content_width: content_w_px,
-                    // 量程 = **全文**条目数 × 行高（含底部预留空行，见 pad_row_count）
-                    // ——与窗口大小无关，thumb 始终反映全文可滚范围。
-                    content_height: self.scroll_item_count() as f32
-                        * self.line_height.as_f32().max(1.),
-                    desired_scroll: self.desired_scroll.clone(),
-                    // 单一来源：与编辑器 scroll_to_px 同一份「全文量程」。
-                    reach_px: self.reach_px(),
-                };
-                Scrollbar::vertical(&v)
-                    .mode(ScrollbarMode::Always)
-                    .viewport_from_layout()
-            })
+            .child(sb)
     }
 
     /// 横向滚动条叠层（Always 常显）。
@@ -835,6 +906,206 @@ impl CodeEditor {
                     .mode(ScrollbarMode::Always)
                     .viewport_from_layout(),
             )
+    }
+
+    /// Sticky Scroll 钉头**祖先链**元素：视口顶部叠 `chain.len()` 行（每行 = 一个祖先
+    /// 块头，外层在上、内层在下，占用 `链长 × 行高`），opaque 盖在内容叠层下方移出的
+    /// 空带上。行**背景 = 编辑区背景**（`self.bg`，与正文逐字节一致，明暗双主题皆同）、
+    /// 行间**无任何分隔线**；行文本 = 按该行真实 syntax token 配色的 `StyledText`
+    /// （syntect/md 滤镜 + 括号覆色，与普通行 `build_rows` 同口径，见
+    /// [`Self::sticky_row_styles`]）；每行左侧行号列**直接复用编辑区正式行号列元素**
+    /// （[`number_element`] `w(gutter_width_px)`，含同款内边距/右对齐/箭头槽占位）→ 与
+    /// 该行正常显示在 gutter 里的行号**逐像素对齐**（不再用近似宽度）；**整条钉头条带
+    /// 最下沿**一条 1px 主题 border 细分隔线（钉头 ↘ 内容，不覆盖内容）。
+    /// **每层可点击**跳回各自块头起始行（[`Self::sticky_row_mouse_down`]，按行号反查链）。
+    /// 颜色/字体全走 `ui::theme`。
+    fn sticky_chain_element(
+        &mut self,
+        chain: &[usize],
+        view_h: f32,
+        entity: Entity<CodeEditor>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let lh = self.line_height.as_f32().max(1.).min(view_h.max(0.));
+        // 主题色/字体快照（在 `&mut self` 的准备阶段前取好；元素树构建阶段只读局部）。
+        let nav_colors = ui::theme::Theme::global(cx).colors;
+        let bg_col: Hsla = self.bg;
+        let gutter_fg: Hsla = self.gutter_fg;
+        let text_fg: Hsla = self.fg;
+        let border_col: Hsla = nav_colors.border.into();
+        let mono = self.mono.clone();
+        let font_size = self.font_size;
+        let gutter_w = self.gutter_width_px.as_f32();
+        let gv = GutterView {
+            line_height: self.line_height,
+            mono: mono.clone(),
+            font_size,
+            fg: gutter_fg,
+            active_fg: text_fg,
+        };
+        let total_h = chain.len() as f32 * lh;
+        // 整链一次性取好「行号 + 文本 + 语法段」（`&mut self`；完成后只读 self 建树）。
+        let prepared: Vec<(usize, String, Vec<(Range<usize>, HighlightStyle)>)> = chain
+            .iter()
+            .map(|&h| {
+                let text = self.buffer.line_text(h).to_string();
+                let styles = self.sticky_row_styles(h);
+                (h, text, styles)
+            })
+            .collect();
+        let rows = prepared
+            .iter()
+            .enumerate()
+            .map(|(i, (header, text, styles))| {
+                // 高亮段钳到字符边界（与 `styled_row_text` 同款咽喉点兜底，防 dev
+                // `is_char_boundary` 断言崩）。
+                let aligned = char_align_highlights(text.as_str(), styles);
+                let styled =
+                    StyledText::new(SharedString::from(text.as_str())).with_highlights(aligned);
+                div()
+                    .id(format!("ce-sticky-row-{i}"))
+                    .debug_selector(move || format!("ce-sticky-row-{i}"))
+                    .absolute()
+                    .top(px(i as f32 * lh))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .h(px(lh))
+                    .flex()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        window.listener_for(&entity, move |ed, e, w, cx| {
+                            ed.sticky_row_mouse_down(e, w, cx, i)
+                        }),
+                    )
+                    .child(
+                        // 行号列 = `gutter_width_px` 宽的盒子，内嵌**正式 gutter 行号元素**
+                        // （`number_element`：无底色/无箭头，行号右缘钉在
+                        // `gutter_w − 右内边距 − 箭头槽`）→ 与编辑区序号逐像素对齐。
+                        div()
+                            .debug_selector(|| "ce-sticky-row-number".into())
+                            .w(px(gutter_w))
+                            .child(number_element(*header, None, None, false, &gv)),
+                    )
+                    .child(
+                        // 文本区：行号列之后开始（= 正文内容列起点），语法 token 配色。
+                        div()
+                            .debug_selector(|| "ce-sticky-row-text".into())
+                            .flex_1()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .overflow_hidden()
+                            .font_family(mono.clone())
+                            .text_size(font_size)
+                            .text_color(text_fg)
+                            .child(styled),
+                    )
+            })
+            .collect::<Vec<_>>();
+        div()
+            .id("ce-sticky")
+            .debug_selector(|| "ce-sticky".into())
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .h(px(total_h))
+            .bg(bg_col)
+            .overflow_hidden()
+            .children(rows)
+            .child(
+                // 整条钉头条带最下沿「发丝」细分隔线（钉头 ↘ 内容，不覆盖内容）。
+                // 宽 0.5 逻辑像素 × 常见 2× 缩放 = 恰好 1 物理像素，HiDPI 不放大、1× 屏按半像素取整仍可见。
+                div()
+                    .debug_selector(|| "ce-sticky-bottom-line".into())
+                    .absolute()
+                    .bottom(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .h(px(0.5))
+                    .bg(border_col),
+            )
+    }
+
+    /// Sticky 钉头行 `row` 的**真实语法/滤镜配色段**（对齐普通行 `build_rows` 的取色
+    /// 通道）：非 Markdown → `Highlighter::highlight_window`（syntect token runs，
+    /// `(Range, Hsla)` 只取色）；Markdown → `MarkdownDecor::scan_window`（所见即所得
+    /// 滤镜富样式）。结果经 [`merge_color_overrides`] 施加该行括号字符前景覆色
+    /// （`palette[depth % 3]`，与 `build_rows` 同口径）。
+    ///
+    /// 按 `buffer.version()` 缓存于 [`CodeEditor::sticky_hl`]：钉头行常在视口上方、不在
+    /// 常规可见行窗口内，逐帧现取会反复触发主高亮器整段重解析；版本/文档不变则命中复用
+    /// （编辑 → 版本跳变 → `sticky_row_styles` 首行即键失配全清重取；整篇换文档由
+    /// `reset_document_impl` 显式清空）。
+    fn sticky_row_styles(&mut self, row: usize) -> Vec<(Range<usize>, HighlightStyle)> {
+        let version = self.buffer.version();
+        if self.sticky_hl.key != Some(version) {
+            self.sticky_hl.key = Some(version);
+            self.sticky_hl.rows.clear();
+        }
+        if let Some(runs) = self.sticky_hl.rows.get(&row) {
+            return runs.clone();
+        }
+        let base: Vec<(Range<usize>, HighlightStyle)> = if self.md_mode {
+            self.md_decor
+                .scan_window(&self.buffer, row, row, HL_LOOKBACK_LINES)
+                .first()
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            self.highlighter
+                .highlight_window(&self.buffer, row, row, HL_LOOKBACK_LINES)
+                .first()
+                .map(|runs| {
+                    runs.iter()
+                        .cloned()
+                        .map(|(r, c)| {
+                            (
+                                r,
+                                HighlightStyle {
+                                    color: Some(c),
+                                    ..Default::default()
+                                },
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        // 括号字符前景覆色（普通行 `build_rows` 同口径：`palette[depth % 3]`）。
+        let chars = self.bracket_chars_on_line(row);
+        let styles = if chars.is_empty() {
+            base
+        } else {
+            merge_color_overrides(
+                &base,
+                &self.bracket_char_depths[chars],
+                &self.bracket_guide_palette,
+            )
+        };
+        self.sticky_hl.rows.insert(row, styles.clone());
+        styles
+    }
+
+    /// 点击第 `index` 层钉头：跳回该层块头起始行（滚到视口顶 + 光标移到块头行首）——
+    /// 该行成为视口顶行后自然不再钉住。事件 stop_propagation，不落到编辑区。
+    fn sticky_row_mouse_down(
+        &mut self,
+        _e: &MouseDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+        index: usize,
+    ) {
+        if let Some(&h) = self.sticky_chain.get(index) {
+            self.scroll_to_line(h);
+            let ls = self.buffer.line_start(h);
+            self.set_selection_range(ls..ls, cx);
+            cx.stop_propagation();
+            cx.notify();
+        }
     }
 
     /// 编辑区内查找卡片（Ctrl+F 打开）。取代旧顶部通栏 `render_find_bar`：一段紧凑
@@ -861,7 +1132,7 @@ impl CodeEditor {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<gpui::Div> {
-        let status = self.find.status();
+        let status = self.find.status(self.buffer.version());
         let input = self.find_input.clone();
         let colors = ui::theme::Theme::global(cx).colors;
         // 悬浮卡片语义色：背景用「弹层卡」色（亮白/暗灰，与编辑区底区分）、边框/文字/
@@ -899,8 +1170,7 @@ impl CodeEditor {
             .rounded_lg()
             // 悬浮阴影（弱单层，同 ui::tooltip 卡片）。
             .shadow(vec![
-                gpui::BoxShadow::new(px(0.), px(2.), shadow_base.opacity(0.18))
-                    .blur_radius(px(8.)),
+                gpui::BoxShadow::new(px(0.), px(2.), shadow_base.opacity(0.18)).blur_radius(px(8.)),
             ])
             // 点击卡片任意处不穿透到编辑区（移动光标）；Enter/Esc 已由输入框统一收敛
             // 为 Submit/Cancel 事件上抛（find_goto.rs 订阅处理），不再挂容器 on_key_down。
@@ -942,9 +1212,9 @@ impl CodeEditor {
         }
         card = card.child(row1);
 
-        // 第 2 行：⑥正则开关 ⑦大小写开关 ⑧替换输入框 ⑨替换 ⑩全部替换。
+        // 第 2 行：⑥正则开关 ⑦大小写开关 ⑦b 整词开关 ⑧替换输入框 ⑨替换 ⑩全部替换。
         let mut row2 = div().flex().items_center().gap(px(4.));
-        for toggle in [FindToggle::Regex, FindToggle::Case] {
+        for toggle in [FindToggle::Regex, FindToggle::Case, FindToggle::WholeWord] {
             row2 = row2.child(self.find_toggle_chip(toggle, fg, fg_muted, hover_fill, cx));
         }
         row2 = row2.child(
@@ -1034,7 +1304,11 @@ impl CodeEditor {
             .rounded(px(4.))
             .cursor_pointer()
             .text_size(px(12.))
-            .bg(if on { selected_bg } else { gpui::transparent_black() })
+            .bg(if on {
+                selected_bg
+            } else {
+                gpui::transparent_black()
+            })
             .text_color(if on { fg } else { fg_muted })
             .child(toggle.label().to_string())
             .on_click(cx.listener(move |this, _e, window, cx| {
@@ -1067,7 +1341,11 @@ impl CodeEditor {
             .rounded(px(4.))
             .cursor_pointer()
             .text_size(px(12.))
-            .bg(if enabled { selected_bg } else { gpui::transparent_black() })
+            .bg(if enabled {
+                selected_bg
+            } else {
+                gpui::transparent_black()
+            })
             .text_color(if enabled { fg } else { fg_disabled })
             .child(label.to_string())
             .on_click(cx.listener(move |this, _e, window, cx| {
@@ -1143,11 +1421,7 @@ impl CodeEditor {
     /// 元素 id：`goto-card` / `goto-card-input` / `goto-card-hint`（新，稳定可测）。
     /// 链不变式：absolute 链不新增 relative 覆盖既有 absolute；卡片可与 find 卡（右上）
     /// 共存（id/命中原样）。
-    fn render_goto_card(
-        &self,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::Div {
+    fn render_goto_card(&self, _window: &mut Window, cx: &mut Context<Self>) -> gpui::Div {
         let input = self.goto_input.clone();
         let colors = ui::theme::Theme::global(cx).colors;
         // 悬浮卡片语义色：背景用「弹层卡」色（与编辑区底区分）、边框/文字/错误提示
@@ -1179,8 +1453,7 @@ impl CodeEditor {
             .rounded_lg()
             // 悬浮阴影（弱单层，同 find 卡片）。
             .shadow(vec![
-                gpui::BoxShadow::new(px(0.), px(2.), shadow_base.opacity(0.18))
-                    .blur_radius(px(8.)),
+                gpui::BoxShadow::new(px(0.), px(2.), shadow_base.opacity(0.18)).blur_radius(px(8.)),
             ])
             // 点击卡片任意处不穿透到编辑区（不落光标）；点击卡片外（Capture 阶段按
             // hitbox 判定）关闭卡片；Enter/Esc 已由输入框统一收敛为 Submit/Cancel 事件
@@ -2190,11 +2463,7 @@ fn number_element(
                 .justify_end()
                 .when(arrow.is_some(), |this| {
                     let glyph = if arrow == Some(true) { "▸" } else { "▾" };
-                    this.child(
-                        div()
-                            .debug_selector(|| "ce-fold-arrow".into())
-                            .child(glyph),
-                    )
+                    this.child(div().debug_selector(|| "ce-fold-arrow".into()).child(glyph))
                 }),
         )
 }
@@ -2609,14 +2878,9 @@ mod tests {
         // 组合字符（生产 `layout_width` 真实整形宽 ≈ 0）在行首：x_left≤0 → 从 0 起，
         // 组合字符随首字一起入窗（不劈开序列、不把前缀组合字丢弃）。
         let text = "e\u{301}x"; // e(1B) + 组合重音(2B、≈0 宽) + x(1B) = 4 字节
-        let w = window_bytes_and_offset(text, 0., 1.5, |ch| {
-            if ch == '\u{301}' {
-                0.0
-            } else {
-                1.0
-            }
-        })
-        .unwrap();
+        let w =
+            window_bytes_and_offset(text, 0., 1.5, |ch| if ch == '\u{301}' { 0.0 } else { 1.0 })
+                .unwrap();
         assert_eq!(w.bytes, 0..4, "行首组合字符随首字一起入窗");
         assert_eq!(w.offset_px, 0.);
     }

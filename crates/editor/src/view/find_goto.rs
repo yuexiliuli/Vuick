@@ -2,23 +2,13 @@
 //! 防抖、匹配/导航、按钮悬停提示状态（`FindBtn` / `FindTipState`）与测试探针。
 //! 状态机本体在 `crate::editor::find` / `crate::editor::goto`，本层只做接线。
 
-use std::{
-    ops::Range,
-    time::{Duration},
-};
+use std::{ops::Range, time::Duration};
 
-use gpui::{
-    AppContext,
-    Context,
-    HighlightStyle,
-    Window,
-};
+use gpui::{AppContext, Context, HighlightStyle, Window};
 
 use crate::editor::undo::EditIntent;
 
-use super::{
-    CodeEditor,
-};
+use super::{CodeEditor, FindDocTextCache};
 
 // -------------------------------------------------------------------------
 // 编辑区内查找（Ctrl+F / F3 / Shift+F3）——接线层：状态机在 `crate::editor::find`，
@@ -70,7 +60,7 @@ impl FindBtn {
     }
 }
 
-/// find 卡片开关（正则 / 大小写）：渲染层入口 + 元素 id。开关是**有状态** toggle
+/// find 卡片开关（正则 / 大小写 / 整词）：渲染层入口 + 元素 id。开关是**有状态** toggle
 /// （开 = 命中标记亮），与图标按钮（`FindBtn`）形态不同，各自独立渲染。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum FindToggle {
@@ -78,6 +68,8 @@ pub(crate) enum FindToggle {
     Regex,
     /// 大小写敏感开关（`"Aa"`；on = 区分大小写）。
     Case,
+    /// 整词匹配开关（`"ab"`，对齐 VSCode「ab」语义；on = 词边界后滤）。
+    WholeWord,
 }
 
 impl FindToggle {
@@ -86,6 +78,7 @@ impl FindToggle {
         match self {
             FindToggle::Regex => "find-regex-toggle",
             FindToggle::Case => "find-case-toggle",
+            FindToggle::WholeWord => "find-whole-word-toggle",
         }
     }
 
@@ -94,6 +87,7 @@ impl FindToggle {
         match self {
             FindToggle::Regex => "正则",
             FindToggle::Case => "Aa",
+            FindToggle::WholeWord => "ab",
         }
     }
 
@@ -102,6 +96,7 @@ impl FindToggle {
         match self {
             FindToggle::Regex => find.regex,
             FindToggle::Case => find.case_sensitive,
+            FindToggle::WholeWord => find.whole_word,
         }
     }
 }
@@ -120,11 +115,7 @@ pub(crate) struct FindTipState {
 impl FindTipState {
     /// 当前应显示的提示按钮（hover 且已过延迟）；无则 `None`。
     pub(crate) fn shown_btn(&self) -> Option<FindBtn> {
-        if self.shown {
-            self.hover
-        } else {
-            None
-        }
+        if self.shown { self.hover } else { None }
     }
 }
 
@@ -170,35 +161,32 @@ impl CodeEditor {
             });
             let input_entity = input.clone();
             let weak_ed = cx.weak_entity();
-            self._find_replace_sub = Some(window.subscribe(&input, cx, move |_, ev, window, cx| {
-                let Some(ed) = weak_ed.upgrade() else {
-                    return;
-                };
-                ed.update(cx, |ed, cx| match ev {
-                    ui::input::InputEvent::Change => {
-                        ed.find_replace_text = input_entity.read(cx).value().to_string();
-                        cx.notify();
-                    }
-                    ui::input::InputEvent::Submit { .. } => ed.find_replace_current(cx),
-                    ui::input::InputEvent::Cancel => ed.close_find(window, cx),
-                });
-            }));
+            self._find_replace_sub =
+                Some(window.subscribe(&input, cx, move |_, ev, window, cx| {
+                    let Some(ed) = weak_ed.upgrade() else {
+                        return;
+                    };
+                    ed.update(cx, |ed, cx| match ev {
+                        ui::input::InputEvent::Change => {
+                            ed.find_replace_text = input_entity.read(cx).value().to_string();
+                            cx.notify();
+                        }
+                        ui::input::InputEvent::Submit { .. } => ed.find_replace_current(cx),
+                        ui::input::InputEvent::Cancel => ed.close_find(window, cx),
+                    });
+                }));
             self.find_replace = Some(input);
         }
         let was_open = self.find.open;
         self.find.open_bar();
         self.find_tip = FindTipState::default();
         // 首次打开（或上次 Esc 关闭后再次打开）：把最近一次查询带进输入框回显。
-        if !was_open
-            && let Some(input) = self.find_input.clone()
-        {
+        if !was_open && let Some(input) = self.find_input.clone() {
             let q = self.find.query.clone();
             input.update(cx, |s, scx| s.replace(q, window, scx));
         }
         // 替换串同样回显（持久化，同 `find_replace_text`）。
-        if !was_open
-            && let Some(input) = self.find_replace.clone()
-        {
+        if !was_open && let Some(input) = self.find_replace.clone() {
             let v = self.find_replace_text.clone();
             if !v.is_empty() {
                 input.update(cx, |s, scx| s.replace(v, window, scx));
@@ -231,10 +219,20 @@ impl CodeEditor {
     }
 
     /// 输入框文本变化（订阅回调）：更新查询词并走防抖重算。
+    /// 显式清空成 "" → **同步清 last_query**（防「清空→关→开」复活旧词，见 fix #3）
+    /// 且不排防抖、直接落地空态（空框/空结果/不扫描）。
     fn find_query_changed(&mut self, query: String, cx: &mut Context<Self>) {
         self.find.query = query;
-        self.find.invalidate();
-        self.schedule_find_debounce(cx);
+        if self.find.query.is_empty() {
+            // fix #3：显式清空 = 用户不再想保留该词 → 同步清 last_query（open_bar 只
+            // 在 query 为空时复活 last_query，清掉后重开即空框；F3 无词自然 no-op）。
+            self.find.last_query.clear();
+            self.find.invalidate();
+            self.find_scan_land(cx);
+        } else {
+            self.find.invalidate();
+            self.schedule_find_debounce(cx);
+        }
         cx.notify();
     }
 
@@ -269,31 +267,333 @@ impl CodeEditor {
         .detach();
     }
 
-    /// 用**当前查询词 + 当前开关**重扫并落地（同步；防抖到期 / Enter / F3 导航共用）。
+    /// 用**当前查询词 + 当前开关**重扫并落地（防抖到期 / Enter / F3 导航共用）。
     /// 高亮路径维持 [`FIND_MATCH_CAP`] 上限（与「全部替换」的 cap=None 区分）。
+    ///
+    /// **大档后台化**：文档行数 > [`config::limits::FIND_ASYNC_MAX_LINES`] 时不再主线程
+    /// 同步全档扫（防 3.29M 行档逐键查稀有词卡死），改走 [`Self::start_find_background`]
+    /// ——UI 主线程立即返回（沿用上次结果/空），后台两阶段落地（A 秒出首结果「i/200+」、
+    /// B 后台升级精确 total/桶画像）；小档（≤ 阈值）保持既有同步路径 **逐字节不变**（零回归）。
     fn find_scan_land(&mut self, cx: &mut Context<Self>) {
-        let query = self.find.query.clone();
+        // 消费脏标记：本次落地/起扫即清（否则每次导航都误判「待重算」重定位回首个）；
+        // 后台落地以 `scan_epoch` 代号核准（见 `start_find_background`），不依赖脏位。
+        self.find.dirty = false;
         let ver = self.buffer.version();
+        // 空查询（用户显式清空 / 空框）→ 不扫描，直接落地空态（matches 与 query 对齐
+        // → status「无匹配」、无高亮；`land` 同步清 total/桶与 last_query）。
+        if self.find.query.is_empty() {
+            self.find.land(ver, String::new(), Vec::new(), false, false);
+            cx.notify();
+            return;
+        }
+        // 同词重开/关条后 F3：结果已在缓存且键一致 → **零扫描恢复**（免整档重扫、
+        // 不出「扫描中」，重开直接可交互）。
+        if self.find.restore_cached(ver) {
+            self.reveal_current_find();
+            cx.notify();
+            return;
+        }
+        // 展示结果已新鲜（同词已落地、无编辑/开关变更在途）→ 早退不重扫。
+        if !self.find.matches.is_empty() && self.find.fresh_for(ver, &self.find.query) {
+            return;
+        }
+        if self.buffer.line_count() > config::limits::FIND_ASYNC_MAX_LINES {
+            self.find.scanning = true; // 在途态：结果未落地前 status 显示「扫描中…」
+            self.start_find_background(cx);
+            return;
+        }
+        let query = self.find.query.clone();
         let (matches, capped) = crate::editor::find::compute_matches_with(
             &self.buffer,
             &query,
             crate::editor::find::FindOptions {
                 regex: self.find.regex,
                 case_sensitive: self.find.case_sensitive,
+                whole_word: self.find.whole_word,
                 cap: Some(crate::editor::find::FIND_MATCH_CAP),
             },
         );
-        self.find.dirty = false; // 本次落地即消费脏标记（否则每次导航都误判「待重算」重定位回首个）
         self.find.land(ver, query, matches, capped, true);
         self.reveal_current_find();
         cx.notify();
     }
 
+    /// 起一轮**大档后台 find 扫描**单飞循环（镜像 `refresh_fold_brackets` 的同款姿势），
+    /// **整档连续单遍扫**（2026-12-05 改成：[`find::scan_contiguous`] 物化整档连续文本
+    /// 单遍匹配，消旧逐行 ropey B-tree 下降税——126MB/3.29M 行 debug ≈26s→秒级）：
+    ///
+    /// - **物化 + 缓存**：`rope.to_string()` 产出单个连续 String（按 buffer `(id, version)`
+    ///   键控复用，编辑/换文档才重物化；免每次 query 重物化 134MB）；匹配在其上单遍跑，
+    ///   行号/桶由扫描内置换行簿记器累计（无每行/每命中 O(log) 下降）；
+    /// - **常见词两阶段观感**：阶段 1 后台单遍扫集满 cap 即回主线程落地「i/200+」（毫秒
+    ///   可见），阶段 2 从停点按字节分块续扫 只补精确 total/桶（每块回主线程查代际，
+    ///   可及时响应新词），扫到 EOF 后 `land_detailed` 升级「i/精确N」+ 标尺桶密度；
+    /// - **稀有词**：命中 < cap → 阶段 1 即扫到 EOF，一次性 `land_detailed`
+    ///   （matches + 精确 total + 桶画像）；
+    /// - **字节恒等**：字面量走整档连续 `memmem`/`memchr2`；正则走逐 `\n` 段匹配
+    ///   （保 `^`/`$`/`[^…]` 行语义）——两条路径均与旧逐行逐字节一致（#[test]
+    ///   `contiguous_byte_identical_to_line_scan` 护）。
+    ///
+    /// 不变式（沿用现有机制）：
+    /// - **代际合并**：任一落地前 `find.scan_epoch` 已变（改词/编辑/关条）→ 旧结果
+    ///   **不落地**、用最新快照重跑（只服务最新 query）；在途时改词 → 旧 B 不落地、
+    ///   已展示的旧结果**保留直到新结果到达**（避免闪空）；
+    /// - **单飞** `find_async_inflight`：连续输入不堆积后台任务；句柄 `.detach()` 幂等、
+    ///   随实体 drop 取消，无泄漏；
+    /// - **关条守卫**：`close_bar` 不清 `scan_epoch`，落地前须 `open || visible` 复核，
+    ///   防 Esc/× 关条后残留扫描拉起幽灵高亮（K26 同类竞态，镜像防抖关条守卫）。
+    fn start_find_background(&mut self, cx: &mut Context<Self>) {
+        if self.find_async_inflight {
+            return; // 已有循环在跑：其末尾会因 epoch 已变用最新快照重跑一轮。
+        }
+        self.find_async_inflight = true;
+        // 阶段 2（补精确 total/桶）的字节分块大小：控制在「一块后台扫 ≈ 数十~上百毫秒」，
+        // 块间回主线程查代际 → 新 query 在块间即可打断（126MB ≈ 8 个检查点）。
+        const B_CHUNK_BYTES: usize = 16 * 1024 * 1024;
+        // 落地/检查的统一裁决：Rerun = 期间又变化 → 重跑；Finish = 本轮结束；Continue = 继续。
+        enum Step {
+            Rerun,
+            Finish,
+            Continue,
+        }
+        cx.spawn(async move |this, cx| {
+            'outer: loop {
+                // 快照：代际代号 + 查词/开关/版本/文档 id + 连续文本缓存（Arc 廉价克隆）。
+                let snap = this.update(cx, |this, _| {
+                    (
+                        this.find.scan_epoch,
+                        this.find.query.clone(),
+                        this.find.regex,
+                        this.find.case_sensitive,
+                        this.find.whole_word,
+                        this.buffer.version(),
+                        this.buffer.id(),
+                        this.find_doc_text_cache.clone(),
+                    )
+                });
+                let Ok((epoch, query, regex, case_sensitive, whole_word, ver, doc_id, cached)) = snap
+                else {
+                    return;
+                };
+                // 空查询（用户已清空）：无需后台扫，直接停跑在途任务（`find_scan_land`
+                // 已在空路径同步落地空态；这里只负责结束单飞循环）。
+                if query.is_empty() {
+                    let _ = this.update(cx, |this, _| {
+                        this.find_async_inflight = false;
+                    });
+                    return;
+                }
+                // 物化整档连续文本：缓存（同 doc+version）命中 → 复用；否则后台
+                // `materialize_contiguous`（`rope.to_string()` 等价 + 顺带 LF 行数 +
+                // 无 ſ/K 标记，一条遍历；134MB 后台承受，缓存一次后续 query 复用），
+                // 回写带守卫（防陈旧覆盖）。
+                let (text, doc_lines, no_special_fold) = match cached {
+                    Some(c) if c.buffer_id == doc_id && c.version == ver => {
+                        (c.text, c.doc_lines, c.no_special_fold)
+                    }
+                    _ => {
+                        let rope = this.update(cx, |this, _| this.buffer.text().clone());
+                        let Ok(rope) = rope else {
+                            return;
+                        };
+                        let (text, doc_lines, no_special_fold) = cx
+                            .background_executor()
+                            .spawn(async move { crate::editor::find::materialize_contiguous(&rope) })
+                            .await;
+                        let _ = this.update(cx, |this, _| {
+                            if this.buffer.id() == doc_id && this.buffer.version() == ver {
+                                this.find_doc_text_cache = Some(FindDocTextCache {
+                                    buffer_id: doc_id,
+                                    version: ver,
+                                    text: text.clone(),
+                                    doc_lines,
+                                    no_special_fold,
+                                });
+                            }
+                        });
+                        (text, doc_lines, no_special_fold)
+                    }
+                };
+                let doc_lines = doc_lines.max(1);
+                let text_len = text.len();
+                let cap = crate::editor::find::FIND_MATCH_CAP;
+                let options = crate::editor::find::FindOptions {
+                    regex,
+                    case_sensitive,
+                    whole_word,
+                    cap: Some(cap),
+                };
+
+                // —— 阶段 1：整档连续单遍扫（collect 前 cap + 行/桶簿记；后台线程）——
+                let part = {
+                    let text = text.clone();
+                    let query = query.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            crate::editor::find::scan_contiguous(
+                                &text,
+                                &query,
+                                options,
+                                cap,
+                                0,
+                                0,
+                                text_len,
+                                doc_lines,
+                                crate::editor::find::FIND_BUCKETS,
+                                no_special_fold,
+                                true,  // collect_matches
+                                true,  // stop_at_cap
+                            )
+                        })
+                        .await
+                };
+                let step = this.update(cx, |this, cx| {
+                    if epoch != this.find.scan_epoch {
+                        return Step::Rerun;
+                    }
+                    if !(this.find.open || this.find.visible) {
+                        this.find_async_inflight = false;
+                        return Step::Finish;
+                    }
+                    if part.at_cap {
+                        // 常见词命中超 cap：先落地「i/200+」（毫秒可见），精确 total/桶
+                        // 由阶段 2 扫到 EOF 后 `land_detailed` 升级。
+                        this.find.land(ver, query.clone(), part.matches.clone(), true, true);
+                        this.reveal_current_find();
+                        cx.notify();
+                    } else {
+                        // 稀有词：阶段 1 已扫到 EOF → 一次性落地完整结果。
+                        this.find.land_detailed(
+                            ver,
+                            query.clone(),
+                            part.matches.clone(),
+                            part.total > cap,
+                            part.total,
+                            part.buckets.clone(),
+                            doc_lines,
+                            true,
+                        );
+                        this.find_async_inflight = false;
+                        this.reveal_current_find();
+                        cx.notify();
+                        return Step::Finish;
+                    }
+                    Step::Continue
+                });
+                let step = step.unwrap_or(Step::Finish);
+                match step {
+                    Step::Rerun => continue 'outer,
+                    Step::Finish => return,
+                    Step::Continue => {}
+                }
+
+                // —— 阶段 2：从阶段 1 停点续扫到 EOF（只计 total/桶；按字节分块，
+                // 每块回主线程查代际 + 关条守卫 —— 新 query 可在块间打断）——
+                let mut total = part.total;
+                let mut buckets = part.buckets.clone();
+                let mut next_byte = part.next_byte;
+                let mut next_row = part.next_row;
+                loop {
+                    if next_byte >= text_len {
+                        break;
+                    }
+                    let to = (next_byte + B_CHUNK_BYTES).min(text_len);
+                    let seg = {
+                        let text = text.clone();
+                        let query = query.clone();
+                        cx.background_executor()
+                            .spawn(async move {
+                                crate::editor::find::scan_contiguous(
+                                    &text,
+                                    &query,
+                                    options,
+                                    cap,
+                                    next_byte,
+                                    next_row,
+                                    to,
+                                    doc_lines,
+                                    crate::editor::find::FIND_BUCKETS,
+                                    no_special_fold,
+                                    false, // collect_matches：不收集（已有前 cap 命中）
+                                    false, // stop_at_cap：全扫本段
+                                )
+                            })
+                            .await
+                    };
+                    total += seg.total;
+                    for (i, &v) in seg.buckets.iter().enumerate() {
+                        buckets[i] += v;
+                    }
+                    next_byte = seg.next_byte;
+                    next_row = seg.next_row;
+                    let st = this
+                        .update(cx, |this, _cx| {
+                            if epoch != this.find.scan_epoch {
+                                return Step::Rerun;
+                            }
+                            if !(this.find.open || this.find.visible) {
+                                this.find_async_inflight = false;
+                                return Step::Finish;
+                            }
+                            Step::Continue
+                        })
+                        .unwrap_or(Step::Finish);
+                    match st {
+                        Step::Rerun => continue 'outer,
+                        Step::Finish => return,
+                        Step::Continue => {}
+                    }
+                }
+                // 扫到 EOF → 落地最终结果（代际+关条守卫后提交）：常见词 = 精确 total/桶
+                // 升级到已展示的「i/200+」之上；`land_detailed` 覆写（land 已清 total/桶）。
+                let fin = this
+                    .update(cx, |this, cx| {
+                        if epoch != this.find.scan_epoch {
+                            return Step::Rerun;
+                        }
+                        if !(this.find.open || this.find.visible) {
+                            this.find_async_inflight = false;
+                            return Step::Finish;
+                        }
+                        this.find.land_detailed(
+                            ver,
+                            query.clone(),
+                            part.matches.clone(),
+                            total > cap,
+                            total,
+                            buckets,
+                            doc_lines,
+                            true,
+                        );
+                        this.find_async_inflight = false;
+                        this.reveal_current_find();
+                        cx.notify();
+                        Step::Finish
+                    })
+                    .unwrap_or(Step::Finish);
+                match fin {
+                    Step::Rerun => continue 'outer,
+                    _ => return,
+                }
+            }
+        })
+        .detach();
+    }
+
     /// 导航前保证匹配表新鲜：编辑/换词/关条后按 `(版本, 词)` 失效重扫。
+    /// 大档后台扫描在途且匹配表已非本查询（旧词/旧版本）：**不导航也不重复起扫**
+    /// （避免每键 F3 误触发新一轮全档扫描；后台落地后自会替换）——此时 matches 是上个
+    /// 查询/旧版本命中的旧位置，继续 `step` 会让光标跳去与当前查询无关的行（大档扫描秒级、
+    /// 窗口宽，这是可见的位置错误导航）。只能在本查询匹配表仍新鲜时沿用（同查询重扫在途
+    /// = 位置仍可用）。首次搜索 matches 空 → `find::step` 天然 no-op，不受影响。
     fn ensure_find_fresh(&mut self, cx: &mut Context<Self>) {
         let ver = self.buffer.version();
         let q = self.find.query.clone();
-        if !self.find.fresh_for(ver, &q) || !self.find.visible {
+        let fresh = self.find.fresh_for(ver, &q);
+        if self.find_async_inflight && !fresh {
+            return;
+        }
+        if !fresh || !self.find.visible {
             self.find.scan_epoch = self.find.scan_epoch.wrapping_add(1);
             self.find_scan_land(cx);
         }
@@ -331,7 +631,12 @@ impl CodeEditor {
     /// find 卡片按钮点击：上一项/下一项/关闭即 Shift+Enter/Enter/Esc 的鼠标等价通道。
     /// 禁态（0 匹配 / 无查询）不动作不崩；导航后回焦输入框（连续查找不丢输入），
     /// 关闭则由 `close_find` 把焦点还编辑器。
-    pub(super) fn find_btn_clicked(&mut self, window: &mut Window, cx: &mut Context<Self>, btn: FindBtn) {
+    pub(super) fn find_btn_clicked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        btn: FindBtn,
+    ) {
         match btn {
             FindBtn::Prev => {
                 if self.find_btn_enabled(FindBtn::Prev) {
@@ -377,7 +682,16 @@ impl CodeEditor {
         cx.notify();
     }
 
-    /// find 卡片开关点击：正则/大小写翻转 + 立即重扫；点击后回焦查询输入框（连续查找
+    /// 整词开关：翻转 + 立即重扫（同上）。默认关 = 子串匹配（与历史一致）；
+    /// 开 = 命中需为整词（对齐 Monaco `isValidMatch` 词边界，字面量与正则同源）。
+    pub(super) fn find_apply_whole_word_toggle(&mut self, cx: &mut Context<Self>) {
+        self.find.whole_word = !self.find.whole_word;
+        self.find.invalidate();
+        self.find_scan_land(cx);
+        cx.notify();
+    }
+
+    /// find 卡片开关点击：正则/大小写/整词翻转 + 立即重扫；点击后回焦查询输入框（连续查找
     /// 不丢输入）。禁态（条未开）不会渲染，无守卫必要。
     pub(super) fn find_toggle_clicked(
         &mut self,
@@ -388,6 +702,7 @@ impl CodeEditor {
         match btn {
             FindToggle::Regex => self.find_apply_regex_toggle(cx),
             FindToggle::Case => self.find_apply_case_toggle(cx),
+            FindToggle::WholeWord => self.find_apply_whole_word_toggle(cx),
         }
         if self.find.open
             && let Some(input) = self.find_input.clone()
@@ -448,7 +763,12 @@ impl CodeEditor {
             return;
         }
         self.ensure_find_fresh(cx);
-        let Some(range) = self.find.current.and_then(|i| self.find.matches.get(i)).cloned() else {
+        let Some(range) = self
+            .find
+            .current
+            .and_then(|i| self.find.matches.get(i))
+            .cloned()
+        else {
             return; // 0 匹配 → no-op
         };
         let anchor = range.start;
@@ -490,6 +810,7 @@ impl CodeEditor {
             crate::editor::find::FindOptions {
                 regex: self.find.regex,
                 case_sensitive: self.find.case_sensitive,
+                whole_word: self.find.whole_word,
                 cap: None, // 全部替换不受 FIND_MATCH_CAP 上限约束
             },
         );
@@ -584,9 +905,9 @@ impl CodeEditor {
         )
     }
 
-    /// 计数文案（测试探针：行为表断言「i/N / 无匹配 / i/N+」）。
+    /// 计数文案（测试探针：行为表断言「i/N / 无匹配 / i/N+ / 扫描中…」，按当前版本守卫）。
     pub fn test_find_status(&self) -> String {
-        self.find.status()
+        self.find.status(self.buffer.version())
     }
 
     /// 匹配表（全文字节区间；测试探针：「高亮全部匹配」断言用）。
@@ -594,9 +915,24 @@ impl CodeEditor {
         self.find.matches.clone()
     }
 
+    /// 全档精确命中总数（`None` = 小档同步未全扫；`Some(n)` = 大档后台全扫，测试
+    /// 探针：需求「status 精确」）。
+    pub fn test_find_total(&self) -> Option<usize> {
+        self.find.total
+    }
+
+    /// 全档桶密度画像 `(buckets, bucket_lines)`（大档后台全扫产；小档恒空。测试探针：
+    /// 概览标尺覆盖全档密度断言）。
+    pub fn test_find_buckets(&self) -> (Vec<u32>, usize) {
+        (self.find.buckets.clone(), self.find.bucket_lines)
+    }
+
     /// 当前命中的字节区间（`None` = 无匹配/未定位；测试探针）。
     pub fn test_find_current_range(&self) -> Option<std::ops::Range<usize>> {
-        self.find.current.and_then(|i| self.find.matches.get(i)).cloned()
+        self.find
+            .current
+            .and_then(|i| self.find.matches.get(i))
+            .cloned()
     }
 
     /// find 输入框实体（测试探针：驱动输入/断言焦点）。
@@ -626,6 +962,11 @@ impl CodeEditor {
         self.find.case_sensitive
     }
 
+    /// 整词开关快照（测试探针：判别式断言）。
+    pub(crate) fn test_find_whole_word(&self) -> bool {
+        self.find.whole_word
+    }
+
     /// 同步翻转正则开关（测试探针：确定性驱动开关路径，等价开关点击）。
     pub(crate) fn test_find_toggle_regex(&mut self, cx: &mut Context<Self>) {
         self.find_apply_regex_toggle(cx);
@@ -634,6 +975,11 @@ impl CodeEditor {
     /// 同步翻转大小写开关（测试探针：等价开关点击）。
     pub(crate) fn test_find_toggle_case(&mut self, cx: &mut Context<Self>) {
         self.find_apply_case_toggle(cx);
+    }
+
+    /// 同步翻转整词开关（测试探针：等价开关点击）。
+    pub(crate) fn test_find_toggle_whole_word(&mut self, cx: &mut Context<Self>) {
+        self.find_apply_whole_word_toggle(cx);
     }
 
     /// 替换输入框实体（测试探针：驱动输入）。
@@ -703,9 +1049,7 @@ impl CodeEditor {
         self.goto.open_bar();
         // 再次打开（上次 Esc/点外关闭）：把最近一次输入带进输入框回显（发 Change →
         // 订阅自动置脏 + 排防抖重跳）。
-        if !was_open
-            && let Some(input) = self.goto_input.clone()
-        {
+        if !was_open && let Some(input) = self.goto_input.clone() {
             let q = self.goto.cached.clone();
             input.update(cx, |s, scx| s.replace(q, window, scx));
         }

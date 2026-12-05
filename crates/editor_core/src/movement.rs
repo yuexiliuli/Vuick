@@ -49,7 +49,9 @@ pub fn next_char(rope: &Rope, offset: usize) -> Option<char> {
     rope.slice(offset..).chars().next()
 }
 
-fn is_word_char(c: char) -> bool {
+/// 词字符判定：字母/数字/下划线（**编辑器既有词导航/双击选词共用定义**；
+/// find whole-word 边界校验复用同一定义，勿另造分隔符集）。
+pub fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 

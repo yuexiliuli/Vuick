@@ -2,30 +2,13 @@
 //! ListState 固定窗口重定位（`resync_list`）、纵向/横向滚动与锚定揭示（`reveal_*`）、
 //! 行几何查询（`row_layout` / `ruler_screen_x`）与点命中（`offset_at_point`）。
 
-use gpui::{
-    point,
-    px,
-    App,
-    Bounds,
-    Hsla,
-    ListOffset,
-    ListState,
-    Pixels,
-    Point,
-    Window,
-};
+use gpui::{App, Bounds, Hsla, ListOffset, ListState, Pixels, Point, Window, point, px};
 
 use super::{
-    CodeEditor,
-    FOLD_ARROW_SLOT_PX,
-    GUTTER_LEFT_PAD_PX,
-    GUTTER_RIGHT_PAD_PX,
-    HSCROLL_MARGIN_COLS,
+    CodeEditor, FOLD_ARROW_SLOT_PX, GUTTER_LEFT_PAD_PX, GUTTER_RIGHT_PAD_PX, HSCROLL_MARGIN_COLS,
     LIST_WINDOW_ROWS,
 };
-use config::limits::{
-    EDITOR_VSCROLL_BOTTOM_EXTRA_LINES,
-};
+use config::limits::EDITOR_VSCROLL_BOTTOM_EXTRA_LINES;
 
 /// 渲染行吸附行距（pitch）：`ceil(lh − 0.5)` 夹低到 ≥1.0——rhtz 正值变体
 /// （`ceil(lh·sf−0.5)`，实证 = taffy 预吸附）。入参为**已按 `sf` 缩放**的行高：
@@ -254,12 +237,10 @@ impl CodeEditor {
         self.gutter_chars = digits.max(3);
         // 总宽 = 数字格 + 左右内边距 + 固定箭头槽（槽替代旧 +4 缓冲：数字格因此
         // 恒 = gutter_chars×字宽，行号右缘锚点固定，不会被 overflow_hidden 裁槽）。
-        self.gutter_width_px = px(
-            self.gutter_chars as f32 * self.char_width.as_f32()
-                + GUTTER_LEFT_PAD_PX
-                + GUTTER_RIGHT_PAD_PX
-                + FOLD_ARROW_SLOT_PX,
-        );
+        self.gutter_width_px = px(self.gutter_chars as f32 * self.char_width.as_f32()
+            + GUTTER_LEFT_PAD_PX
+            + GUTTER_RIGHT_PAD_PX
+            + FOLD_ARROW_SLOT_PX);
     }
 
     /// 重建 ListState 为固定窗口 `[0, LIST_WINDOW_ROWS)` 并回顶。首次 / 整篇替换 /
@@ -541,9 +522,7 @@ impl CodeEditor {
         let margin = HSCROLL_MARGIN_COLS;
         let view_cells = self.visible_chars.saturating_sub(8).max(1);
         let right_edge = view_cells.saturating_sub(margin).max(1);
-        if col < self.hscroll_cols + margin
-            || col >= self.hscroll_cols.saturating_add(right_edge)
-        {
+        if col < self.hscroll_cols + margin || col >= self.hscroll_cols.saturating_add(right_edge) {
             // 左缘触发（col 在视口左缘 margin 内，含已滚到最左、col≥margin 的情形）：
             // 目标 = col - margin，让光标保留 margin 格左边上下文；col<margin 时为
             // 0，不产生无意义的向右滚动——否则空行/行首打字会把内容逐格左移、到
@@ -675,7 +654,9 @@ impl CodeEditor {
         let lh = self.line_height.as_f32();
         // 用「有效滚动顶」：深跳占位期 = 用户目标（点击占位符命中其代表的目标行），
         // 常规期 = ListState 实际位置（一致）。
-        let content_y = self.scroll_top_px() + position.y.as_f32();
+        // Sticky Scroll：内容叠层整组下移 `sticky_px` → 编辑区本地 y 先扣除钉头高，
+        // 再换算正文命中的内容坐标（钉头本身是独立顶层元素消费点击，到不了这里）。
+        let content_y = self.scroll_top_px() + (position.y.as_f32() - self.sticky_px());
         // 命中换算到**视觉行**，再经折叠映射成逻辑行（视觉行可被折叠压缩）。
         let vis = (content_y / lh).floor().max(0.) as usize;
         let vis = vis.min(self.folds.visual_line_count().saturating_sub(1));

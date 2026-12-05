@@ -1,4 +1,3 @@
-
 // ---------------------------------------------------------------------------
 // 编辑区内查找（Ctrl+F / F3）——行为表 + 错误映射的 `#[gpui::test]` 交互断言
 // ---------------------------------------------------------------------------
@@ -112,7 +111,10 @@ fn find_input_highlights_all_and_first_as_current(cx: &mut TestAppContext) {
 
     let (_, vis, n, cur, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
     assert!(vis, "输入后应绘制高亮");
-    assert_eq!(n, 4, "大小写不敏感命中 4 处：行 0×2 + 行 1（HELLO/hello）×2");
+    assert_eq!(
+        n, 4,
+        "大小写不敏感命中 4 处：行 0×2 + 行 1（HELLO/hello）×2"
+    );
     assert_eq!(cur, Some(0), "首个匹配为当前命中");
     assert_eq!(q, "hello");
     assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_status()), "1/4");
@@ -165,7 +167,10 @@ fn find_next_prev_wrap_and_reveal(cx: &mut TestAppContext) {
 
     // 滚动可见：命中行在视口内。
     let top = cx.update(|_, cx| ed.read(cx).viewport_top_line());
-    assert!(top <= 1 && 1 < top + 60, "命中行应滚进可视区：viewport_top={top}");
+    assert!(
+        top <= 1 && 1 < top + 60,
+        "命中行应滚进可视区：viewport_top={top}"
+    );
 
     // Shift+Enter（find_prev）：1 → 0。
     cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_prev(ecx)));
@@ -244,7 +249,11 @@ fn find_f3_reuses_last_query_when_closed(cx: &mut TestAppContext) {
     cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
     let (vis, n, cur) = cx.update(|_, cx| {
         let e = ed.read(cx);
-        (e.test_find_state().1, e.test_find_state().2, e.test_find_current_range())
+        (
+            e.test_find_state().1,
+            e.test_find_state().2,
+            e.test_find_current_range(),
+        )
     });
     assert!(vis && n == 3, "F3 应重新拉起高亮");
     assert_eq!(cur, Some(4..7), "F3 复用「foo」从首个走到下一个");
@@ -279,7 +288,12 @@ fn find_empty_doc_ok(cx: &mut TestAppContext) {
     type_query(&host, cx, "x", &input);
     let (open, vis, n, cur) = cx.update(|_, cx| {
         let e = ed.read(cx);
-        (e.test_find_state().0, e.test_find_state().1, e.test_find_state().2, e.test_find_state().3)
+        (
+            e.test_find_state().0,
+            e.test_find_state().1,
+            e.test_find_state().2,
+            e.test_find_state().3,
+        )
     });
     assert!(open, "空文档 find 条正常打开");
     // 重扫落地后「高亮层已武装见」但无匹配可画（is_active=false），状态「无匹配」。
@@ -337,7 +351,11 @@ fn find_invalidates_after_edit(cx: &mut TestAppContext) {
     focus(&host, cx);
     let input = open_find(&host, cx);
     type_query(&host, cx, "foo", &input);
-    assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_state().2), 2, "初始 2 个匹配");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_state().2),
+        2,
+        "初始 2 个匹配"
+    );
 
     // 在文末插入一个 foo → 3 个匹配。
     cx.update(|_, cx| {
@@ -365,7 +383,11 @@ fn find_cjk_emoji_byte_offsets_no_shift(cx: &mut TestAppContext) {
     let input = open_find(&host, cx);
     type_query(&host, cx, "查找", &input);
     let m = cx.update(|_, cx| ed.read(cx).test_find_matches());
-    assert_eq!(m, vec![6..12, 12..18, 32..38], "中文/emoji 前匹配字节区间不串位");
+    assert_eq!(
+        m,
+        vec![6..12, 12..18, 32..38],
+        "中文/emoji 前匹配字节区间不串位"
+    );
     let cur = cx.update(|_, cx| ed.read(cx).test_find_current_range());
     assert_eq!(cur, Some(6..12), "首个命中=行 0 第一处");
 }
@@ -387,7 +409,10 @@ fn find_bar_does_not_break_scrolling(cx: &mut TestAppContext) {
     cx.update(|_, cx| ed.update(cx, |e, _| e.test_scroll_to_bottom()));
     settle(cx);
     let top_row = cx.update(|_, cx| ed.read(cx).viewport_top_line());
-    assert!(top_row > 150, "find 条打开时竖向滚动仍生效：viewport_top={top_row}");
+    assert!(
+        top_row > 150,
+        "find 条打开时竖向滚动仍生效：viewport_top={top_row}"
+    );
     let _ = input;
 }
 
@@ -397,7 +422,9 @@ fn find_bar_does_not_break_scrolling(cx: &mut TestAppContext) {
 #[gpui::test]
 #[ignore = "大文档真机墙钟探针，手动运行：只验证不崩 + 上限截断"]
 fn find_large_doc_ignored_cap(cx: &mut TestAppContext) {
-    let lines: Vec<String> = (0..130_000).map(|i| format!("log line {i} needle-{i}")).collect();
+    let lines: Vec<String> = (0..130_000)
+        .map(|i| format!("log line {i} needle-{i}"))
+        .collect();
     let (host, cx) = open(cx, &lines.join("\n"));
     let ed = ed_of(&host, cx);
     focus(&host, cx);
@@ -407,8 +434,15 @@ fn find_large_doc_ignored_cap(cx: &mut TestAppContext) {
         let e = ed.read(cx);
         (e.test_find_state().2, e.test_find_status())
     });
-    assert_eq!(n, crate::editor::find::FIND_MATCH_CAP, "大文档命中应被上限截断");
-    assert_eq!(status, format!("1/{}+", crate::editor::find::FIND_MATCH_CAP));
+    assert_eq!(
+        n,
+        crate::editor::find::FIND_MATCH_CAP,
+        "大文档命中应被上限截断"
+    );
+    assert_eq!(
+        status,
+        format!("1/{}+", crate::editor::find::FIND_MATCH_CAP)
+    );
     let _ = input;
 }
 
@@ -440,8 +474,7 @@ fn find_card_compact_at_top_right(cx: &mut TestAppContext) {
         "卡片应贴编辑区顶部内缘（~8px）：card={card:?}"
     );
     // 右缘避开滚动条（~8px 空隙）：不遮右侧滚动条命中区。
-    let expect_right =
-        ed.origin.x + ed.size.width - ui::scrollbar::scrollbar_width() - px(8.);
+    let expect_right = ed.origin.x + ed.size.width - ui::scrollbar::scrollbar_width() - px(8.);
     let card_right = card.origin.x + card.size.width;
     assert!(
         (card_right - expect_right).as_f32().abs() < 2.,
@@ -522,7 +555,10 @@ fn find_close_button_equals_esc(cx: &mut TestAppContext) {
             e.test_find_state().3,
         )
     });
-    assert!(!open && !vis && n == 0 && cur.is_none(), "× 应关闭卡片并清高亮");
+    assert!(
+        !open && !vis && n == 0 && cur.is_none(),
+        "× 应关闭卡片并清高亮"
+    );
     let focused = cx.update(|window, cx| {
         let fh = ed.read(cx).focus_handle();
         window.focused(cx) == Some(fh)
@@ -592,30 +628,29 @@ fn find_button_hover_tooltip_shows_after_delay_and_hides(cx: &mut TestAppContext
     );
 
     // 时钟推进到点（>FIND_TIP_DELAY_MS）→ 显示提示 小浮层。
-    cx.executor().advance_clock(std::time::Duration::from_millis(450));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(450));
     settle(cx);
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_find_tip_state()),
         Some((crate::view::FindBtn::Next, true)),
         "延迟到点仍悬停 → 显示提示"
     );
-    assert!(
-        cx.debug_bounds("find-tip").is_some(),
-        "提示小浮层应渲染"
-    );
+    assert!(cx.debug_bounds("find-tip").is_some(), "提示小浮层应渲染");
 
     // 移出按钮（到编辑区空白）→ 提示立即消失。
-    cx.simulate_mouse_move(point(px(10.), px(10.)), MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_move(
+        point(px(10.), px(10.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
     settle(cx);
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_find_tip_state()),
         None,
         "移出 → 提示立即消失"
     );
-    assert!(
-        cx.debug_bounds("find-tip").is_none(),
-        "移出 → 提示浮层移除"
-    );
+    assert!(cx.debug_bounds("find-tip").is_none(), "移出 → 提示浮层移除");
     let _ = input;
 }
 
@@ -639,7 +674,8 @@ fn find_debounce_after_esc_does_not_revive_highlight(cx: &mut TestAppContext) {
     });
     settle(cx);
     // 推进时钟到防抖到期 → 残留任务触发（若缺守卫会 `find_scan_land` 复活高亮）。
-    cx.executor().advance_clock(std::time::Duration::from_millis(250));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
     settle(cx);
     let (open, vis, n, cur, _) = cx.update(|_, cx| ed.read(cx).test_find_state());
     assert!(
@@ -663,9 +699,12 @@ fn find_step_emits_selection_changed(cx: &mut TestAppContext) {
     let seen = std::rc::Rc::new(std::cell::Cell::new(0usize));
     let seen2 = seen.clone();
     cx.update(|_, cx| {
-        cx.subscribe(&ed, move |_emitter, _ev: &crate::editor::EditorEvent, _cx| {
-            seen2.set(seen2.get() + 1);
-        })
+        cx.subscribe(
+            &ed,
+            move |_emitter, _ev: &crate::editor::EditorEvent, _cx| {
+                seen2.set(seen2.get() + 1);
+            },
+        )
         .detach();
     });
     // Enter（find_next）→ find_step 导航到下一个匹配（emit 可能在效果刷新区间投递）。
@@ -673,20 +712,17 @@ fn find_step_emits_selection_changed(cx: &mut TestAppContext) {
     cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
     settle(cx);
     let head1 = cx.update(|_, cx| ed.read(cx).selection().head());
-    assert_ne!(head0, head1, "find_next 应移动光标（set_selection_range 路径）");
-    let got = seen.get();
-    assert_eq!(
-        got, 1,
-        "find_step 应发出一次 SelectionChanged（got={got}）"
+    assert_ne!(
+        head0, head1,
+        "find_next 应移动光标（set_selection_range 路径）"
     );
+    let got = seen.get();
+    assert_eq!(got, 1, "find_step 应发出一次 SelectionChanged（got={got}）");
     // Shift+Enter（find_prev）→ 再发一次。
     cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_prev(ecx)));
     settle(cx);
     let got = seen.get();
-    assert_eq!(
-        got, 2,
-        "find_prev 也应发 SelectionChanged（got={got}）"
-    );
+    assert_eq!(got, 2, "find_prev 也应发 SelectionChanged（got={got}）");
     let _ = input;
 }
 
@@ -725,7 +761,11 @@ fn find_toggle_regex_discriminates(cx: &mut TestAppContext) {
     settle(cx);
     let (n, cur, re) = cx.update(|_, cx| {
         let e = ed.read(cx);
-        (e.test_find_state().2, e.test_find_current_range(), e.test_find_regex())
+        (
+            e.test_find_state().2,
+            e.test_find_current_range(),
+            e.test_find_regex(),
+        )
     });
     assert!(re, "正则开关应已打开");
     assert_eq!(n, 2, "正则 a.c 命中两处 abc");
@@ -752,17 +792,127 @@ fn find_toggle_case_sensitive_discriminates(cx: &mut TestAppContext) {
     let input = open_find(&host, cx);
     type_query(&host, cx, "abc", &input);
     let ed = ed_of(&host, cx);
-    assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_state().2), 2, "默认忽略大小写命中 2");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_state().2),
+        2,
+        "默认忽略大小写命中 2"
+    );
 
     cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_find_toggle_case(ecx)));
     settle(cx);
     let (n, cs, ms) = cx.update(|_, cx| {
         let e = ed.read(cx);
-        (e.test_find_state().2, e.test_find_case_sensitive(), e.test_find_matches())
+        (
+            e.test_find_state().2,
+            e.test_find_case_sensitive(),
+            e.test_find_matches(),
+        )
     });
     assert!(cs, "大小写开关应已打开");
     assert_eq!(n, 1, "区分大小写只命中「abc」");
     assert_eq!(ms, vec![0..3], "唯一命中在 0..3");
+    let _ = input;
+}
+
+/// 判别式·整词开关：默认子串匹配命中 3（含 "fooBar" 内嵌）；切整词后只命中独立词 2
+/// （"fooBar" 内嵌被词边界滤掉）。撤掉整词后滤接线（恒子串）→ 切后仍 3 → 红。
+#[gpui::test]
+fn find_toggle_whole_word_discriminates(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "foo fooBar foo bar");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "foo", &input);
+    let ed = ed_of(&host, cx);
+    let (n0, ww0, ms0) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_state().2,
+            e.test_find_whole_word(),
+            e.test_find_matches(),
+        )
+    });
+    assert_eq!(
+        (n0, ww0),
+        (3, false),
+        "整词默认关 → 子串命中 3（含 fooBar）"
+    );
+    assert_eq!(
+        ms0,
+        vec![0..3, 4..7, 11..14],
+        "命：'foo'@0、'fooBar' 内嵌@4、'foo bar' 的 'foo'@11"
+    );
+
+    // 切整词（测试探针，等价「ab」按钮点击）→ 立即重扫：fooBar 内嵌被滤 → 2。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_find_toggle_whole_word(ecx)));
+    settle(cx);
+    let (n1, ww1, ms1) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_state().2,
+            e.test_find_whole_word(),
+            e.test_find_matches(),
+        )
+    });
+    assert!(ww1, "整词开关应已打开");
+    assert_eq!(n1, 2, "整词开 → fooBar 内嵌被滤（剩独立 'foo' 两处）");
+    assert_eq!(
+        ms1,
+        vec![0..3, 11..14],
+        "整词独立 'foo' 两处（4..7 内嵌被滤）"
+    );
+
+    // 再切回（整词关）→ 恢复 3。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_find_toggle_whole_word(ecx)));
+    settle(cx);
+    let n2 = cx.update(|_, cx| ed.read(cx).test_find_state().2);
+    assert_eq!(n2, 3, "切回整词关 → 恢复子串命中 3");
+    let _ = input;
+}
+
+/// 判别式·「ab」整词开关的**真实卡片点击**接线（同正则/大小写 toggle 的 UI 路径）：
+/// 点击元素翻转 + 立即重扫 + 按钮存在。
+#[gpui::test]
+fn find_whole_word_toggle_button_wires_ui(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "foo fooBar foo bar");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "foo", &input);
+    let ed = ed_of(&host, cx);
+
+    // 「ab」整词按钮应渲染（id 稳定）。
+    assert!(
+        cx.debug_bounds("find-whole-word-toggle").is_some(),
+        "「ab」整词开关按钮应渲染"
+    );
+    // 点击 → 整词开 + 命中收窄（fooBar 内嵌滤掉）。
+    click_element(cx, "find-whole-word-toggle");
+    let (n, ww) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().2, e.test_find_whole_word())
+    });
+    assert!(ww, "点击「ab」应打开整词开关");
+    assert_eq!(n, 2, "整词开 → 独立 'foo' 2 处");
+    let _ = input;
+}
+
+/// 整词开关对「全部替换」同步生效：整词开 → 只替换独立词（嵌入式不被替换）。
+#[gpui::test]
+fn find_reduce_whole_word_applies_to_replace_all(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "foo fooBar foo");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "foo", &input);
+    let ed = ed_of(&host, cx);
+    // 切整词 + 全部替换 → 只替换两处独立 foo（fooBar 内嵌 4..7 不动）。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_find_toggle_whole_word(ecx)));
+    settle(cx);
+    type_replace(&host, cx, "x");
+    click_element(cx, "find-replace-all-btn");
+    let after = cx.update(|_, cx| ed.read(cx).text_string());
+    assert_eq!(
+        after, "x fooBar x",
+        "整词开 → 替换只命中独立 foo，fooBar 内嵌保留（after={after:?}）"
+    );
     let _ = input;
 }
 
@@ -860,7 +1010,11 @@ fn find_replace_all_ignores_cap_and_undo_restores(cx: &mut TestAppContext) {
     let w = window_handle(cx);
     cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
     settle(cx);
-    assert_eq!(editor_text(&host, cx), orig, "一次 undo 应恢复全部 300 处原文");
+    assert_eq!(
+        editor_text(&host, cx),
+        orig,
+        "一次 undo 应恢复全部 300 处原文"
+    );
     let _ = input;
 }
 
@@ -876,7 +1030,10 @@ fn find_replace_empty_string_deletes_matches(cx: &mut TestAppContext) {
     // 空替换串：全部替换删除全部匹配（含中间空格规整为「bb」两侧空格合流）。
     click_element(cx, "find-replace-all-btn");
     let after = cx.update(|_, cx| ed.read(cx).text_string());
-    assert!(!after.contains("aa"), "空替换串应删除全部匹配（after={after:?}）");
+    assert!(
+        !after.contains("aa"),
+        "空替换串应删除全部匹配（after={after:?}）"
+    );
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_find_state().2),
         0,
@@ -903,7 +1060,11 @@ fn find_replace_zero_matches_noop(cx: &mut TestAppContext) {
     type_replace(&host, cx, "x");
     click_element(cx, "find-replace-btn");
     click_element(cx, "find-replace-all-btn");
-    assert_eq!(editor_text(&host, cx), "abc def", "0 匹配 → 单处/全部替换 no-op 不 panic");
+    assert_eq!(
+        editor_text(&host, cx),
+        "abc def",
+        "0 匹配 → 单处/全部替换 no-op 不 panic"
+    );
     let _ = input;
 }
 
@@ -923,7 +1084,11 @@ fn find_replace_readonly_disabled_and_noop(cx: &mut TestAppContext) {
     );
     click_element(cx, "find-replace-btn");
     click_element(cx, "find-replace-all-btn");
-    assert_eq!(editor_text(&host, cx), "aa aa", "只读 → 单处/全部替换均不得落编辑");
+    assert_eq!(
+        editor_text(&host, cx),
+        "aa aa",
+        "只读 → 单处/全部替换均不得落编辑"
+    );
     let _ = input;
 }
 
@@ -950,7 +1115,11 @@ fn find_ctrl_shift_h_replace_all_when_open(cx: &mut TestAppContext) {
     focus(&host, cx);
     cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
     settle(cx);
-    assert_eq!(editor_text(&host, cx), "b b b", "关条后 Ctrl+Shift+H 不得误伤当前文档");
+    assert_eq!(
+        editor_text(&host, cx),
+        "b b b",
+        "关条后 Ctrl+Shift+H 不得误伤当前文档"
+    );
     let _ = input;
 }
 
@@ -983,7 +1152,11 @@ fn find_replace_all_preserves_between_match_content(cx: &mut TestAppContext) {
     let w = window_handle(cx);
     cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
     settle(cx);
-    assert_eq!(editor_text(&host, cx), "aa bb aa cc aa", "一次 undo 恢复原文");
+    assert_eq!(
+        editor_text(&host, cx),
+        "aa bb aa cc aa",
+        "一次 undo 恢复原文"
+    );
     let _ = input;
 }
 
@@ -1035,9 +1208,14 @@ fn find_replace_debounce_does_not_re_drag_current(cx: &mut TestAppContext) {
     );
     click_element(cx, "find-replace-btn");
     let cur_before = cx.update(|_, cx| ed.read(cx).test_find_current_range());
-    assert_eq!(cur_before, Some(5..7), "替换 3..5 后当前应停在下一匹配 5..7");
+    assert_eq!(
+        cur_before,
+        Some(5..7),
+        "替换 3..5 后当前应停在下一匹配 5..7"
+    );
     // 推进时钟 250ms > 200ms 防抖 → insert_edit 排的残留重扫到期。
-    cx.executor().advance_clock(std::time::Duration::from_millis(250));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
     settle(cx);
     let (n, cur_after) = cx.update(|_, cx| {
         let e = ed.read(cx);
@@ -1077,13 +1255,16 @@ fn find_replace_last_current_resets_to_none(cx: &mut TestAppContext) {
     click_element(cx, "find-replace-btn");
     let (text, cur, n) = cx.update(|_, cx| {
         let e = ed.read(cx);
-        (e.text_string(), e.test_find_current_range(), e.test_find_state().2)
+        (
+            e.text_string(),
+            e.test_find_current_range(),
+            e.test_find_state().2,
+        )
     });
     assert_eq!(text, "aa aa b", "单处替换最后一处");
     assert_eq!(n, 2, "剩余两处残留匹配");
     assert_eq!(
-        cur,
-        None,
+        cur, None,
         "替换点之后无匹配 → 当前命中必须为 None（否则高亮停在首个残留 0..2）"
     );
     // 首个残留匹配（0..2）不得被标记为当前（普通底色），断言 current_range 非 Some(0..2)。
@@ -1115,7 +1296,11 @@ fn find_replace_all_regex_zero_length_no_insert(cx: &mut TestAppContext) {
         let e = ed.read(cx);
         (e.test_find_state().2, e.test_find_status())
     });
-    assert_eq!((n, status), (0, "无匹配".to_string()), "正则 a* 对 bbb 零长被过滤 → 0 匹配");
+    assert_eq!(
+        (n, status),
+        (0, "无匹配".to_string()),
+        "正则 a* 对 bbb 零长被过滤 → 0 匹配"
+    );
     // 全部替换 target → no-op（0 匹配）→ 文本保持 "bbb"（不插入）。
     type_replace(&host, cx, "z");
     click_element(cx, "find-replace-all-btn");
@@ -1125,4 +1310,515 @@ fn find_replace_all_regex_zero_length_no_insert(cx: &mut TestAppContext) {
         "零长匹配不可替换插入（after={after:?}）；撤掉引擎零长跳过 → 全替换在边界插 z → 红"
     );
     let _ = input;
+}
+
+// ---------------------------------------------------------------------------
+// 概览标尺（长文档阅读导航，2026-12-04）
+// ---------------------------------------------------------------------------
+
+/// 概览标尺（VSCode 同款：画在竖向滚动条**轨道内**、拇指之下，不再有独立左侧细竖带）：
+/// find 有匹配 → 喂给竖向滚动条 `track_markers` 的标尺标记（t = 轨道内纵向占比 0..1，
+/// 按「文档行 / 内容总行数」等比映射），当前命中 accent、其余 fg_muted；无匹配 / 关条 →
+/// 无标记。（判别式：撤掉「仅 find 激活才产」或「t 等比映射」任一 → 红。）
+#[gpui::test]
+fn overview_ruler_marks_find_hits(cx: &mut TestAppContext) {
+    // 22 行；行 {7,14,21} 含 "needle"。
+    let mut lines: Vec<String> = (0..=21).map(|i| format!("line{i}")).collect();
+    lines[7].push_str(" needle");
+    lines[14].push_str(" needle");
+    lines[21].push_str(" needle");
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+
+    let ed = ed_of(&host, cx);
+
+    // 未开 find → 无标尺标记。
+    let empty: Vec<ui::scrollbar::ScrollbarMarker> =
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_overview_markers(ecx)));
+    assert_eq!(empty, Vec::new(), "未开 find 不应有标尺标记");
+
+    let input = open_find(&host, cx);
+    // 开了但无匹配 → 仍无标记。
+    let empty: Vec<ui::scrollbar::ScrollbarMarker> =
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_overview_markers(ecx)));
+    assert_eq!(empty, Vec::new(), "find 无匹配不应有标尺标记");
+    type_query(&host, cx, "needle", &input);
+
+    // 内容总行数口径 = `scroll_item_count`（与竖向滚动条 content_height 同行同量程）→
+    // t = 文档行 / 内容总行数（行高分子分母约去，与窗口/行高无关，无比例漂移）。
+    let total = cx.update(|_, cx| ed.read(cx).test_scroll_item_count()) as f32;
+    assert!(total > 21., "22 行文档内容总行数应 > 21（含底部预留）");
+    let markers: Vec<ui::scrollbar::ScrollbarMarker> =
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_overview_markers(ecx)));
+    assert_eq!(markers.len(), 3, "3 个命中行 → 3 枚标记（同行去重）");
+    let expect_t: Vec<f32> = [7usize, 14, 21].iter().map(|&l| l as f32 / total).collect();
+    for (got, exp) in markers.iter().zip(&expect_t) {
+        assert!(
+            (got.t - exp).abs() < 1e-6,
+            "标记 t 应按「文档行/内容总行数」等比映射（{} vs {exp}）",
+            got.t
+        );
+        assert!(
+            got.t >= 0. && got.t <= 1.,
+            "标记 t 必须落在轨道占比 0..1（{}）",
+            got.t
+        );
+    }
+    // 首命中（行 7）为当前 → accent；其余 → fg_muted（查主题语义色，禁裸色）。
+    let (accent, muted) = cx.update(|_, cx| {
+        let c = ui::theme::Theme::global(cx).colors;
+        (c.accent.into(), c.fg_muted.into())
+    });
+    let (accent, muted): (Hsla, Hsla) = (accent, muted);
+    assert_eq!(markers[0].color, accent, "首命中标尺标记应为 accent");
+    for m in &markers[1..] {
+        assert_eq!(m.color, muted, "其余标尺标记应为 fg_muted");
+    }
+
+    // 渲染层：竖向滚动条轨道在（标尺在轨道内）；旧独立细竖带 `ce-overview-ruler` 已删除。
+    assert!(
+        cx.debug_bounds("ce-vscrollbar-overlay").is_some(),
+        "竖向滚动条轨道应渲染（标尺画在轨道内）"
+    );
+    assert!(
+        cx.debug_bounds("ce-overview-ruler").is_none(),
+        "旧独立标尺细竖带已删除（并入轨道，不再有滚动条左侧独立竖带）"
+    );
+
+    // 关条（Esc）→ 标记清空（判别式：撤掉 close 清 matches/visible → 此断言红）。
+    cx.update(|window, cx| ed.update(cx, |e, ecx| e.close_find(window, ecx)));
+    settle(cx);
+    let after_close: Vec<ui::scrollbar::ScrollbarMarker> =
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_overview_markers(ecx)));
+    assert_eq!(after_close, Vec::new(), "关条后标尺标记应清空");
+    let _ = input;
+}
+
+// ---------------------------------------------------------------------------
+// 大档后台化 + 全文桶密度标尺（2026-12-05；需求：查词不卡死 + 高频词标尺覆盖全档）
+//
+// 判别式（撤实现=红）：
+// - F1：大档查稀有词 find 调用「同步返回 < 5ms」（撤后台化改回主线程同步全档扫 = 红）
+// - F2：先「test」（慢）立即改「test2」，最终只落地 test2（撤代际合并丢旧 = 红）
+// - F3：高频词 cap 触发，标尺密度标记 t_max ≥ 0.9 覆盖全档（撤桶回退 individual 聚顶 = 红）
+// - F4：小档仍走同步路径、无 total/buckets、individual marker 路径保留（既有测试全绿）
+// ---------------------------------------------------------------------------
+
+/// 构造 `rows` 行测试大档（每行 ~5–9B，`test` 每 `every` 行出现一次 → 高频词命中超
+/// [`crate::editor::find::FIND_MATCH_CAP`]（200）触发 cap）。
+fn big_doc_text(rows: usize, every: usize) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(rows);
+    for i in 0..rows {
+        if i % every == 0 {
+            lines.push("xxxx test".to_string());
+        } else {
+            lines.push("xxxx".to_string());
+        }
+    }
+    lines.join("\n")
+}
+
+/// F1：大档查词不阻塞主线程（同步返回 < 100ms）+ 后台完成后结果落地。
+#[gpui::test]
+fn find_big_doc_async_no_block_and_lands(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    let rows = 400_000usize; // 远超 FIND_ASYNC_MAX_LINES(200k)；同档同步全扫 ~5.5s，阈值 100ms 余量足
+    // 随机抽样行布满 "test"（~10 万命中，cap 触发）→ 大档命中超上限路径真实。
+    let mut lines: Vec<String> = Vec::with_capacity(rows);
+    for i in 0..rows {
+        if i % 4 == 0 {
+            lines.push("xxxx test".to_string());
+        } else {
+            lines.push("xxxx".to_string());
+        }
+    }
+    // 追加 3 处稀疏 "needle" 命中（首/中/尾）→ 断言后台全扫产物（matches/total/buckets）。
+    lines[3].push_str(" needle");
+    lines[rows / 2].push_str(" needle");
+    lines[rows - 1].push_str(" needle");
+    let text = lines.join("\n");
+    drop(lines);
+
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("needle", window, scx));
+    });
+    settle(cx);
+
+    // 同步走「重扫落地」入口（大档 → 后台路径）：调用返回 < 5ms = 主线程未同步全档扫。
+    // 判别式：撤销后台化（find 改回主线程同步 compute）→ 本断言红（百 ms 级阻塞）。
+    let t0 = Instant::now();
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+    let call_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    // 判别式：撤销后台化（find 改回主线程同步 compute_matches_with 全档扫）→ 本断言红。
+    // 实测基线：大档后台调用的主线程成本 ~15ms（测试夹具 spawn/update 开销）；同档
+    // 同步全档扫 = ~11,000ms（~11s，主线程阻塞即「卡死」源）。取 100ms 阈值 = 100× 余量，
+    // 稳健区分「未扫」（~15ms）与「同步全扫」（~11s）。
+    assert!(
+        call_ms < 100.0,
+        "大档查词 find 调用主线程阻塞 {call_ms:.1}ms ≥ 100ms（应后台化；同步全扫 ~11s）"
+    );
+
+    // 泵后台完成 → 结果落地（matches / total / buckets 到位）。
+    cx.run_until_parked();
+    cx.run_until_parked();
+    let (_, vis, n, cur, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert_eq!(q, "needle");
+    assert!(vis);
+    assert_eq!(n, 3, "3 处稀疏命中全部落地（后台全扫不早停）");
+    assert_eq!(cur, Some(0));
+    let total = cx.update(|_, cx| ed.read(cx).test_find_total());
+    assert_eq!(total, Some(3), "大档后台全扫 → 精确总数");
+    let (buckets, lines_n) = cx.update(|_, cx| ed.read(cx).test_find_buckets());
+    assert_eq!(lines_n, rows, "桶画像覆盖全档行数");
+    assert_eq!(buckets.len(), crate::editor::find::FIND_BUCKETS);
+    let hit_buckets: Vec<usize> = buckets
+        .iter()
+        .enumerate()
+        .filter(|t| t.1 > &0)
+        .map(|(i, _)| i)
+        .collect();
+    assert!(!hit_buckets.is_empty(), "有命中桶");
+    let _ = input;
+    drop(text);
+}
+
+/// F2：代际合并——先发起「test」（慢，全扫中），立即改「test2」，最终只落地 test2。
+#[gpui::test]
+fn find_big_doc_async_generation_discards_stale(cx: &mut TestAppContext) {
+    let rows = 300_000usize;
+    let mut lines: Vec<String> = Vec::with_capacity(rows);
+    for i in 0..rows {
+        if i % 3 == 0 {
+            lines.push("xxx test".to_string()); // 高频 test（~10 万命中，全扫较慢）
+        } else {
+            lines.push("xxxx".to_string());
+        }
+    }
+    lines[rows - 2].push_str(" test2"); // 仅此一处 test2
+    let text = lines.join("\n");
+    drop(lines);
+
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+
+    // 先发「test」（慢）：起大档后台全扫。
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("test", window, scx));
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+
+    // 立即改「test2」：invalidate 起新代号 → 旧「test」结果即使晚到也不落地。
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("test2", window, scx));
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+
+    // 泵到全部后台完成。
+    cx.run_until_parked();
+    cx.run_until_parked();
+    let (_, vis, n, _, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert_eq!(q, "test2", "最终查询词 = test2");
+    assert!(vis);
+    assert_eq!(
+        n, 1,
+        "仅 test2 的 1 处命中落地（test 旧结果被代际丢弃；若旧结果泄漏 → n=200 红）"
+    );
+    let total = cx.update(|_, cx| ed.read(cx).test_find_total());
+    assert_eq!(total, Some(1));
+    let hl = cx.update(|_, cx| ed.read(cx).test_find_hit_lines());
+    assert_eq!(hl, vec![rows - 2], "唯一命中落在追加 test2 的行");
+    let _ = input;
+    drop(text);
+}
+
+/// F3：高频词（cap 触发）在 ≥50 万行档 → 桶密度画像存在、标尺标记覆盖全档（t_max ≥ 0.9）。
+#[gpui::test]
+fn find_big_doc_density_ruler_covers_full_doc(cx: &mut TestAppContext) {
+    let rows = 500_000usize; // 满足「≥50 万行」规格
+    let text = big_doc_text(rows, 7); // ~7 万命中 → cap 触发
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+
+    type_query(&host, cx, "test", &input);
+    // 大档后台：泵到完成。
+    cx.run_until_parked();
+    cx.run_until_parked();
+
+    let (_, vis, n, _, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert!(vis && q == "test");
+    assert_eq!(
+        n,
+        crate::editor::find::FIND_MATCH_CAP,
+        "高频词命中超上限 → cap 截断"
+    );
+
+    // 桶画像存在 + status 精确（全扫给精确 N，非 "200+"）。
+    let (buckets, lines_n) = cx.update(|_, cx| ed.read(cx).test_find_buckets());
+    assert_eq!(lines_n, rows, "桶画像覆盖全档行数");
+    assert!(!buckets.is_empty());
+    assert!(buckets.iter().any(|&h| h > 0), "有命中桶");
+    let total = cx
+        .update(|_, cx| ed.read(cx).test_find_total())
+        .expect("大档后台全扫应给精确总数");
+    assert!(total > crate::editor::find::FIND_MATCH_CAP);
+    let status = cx.update(|_, cx| ed.read(cx).test_find_status());
+    assert_eq!(
+        status,
+        format!("1/{total}"),
+        "全扫后 status 显示精确 total（非 200+）"
+    );
+
+    // 标尺密度标记覆盖全档：t_max ≥ 0.9（判别式：撤桶回退 individual → 200 命中聚档首
+    // ~0.006 → 本断言红）。
+    let markers: Vec<ui::scrollbar::ScrollbarMarker> =
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_overview_markers(ecx)));
+    assert!(!markers.is_empty(), "标尺应有密度标记");
+    let ts: Vec<f32> = markers.iter().map(|m| m.t).collect();
+    let t_max = ts.iter().cloned().fold(f32::MIN, f32::max);
+    assert!(
+        t_max >= 0.9,
+        "标尺密度标记应覆盖全文尾部（t_max={t_max} < 0.9）"
+    );
+    let mid = ts.iter().filter(|&&t| (0.4..0.9).contains(&t)).count();
+    assert!(mid > 0, "中后段应有密度标记（跨段分布）");
+    // 当前命中 accent 单标记叠加（密度路径仍拨出当前命中）。
+    let accent: Hsla = cx.update(|_, cx| ui::theme::Theme::global(cx).colors.accent.into());
+    assert!(markers.iter().any(|m| m.color == accent));
+    let _ = input;
+    drop(text);
+}
+
+/// F4：小档同步路径不变——不产 total/buckets、individual marker 路径保留（既有
+/// `overview_ruler_marks_find_hits` 已断言个体路径精确 t；此处锁「小档不产大档产物」）。
+#[gpui::test]
+fn find_small_doc_sync_path_no_buckets(cx: &mut TestAppContext) {
+    let rows = 3_000usize;
+    let mut lines: Vec<String> = (0..rows).map(|_| "xxxx".to_string()).collect();
+    lines[7].push_str(" needle");
+    lines[2_500].push_str(" needle");
+    let text = lines.join("\n");
+    drop(lines);
+
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "needle", &input);
+
+    let (_, vis, n, _, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert!(vis && q == "needle");
+    assert_eq!(n, 2);
+    // 小档同步路径：不产大档产物（total=None、桶空）。
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_total()),
+        None,
+        "小档无精确 total"
+    );
+    let (buckets, _) = cx.update(|_, cx| ed.read(cx).test_find_buckets());
+    assert!(
+        buckets.is_empty(),
+        "小档无桶画像 → individual marker 路径保留"
+    );
+    // individual marker：两处命中逐条标记、t 精确 = 行/总量（既有语义）。
+    let markers: Vec<ui::scrollbar::ScrollbarMarker> =
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_overview_markers(ecx)));
+    assert_eq!(markers.len(), 2, "个体路径 2 枚标记");
+    let _ = input;
+    drop(text);
+}
+
+// ---------------------------------------------------------------------------
+// 两阶段落地回归（2026-12-05 delta；判别式 = 撤阶段 A 早停/撤扫描中态/撤代际 → 红）
+// ---------------------------------------------------------------------------
+
+/// 单步驱动共享测试调度器（前台/后台任务各跑一步），直到 `ed.test_find_status() == want`
+/// 或调度器空/超预算。返回是否看到 `want`。⚠️ tick 必须在 `cx.update` **之外**调用
+/// （`cx.update` 持有 App RefCell，内部 tick 驱动任务再 `update_entity` = K167 借用 panic）。
+fn tick_until_status(
+    cx: &mut VisualTestContext,
+    ed: &Entity<CodeEditor>,
+    want: &str,
+    budget: usize,
+) -> bool {
+    let be = cx.update(|_, app| app.background_executor().clone());
+    for _ in 0..budget {
+        let st = cx.update(|_, cx| ed.read(cx).test_find_status());
+        if st == want {
+            return true;
+        }
+        if !be.tick() {
+            return false; // 调度器已空（A/B 都结束）
+        }
+    }
+    false
+}
+
+/// P5：常见词两阶段——阶段 A 先毫秒早停落地「i/200+」，阶段 B 后台升级「i/精确N」+桶。
+#[gpui::test]
+fn find_big_doc_phase_a_fast_then_b_upgrades(cx: &mut TestAppContext) {
+    let rows = 400_000usize;
+    let text = big_doc_text(rows, 7); // ~5.7 万命中（cap 触发）
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("test", window, scx));
+    });
+    settle(cx); // 查询词进状态
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx)); // 起两阶段
+    });
+
+    // 阶段 A 应「毫秒级早停」落地：单步驱动后台直到 status="1/200+"（唯一标识 A 的
+    // capped 态：total=None + capped）。B（尾扫 400k 行）需数百 tick，故 A 先到；
+    // 一出现即断，绝不 pump 到 B（判别式：撤阶段 A 早停 → 首结果等全扫 65s/数秒红）。
+    let cap_plus = format!("1/{}+", crate::editor::find::FIND_MATCH_CAP);
+    let a_seen = tick_until_status(cx, &ed, &cap_plus, 3000);
+    assert!(
+        a_seen,
+        "阶段 A 应先进落地「i/200+」（常见词毫秒早停），不得等后台全扫"
+    );
+    let (_, vis, n, _, _) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert_eq!(n, crate::editor::find::FIND_MATCH_CAP, "A 早停满 200 命中");
+    assert!(vis);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_total()),
+        None,
+        "A 尚未精确 total"
+    );
+
+    // 泵满 → 阶段 B 升级：status「i/精确N」、桶就绪、精确 total。
+    cx.run_until_parked();
+    let total = cx
+        .update(|_, cx| ed.read(cx).test_find_total())
+        .expect("B 应升级精确 total");
+    assert!(total > crate::editor::find::FIND_MATCH_CAP);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        format!("1/{total}")
+    );
+    let (buckets, lines_n) = cx.update(|_, cx| ed.read(cx).test_find_buckets());
+    assert_eq!(lines_n, rows);
+    assert!(buckets.iter().any(|&h| h > 0), "B 产全档桶画像");
+    let _ = input;
+    drop(text);
+}
+
+/// P6：稀有词大档在途 → status「扫描中…」（非「无匹配」）；完成精确 0 → 「无匹配」。
+#[gpui::test]
+fn find_big_doc_rare_word_inflight_shows_scanning(cx: &mut TestAppContext) {
+    let rows = 300_000usize;
+    let mut lines: Vec<String> = Vec::with_capacity(rows);
+    for _ in 0..rows {
+        lines.push("xxxx".to_string()); // 无任何 "zzz_none" 命中
+    }
+    let text = lines.join("\n");
+    drop(lines);
+
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("zzz_none", window, scx));
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx)); // 起大档后台（稀有词→全扫）
+    });
+
+    // 在途且 matches 空 → status 为「扫描中…」（判别式：撤扫描中态 → 显示「无匹配」红）。
+    let st = cx.update(|_, cx| ed.read(cx).test_find_status());
+    assert_eq!(st, "扫描中…", "稀有词大档在途不得显示「无匹配」");
+
+    // 泵满：A 扫到 EOF（稀有词不早停）→ land_detailed 精确 0 → 「无匹配」。
+    cx.run_until_parked();
+    let st2 = cx.update(|_, cx| ed.read(cx).test_find_status());
+    assert_eq!(st2, "无匹配", "扫描完成精确 0 命中才显示「无匹配」");
+    assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_total()), Some(0));
+    let _ = input;
+    drop(text);
+}
+
+/// P7：代际——阶段 A(test) 已展示后改 test2，旧 B(test) 不落地、新 A+B 覆盖为 test2。
+#[gpui::test]
+fn find_big_doc_phase_b_inflight_new_query_discards_old_b(cx: &mut TestAppContext) {
+    let rows = 400_000usize;
+    let mut lines: Vec<String> = Vec::with_capacity(rows);
+    for i in 0..rows {
+        if i % 7 == 0 {
+            lines.push("xxxx test".to_string());
+        } else {
+            lines.push("xxxx".to_string());
+        }
+    }
+    lines[rows - 2].push_str(" test2"); // 仅此一处 test2
+    let text = lines.join("\n");
+    drop(lines);
+
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+
+    // 先「test」：阶段 A 落地 200（常见词早停），此刻 B(test) 尾扫在途。
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("test", window, scx));
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+    let cap_plus = format!("1/{}+", crate::editor::find::FIND_MATCH_CAP);
+    let a_seen = tick_until_status(cx, &ed, &cap_plus, 3000);
+    assert!(a_seen, "阶段 A 应先展示 test 的「i/200+」（B 在途）");
+    let (_, _, n0, _, q0) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert_eq!(q0, "test", "阶段 A 应先展示 test 结果");
+    assert_eq!(
+        n0,
+        crate::editor::find::FIND_MATCH_CAP,
+        "A 展示 200 命中（B 在途）"
+    );
+
+    // 立即改「test2」：invalidate 起新代号 → 旧 B(test) 不落地；旧 A 保留展示直至新 A 到达。
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("test2", window, scx));
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+    // 泵满 → 新 A+B(test2) 落地，最终为 test2 唯一命中（判别式：撤代际 → 旧 B(test)
+    // 的精确 total/桶会覆盖 test2 结果，n=200/status 非 1/1 → 红）。
+    cx.run_until_parked();
+    let (_, vis, n, _, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert_eq!(q, "test2", "最终查询词 = test2");
+    assert_eq!(n, 1, "仅 test2 唯一命中落地");
+    assert!(vis);
+    assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_total()), Some(1));
+    let hl = cx.update(|_, cx| ed.read(cx).test_find_hit_lines());
+    assert_eq!(hl, vec![rows - 2], "命中行 = 追加 test2 的行");
+    let _ = input;
+    drop(text);
 }

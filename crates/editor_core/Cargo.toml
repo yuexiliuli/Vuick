@@ -11,7 +11,10 @@ description = "vuick 自研编辑器的核心模型层（buffer/selection/undo/m
 gpui = { workspace = true }
 ropey = { workspace = true }
 # 编辑区内查找（Ctrl+F）：匹配用字面文本正则（regex::escape 转义），既有 workspace 依赖。
+# L1 字面量字节快路径用 workspace 既有 memchr（lock 已有，非新增顶层依赖）——
+# 字面量查询脱离逐行 regex，走 memmem / 首字节双变体 memchr2 + ASCII 折叠比对。
 regex = { workspace = true }
+memchr = { workspace = true }
 # 编辑器代码高亮：syntect 解析默认语法集（features 对齐：parsing + default-syntaxes + regex-fancy）。
 syntect = { workspace = true }
 # 高亮单真值：语法集 find_syntax/semantic_name/GitHubTheme 消费 syntax crate。

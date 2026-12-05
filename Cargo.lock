@@ -1785,6 +1785,7 @@ dependencies = [
  "editor_core",
  "gpui",
  "ime",
+ "memchr",
  "ropey",
  "syntect",
  "ui",
@@ -1796,6 +1797,7 @@ version = "0.1.0"
 dependencies = [
  "base",
  "gpui",
+ "memchr",
  "regex",
  "ropey",
  "syntax",

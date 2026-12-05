@@ -39,6 +39,27 @@ pub const CODE_HSCROLL_THUMB_MIN: f32 = 48.0;
 pub const EDITOR_RULER_COLUMNS: &[usize] = &[];
 
 // ---------------------------------------------------------------------------
+// 长文档阅读导航（2026-12-04：概览标尺 + Sticky Scroll）编译期布尔开关。
+// 对齐 `BRACKET_GUIDES_MODE` / `EDITOR_RULER_COLUMNS` 的「config 常量」先例：
+// 编译期翻转为默认既有渲染路径共存/回退的原子开关，不起运行时配置链路。
+// ---------------------------------------------------------------------------
+
+/// 概览标尺（overview ruler）：编辑器右侧竖向滚动条**轨道内**的命中标记（VSCode 同款，
+/// 画在轨道内、拇指之下；不再有滚动条左侧独立细竖带），把**全文搜索命中行**按文档
+/// 位置占比映射进轨道（见 editor 视图 `overview_markers` / ui `Scrollbar::track_markers`）。
+/// 默认开。
+pub const OVERVIEW_RULER: bool = true;
+
+/// Sticky Scroll：纵向滚动时把当前所在「括号/缩进推断的块头行」钉在编辑器顶部，
+/// 钉头占用视口顶部一段高度（内容下移 `sticky_px`、滚动最大量程同步扣除）。默认开。
+pub const STICKY_SCROLL: bool = true;
+
+/// Sticky Scroll 钉头**祖先链**的最大条数（Monaco `stickyScroll.maxLineCount` 直移植，
+/// 默认 5、可取 1..=20；消费方 `min(本值, 视口高 25% 圈整行数)`，超出**保留外层**、截断
+/// 更深层）。只影响链条上限，不影响既有滚动量程口径。
+pub const STICKY_SCROLL_MAX_LINES: usize = 5;
+
+// ---------------------------------------------------------------------------
 // 括号标尺（bracket guides）竖线端点微调（× line_height 行高系数）
 // ---------------------------------------------------------------------------
 

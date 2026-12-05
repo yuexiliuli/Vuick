@@ -3,21 +3,10 @@
 //! 文本/选择/光标访问器，以及 `apply_edit_synced` 编辑主链与 `mark_scan_dirty_incremental`
 //! 折痕扫描登记。
 
-use std::{
-    cell::Cell,
-    ops::Range,
-};
+use std::{cell::Cell, ops::Range};
 
 use gpui::{
-    px,
-    App,
-    Bounds,
-    Context,
-    FocusHandle,
-    ListAlignment,
-    ListState,
-    ScrollHandle,
-    SharedString,
+    App, Bounds, Context, FocusHandle, ListAlignment, ListState, ScrollHandle, SharedString, px,
 };
 use ropey::Rope;
 
@@ -25,21 +14,14 @@ use ropey::Rope;
 use super::CODE_EDITOR_FULL_RESET_CALLS;
 use super::{
     CodeEditor, EditorEvent, FindTipState, HlFill, LIST_WINDOW_ROWS, RowCache, RowWidthCache,
+    StickyHlCache,
 };
-use crate::editor::fold::{
-    FoldMap,
-};
+use crate::editor::fold::FoldMap;
 use crate::editor::highlight::Highlighter;
 use crate::editor::markdown::MarkdownDecor;
 use crate::editor::rope_ext::RopeExt;
-use crate::editor::undo::{
-    EditIntent,
-    UndoManager,
-};
-use crate::editor::{
-    Buffer,
-    Selection,
-};
+use crate::editor::undo::{EditIntent, UndoManager};
+use crate::editor::{Buffer, Selection};
 
 impl CodeEditor {
     /// 创建编辑器（空文档）。
@@ -120,6 +102,7 @@ impl CodeEditor {
             scan_epoch: 0,
             scan_inflight: false,
             scan_dirty_edit: false,
+            stats_completion_attempted: false,
             scan_pending_edit: None,
             scan_multi_edit: false,
             ruler_color: ui::theme::Theme::light()
@@ -140,6 +123,8 @@ impl CodeEditor {
             #[cfg(test)]
             scan_full_landings: Cell::new(0),
             find: crate::editor::find::FindOverlay::default(),
+            find_async_inflight: false,
+            find_doc_text_cache: None,
             _find_sub: None,
             find_match_bg: ui::theme::Theme::light().colors.editor_find_match_bg.into(),
             find_current_bg: ui::theme::Theme::light()
@@ -151,6 +136,11 @@ impl CodeEditor {
             find_replace: None,
             _find_replace_sub: None,
             find_replace_text: String::new(),
+            sticky_headers: Vec::new(),
+            sticky_end_tree: Vec::new(),
+            sticky_seg_size: 0,
+            sticky_chain: Vec::new(),
+            sticky_hl: StickyHlCache::default(),
             readonly: false,
             goto: crate::editor::goto::GoToOverlay::default(),
             _goto_sub: None,
@@ -260,6 +250,44 @@ impl CodeEditor {
             .apply_stats(max_line_chars, line_width_histogram);
     }
 
+    /// 「`Buffer::new`/`set_text` 抽样占位」路径的后台补全：当前缓冲行宽统计若仍为
+    /// 抽样占位态（大文档直连 `set_text`/`Buffer::new`，未经 app 打开流水线的既有
+    /// 后台统计），则在后台 `compute_line_stats` 全量算出后经 [`Self::apply_stats`]
+    /// O(1) 校正（镜像 app 打开流 `finish_file_text` 的姿势与「已编辑」守卫语义）。
+    ///
+    /// 守卫：**文本自占位以来未编辑**（`Buffer` 的文档 id 与 version 均未变 —— id 防
+    /// 期间被整篇换装成另一份文档、version 防被编辑）才 apply；已编辑则按既有「已编辑
+    /// 守卫」语义跳过，占位估计作为近似值保留（配合直方图增量维护仍稳健，见
+    /// `sample_line_stats` 文档）。单次触发（`stats_completion_attempted`）：
+    /// 守卫失败不重试、不每帧重spawn。render 每帧调用（占位态才做检查，O(1)）。
+    pub fn ensure_stats_completed(&mut self, cx: &mut Context<Self>) {
+        if !self.buffer.stats_pending() || self.stats_completion_attempted {
+            return;
+        }
+        self.stats_completion_attempted = true;
+        let buf_id = self.buffer.id();
+        let ver = self.buffer.version();
+        let rope = self.buffer.text().clone(); // O(1) COW 快照（后台只读）
+        cx.spawn(async move |this, cx| {
+            let (mx, hist) = cx
+                .background_executor()
+                .spawn(async move { crate::editor::buffer::compute_line_stats(&rope) })
+                .await;
+            let _ = this.update(cx, |ed, cx| {
+                // 同一文档、自占位以来未编辑（已编辑守卫）才 O(1) 校正；否则占位保留。
+                if ed.buffer.id() == buf_id
+                    && ed.buffer.version() == ver
+                    && ed.buffer.stats_pending()
+                {
+                    ed.apply_stats(mx, hist);
+                    // 最宽行变了 → 横向内容宽/滚动条量程重排（同 `finish_file_text`）。
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     /// 大文档「分块渐进装配」追加一块已归一化文本（整行语义）：只把该块追到 Buffer
     /// 末尾并更新行数，**不重建列表 / 不回滚光标 / 不产生编辑事件**——打开期间的
     /// 滚动位置与撤销栈保留。首块仍走 [`Self::set_rope_with_stats`]（建立文档）。
@@ -295,6 +323,10 @@ impl CodeEditor {
         self.selection = Selection::collapsed(0);
         // 整篇替换 = 文档被换掉：查找匹配表全部失效，关条清高亮（保留 last_query 不重置）。
         self.find.close_bar();
+        // 整篇替换 = 文档在光标下被换掉：find 大档物化文本缓存（134MB 级，键控
+        // (buffer_id,version)）随之失效，立即释放不再滞留到下次重扫/关 tab
+        // （后台在途扫描持 Arc 克隆自保，不依赖本字段；下次扫描按新键重物化）。
+        self.find_doc_text_cache = None;
         // 整篇替换 = 文档在光标下被换掉：任何进行中的鼠标拖选都失去意义，一并取消。
         // （否则 `set_text` 只收拢选区、却残留 `dragging=true`，宿主切回视图后仅移动
         // 鼠标就从 anchor=0 自动扩选——见 app::tests::*wysiwyg_toggle_off* 回归。
@@ -312,6 +344,9 @@ impl CodeEditor {
         // 整篇替换：行级缓存同样显式清空（`Buffer::new` 后 version 归零，同防
         // 「新旧文档同 version=0」命中上一份文档的行静态内容）。
         self.row_cache.clear();
+        // Sticky 钉头高亮 runs 缓存同源失效（键 = `buffer.version()`，防「新旧文档
+        // 同 version=0」命中上一份文档的语法配色，同 [`RowCache`] 注释）。
+        self.sticky_hl.clear();
         // 超长行宽度索引同源失效（version 归零防旧索引命中新文档）。
         self.row_width_cache.clear();
         // Markdown「所见即所得」滤镜缓存无需作废：缓存键含文档身份（`Buffer::id`，
@@ -322,6 +357,9 @@ impl CodeEditor {
         self.desired_scroll.set(0.);
         // 整篇替换 = 新文档：就绪前暂存的旧滚动目标逻辑行失效，一并清位。
         self.pending_scroll_line = None;
+        // 整篇替换 = 新文档：允许新一轮「行宽统计后台补全」触发（旧文档占位补全若
+        // 在途会因文档 id 守卫天然失效）。
+        self.stats_completion_attempted = false;
         // 诊断：`desired_scroll` 直写零的调用点（真机「47→2」若此处命中即编辑区被打回顶）。
         crate::diag::ed_scroll(
             "reset_document_impl.desired_zero",
@@ -432,8 +470,7 @@ impl CodeEditor {
         self.marked_range = None;
         // 批量写回 = 文档被整篇改写：查找匹配表作废、关条清高亮（保留 last_query）。
         self.find.close_bar();
-        self.live_replay_calls
-            .set(self.live_replay_calls.get() + 1);
+        self.live_replay_calls.set(self.live_replay_calls.get() + 1);
         true
     }
     /// （仅测试）本实例成功走 `apply_live_replay`（方案2 op 重放）的次数。
@@ -488,6 +525,8 @@ impl CodeEditor {
         self.bracket_pairs.sort_by_key(|p| p.open_line);
         self.bracket_char_depths = bracket_chars;
         self.bracket_char_depths.sort_by_key(|c| (c.line, c.col));
+        // Sticky Scroll 块头缓存随折叠/括号落地重建。
+        self.rebuild_sticky_headers();
         self.fold_boundaries = nfb;
         self.bracket_boundaries = npb;
         self.fold_snapshots = nfsnaps;
@@ -495,8 +534,7 @@ impl CodeEditor {
         self.scan_pending_edit = None;
         self.scan_multi_edit = false;
         if was_incremental {
-            self.scan_inc_landings
-                .set(self.scan_inc_landings.get() + 1);
+            self.scan_inc_landings.set(self.scan_inc_landings.get() + 1);
         } else {
             self.scan_full_landings
                 .set(self.scan_full_landings.get() + 1);

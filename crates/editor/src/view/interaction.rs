@@ -4,20 +4,9 @@
 
 use std::time::Instant;
 
-use gpui::{
-    px,
-    Context,
-    MouseButton,
-    MouseDownEvent,
-    MouseMoveEvent,
-    MouseUpEvent,
-    Window,
-};
+use gpui::{Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Window, px};
 
-use super::{
-    CodeEditor,
-    EditorEvent,
-};
+use super::{CodeEditor, EditorEvent};
 
 /// 本批 Pattern 1：`CodeEditor` 以 `caret` 字段作为光标闪烁相位状态机宿主，
 /// 供 `editor_core::caret::spawn_blink_loop` 的循环体经 `Entity` 更新访问。
@@ -61,7 +50,12 @@ impl CodeEditor {
         }
     }
 
-    pub(super) fn on_mouse_down(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if event.button != MouseButton::Left {
             return;
         }
@@ -76,7 +70,9 @@ impl CodeEditor {
         // 否则回落普通点击（x 在行号列 → 列 0，与既有行为一致）。
         if local.x >= px(0.) && local.x < self.gutter_width_px {
             let lh = self.line_height.as_f32().max(1.);
-            let content_y = self.scroll_top_px() + local.y.as_f32();
+            // Sticky Scroll：gutter 叠层随内容整组下移 `sticky_px` → 命中换算与
+            // `offset_at_point` 同口径先扣钉头高（钉头本身独立顶层消费点击，到不了这里）。
+            let content_y = self.scroll_top_px() + (local.y.as_f32() - self.sticky_px());
             let vis = (content_y / lh).floor().max(0.) as usize;
             let vis = vis.min(self.folds.visual_line_count().saturating_sub(1));
             let logical = self.folds.logical_row(vis);
@@ -89,10 +85,12 @@ impl CodeEditor {
         let offset = self.offset_at_point(local, window);
         if event.modifiers.shift {
             self.selection.set_head(offset);
-            self.selection.remember_column(self.buffer.char_column(offset));
+            self.selection
+                .remember_column(self.buffer.char_column(offset));
         } else {
             self.selection.place(offset);
-            self.selection.remember_column(self.buffer.char_column(offset));
+            self.selection
+                .remember_column(self.buffer.char_column(offset));
         }
         self.dragging = true;
         self.pending_drag = None;
@@ -103,7 +101,12 @@ impl CodeEditor {
         cx.notify();
     }
 
-    pub(super) fn on_mouse_move(&mut self, event: &MouseMoveEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.dragging {
             return;
         }
@@ -132,14 +135,20 @@ impl CodeEditor {
         self.drag_flush_calls.set(self.drag_flush_calls.get() + 1);
         let offset = self.offset_at_point(local, window);
         self.selection.set_head(offset);
-        self.selection.remember_column(self.buffer.char_column(offset));
+        self.selection
+            .remember_column(self.buffer.char_column(offset));
         self.caret.kick();
         self.reveal_caret_vertical();
         // 拖拽扩选过程实时刷新（状态栏选区头跟随鼠标）。
         cx.emit(EditorEvent::SelectionChanged);
     }
 
-    pub(super) fn on_mouse_up(&mut self, _event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // 帧级合并收尾：先把最后未渲染的拖点落地再结束拖选（否则快速
         // 「按下-移动-抬起」跨帧时该次移动会被丢弃、选区停在按下点）。
         self.flush_pending_drag(window, cx);
@@ -149,7 +158,12 @@ impl CodeEditor {
     /// 松开点落在元素 hitbox 外 / 顶层叠层 / 窗口外：元素级 `on_mouse_up`（受
     /// `hitbox.is_hovered` 门控）不会派发，本钩子在 Capture 阶段无条件收口拖选态
     /// （对齐本仓 scrollbar / video / image / wysiwyg 的 `on_mouse_up_out` 拖拽清态惯例）。
-    pub(super) fn on_mouse_up_out(&mut self, _event: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_mouse_up_out(
+        &mut self,
+        _event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.flush_pending_drag(window, cx);
         self.cancel_mouse_drag();
     }

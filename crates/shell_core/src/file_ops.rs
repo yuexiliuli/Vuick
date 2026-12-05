@@ -12,6 +12,7 @@ use config::limits::OPEN_ASYNC_MIN_BYTES;
 
 use crate::host::AppHost;
 use crate::model::AppModel;
+use editor::RopeExt;
 
 /// 读盘→归一化→Rope→行宽统计 的打开预处理产物：UI 线程据此 O(1) 装配，
 /// 不在 UI 线程做任何 O(n) 重扫。可跨线程（`Rope`/`BTreeMap` 均 `Send`）。
@@ -33,6 +34,14 @@ pub struct PreparedText {
 /// 把归一化文本预处理成编辑器装配产物（纯函数，可在后台线程跑）：
 /// Rope::from + 行/字计数 + 行宽直方图 —— 这一整条 O(n) 链路（大文档合计
 /// 几百 ms）由调用方决定放在后台线程，UI 线程不再背。
+///
+/// 大文档（> `LINE_STATS_FULL_MAX_LINES` 行）的**真全量行宽统计**不在本函数（UI
+/// 线程打开小档/空兜底/未命名会话槽的公共面）同步计算——那会冻结 UI 线程（126MB/
+/// 3.29M 行 debug 35.6s / release 2.37s）；大文档 app 打开走
+/// `text_open::open_progress::produce_open_chunks` 后台生产（逐块精确统计，不经本
+/// 函数全量）。本函数对越界输入用抽样占位作防线（<1ms），与 `Buffer::new` 的大文档
+/// 口径一致（阈值 [`LINE_STATS_FULL_MAX_LINES`]）；正常调用面（受 size/槽界定）仍
+/// 是精确全量，行为不变。
 pub fn prepare_text(text: String) -> PreparedText {
     let src_len = text.len();
     let t = std::time::Instant::now();
@@ -43,8 +52,19 @@ pub fn prepare_text(text: String) -> PreparedText {
     let rope = ropey::Rope::from(text.as_str());
     let rope_ms = t.elapsed().as_millis();
     let t = std::time::Instant::now();
-    let (max_line_chars, line_width_histogram) = editor::buffer::compute_line_stats(&rope);
-    let stats_ms = t.elapsed().as_millis();
+    let stats_ms;
+    let (max_line_chars, line_width_histogram) =
+        if rope.lines_len() > editor::buffer::LINE_STATS_FULL_MAX_LINES {
+            // 防线（正常调用面不可达：大档 open 不经本函数全量）：抽样占位，<1ms。
+            let v = editor::buffer::sample_line_stats(&rope);
+            stats_ms = t.elapsed().as_millis();
+            v
+        } else {
+            // 小/中档全量精确（既有行为，逐字节不变）。
+            let v = editor::buffer::compute_line_stats(&rope);
+            stats_ms = t.elapsed().as_millis();
+            v
+        };
     if std::env::var_os("MD_OPEN_DEBUG").is_some() {
         eprintln!(
             "[MD_OPEN_DEBUG] 准备文本: 计数(lines+chars)={counts_ms} ms, Rope::from({src_len} B)={rope_ms} ms, compute_line_stats({lines} 行)={stats_ms} ms"

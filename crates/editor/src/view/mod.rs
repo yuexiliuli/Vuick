@@ -60,33 +60,15 @@ use std::{
 };
 
 use gpui::{
-    Bounds,
-    FocusHandle,
-    HighlightStyle,
-    Hsla,
-    ListState,
-    Pixels,
-    Point,
-    ScrollHandle,
-    SharedString,
-    Window,
+    Bounds, FocusHandle, HighlightStyle, Hsla, ListState, Pixels, Point, ScrollHandle,
+    SharedString, Window,
 };
 
-use crate::editor::fold::{
-    BracketChar,
-    BracketPair,
-    Fold,
-    FoldMap,
-};
+use crate::editor::fold::{BracketChar, BracketPair, Fold, FoldMap};
 use crate::editor::highlight::Highlighter;
 use crate::editor::markdown::MarkdownDecor;
-use crate::editor::undo::{
-    UndoManager,
-};
-use crate::editor::{
-    Buffer,
-    Selection,
-};
+use crate::editor::undo::UndoManager;
+use crate::editor::{Buffer, Selection};
 
 use config::layout::BracketGuidesMode;
 
@@ -435,6 +417,45 @@ impl HlFill {
     }
 }
 
+/// Sticky 钉头行高亮 runs 缓存（见 [`CodeEditor::sticky_hl`]）：钉头链行（块头祖先）
+/// 常位于视口上方、不在常规可见行窗口内，逐帧走主高亮器现取会反复触发整段重解析。
+/// 键 = `buffer.version()`（与 [`RowCache`] 同口径）：编辑 → 版本跳变 → 全清重取；
+/// 整篇换文档由 `reset_document_impl` 显式清空（防「新旧文档同 version=0」命中上一份，
+/// 同 [`RowCache`] 注释）。纯滚动不触版本 → 钉头链行恒命中复用。
+#[derive(Default)]
+struct StickyHlCache {
+    /// 缓存键（`Some` 后恒与 `rows` 同步有效；不匹配 → 全清重建）。
+    key: Option<u64>,
+    /// 逻辑行 → 该行语法/滤镜段（`Range` 相对行首字节，`HighlightStyle` 富样式，含色）。
+    rows: HashMap<usize, Vec<(Range<usize>, HighlightStyle)>>,
+}
+
+impl StickyHlCache {
+    /// 清空缓存（整篇换文档时调用；键与条目一并复位）。
+    fn clear(&mut self) {
+        self.key = None;
+        self.rows.clear();
+    }
+}
+
+/// find 大档后台「整档连续文本」物化缓存条目：`rope.to_string()` 的**单个连续 String**
+/// 与其 LF 行数（`\n 数 + 1`，与 ropey `LineType::LF` 的 `lines_len` 一致）。
+///
+/// 作用：find 整档连续扫在物化 `&str` 上单遍匹配（消逐行 ropey B-tree 下降税，见
+/// `crate::editor_core::find::scan_contiguous`）。物化一次 O(总字节)（134MB debug
+/// 约数百毫秒，后台线程承受），此后**同 `(buffer_id, version)` 的多 query 复用**——
+/// 编辑/换文档键变才重新物化。`Arc` 便于克隆进后台任务零拷贝。
+#[derive(Clone)]
+struct FindDocTextCache {
+    buffer_id: u64,
+    version: u64,
+    text: std::sync::Arc<String>,
+    doc_lines: usize,
+    /// 文档不含 ſ(U+017F)/K(U+212A)——放行 k/K/s/S 走 ByteFold 快路径的判据
+    /// （`materialize_contiguous` 物化时顺带判定，见 `editor_core::find`）。见 find_goto。
+    no_special_fold: bool,
+}
+
 /// 自研代码编辑器（首版）。
 pub struct CodeEditor {
     buffer: Buffer,
@@ -592,6 +613,10 @@ pub struct CodeEditor {
     scan_inflight: bool,
     /// 编辑后待刷新：下一帧 render 挂起一次后台刷新（替代原同步整篇重扫）。
     scan_dirty_edit: bool,
+    /// 大文档（> `LINE_STATS_FULL_MAX_LINES` 行）`Buffer::new`/`set_text` 抽样占位行的
+    /// 后台补全是否已触发过（单次，防「已编辑守卫跳过 apply 后永久重试」）。
+    /// 每次整篇替换（`reset_document_impl`）复位为 false，让新文档各获一次补全机会。
+    stats_completion_attempted: bool,
     /// （增量用）自上落地后累计的**单个**受影响行段
     /// `(line_a 编辑前行号, min_stop 新坐标首个未受影响行, delta 净行增量)`；
     /// 多个编辑段累积时置 [`Self::scan_multi_edit`]（退整篇重扫），落地后清空。
@@ -632,6 +657,37 @@ pub struct CodeEditor {
     find_match_bg: Hsla,
     /// 查找「当前命中」高亮底色（主题 `editor_find_current_bg`，见 `refresh_metrics`）。
     find_current_bg: Hsla,
+    /// 是否已有一轮大档后台 find 扫描在进行（单飞：连续输入不堆积多个后台任务；
+    /// 镜像 [`Self::scan_inflight`] 折叠扫描的同一姿势）。代际合并用 `FindOverlay`
+    /// 的 `scan_epoch`（`invalidate` 每次 +1）判新弃旧，不另设字段。
+    find_async_inflight: bool,
+    /// find 大档后台「整档连续文本」物化缓存（见 [`FindDocTextCache`]）：按 buffer
+    /// `(id, version)` 键控复用，编辑/换文档键变才重新物化（免每次 query 重物化 134MB）。
+    /// 仅大档后台整档扫路径消费；小档同步路径不触碰（零回归）。
+    find_doc_text_cache: Option<FindDocTextCache>,
+    // —— 长文档阅读导航（概览标尺 + Sticky Scroll，2026-12-04）——
+    /// Sticky Scroll 的「块头行」缓存：合并自折叠候选（`Fold.start/end`）与括号配对
+    /// （`BracketPair.open_line/close_line`），按 `start` 升序、`(start, end)` 半开区间，
+    /// **同 start 去重取 end 最大者**（折迭/括号同块重叠只留一份）。随折叠/括号扫描落地
+    /// 刷新（见 [`Self::rebuild_sticky_headers`]），帧内祖先链只做一次无分配扫描
+    /// （O(start<top 的块头数)，见 [`Self::ancestor_chain`]）。空 = 无块头
+    /// （纯文本 / 超大文档扫描清空）→ Sticky 不钉。
+    sticky_headers: Vec<(usize, usize)>,
+    /// Sticky 祖先链的 `end` 段树索引（iterative seg tree，range-max end）与 `size`
+    /// （扩至 2 的幂）：由 [`Self::rebuild_sticky_headers`] 与 `sticky_headers` 同步构建，
+    /// 供 [`Self::ancestor_chain`] 的「首个 end>top」O(log N) 查询——把每帧祖先链从
+    /// O(start<top 的块头数) 退化为 O(log + 被钉数)。`sticky_headers` 空 → 空树。
+    sticky_end_tree: Vec<usize>,
+    /// [`Self::sticky_end_tree`] 的叶子数（2 的幂；0 = 空树），段树建树必须。
+    sticky_seg_size: usize,
+    /// 最近一帧算出的应钉**祖先链**（外层→内层块头行，见 [`Self::compute_sticky_chain`]；
+    /// 渲染写入，命中换算 / 点击跳转 / DIAG 探针读）。空 = 不钉、不占高度。
+    sticky_chain: Vec<usize>,
+    /// Sticky 钉头行**高亮 runs** 缓存（见 [`StickyHlCache`] / [`Self::sticky_row_styles`]）：
+    /// 钉头链行常在视口上方、不在常规可见行窗口内，逐帧现取会反复触发主高亮器整段
+    /// 重解析；按 `buffer.version()` 键控：版本不变（未编辑/纯滚动）复用，编辑/换文档
+    /// 键变全清重取。
+    sticky_hl: StickyHlCache,
     /// 查找输入框实体（`ui::InputState`，IME/编辑/焦点自理；首次打开懒创建）。
     find_input: Option<gpui::Entity<ui::input::InputState>>,
     /// find 卡片图标按钮的悬停提示状态（按钮内 hover + 卡片内小浮层）。
@@ -695,6 +751,309 @@ impl CodeEditor {
         self.bracket_guide_palette
     }
 
+    // -----------------------------------------------------------------
+    // 长文档阅读导航：Sticky Scroll 块头选择 / 概览标尺标点（2026-12-04）
+    // -----------------------------------------------------------------
+
+    /// 重建 Sticky Scroll 的「块头行」缓存：合并自折叠候选（缩进推断块）与括号配对
+    /// （括号推断块），按 `start` 升序，**同 `start` 去重取 `end` 最大者**（两类来源
+    /// 常指同一块，只留一份）。在折叠/括号扫描落地的三个站点调用
+    /// （`recompute_fold_brackets_full` / 后台刷新落地 / `test_scan_sync_land`）。
+    /// 块头「跳过单行作用域」语义在此固化（折迭需 `end > start+1` 即体 ≥1 行；
+    /// 括号需 `close > open` 即跨行——均与 Monaco `endLineNumber > startLineNumber+1`
+    /// 的「单行作用域不钉」口径一致）。
+    fn rebuild_sticky_headers(&mut self) {
+        self.sticky_headers.clear();
+        // 折叠候选（缩进启发式块：start 行可见、end 行可见、隐藏 (start, end)）。
+        for f in &self.fold_candidates {
+            if f.end > f.start + 1 {
+                self.sticky_headers.push((f.start, f.end));
+            }
+        }
+        // 括号配对（括号推断块：open_line 开行、close_line 闭行，恒跨行）。
+        for p in &self.bracket_pairs {
+            if p.close_line > p.open_line {
+                self.sticky_headers.push((p.open_line, p.close_line));
+            }
+        }
+        // 同 start 去重取 end 最大（相等 start 的折迭/括号对指同一块首行——end 大者
+        // 覆盖范围更大、包含关系更稳；去掉则祖先链会重复/次序不稳）。
+        self.sticky_headers
+            .sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        self.sticky_headers.dedup_by(|a, b| a.0 == b.0);
+        // 祖先链的 `end` 段树索引与表同步构建（每帧查询 O(log)，见 [`Self::ancestor_chain`]）。
+        let (tree, size) = Self::build_ancestor_index(&self.sticky_headers);
+        self.sticky_end_tree = tree;
+        self.sticky_seg_size = size;
+    }
+
+    /// 祖先链查询用的 `end` 段树索引（iterative segment tree，**range-max**）：
+    /// `out.0` = 树数组（`size` 个叶子、`2*size` 槽，槽 0 弃置），`out.1` = 叶子数
+    /// （扩至 2 的幂；0 = 空树）。供 [`Self::ancestor_chain`] 的「首个 end>top」查询
+    /// ——把每帧祖先链从 O(start<top 的块头数) 退化为 O(log + 被钉数)。由
+    /// [`Self::rebuild_sticky_headers`] 与 `sticky_headers` 同步构建。
+    pub(crate) fn build_ancestor_index(headers: &[(usize, usize)]) -> (Vec<usize>, usize) {
+        let n = headers.len();
+        if n == 0 {
+            return (Vec::new(), 0);
+        }
+        let size = n.next_power_of_two();
+        let mut tree = vec![0usize; 2 * size];
+        for (i, &(_, e)) in headers.iter().enumerate() {
+            tree[size + i] = e;
+        }
+        for i in (1..size).rev() {
+            tree[i] = tree[2 * i].max(tree[2 * i + 1]);
+        }
+        (tree, size)
+    }
+
+    /// 在 [`Self::build_ancestor_index`] 的段树上求 `[from, hi)` 内**首个**（最左）
+    /// `end > top` 的下标；无 → `None`。每查询 O(log N)。`hi` = 上界（不含；
+    /// 调用方传「start < top」的 `partition_point` 下标 p）。
+    fn seg_first_gt(
+        tree: &[usize],
+        size: usize,
+        hi: usize,
+        from: usize,
+        top: usize,
+    ) -> Option<usize> {
+        if from >= hi || hi == 0 || top == usize::MAX {
+            return None;
+        }
+        fn walk(
+            tree: &[usize],
+            top: usize,
+            from: usize,
+            hi: usize,
+            node: usize,
+            nl: usize,
+            nr: usize,
+        ) -> Option<usize> {
+            if nr <= from || nl >= hi || tree[node] <= top {
+                return None;
+            }
+            if nl + 1 == nr {
+                return Some(nl);
+            }
+            let mid = (nl + nr) / 2;
+            if let Some(i) = walk(tree, top, from, hi, 2 * node, nl, mid) {
+                return Some(i);
+            }
+            walk(tree, top, from, hi, 2 * node + 1, mid, nr)
+        }
+        walk(tree, top, from, hi, 1, 0, size)
+    }
+
+    /// 纯函数（Monaco `StickyScrollState.Find` / `GetCandidateStickyLinesIntersecting`
+    /// 直移植语义）：给定按 `start` 升序、同 start 已去重的块头区间表（配
+    /// [`Self::build_ancestor_index`] 的 `end` 段树索引，由重建站点构建），求 `top` 处的
+    /// **祖先链**——全部满足 `start < top < end` 的块头行，**外层 → 内层**（start 升序，
+    /// 嵌套块 start 必大于其祖先），长度截断到 `max_lines`（**保留外层、去掉更深层**，
+    /// 与 Monaco 逐条外层先加、到上限 break 一致）。无 → 空。
+    /// 实现：`partition_point` 定 `start < top` 的前缀上界，再借 `end` 段树 O(log) 逐条
+    /// 定位「首个 end > top」块头（最左 = 最外层），收集 `max_lines` 条即停——退化
+    /// 闭合块集群不再整段 rev 扫（旧实现 O(start<top 的块头数)，100k+ 头 top 中尾
+    /// ≈1.0ms/帧）；边界 `start==top` / `end==top` 不入选。
+    pub(crate) fn ancestor_chain(
+        headers: &[(usize, usize)],
+        end_tree: &[usize],
+        seg_size: usize,
+        top: usize,
+        max_lines: usize,
+    ) -> Vec<usize> {
+        if headers.is_empty() || top == 0 || max_lines == 0 {
+            return Vec::new();
+        }
+        let p = headers.partition_point(|&(s, _)| s < top);
+        if p == 0 {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut from = 0usize;
+        let mut last = usize::MAX;
+        while out.len() < max_lines {
+            match Self::seg_first_gt(end_tree, seg_size, p, from, top) {
+                Some(idx) => {
+                    let start = headers[idx].0;
+                    // 相邻同 start（异常输入兜底；生产已重建去重）只取一份，
+                    // 语义与旧「降序扫 + `s==last` 跳过」一致（输出值同为首行号）。
+                    if start != last {
+                        out.push(start);
+                        last = start;
+                    }
+                    from = idx + 1;
+                }
+                None => break,
+            }
+        }
+        out
+    }
+
+    /// Sticky 链条的**条数上限** = `min(config STICKY_SCROLL_MAX_LINES(夹 1..=20),
+    /// 视口高 25% 圈整行数)`（Monaco OnResize 同款：`round(高度/行高×0.25)`）。无钉头、
+    /// Sticky 关闭 → 不调用（空链）。
+    pub(super) fn sticky_cap(&self, view_h: f32) -> usize {
+        let lh = self.line_height.as_f32().max(1.);
+        let pct_lines = ((view_h / lh) * 0.25).round().max(1.) as usize;
+        config::layout::STICKY_SCROLL_MAX_LINES
+            .clamp(1, 20)
+            .min(pct_lines)
+    }
+
+    /// 当前应钉的**祖先链**（外层→内层）：Sticky 关闭 / 无块头 → 空。渲染每帧据此
+    /// 同时写入 `self.sticky_chain`（命中换算 / 点击跳转 / DIAG 共用同一帧快照）。
+    /// `view_h` = 编辑区可视高（px，链长上限 25% 视口行数用）。
+    pub(super) fn compute_sticky_chain(&self, view_h: f32) -> Vec<usize> {
+        if !config::layout::STICKY_SCROLL {
+            return Vec::new();
+        }
+        let top = self.viewport_top_line();
+        let cap = self.sticky_cap(view_h);
+        Self::ancestor_chain(
+            &self.sticky_headers,
+            &self.sticky_end_tree,
+            self.sticky_seg_size,
+            top,
+            cap,
+        )
+    }
+
+    /// 当前钉头占用高度（px = 实际钉行数 × 行高）：无钉头 / Sticky 关闭 → 0
+    /// （不占、不偏移）。内容叠层据此整体下移、滚动量程经 ListState 视口
+    /// （`view − sticky_px`）同步扣除。读本帧渲染快照 `self.sticky_chain`。
+    pub(super) fn sticky_px(&self) -> f32 {
+        self.sticky_chain.len() as f32 * self.line_height.as_f32().max(1.)
+    }
+
+    /// 概览标尺的全文命中行列表（升序、去重）：find 可见 + 有匹配才产；无 → 空。
+    /// 匹配表按字节升序 → 逐条 `line_of_offset` 单调，同行使 `last` 去重。
+    pub(super) fn find_hit_lines(&self) -> Vec<usize> {
+        if !self.find.is_active(self.buffer.version()) {
+            return Vec::new();
+        }
+        let mut out = Vec::with_capacity(self.find.matches.len());
+        let mut last = usize::MAX;
+        for m in &self.find.matches {
+            let line = self.buffer.line_of_offset(m.start);
+            if line != last {
+                out.push(line);
+                last = line;
+            }
+        }
+        out
+    }
+
+    /// 概览标尺标点 `(轨道内纵向占比 t ∈ 0..1, 是否当前命中)`：命中行 → 视觉行 → 以
+    /// 其对「全文条目数」的比例作 t（行高在分子分母同时约去 → 与行高/窗口无关，纯文档
+    /// 位置分数，VSCode 同款）。竖向滚动条按其轨道高映射（与滚动条同视口口径，无比例
+    /// 漂移）。无匹配 → 空。
+    ///
+    /// **密度画像路径**（大档后台全扫 + 命中超上限）：[`FindOverlay::buckets`] 非空且
+    /// `capped` 时，按桶画**跨全档密度标记**（t = 桶中心行/全文行数；有命中的桶才画，
+    /// 有界 ≤ [`FIND_BUCKETS`] 个）并叠加当前命中的 accent 单标记——治「高频词全部落
+    /// 档首 → 标尺聚顶不可见」：高频词分布借此展现在整条轨道。无 buckets（小档/未发生
+    /// cap/全量命中少）→ 保持既有逐条 individual marker（`overview_ruler_marks_find_hits`
+    /// 等既有测试仍绿）。
+    pub(super) fn ruler_markers(&self) -> Vec<(f32, bool)> {
+        let total = self.scroll_item_count() as f32;
+        if total <= 0. {
+            return Vec::new();
+        }
+        // 桶密度画像路径（见 doc 注释）：只画有命中的桶 + 当前命中 accent 单标记。
+        if !self.find.buckets.is_empty() && self.find.capped {
+            let mut out = Vec::new();
+            let n = self.find.buckets.len().max(1);
+            let lines = self.find.bucket_lines.max(1);
+            for (b, &hits) in self.find.buckets.iter().enumerate() {
+                if hits == 0 {
+                    continue;
+                }
+                let center = (((b as f64 + 0.5) * lines as f64 / n as f64).round() as usize)
+                    .min(lines.saturating_sub(1));
+                let t = (self.folds.visual_row(center) as f32 / total).clamp(0., 1.);
+                out.push((t, false));
+            }
+            // 叠加当前命中 accent 单标记（沿用现状语义：当前命中从密度标尺中拨出）。
+            if let Some(cur_line) = self
+                .find
+                .current
+                .and_then(|i| self.find.matches.get(i))
+                .map(|m| self.buffer.line_of_offset(m.start))
+            {
+                let t = (self.folds.visual_row(cur_line) as f32 / total).clamp(0., 1.);
+                out.push((t, true));
+            }
+            return out;
+        }
+        // 个体路径（既有语义逐字节不变）：命中行逐条标记，当前命中 accent。
+        let cur_line = self
+            .find
+            .current
+            .and_then(|i| self.find.matches.get(i))
+            .map(|m| self.buffer.line_of_offset(m.start));
+        let mut out = Vec::with_capacity(self.find.matches.len());
+        let mut prev = usize::MAX;
+        for m in &self.find.matches {
+            let line = self.buffer.line_of_offset(m.start);
+            if line == prev {
+                continue; // 同行多命中 → 只画一枚标点（t 相同，重叠无意义）
+            }
+            prev = line;
+            let t = (self.folds.visual_row(line) as f32 / total).clamp(0., 1.);
+            out.push((t, cur_line == Some(line)));
+        }
+        out
+    }
+
+    /// 测试用：当前缓冲行宽统计是否仍为「抽样占位」态（大文档 `set_text` 后后台补全
+    /// 的判别式观测信号；占位 → 真统计 apply 之间为 true）。
+    pub fn test_buffer_stats_pending(&self) -> bool {
+        self.buffer.stats_pending()
+    }
+
+    /// 测试用：当前缓冲整篇最宽行（宽度单位，直读 Buffer 行宽直方图 O(1) 真值——
+    /// 占位态是采样估计、apply 后是精确值）。
+    pub fn test_buffer_max_line_units(&self) -> usize {
+        self.buffer.max_line_units()
+    }
+
+    /// 测试用：Sticky 块头缓存（合并折叠候选 + 括号配对，升序、同 start 去重）。
+    pub fn test_sticky_headers(&self) -> &[(usize, usize)] {
+        &self.sticky_headers
+    }
+
+    /// 测试用：当前应钉**祖先链**（外层→内层；按当前滚动顶现算、与渲染同一条纯函数
+    /// ——不读「上一帧渲染快照」`self.sticky_chain`，避免测试在滚动与下一帧渲染之间
+    /// 的窗口期读到陈旧值造成非确定性）。`view_h` 取当前列表视口高（渲染同口径）。
+    pub fn test_sticky_chain(&self) -> Vec<usize> {
+        self.compute_sticky_chain(self.list_viewport_height())
+    }
+
+    /// 测试用：当前应钉的最内层块头行（链尾；现算同上；`None` = 不钉）。
+    pub fn test_sticky_header(&self) -> Option<usize> {
+        self.test_sticky_chain().last().copied()
+    }
+
+    /// 测试用：当前钉头占高（px = 链长 × 行高，现算同上）。
+    pub fn test_sticky_px(&self) -> f32 {
+        self.test_sticky_chain().len() as f32 * self.line_height.as_f32().max(1.)
+    }
+
+    /// 测试用：喂给竖向滚动条 `track_markers` 的标尺标记（与 `vscrollbar_overlay` 同一条
+    /// 函数：仅 OVERVIEW_RULER 开启且 find 激活才产；当前命中 accent、其余 fg_muted）。
+    pub fn test_overview_markers(
+        &self,
+        cx: &mut gpui::Context<Self>,
+    ) -> Vec<ui::scrollbar::ScrollbarMarker> {
+        self.overview_markers(cx)
+    }
+
+    /// 测试用：全文命中行列表（升序去重）。
+    pub fn test_find_hit_lines(&self) -> Vec<usize> {
+        self.find_hit_lines()
+    }
+
     /// 逻辑行 `logical` 的括号字符在 [`Self::bracket_char_depths`] 中的下标段
     /// `[start, end)`（表按 `(line, col)` 升序 ⇒ 同行字符连续一段）。无 → 空 range。
     /// `build_rows` 用它按行 O(log n) 二分取出该行括号字符做前景覆色；无括号行零分配。
@@ -713,6 +1072,7 @@ impl CodeEditor {
         self.fold_candidates.clear();
         self.bracket_pairs.clear();
         self.bracket_char_depths.clear();
+        self.rebuild_sticky_headers();
     }
 
     /// 测试用：括号标尺在当前视口的竖线段 `(x, y_rel, h)`（文本区本地坐标）。
@@ -828,12 +1188,7 @@ impl CodeEditor {
 
     /// 测试用：`row` 行内 `byte_col`（行内字节列）字符边界在文本本地的 x（px）。
     /// 与渲染/命中测试共用 `row_layout`，可用来构造"点到真实字符边界"的鼠标事件。
-    pub fn test_char_boundary_x(
-        &self,
-        window: &mut Window,
-        row: usize,
-        byte_col: usize,
-    ) -> f32 {
+    pub fn test_char_boundary_x(&self, window: &mut Window, row: usize, byte_col: usize) -> f32 {
         let byte_col = byte_col.min(self.buffer.line_len(row));
         self.row_layout(window, row)
             .map(|layout| layout.x_for_index(byte_col).as_f32())
@@ -892,9 +1247,8 @@ impl CodeEditor {
             return None;
         }
         let text = self.buffer.line_text(row);
-        let harea_w = (self.element_bounds.size.width.as_f32()
-            - self.gutter_width_px.as_f32())
-        .max(0.);
+        let harea_w =
+            (self.element_bounds.size.width.as_f32() - self.gutter_width_px.as_f32()).max(0.);
         let char_width = self.char_width.as_f32().max(1.);
         render::long_line_window(
             text.as_ref(),

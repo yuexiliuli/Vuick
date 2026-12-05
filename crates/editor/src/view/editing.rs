@@ -5,50 +5,31 @@
 // 编辑动作内核逐游标/逐参数传参 → 放行
 #![allow(clippy::too_many_arguments)]
 
-use std::{
-    ops::Range,
-};
+use std::ops::Range;
 
-use gpui::{
-    ClipboardItem,
-    Context,
-    KeyDownEvent,
-    Window,
-};
+use gpui::{ClipboardItem, Context, KeyDownEvent, Window};
 
-use config::layout::{
-    BracketGuidesMode,
-    BRACKET_GUIDE_CLOSE_TAIL_LINES,
-    BRACKET_GUIDE_OPEN_HEAD_LINES,
-    INDENT_GUIDE_INDENT_SIZE,
-};
-use config::limits::{
-    FOLD_CANDIDATE_FULL_MAX_LINES,
-};
+use super::{CodeEditor, EditorEvent};
+use crate::editor::Selection;
 use crate::editor::fold::{
-    BracketPair,
-    BracketPairLite,
-    Fold,
-    blank_guide_level,
-    indent_guide_level,
-    leading_indent,
+    BracketPair, BracketPairLite, Fold, blank_guide_level, indent_guide_level, leading_indent,
 };
 use crate::editor::movement;
-use crate::editor::undo::{
-    EditIntent,
+use crate::editor::undo::EditIntent;
+use config::layout::{
+    BRACKET_GUIDE_CLOSE_TAIL_LINES, BRACKET_GUIDE_OPEN_HEAD_LINES, BracketGuidesMode,
+    INDENT_GUIDE_INDENT_SIZE,
 };
-use crate::editor::{
-    Selection,
-};
-use super::{
-    CodeEditor,
-    EditorEvent,
-};
+use config::limits::FOLD_CANDIDATE_FULL_MAX_LINES;
 
 /// 括对竖线取色**单源**（E3 封口，2026-11-14）：`palette[depth % 3]` 循环池 + active →
 /// alpha 1.0（否则 0.3）。render 竖线 / 钩线 / active 引导高亮 / 测试 getter 四处共用；
 /// 改取色公式只此一处，禁止各消费点再散写 `palette[d%3].opacity(…)` 式取色（防分叉漂移）。
-pub(crate) fn bracket_guide_color(palette: &[gpui::Hsla; 3], depth: usize, active: bool) -> gpui::Hsla {
+pub(crate) fn bracket_guide_color(
+    palette: &[gpui::Hsla; 3],
+    depth: usize,
+    active: bool,
+) -> gpui::Hsla {
     let c = palette[depth % 3];
     if active {
         c.opacity(1.0)
@@ -58,7 +39,6 @@ pub(crate) fn bracket_guide_color(palette: &[gpui::Hsla; 3], depth: usize, activ
 }
 
 impl CodeEditor {
-
     /// 统一按键：仅处理 keymap 未覆盖的 **Shift+方向**（gpui-component 的
     /// Select{Left,Right,Up,Down} 是组件内部 action、公共 keymap 用了它但我们无法
     /// 注册 handler，故在原样 key_down 层处理）。其余键全部走 `on_action`。
@@ -70,7 +50,12 @@ impl CodeEditor {
     /// Enter（下一个）与 Shift+Enter（上一个）——只有本层（或 find 条）不依赖动作层
     /// 拦截时，find 条聚焦后回车才不会被编辑区换行抢先。空 Enter key 在 IME/字体
     /// 路径之前优先处理。
-    pub(super) fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn on_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let k = &event.keystroke;
         let m = k.modifiers;
         if k.key.eq_ignore_ascii_case("enter") {
@@ -127,7 +112,13 @@ impl CodeEditor {
 
     /// 统一的移动+选区应用点：新光标若落进折叠隐藏体 → 跳到该折叠之后的首个可见行
     /// （VS Code 式「跳过折叠体」，不自动展开）。
-    fn apply_move(&mut self, select: bool, new_head: usize, preferred: Option<u32>, cx: &mut Context<Self>) {
+    fn apply_move(
+        &mut self,
+        select: bool,
+        new_head: usize,
+        preferred: Option<u32>,
+        cx: &mut Context<Self>,
+    ) {
         let new_head = self.snap_out_of_hidden(new_head);
         if select {
             let col = self.buffer.char_column(new_head);
@@ -224,10 +215,10 @@ impl CodeEditor {
     /// 缩进启发式折叠块：从 `start` 行起向后找到块结束行（**开区间** end）。
     /// - 首个缩进 `< start 行缩进` 的行 → 块结束（dedent）；
     /// - 同缩进且以闭/尾记号（`}` `)` `]` `#` `` ` ``）开头 → 块结束；
-/// - 空行跳过；
-/// - 到文件尾 → 结束。
-///
-/// 至少需隐藏 1 行（`end ≥ start+2`）才视为可折叠。
+    /// - 空行跳过；
+    /// - 到文件尾 → 结束。
+    ///
+    /// 至少需隐藏 1 行（`end ≥ start+2`）才视为可折叠。
     pub(super) fn fold_block_end(&self, start: usize) -> Option<usize> {
         if self.row_count == 0 || start >= self.row_count {
             return None;
@@ -266,7 +257,10 @@ impl CodeEditor {
     /// O(候选数) 线性扫描（大文档数列 ~1k+ 候选 × 每帧 40 行 = 每键几 ms 白烧）。
     fn candidate_starting_at(&self, line: usize) -> Option<Fold> {
         let i = self.fold_candidates.partition_point(|f| f.start < line);
-        self.fold_candidates.get(i).filter(|f| f.start == line).copied()
+        self.fold_candidates
+            .get(i)
+            .filter(|f| f.start == line)
+            .copied()
     }
 
     /// `line` 行的折叠指示箭头状态（渲染与测试共用的**单一权威**）：
@@ -323,6 +317,8 @@ impl CodeEditor {
             self.fold_snapshots = fsnaps;
             self.bracket_snapshots = bsnaps;
         }
+        // Sticky Scroll 的块头缓存随折叠/括号落地重建（清空分支同样走到：缓存清空）。
+        self.rebuild_sticky_headers();
         self.scan_pending_edit = None;
         self.scan_multi_edit = false;
     }
@@ -345,7 +341,8 @@ impl CodeEditor {
             return; // 已有任务在跑：其末尾会因 epoch 已变而用最新快照重跑一轮。
         }
         self.scan_inflight = true;
-        cx.spawn(async move |this, cx| {            loop {
+        cx.spawn(async move |this, cx| {
+            loop {
                 // 快照：最新文档 Rope（O(1) COW）+ 上次落地结果（增量对拍基）+ 增量描述。
                 let snap = this.update(cx, |this, _| {
                     (
@@ -387,18 +384,8 @@ impl CodeEditor {
                             // 增量：受影响包络局部重扫 + 尾部平移；前提缺失 → 整篇重扫兜底
                             // （`was_incremental` 同时是测试探针，见 `compute_fold_brackets`）。
                             crate::editor::fold::compute_fold_brackets(
-                                line,
-                                row_count,
-                                SCAN_LIMIT,
-                                &folds,
-                                &pairs,
-                                &chars,
-                                &fb,
-                                &pb,
-                                &fsnaps,
-                                &bsnaps,
-                                pending,
-                                multi,
+                                line, row_count, SCAN_LIMIT, &folds, &pairs, &chars, &fb, &pb,
+                                &fsnaps, &bsnaps, pending, multi,
                             )
                         })
                         .await;
@@ -426,6 +413,8 @@ impl CodeEditor {
                             this.bracket_pairs.sort_by_key(|p| p.open_line);
                             this.bracket_char_depths = bracket_chars;
                             this.bracket_char_depths.sort_by_key(|c| (c.line, c.col));
+                            // Sticky Scroll 块头缓存随折叠/括号落地重建。
+                            this.rebuild_sticky_headers();
                             // 增量边界更新为本次全景（供下一次增量续用），并消费
                             // 增量描述（若期间又有编辑，epoch 已变、不会走到这里）。
                             this.fold_boundaries = nfb;
@@ -667,13 +656,14 @@ impl CodeEditor {
     /// 窗口语义见 `bracket_guide_segments_flagged`：开括号在视口之下（`> bottom_vis`）
     /// 的配对必不相交；开在「回看」行以上的大跨度配对（竖线远超一屏）视为无意义跳过。
     fn bracket_pair_window(&self, top_vis: usize, view_h: f32, line_height: f32) -> Range<usize> {
-        let bottom_vis =
-            top_vis.saturating_add(((view_h / line_height).ceil() as usize) + 1);
+        let bottom_vis = top_vis.saturating_add(((view_h / line_height).ceil() as usize) + 1);
         let lb = self.bracket_pairs.partition_point(|p| {
             p.open_line
                 < top_vis.saturating_sub(config::limits::BRACKET_GUIDE_WINDOW_LOOKBACK_LINES)
         });
-        let ub = self.bracket_pairs.partition_point(|p| p.open_line <= bottom_vis);
+        let ub = self
+            .bracket_pairs
+            .partition_point(|p| p.open_line <= bottom_vis);
         lb..ub
     }
 
@@ -690,7 +680,14 @@ impl CodeEditor {
         // 未点亮（active=None）→ 与旧实现语义一致（3 元组，剥掉 depth/active）；active 由
         // 编辑器真实活动括对派生（与渲染同源）。
         self.bracket_guide_segments_flagged(
-            top_vis, off, lh, sf, harea_w, view_h, self.active_pair(), mode,
+            top_vis,
+            off,
+            lh,
+            sf,
+            harea_w,
+            view_h,
+            self.active_pair(),
+            mode,
         )
         .into_iter()
         .map(|(x, y, h, _, _)| (x, y, h))
@@ -731,9 +728,10 @@ impl CodeEditor {
                 continue; // 过期配对（编辑后未及时重扫）。
             }
             if let Some(al) = active_lite
-                && al != BracketPairLite::from(p) {
-                    continue; // Active：跳过非活动括对，其灰缩进线保留。
-                }
+                && al != BracketPairLite::from(p)
+            {
+                continue; // Active：跳过非活动括对，其灰缩进线保留。
+            }
             let col = self.guide_pair_column(p);
             let vs = self.folds.visual_row(p.open_line);
             let ve = self.folds.visual_row(p.close_line);
@@ -778,11 +776,9 @@ impl CodeEditor {
         //   候选的 open_line 必 < r（严格含），故只扫 `open_line ≥ r − 回看` 的下界起——
         //   跨 > `BRACKET_GUIDE_WINDOW_LOOKBACK_LINES` 行的长活括对在光标深处视为无意义
         //   跳过（与竖线段的窗口省略同一次已批准语义），避免每键 O(#括对≤光标行) 全前缀扫。
-        let win_lo = self
-            .bracket_pairs
-            .partition_point(|p| p.open_line < r.saturating_sub(
-                config::limits::BRACKET_GUIDE_WINDOW_LOOKBACK_LINES,
-            ));
+        let win_lo = self.bracket_pairs.partition_point(|p| {
+            p.open_line < r.saturating_sub(config::limits::BRACKET_GUIDE_WINDOW_LOOKBACK_LINES)
+        });
         let cands2 = self.bracket_pairs[win_lo..hi]
             .iter()
             .filter(|p| p.open_line < r && r < p.close_line);
@@ -862,7 +858,14 @@ impl CodeEditor {
         mode: BracketGuidesMode,
     ) -> Vec<(f32, f32, f32, usize, bool)> {
         self.bracket_guide_segments_flagged(
-            top_vis, off, lh, sf, harea_w, view_h, self.active_pair(), mode,
+            top_vis,
+            off,
+            lh,
+            sf,
+            harea_w,
+            view_h,
+            self.active_pair(),
+            mode,
         )
     }
 
@@ -897,8 +900,7 @@ impl CodeEditor {
         // `bracket_guide_suppress`）。列查用 HashSet 摊 O(1)；`supp_rows`（表内出现的行）
         // 用于 active 高亮让位——括对行保留灰线但不点亮（VSCode：bracket guide 竖线已在该
         // 列/行接管画面）。空表 → 与旧实现逐位一致。
-        let supp: std::collections::HashSet<(usize, usize)> =
-            suppress.iter().copied().collect();
+        let supp: std::collections::HashSet<(usize, usize)> = suppress.iter().copied().collect();
         let supp_rows: std::collections::HashSet<usize> =
             suppress.iter().map(|&(r, _)| r).collect();
         // 段几何行距 = 吸附行距 pitch（与 bracket 段 / snap_guide_extent 同源，见
@@ -947,9 +949,10 @@ impl CodeEditor {
         for v in top_vis..bottom_vis {
             // 缓存的下一非空行已被当前行到达/越过 → 作废。
             if let Some((w, _)) = next_cand
-                && w <= v {
-                    next_cand = None;
-                }
+                && w <= v
+            {
+                next_cand = None;
+            }
             let level = match indent_of(v) {
                 Some(i) => {
                     prev_indent = Some(i);
@@ -1203,7 +1206,13 @@ impl CodeEditor {
     // 编辑主链
     // -----------------------------------------------------------------
 
-    pub(super) fn insert_edit(&mut self, range: Range<usize>, text: &str, intent: EditIntent, cx: &mut Context<Self>) {
+    pub(super) fn insert_edit(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        intent: EditIntent,
+        cx: &mut Context<Self>,
+    ) {
         // 操作级实时追踪（WY_TRACE）：一切编辑主链的单一漏斗——打字/IME/退格/删除/
         // 换行/Tab/粘贴/剪切/程序化 insert_text 都经此，在此登记 per-key 事件链起点，
         // 到 EditorElement::paint 结算「按键→绘制完成」的真实感知延迟与阶段 breakdown。
@@ -1315,9 +1324,7 @@ impl CodeEditor {
         let indent = " ".repeat(self.tab_size);
         if self.selection.is_collapsed() {
             // E1：无选区 → 在光标处插入一小段可见缩进（空格）。
-            base::tab_diag::diag("editor-insert", || {
-                format!("off={}", self.selection.head())
-            });
+            base::tab_diag::diag("editor-insert", || format!("off={}", self.selection.head()));
             self.insert_edit(self.selection.range(), &indent, EditIntent::Atomic, cx);
             return;
         }
@@ -1350,7 +1357,8 @@ impl CodeEditor {
         }
         let old_span = self.buffer.text_in_range(span_start..span_end);
         // 行首逐个前缀（尾换行后的幻影空行不插）。
-        let mut new_span = String::with_capacity(old_span.len() + indent_len * (line_b - line_a + 1));
+        let mut new_span =
+            String::with_capacity(old_span.len() + indent_len * (line_b - line_a + 1));
         let mut at_start = true;
         for ch in old_span.chars() {
             if at_start {
@@ -1364,7 +1372,10 @@ impl CodeEditor {
         }
         // 选区两端平移：`[span_start, e]` 内每处行首前缀了一次缩进（含 e 恰为行首）。
         let shift_endpoint = |e: usize| {
-            e + indent_len * (line_a..=line_b).filter(|&r| self.buffer.line_start(r) <= e).count()
+            e + indent_len
+                * (line_a..=line_b)
+                    .filter(|&r| self.buffer.line_start(r) <= e)
+                    .count()
         };
         let new_anchor = shift_endpoint(self.selection.anchor);
         let new_head = shift_endpoint(self.selection.head);
@@ -1432,9 +1443,10 @@ impl CodeEditor {
 
     pub(super) fn paste(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if let Some(item) = cx.read_from_clipboard()
-            && let Some(text) = item.text() {
-                self.paste_text(&text, cx);
-            }
+            && let Some(text) = item.text()
+        {
+            self.paste_text(&text, cx);
+        }
     }
 
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
@@ -1458,9 +1470,9 @@ impl CodeEditor {
         for edit in tx.edits.iter().rev() {
             // 撤销前该编辑处于「新文本已插入」状态：被替换区 = inserted_range。
             let la = self.buffer.line_of_offset(edit.start);
-            let lb = self.buffer.line_of_offset(
-                edit.inserted_range().end.min(self.buffer.len()),
-            );
+            let lb = self
+                .buffer
+                .line_of_offset(edit.inserted_range().end.min(self.buffer.len()));
             self.buffer.undo_edit(edit);
             self.row_count = self.buffer.line_count().max(1);
             self.folds.sync_edit(la, lb, &edit.old_text, self.row_count);
@@ -1515,9 +1527,9 @@ impl CodeEditor {
         for edit in tx.edits.iter() {
             // 重做前该编辑处于「旧文本被移除」状态：被替换区 = replaced_range。
             let la = self.buffer.line_of_offset(edit.start);
-            let lb = self.buffer.line_of_offset(
-                edit.replaced_range().end.min(self.buffer.len()),
-            );
+            let lb = self
+                .buffer
+                .line_of_offset(edit.replaced_range().end.min(self.buffer.len()));
             self.buffer.redo_edit(edit);
             self.row_count = self.buffer.line_count().max(1);
             self.folds.sync_edit(la, lb, &edit.new_text, self.row_count);
@@ -1528,10 +1540,7 @@ impl CodeEditor {
         // 同样给不出正确区间。）
         if let (Some(a), Some(oe)) = (
             tx.edits.iter().map(|e| e.start).min(),
-            tx.edits
-                .iter()
-                .map(|e| e.start + e.old_text.len())
-                .max(),
+            tx.edits.iter().map(|e| e.start + e.old_text.len()).max(),
         ) {
             let inserted = tx.edits.iter().map(|e| e.new_text.len()).sum::<usize>();
             self.last_edit = Some((a, oe, a + inserted));

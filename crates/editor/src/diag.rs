@@ -12,9 +12,15 @@
 //! 不逐帧刷屏；探针末行命中即输出，跨文件归因。
 
 /// 探针是否开启（进程级缓存一次判读）：`VUICK_RP_DIAG=1`；其余值 / 缺失 → 关。
-/// 开关/测试判定/路径收敛自 `base::diag`（本批 Pattern 7）。
+/// 开关/测试判定/日志路径收敛自 `base::diag`（本批 Pattern 7）。
 pub fn enabled() -> bool {
     base::diag::env_flag("VUICK_RP_DIAG")
+}
+
+/// 长文档导航探针（概览标尺 / Sticky Scroll，2026-12-04）：`GPUI_EDITOR_DIAG=1` 开启，
+/// 打印 `[RULER]` / `[STICKY]` 行到 stderr（仅学历人工冒烟取证，agent 验收以测试为准）。
+pub fn nav_enabled() -> bool {
+    base::diag::env_flag("GPUI_EDITOR_DIAG")
 }
 
 /// 追加一行 `[RP] ed_scroll from=<site> <detail>`（追加、UTF-8；写失败静默丢弃，

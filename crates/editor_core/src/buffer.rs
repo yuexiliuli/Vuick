@@ -9,6 +9,7 @@
 //! [`RopeExt`]（`crate::editor::rope_ext`，收编自 gpui-component）提供，列在本模块里
 //! 指「字符列」（Unicode 标量数），与渲染的等宽列同向。
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::Range;
@@ -23,9 +24,21 @@ pub const LINE_SAMPLE_STRIDE: usize = 256;
 #[doc(hidden)]
 pub const LINE_SAMPLE_SAFETY: f32 = 1.2;
 
+/// 行宽统计「全量精确 vs 抽样占位」的行数阈值：行数**超过**它时，[`Buffer::new`] /
+/// [`Buffer::from_rope`]（即 `recompute_max_line` 全量路径）不再同步全量扫描，改用
+/// [`sample_line_stats`] 抽样占位（<1ms）+ 标 [`Self::stats_pending`]，由编辑器后台
+/// `compute_line_stats → apply_stats`（「已编辑」守卫）无缝校正。
+///
+/// 选型口径与既有 `<200k` 常态化门禁（`FOLD_CANDIDATE_FULL_MAX_LINES=200_000`，
+/// 折叠/括号扫描越过它即短路）保持一致：该量级以下全量扫描费既有界且可接受
+/// （release ≈0.7µs/行 → 200k 行 ≈150ms），保持「小/中档逐字节精确」零回归；之上的
+/// 大文档（126MB/3.29M 行 debug 全量 35.6s / release 2.37s）正是「打开即卡死」根因，
+/// 用抽样占位 + 后台补全把主线程同步扫描从 O(全部行) 降到 O(行数/256)。
+pub const LINE_STATS_FULL_MAX_LINES: usize = 200_000;
+
 use gpui::SharedString;
-use ropey::Rope;
 use ropey::LineType;
+use ropey::Rope;
 
 use super::rope_ext::{Bias, RopeExt};
 
@@ -115,6 +128,25 @@ pub fn line_shared(rope: &Rope, line: usize) -> SharedString {
     SharedString::from(rope.slice_line(line).to_string())
 }
 
+/// 按逻辑行号取只读 Rope 的行文本**借用视图**（无 `Buffer` 外壳；越界返回空）。
+///
+/// 零拷贝语义：行落在**单个 rope 叶 piece 内** → `Cow::Borrowed` 直接借用叶内存
+/// （`RopeSlice::as_str` 对单叶返回 `&str`，O(1)，免逐行堆分配+拷贝）；仅**跨 chunk**
+/// 拼接线（罕见，行跨多个叶）才 `Cow::Owned` 拼接兜底。find 大档全档扫描用它消除
+/// 「每行一次 `to_string()`」的主成本（126MB/3.29M 行 debug 全扫 ≈65s 的主因）。
+/// 借用安全：后台线程持 Rope O(1) COW 快照（Arc 共享），闭包内逐行借用、逐行消费，
+/// 不跨 `line(row)` 调用滞留借用。
+pub fn line_view(rope: &Rope, line: usize) -> Cow<'_, str> {
+    if line >= rope.lines_len() {
+        return Cow::Borrowed("");
+    }
+    let slice = rope.slice_line(line);
+    match slice.as_str() {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(slice.to_string()),
+    }
+}
+
 /// 纯计函数（不依赖 `&mut Buffer`，可放后台线程）：统计全文的行宽直方图与
 /// 最长行字符数。与 [`Buffer::recompute_max_line`] 等价，但可以在后台算好后
 /// 经 [`Buffer::from_parts`] O(1) 装配，避免打开大文档时在 UI 线程全量重扫。
@@ -198,6 +230,13 @@ pub struct Buffer {
     /// 都会把它抹成 `None`。高亮器据此判定「版本虽推进、但当前已解析窗口的内容未变」，
     /// 从而跨块复用高亮缓存、避免渐进打开时每块对可视窗口整段重解析（大 .rs 各 ~91ms）。
     tail_append: Option<(u64, usize)>,
+    /// 行宽统计是否为「抽样占位」态：`true` = 大文档（> [`LINE_STATS_FULL_MAX_LINES`]）
+    /// 经 [`Self::new`]/[`Self::from_rope`] 只用 `sample_line_stats` 采样估计（<1ms），
+    /// 真全量 `compute_line_stats` 尚未应用；`false` = 统计精确（全量算好或由调用方
+    /// `from_parts`/`apply_stats` 提供）。占位态下 [`Self::max_line_units`]/[`Self::max_line_chars`]
+    /// 是采样估计（×[`LINE_SAMPLE_SAFETY`] 放大），消费方应允许其后被后台
+    /// [`Self::apply_stats`]（「已编辑」守卫）无缝校正。
+    stats_pending: bool,
 }
 
 impl Default for Buffer {
@@ -209,12 +248,15 @@ impl Default for Buffer {
             max_line_chars: 0,
             line_width_histogram: BTreeMap::new(),
             tail_append: None,
+            stats_pending: false,
         }
     }
 }
 
 impl Buffer {
-    /// 以文本创建缓冲。
+    /// 以文本创建缓冲。大文档（> [`LINE_STATS_FULL_MAX_LINES`] 行）走抽样占位 +
+    /// `stats_pending`，真统计由后台 `compute_line_stats → apply_stats` 校正——不再在
+    /// 构造线程同步全量扫描（126MB/3.29M 行 open 卡死根因，见 [`recompute_max_line`]）。
     pub fn new(source: impl AsRef<str>) -> Self {
         let mut b = Self {
             text: Rope::from(source.as_ref()),
@@ -223,12 +265,14 @@ impl Buffer {
             max_line_chars: 0,
             line_width_histogram: BTreeMap::new(),
             tail_append: None,
+            stats_pending: false,
         };
         b.recompute_max_line();
         b
     }
 
-    /// 已经存在 Rope 时直接接管（避免一次整篇拷贝）。
+    /// 已经存在 Rope 时直接接管（避免一次整篇拷贝）。大文档同 [`Self::new`] 的抽样占位
+    /// 口径（构造线程零全量扫描）。
     pub fn from_rope(text: Rope) -> Self {
         let mut b = Self {
             text,
@@ -237,13 +281,16 @@ impl Buffer {
             max_line_chars: 0,
             line_width_histogram: LineWidthHistogram::new(),
             tail_append: None,
+            stats_pending: false,
         };
         b.recompute_max_line();
         b
     }
 
     /// 直接用外部（后台线程）算好的统计装配，跳过全量重扫（打开大文档的 O(1)
-    /// 装配路径；统计须来自 [`compute_line_stats`]，否则行宽/横向滑动条失真）。
+    /// 装配路径；统计通常须来自 [`compute_line_stats`]——若带入的是 [`sample_line_stats`]
+    /// 抽样占位（见 `shell_core::file_ops::prepare_text` 大档防线），横向量程为近似值，
+    /// 且因本路径 `stats_pending=false` 不会有后台校正，仅作「避免卡死」兜底）。
     pub fn from_parts(
         text: Rope,
         max_line_chars: usize,
@@ -256,19 +303,17 @@ impl Buffer {
             max_line_chars,
             line_width_histogram,
             tail_append: None,
+            stats_pending: false,
         }
     }
 
     /// 「先瞬时显示、后台补齐统计」路径用：全文已由 [`Self::from_parts`] 挂上（统计为
     /// 占位），后台算好真统计后 O(1) 替换。**要求文本自挂载以来未变**（调用方以版本/
     /// 编辑计数 guard），否则替换会覆盖增量维护的直方图、横向滑动条短暂失真。
-    pub fn apply_stats(
-        &mut self,
-        max_line_chars: usize,
-        line_width_histogram: LineWidthHistogram,
-    ) {
+    pub fn apply_stats(&mut self, max_line_chars: usize, line_width_histogram: LineWidthHistogram) {
         self.max_line_chars = max_line_chars;
         self.line_width_histogram = line_width_histogram;
+        self.stats_pending = false;
     }
 
     /// 大文档打开「整篇换装」专用（`CodeEditor::set_rope_with_stats_keep_highlight` 的
@@ -296,6 +341,8 @@ impl Buffer {
         // 视作「纯尾追加运行」（与 `append_chunk` 同款语义，供高亮器 A0 门控）：
         // 自本版本起「新增内容」都在挂载首块行数之后；首块已解析窗口内容未变。
         self.tail_append = Some((self.version, tail_append_row));
+        // 换装整篇时统计由调用方（后台算好）精确提供 → 退出占位态。
+        self.stats_pending = false;
     }
 
     /// 大文档「分块渐进装配」用：把后台已归一化的一块文本追到全文末尾（ropey
@@ -308,7 +355,12 @@ impl Buffer {
     ///
     /// 与 [`Self::apply_edit`] 的区别：**不产生可逆编辑记录、不算用户编辑**
     /// （撤销栈/脏标记/编辑事件都不涉及），只推进 `version` 让缓存失效。
-    pub fn append_chunk(&mut self, text: &str, chunk_max_chars: usize, chunk_hist: LineWidthHistogram) {
+    pub fn append_chunk(
+        &mut self,
+        text: &str,
+        chunk_max_chars: usize,
+        chunk_hist: LineWidthHistogram,
+    ) {
         if !text.is_empty() {
             // 追加前的行数 = 新内容的起始逻辑行。记录「纯尾追加运行」：多块连续追加时
             // 起始行取最早一块（追加永远在尾部，后块起始行只会更靠后），起始版本保留
@@ -340,6 +392,15 @@ impl Buffer {
     /// 全文最长行（字符数）——O(1) 读，供等宽列近似/测试。
     pub fn max_line_chars(&self) -> usize {
         self.max_line_chars
+    }
+
+    /// 行宽统计是否为「抽样占位」态（[`Self::new`]/[`Self::from_rope`] 遇大文档时置位，
+    /// [`Self::apply_stats`] 应用真统计后清除）。占位态下 [`Self::max_line_units`]/
+    /// [`Self::max_line_chars`] 是 ×[`LINE_SAMPLE_SAFETY`] 的采样估计——消费方应允许
+    /// 其后被后台 [`Self::apply_stats`]（「已编辑」守卫）无缝校正；不要求精确的路径
+    /// （横向滑动条量程、找宽）可直接用占位值。
+    pub fn stats_pending(&self) -> bool {
+        self.stats_pending
     }
 
     /// 全文最宽行（宽度单位）——O(1) 读，供横向内容宽度（不折行的依据）。
@@ -401,9 +462,22 @@ impl Buffer {
 
     fn recompute_max_line(&mut self) {
         let t = std::time::Instant::now();
-        let (mx, hist) = compute_line_stats(&self.text);
-        self.line_width_histogram = hist;
-        self.max_line_chars = mx;
+        if self.text.lines_len() > LINE_STATS_FULL_MAX_LINES {
+            // 大文档：抽样占位（采样 `行数/256` 行，<1ms）+ 标 `stats_pending`。真全量
+            // 统计由后台 `compute_line_stats` 算出后经 [`Self::apply_stats`]（「已编辑」
+            // 守卫） O(1) 校正──构造线程（含 UI 主线程 `set_text`/直连加载）不再背
+            // `compute_line_stats` 的 O(全部行) 同步扫描（126MB/3.29M 行 debug 35.6s /
+            // release 2.37s =「打开即卡死」根因）。小/中档（≤ 阈值）保持既有全量精确。
+            let (mx, hist) = sample_line_stats(&self.text);
+            self.line_width_histogram = hist;
+            self.max_line_chars = mx;
+            self.stats_pending = true;
+        } else {
+            let (mx, hist) = compute_line_stats(&self.text);
+            self.line_width_histogram = hist;
+            self.max_line_chars = mx;
+            self.stats_pending = false;
+        }
         if std::env::var_os("MD_OPEN_DEBUG").is_some() {
             eprintln!(
                 "[MD_OPEN_DEBUG] Buffer::recompute_max_line({} 行): {} ms",
@@ -424,8 +498,9 @@ impl Buffer {
     }
 
     /// 实例唯一 id（文档身份）：换 Buffer 后 version 归零，`id` 用于判别「是否同一份
-    /// 文档」——O(1) 读，供 md 装饰等跨 Buffer 缓存区分文档（见 [`NEXT_BUFFER_ID`]）。
-    pub(crate) fn id(&self) -> u64 {
+    /// 文档」——O(1) 读，供 md 装饰等跨 Buffer 缓存区分文档、以及后台补全统计落回时
+    /// 的「同一文档」守卫（跨文档误 apply 会污染行宽直方图），见 [`NEXT_BUFFER_ID`]。
+    pub fn id(&self) -> u64 {
         self.id
     }
 
@@ -455,7 +530,8 @@ impl Buffer {
 
     /// UTF-16 偏移 → 字节偏移（O(log n)）。
     pub fn utf16_to_byte(&self, offset_utf16: usize) -> usize {
-        self.text.utf16_to_byte_idx(offset_utf16.min(self.text.len_utf16()))
+        self.text
+            .utf16_to_byte_idx(offset_utf16.min(self.text.len_utf16()))
     }
 
     /// 行数（LF 分隔；尾换行产生幻影空行）——编辑器光标模型语义。
@@ -545,9 +621,26 @@ impl Buffer {
         SharedString::from(self.text.slice_line(line).to_string())
     }
 
+    /// 某行的文本借用视图（不含换行符；越界返回空）。单 chunk 行 → `Cow::Borrowed`
+    /// 零拷贝（免堆分配）；跨 chunk 行（罕见）→ `Cow::Owned`。find 全档扫描热路径用
+    /// 它替代 [`Self::line_text`]/[`crate::buffer::line_shared`] 的逐行 `to_string()`。
+    pub fn line_view(&self, line: usize) -> Cow<'_, str> {
+        let ls = self.line_start(line);
+        let le = self.line_end(line);
+        match self.text.slice(ls..le).as_str() {
+            Some(s) => Cow::Borrowed(s),
+            None => Cow::Owned(self.text.slice(ls..le).to_string()),
+        }
+    }
+
     /// 截取某行的部分文本（`from_char` ~ `from_char+max_chars`，字符列），
     /// 用于横向滚动的窗口渲染（避免每次整行整形）。
-    pub fn line_text_window(&self, line: usize, from_char: usize, max_chars: usize) -> SharedString {
+    pub fn line_text_window(
+        &self,
+        line: usize,
+        from_char: usize,
+        max_chars: usize,
+    ) -> SharedString {
         let ls = self.line_start(line);
         let le = self.line_end(line);
         if ls >= le {
@@ -631,7 +724,6 @@ impl Buffer {
             new_text: new_text.into(),
         }
     }
-
 }
 
 impl fmt::Display for Buffer {

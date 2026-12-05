@@ -375,7 +375,7 @@ impl CodeEditor {
             // 选区合并层 + 查找高亮层：选区动态合并（`row_highlight_override`）之上再叠
             // find 匹配底色（当前命中/其余匹配）。find 已关闭或无本行命中 → 不分配。
             let mut hl_override = self.row_highlight_override(logical, &content);
-            if self.find.is_active() {
+            if self.find.is_active(self.buffer.version()) {
                 let ov = self.find_row_overlays(logical);
                 if !ov.is_empty() {
                     let base: &[(Range<usize>, HighlightStyle)] =

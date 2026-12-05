@@ -124,8 +124,15 @@ impl RopeExt for Rope {
         self.slice_line(row).len()
     }
 
+    /// 行首字节偏移（0 基）。直接 `line_to_byte_idx` 单次树下降（改前经
+    /// `point_to_offset(Point(row, 0))` 会顺带算 `line_len`（又一次 `slice_line` 下降）——
+    /// 大档逐行 `line_start_offset` 时多出整倍的树下降成本）。行为与旧实现逐字节一致
+    /// （越界返回 rope 末尾）。
     fn line_start_offset(&self, row: usize) -> usize {
-        self.point_to_offset(Point::new(row, 0))
+        if row >= self.lines_len() {
+            return self.len();
+        }
+        self.line_to_byte_idx(row, LineType::LF)
     }
 
     fn offset_to_point(&self, offset: usize) -> Point {
@@ -163,8 +170,8 @@ impl RopeExt for Rope {
     }
 
     fn replace(&mut self, range: Range<usize>, new_text: &str) {
-        let range = self.clip_offset(range.start, Bias::Left)
-            ..self.clip_offset(range.end, Bias::Right);
+        let range =
+            self.clip_offset(range.start, Bias::Left)..self.clip_offset(range.end, Bias::Right);
         self.remove(range.clone());
         self.insert(range.start, new_text);
     }
@@ -210,7 +217,10 @@ mod tests {
 
         let mut m = Rope::from("Hello\nWorld\r\nThis is a test 中文\nRope");
         m.replace(6..11, "Universe");
-        assert_eq!(m.to_string(), "Hello\nUniverse\r\nThis is a test 中文\nRope");
+        assert_eq!(
+            m.to_string(),
+            "Hello\nUniverse\r\nThis is a test 中文\nRope"
+        );
         let mut m = Rope::from("中文");
         m.replace(0..1, "New");
         assert_eq!(m.to_string(), "New文", "非字符边界替换应裁到边界");
@@ -221,8 +231,7 @@ mod tests {
             Point::new(0, 5),
         );
         assert_eq!(
-            Rope::from("a 中文🎉 test\nRope")
-                .offset_to_point("a 中文🎉 test\nR".len()),
+            Rope::from("a 中文🎉 test\nRope").offset_to_point("a 中文🎉 test\nR".len()),
             Point::new(1, 1),
         );
 

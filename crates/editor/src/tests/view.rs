@@ -5135,3 +5135,295 @@ fn bracket_rails_off_by_default_and_hooks_active_pair(cx: &mut TestAppContext) {
     assert!(norm.contains(&(4, 1)), "All：if 括对段应在 col4/depth1：{norm:?}");
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Sticky Scroll 祖先链（长文档阅读导航，2026-12-04；Monaco 直移植）
+// ---------------------------------------------------------------------------
+
+/// 纯函数判别式：祖先链 = 包含 top 的全部（start < top < end）块头，外层→内层、
+/// 截断保留外层、跳过已闭/同 start/单行作用域。
+#[test]
+fn sticky_chain_selection_pure() {
+    // 查询面 = 重建站点构建的 end 段树索引 + ancestor_chain（二者同段；此处本地建索引）。
+    let anc = |headers: &[(usize, usize)], top: usize, cap: usize| {
+        let (tree, size) = crate::view::CodeEditor::build_ancestor_index(headers);
+        crate::view::CodeEditor::ancestor_chain(headers, &tree, size, top, cap)
+    };
+    // 同 start 去重后（重建站点已按 end 取大）的表形态。
+    let headers = [(0, 6), (2, 5)];
+    assert_eq!(anc(&headers, 0, 5), Vec::<usize>::new(), "顶部不在块内 → 不钉");
+    assert_eq!(anc(&headers, 1, 5), vec![0], "外层块体 → 钉外层头");
+    assert_eq!(anc(&headers, 3, 5), vec![0, 2], "内层块体 → 链外层→内层");
+    assert_eq!(anc(&headers, 5, 5), vec![0], "(2,5) end==top 不入选 → 只钉外层");
+    assert_eq!(anc(&headers, 6, 5), Vec::<usize>::new(), "全部已闭 → 不钉");
+    assert_eq!(anc(&[], 3, 5), Vec::<usize>::new(), "空表 → 不钉");
+
+    // 截断：保留外层、去掉更深层（Monaco 逐条外层先加、到上限 break）。
+    let deep = [(0, 100), (10, 90), (20, 80), (30, 70), (40, 60), (50, 55)];
+    assert_eq!(anc(&deep, 52, 2), vec![0, 10], "cap=2 → 只留最外 2 层");
+    assert_eq!(
+        anc(&deep, 52, 5),
+        vec![0, 10, 20, 30, 40],
+        "cap=5 → 留外层 5、丢最内层 50"
+    );
+
+    // top 恰为某块头行 → 该块不钉（start==top 不入选），但外层祖先仍钉。
+    assert_eq!(anc(&deep, 20, 5), vec![0, 10], "top==20 → 20 不钉，外层 0/10 钉");
+
+    // 相邻同 start（异常输入兜底，生产已去重）：只取一份、含 top 的一份生效。
+    assert_eq!(anc(&[(0, 3), (0, 10)], 2, 5), vec![0], "同 start 只出一枚");
+    // 判别式·撤实现：改成「任取 start<top」会在已闭块区误钉 → 红。
+    assert_eq!(anc(&[(0, 100), (50, 60)], 70, 5), vec![0], "(50,60) 已闭 → 只钉 (0,100)");
+}
+
+/// Sticky 祖先链集成：滚进 3 层嵌套块 → 链 [struct, fn, if]（外层→内层）、
+/// `sticky_px` = 链长 × 行高、内容叠层贴链底、量程增 `sticky_px`；点击各层分别跳回；
+/// 滚到底/顶不钉。
+#[gpui::test]
+fn sticky_chain_nested_pin_and_geometry(cx: &mut TestAppContext) {
+    // struct(0) → fn mid(3) → if(5)，体在 6；闭 7/9/10；尾部纯文本（无块）。
+    let mut lines = vec![
+        "struct Outer {".to_string(),
+        "    let a0;".to_string(),
+        "    let a1;".to_string(),
+        "    fn mid() {".to_string(),
+        "        let b0;".to_string(),
+        "        if cond {".to_string(),
+        "            let c0;".to_string(),
+        "        }".to_string(),
+        "        let b1;".to_string(),
+        "    }".to_string(),
+        "}".to_string(),
+    ];
+    for i in 0..30 {
+        lines.push(format!("trailing {i}"));
+    }
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    cx.simulate_resize(size(px(900.), px(600.)));
+    settle(cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+
+    // 顶部（行 0）：不在任何块内 → 不钉、不占高。
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_chain()),
+        Vec::<usize>::new(),
+        "文档顶部不在块内 → 不钉"
+    );
+    assert_eq!(cx.update(|_, cx| ed.read(cx).test_sticky_px()), 0.);
+    let max_no_sticky = cx.update(|_, cx| ed.read(cx).list_max_offset());
+
+    // 滚进 if 体（视口顶行 = 6）：链 = [0(struct), 3(fn mid), 5(if)]。
+    let lh = cx.update(|_, cx| ed.read(cx).test_metrics().1);
+    let target = 6.0 * lh;
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_scroll_to_px(target)));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_chain()),
+        vec![0, 3, 5],
+        "3 层嵌套 → 祖先链 外层→内层"
+    );
+    // 链长 × 行高 = 钉头占高；几何三处一致（内容叠层贴链底、量程增 sticky_px）。
+    let sticky_px = cx.update(|_, cx| ed.read(cx).test_sticky_px());
+    assert!((sticky_px - 3.0 * lh).abs() < 1.0, "钉头占高 = 链长×行高（{sticky_px} vs {}）", 3.0 * lh);
+    assert!(cx.debug_bounds("ce-sticky").is_some(), "钉头容器应渲染");
+    assert!(cx.debug_bounds("ce-sticky-row-0").is_some(), "外层行应渲染");
+    assert!(cx.debug_bounds("ce-sticky-row-1").is_some(), "中层行应渲染");
+    assert!(cx.debug_bounds("ce-sticky-row-2").is_some(), "内层行应渲染");
+    let content_top = cx
+        .debug_bounds("ce-sticky-content")
+        .expect("内容叠层应渲染")
+        .origin
+        .y
+        .as_f32();
+    let sticky_bottom = cx
+        .debug_bounds("ce-sticky")
+        .expect("钉头应渲染")
+        .bottom()
+        .as_f32();
+    assert!(
+        (content_top - sticky_bottom).abs() < 1.0,
+        "内容叠层顶应贴链底（content_top={content_top} sticky_bottom={sticky_bottom}）"
+    );
+    let max_sticky = cx.update(|_, cx| ed.read(cx).list_max_offset());
+    assert!(
+        (max_sticky - max_no_sticky - sticky_px).abs() < 2.0,
+        "钉头占高计入量程（{max_no_sticky} → {max_sticky}，sticky_px={sticky_px}）"
+    );
+
+    // 点击内层（chain[2]=if@5）→ 跳到 if 行；链缩为 [0,3]（if 成为顶行不再钉）。
+    click_element(cx, "ce-sticky-row-2");
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).viewport_top_line()),
+        5,
+        "点击内层应跳到 if 块头行"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_chain()),
+        vec![0, 3],
+        "跳到 if 行 → 链缩为 struct+fn"
+    );
+
+    // 点击中层（chain[1]=fn@3）→ 跳到 fn 行；链缩为 [0]。
+    click_element(cx, "ce-sticky-row-1");
+    settle(cx);
+    assert_eq!(cx.update(|_, cx| ed.read(cx).viewport_top_line()), 3);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_chain()),
+        vec![0],
+        "跳到 fn 行 → 只钉 struct"
+    );
+
+    // 点击外层（chain[0]=struct@0）→ 回到顶；不钉。
+    click_element(cx, "ce-sticky-row-0");
+    settle(cx);
+    assert_eq!(cx.update(|_, cx| ed.read(cx).viewport_top_line()), 0);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_chain()),
+        Vec::<usize>::new(),
+        "回到顶 → 不钉"
+    );
+
+    // 滚到底（越过全部块闭 + 尾部纯文本）→ 不钉、不占高。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_scroll_to_bottom()));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_chain()),
+        Vec::<usize>::new(),
+        "底部无块 → 不钉"
+    );
+    assert_eq!(cx.update(|_, cx| ed.read(cx).test_sticky_px()), 0.);
+}
+
+/// Sticky 截断：嵌套深度超过上限（`STICKY_SCROLL_MAX_LINES=5` vs 视口 25%）→
+/// 链保留外层、去掉更深层（Monaco 同口径）。
+#[gpui::test]
+fn sticky_chain_truncates_deep_nesting(cx: &mut TestAppContext) {
+    // 8 层嵌套 fn……：头 0..7、体 8、闭 9..16、尾部。
+    let mut lines = Vec::new();
+    for d in 0..8 {
+        lines.push(format!("{}fn a{d}() {{", "    ".repeat(d)));
+    }
+    lines.push(format!("{}body();", "    ".repeat(8)));
+    for d in (0..8).rev() {
+        lines.push(format!("{}}}", "    ".repeat(d)));
+    }
+    for i in 0..20 {
+        lines.push(format!("trailing {i}"));
+    }
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    cx.simulate_resize(size(px(900.), px(600.)));
+    settle(cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+
+    // 进最深层（体行 8）。
+    let lh = cx.update(|_, cx| ed.read(cx).test_metrics().1);
+    let target = 8.0 * lh;
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_scroll_to_px(target)));
+    settle(cx);
+    let chain = cx.update(|_, cx| ed.read(cx).test_sticky_chain());
+    assert_eq!(chain.len(), 5, "链长 ≤ 上限 5（视口 25% 行数 ≥ 5）");
+    assert_eq!(
+        chain,
+        vec![0, 1, 2, 3, 4],
+        "保留外层 5、去掉更深层（内层 5/6/7 不钉）"
+    );
+    let lh2 = cx.update(|_, cx| ed.read(cx).test_metrics().1);
+    let sticky_px = cx.update(|_, cx| ed.read(cx).test_sticky_px());
+    assert!((sticky_px - 5.0 * lh2).abs() < 1.0, "钉头占高 = 链长×行高（{sticky_px}）");
+}
+
+/// Sticky 关场景：无块头纯文本（无 `{}`、无缩进）滚动 → 恒不钉、恒不占高。
+#[gpui::test]
+fn sticky_noop_on_brace_free_text(cx: &mut TestAppContext) {
+    let lines: Vec<String> = (0..80).map(|i| format!("plain line {i}")).collect();
+    let (host, cx) = open(cx, &lines.join("\n"));
+    cx.simulate_resize(size(px(900.), px(600.)));
+    settle(cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    assert!(cx.update(|_, cx| ed.read(cx).test_sticky_headers().is_empty()));
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_scroll_to_bottom()));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_chain()),
+        Vec::<usize>::new(),
+        "无块头文档滚动不钉"
+    );
+    assert_eq!(cx.update(|_, cx| ed.read(cx).test_sticky_px()), 0.);
+    assert!(cx.debug_bounds("ce-sticky").is_none(), "无钉头元素");
+}
+
+/// 判别式（大档行宽统计「抽样占位 → 后台 apply 校正」，2026-12-04）：大于
+/// `LINE_STATS_FULL_MAX_LINES` 行的文档经 `set_text` 时主线程**只做抽样占位**
+/// （`stats_pending` 立即 true、`max_line_units` 是采样估计——最长行压在非采样格
+/// 上保证估计 ≠ 真值可判别），走真实补全入口（render 钩子同款的
+/// `ensure_stats_completed`，此处直接驱动以规避测试执行器对 render 帧内 spawn 的
+/// 轮询器材性——见 `test_scan_sync_land`）后台 `compute_line_stats` → `apply_stats`
+/// （「已编辑」守卫）后值校正为精确（最新行宽 = 文件真实最宽行）。撤销 apply
+/// （删 `ensure_stats_completed` 里的 `ed.apply_stats`）→ `stats_pending` 恒 true、
+/// `max_line_units` 恒为采样估计 → 本测试红（判别式）。
+#[gpui::test]
+fn buffer_line_stats_placeholder_then_background_completed(cx: &mut TestAppContext) {
+    use crate::CodeEditor;
+    let stride = crate::buffer::LINE_SAMPLE_STRIDE; // 256
+    let rows = crate::buffer::LINE_STATS_FULL_MAX_LINES + 1; // 刚过阈值（>200k）
+    let long_row = stride - 1; // 非采样格行号 → 采样必漏它，占位估计 ≠ 真值
+    let long_line = "X".repeat(1234); // 宽 1234 格（真值）
+    let mut lines: Vec<String> = (0..rows).map(|_| "a".to_string()).collect();
+    lines[long_row] = long_line.clone();
+    let text = lines.join("\n");
+    let true_max_units = 1234usize;
+
+    cx.update(crate::test_support::bind_local_keymaps);
+    let (host, cx) = cx.add_window_view(|_, cx| {
+        let ed = cx.new(|cx| CodeEditor::new(cx));
+        Host { ed }
+    });
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+
+    // 置档（尚未有任何 render 帧 → 后台补全未触发）：占位态 + 采样估计。
+    cx.update(|_, cx| ed.update(cx, |ed, _| ed.set_text(&text)));
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_buffer_stats_pending()),
+        "大档 set_text 后应立即处于抽样占位态（stats_pending=true）"
+    );
+    // 占位估计（×1.2 放大采样）应 ≠ 真值（最长行在非采样格，1234 远大于采样行宽）。
+    let sampled = cx.update(|_, cx| ed.read(cx).test_buffer_max_line_units());
+    assert!(
+        sampled < true_max_units,
+        "采样漏掉非采样格超长行 → 占位估计应小于真值（sampled={sampled} true={true_max_units}）"
+    );
+
+    // 走真实补全入口（render 钩子同款方法；直接驱动规避测试执行器对 render 帧内
+    // spawn 的轮询器材性），后台 compute_line_stats → apply_stats（未编辑守卫通过）。
+    cx.update(|_, cx| ed.update(cx, |ed, cx| ed.ensure_stats_completed(cx)));
+    cx.run_until_parked();
+
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_buffer_stats_pending()),
+        "后台 apply 后应退出占位态（撤 apply → 此处红）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_buffer_max_line_units()),
+        true_max_units,
+        "后台 apply 后 max_line_units 应校正为真实最宽行（撤 apply → 此处红）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).text_string()).len(),
+        text.len(),
+        "占位/校正流程不得改动文档内容"
+    );
+
+    // 后续渲染（render 钩子对已补全缓冲应无操作）不得破坏已校正的值。
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_buffer_max_line_units()),
+        true_max_units,
+        "已补全后 render 不得回退占位/错值"
+    );
+}
+
+
