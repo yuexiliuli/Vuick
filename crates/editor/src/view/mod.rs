@@ -438,22 +438,19 @@ impl StickyHlCache {
     }
 }
 
-/// find 大档后台「整档连续文本」物化缓存条目：`rope.to_string()` 的**单个连续 String**
-/// 与其 LF 行数（`\n 数 + 1`，与 ropey `LineType::LF` 的 `lines_len` 一致）。
+/// find 大档后台整档扫描的「文档无 ſ/K」惰性 memo 条目：`(buffer_id, version)` 键，
+/// 值 = [`editor_core::find::rope_no_special_fold`] 的探针结果。
 ///
-/// 作用：find 整档连续扫在物化 `&str` 上单遍匹配（消逐行 ropey B-tree 下降税，见
-/// `crate::editor_core::find::scan_contiguous`）。物化一次 O(总字节)（134MB debug
-/// 约数百毫秒，后台线程承受），此后**同 `(buffer_id, version)` 的多 query 复用**——
-/// 编辑/换文档键变才重新物化。`Arc` 便于克隆进后台任务零拷贝。
-#[derive(Clone)]
-struct FindDocTextCache {
+/// 终态架构（P1，2026-12-05）：整档扫描改走 `scan_contiguous_rope`（rope chunk 零拷贝，
+/// 物化 `FindDocTextCache` 已退役）——行数直接 `buffer.line_count()`（O(1)），不再缓存
+/// 整份文本；只剩本 memo 供「含 s/k 的忽略大小写 ASCII 字面量」查询决定是否放行
+/// ByteFold 快路径（`materialize_contiguous` 的物化期判定被「纯探针 + 惰性 memo」取代）。
+/// 编辑/换文档键变失效（version/id 双检）；同版本多 s/k 查询共享一次探针。
+#[derive(Clone, Copy)]
+struct FindSpecialFoldMemo {
     buffer_id: u64,
     version: u64,
-    text: std::sync::Arc<String>,
-    doc_lines: usize,
-    /// 文档不含 ſ(U+017F)/K(U+212A)——放行 k/K/s/S 走 ByteFold 快路径的判据
-    /// （`materialize_contiguous` 物化时顺带判定，见 `editor_core::find`）。见 find_goto。
-    no_special_fold: bool,
+    value: bool,
 }
 
 /// 自研代码编辑器（首版）。
@@ -661,10 +658,11 @@ pub struct CodeEditor {
     /// 镜像 [`Self::scan_inflight`] 折叠扫描的同一姿势）。代际合并用 `FindOverlay`
     /// 的 `scan_epoch`（`invalidate` 每次 +1）判新弃旧，不另设字段。
     find_async_inflight: bool,
-    /// find 大档后台「整档连续文本」物化缓存（见 [`FindDocTextCache`]）：按 buffer
-    /// `(id, version)` 键控复用，编辑/换文档键变才重新物化（免每次 query 重物化 134MB）。
-    /// 仅大档后台整档扫路径消费；小档同步路径不触碰（零回归）。
-    find_doc_text_cache: Option<FindDocTextCache>,
+    /// find 大档后台整档扫描的「无 ſ/K」惰性 memo（见 [`FindSpecialFoldMemo`]）：仅
+    /// 含 s/k 的忽略大小写 ASCII 字面量查询触发后台探针一次（`rope_no_special_fold`），
+    /// 同 `(buffer_id, version)` 多查询共享；编辑/换文档键变失效。整档扫描走
+    /// `scan_contiguous_rope`（零拷贝，行数 O(1)——物化缓存 `find_doc_text_cache` 已退役）。
+    find_no_special_fold: Option<FindSpecialFoldMemo>,
     // —— 长文档阅读导航（概览标尺 + Sticky Scroll，2026-12-04）——
     /// Sticky Scroll 的「块头行」缓存：合并自折叠候选（`Fold.start/end`）与括号配对
     /// （`BracketPair.open_line/close_line`），按 `start` 升序、`(start, end)` 半开区间，

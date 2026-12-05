@@ -950,7 +950,9 @@ fn probe_p8c_debug_scan_kernel() {
 #[test]
 #[ignore = "126MB 真文件墙钟探针（release 运行）"]
 fn probe_p8b_contiguous_126mb_wallclock() {
-    use crate::editor::find::{scan_contiguous, FindOptions, FIND_BUCKETS, FIND_MATCH_CAP};
+    use crate::editor::find::{
+        rope_no_special_fold, scan_contiguous_rope, FindOptions, FIND_BUCKETS, FIND_MATCH_CAP,
+    };
     use std::path::Path;
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/大文档测试126MB.rs");
     let text = match std::fs::read_to_string(&path) {
@@ -962,33 +964,29 @@ fn probe_p8b_contiguous_126mb_wallclock() {
     };
     let rope = Rope::from_str(&text);
     drop(text);
+    let rope_len = rope.len();
+    let doc_lines = rope.len_lines(ropey::LineType::LF);
+    let bytes_mib = rope_len as f64 / (1024.0 * 1024.0);
 
-    // 物化整档连续文本（新路径每轮能复用的那一次成本）：`materialize_contiguous`
-    // 一次遍历 = 连续文本 + LF 行数 + 无 ſ/K（no_special_fold）标记。
-    let mut solid = [0f64; 3];
-    let mut text2: std::sync::Arc<String> = std::sync::Arc::new(String::new());
-    let mut doc_lines = 0usize;
-    let mut nsf = false;
-    for slot in solid.iter_mut() {
+    // 「无 ſ/K」探针（仅 ByteFold 候选需要；零拷贝、发现即早停）——物化期判定的替代。
+    let mut probe = [0f64; 3];
+    let mut nsf = true;
+    for slot in probe.iter_mut() {
         let t0 = std::time::Instant::now();
-        let (s, dl, safe) = crate::editor::find::materialize_contiguous(&rope);
+        nsf = rope_no_special_fold(&rope);
         *slot = t0.elapsed().as_secs_f64() * 1000.0;
-        doc_lines = dl;
-        nsf = safe;
-        drop(std::mem::replace(&mut text2, s));
     }
-    solid.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    let len = text2.len();
-    let bytes_mib = len as f64 / (1024.0 * 1024.0);
+    probe.sort_by(|a, b| a.partial_cmp(b).unwrap());
     eprintln!(
         "[P8b] rope bytes={} MiB={:.1} lines={doc_lines} no_special_fold={nsf} \
-         物化 materialize_contiguous 3轮中位={:.1}ms 全量={:.1}/{:.1}/{:.1}",
-        rope.len(),
+         探针 rope_no_special_fold 3轮中位={:.1}ms 全量={:.1}/{:.1}/{:.1} \
+         （终态：零拷贝 chunk 直扫、物化已退役，无全档 Arc<String> 副本/缓存）",
+        rope_len,
         bytes_mib,
-        solid[1],
-        solid[0],
-        solid[1],
-        solid[2]
+        probe[1],
+        probe[0],
+        probe[1],
+        probe[2]
     );
 
     for (q, ww, re) in [
@@ -1007,14 +1005,14 @@ fn probe_p8b_contiguous_126mb_wallclock() {
         let mut st1 = [0f64; 3];
         for (i, slot) in st1.iter_mut().enumerate() {
             let t0 = std::time::Instant::now();
-            let r = scan_contiguous(
-                text2.as_str(),
+            let r = scan_contiguous_rope(
+                &rope,
                 q,
                 opts,
                 FIND_MATCH_CAP,
                 0,
                 0,
-                len,
+                rope_len,
                 doc_lines,
                 FIND_BUCKETS,
                 nsf,
@@ -1042,14 +1040,14 @@ fn probe_p8b_contiguous_126mb_wallclock() {
         let mut all_total = 0usize;
         for (i, slot) in all.iter_mut().enumerate() {
             let t0 = std::time::Instant::now();
-            let r = scan_contiguous(
-                text2.as_str(),
+            let r = scan_contiguous_rope(
+                &rope,
                 q,
                 opts,
                 FIND_MATCH_CAP,
                 0,
                 0,
-                len,
+                rope_len,
                 doc_lines,
                 FIND_BUCKETS,
                 nsf,

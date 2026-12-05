@@ -124,7 +124,7 @@ impl CodeEditor {
             scan_full_landings: Cell::new(0),
             find: crate::editor::find::FindOverlay::default(),
             find_async_inflight: false,
-            find_doc_text_cache: None,
+            find_no_special_fold: None,
             _find_sub: None,
             find_match_bg: ui::theme::Theme::light().colors.editor_find_match_bg.into(),
             find_current_bg: ui::theme::Theme::light()
@@ -323,10 +323,10 @@ impl CodeEditor {
         self.selection = Selection::collapsed(0);
         // 整篇替换 = 文档被换掉：查找匹配表全部失效，关条清高亮（保留 last_query 不重置）。
         self.find.close_bar();
-        // 整篇替换 = 文档在光标下被换掉：find 大档物化文本缓存（134MB 级，键控
-        // (buffer_id,version)）随之失效，立即释放不再滞留到下次重扫/关 tab
-        // （后台在途扫描持 Arc 克隆自保，不依赖本字段；下次扫描按新键重物化）。
-        self.find_doc_text_cache = None;
+        // 整篇替换 = 文档在光标下被换掉：find 大档「无 ſ/K」memo（键控 (buffer_id,version)）
+        // 随之失效，立即复位（后台在途扫描持 rope Arc 克隆自保，不依赖本字段）；
+        // 新文档下次含 s/k 查询再按新键惰性探针。
+        self.find_no_special_fold = None;
         // 整篇替换 = 文档在光标下被换掉：任何进行中的鼠标拖选都失去意义，一并取消。
         // （否则 `set_text` 只收拢选区、却残留 `dragging=true`，宿主切回视图后仅移动
         // 鼠标就从 anchor=0 自动扩选——见 app::tests::*wysiwyg_toggle_off* 回归。

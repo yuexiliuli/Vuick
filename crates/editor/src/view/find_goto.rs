@@ -8,7 +8,7 @@ use gpui::{AppContext, Context, HighlightStyle, Window};
 
 use crate::editor::undo::EditIntent;
 
-use super::{CodeEditor, FindDocTextCache};
+use super::{CodeEditor, FindSpecialFoldMemo};
 
 // -------------------------------------------------------------------------
 // 编辑区内查找（Ctrl+F / F3 / Shift+F3）——接线层：状态机在 `crate::editor::find`，
@@ -319,20 +319,22 @@ impl CodeEditor {
     }
 
     /// 起一轮**大档后台 find 扫描**单飞循环（镜像 `refresh_fold_brackets` 的同款姿势），
-    /// **整档连续单遍扫**（2026-12-05 改成：[`find::scan_contiguous`] 物化整档连续文本
-    /// 单遍匹配，消旧逐行 ropey B-tree 下降税——126MB/3.29M 行 debug ≈26s→秒级）：
+    /// **rope chunk 零拷贝整档扫**（终态架构 P1，2026-12-05：[`find::scan_contiguous_rope`]
+    /// 直接扫 rope 既有 chunk，替代物化整档 `Arc<String>` 再扫——134MB×N 拷贝与物化
+    /// 延迟一并消失，消旧逐行 ropey B-tree 下降税——126MB/3.29M 行 debug ≈26s→秒级）：
     ///
-    /// - **物化 + 缓存**：`rope.to_string()` 产出单个连续 String（按 buffer `(id, version)`
-    ///   键控复用，编辑/换文档才重物化；免每次 query 重物化 134MB）；匹配在其上单遍跑，
-    ///   行号/桶由扫描内置换行簿记器累计（无每行/每命中 O(log) 下降）；
+    /// - **零拷贝 + 无全档缓存**：快照 `buffer.text()`（Arc<Rope> 廉价克隆），在其 chunk
+    ///   上扫描；行数 `buffer.line_count()` O(1)；仅「含 s/k 的忽略大小写 ASCII 字面量」
+    ///   触发一次惰性 `rope_no_special_fold` 探针（memo 键 `(id, version)`，编辑/换文档
+    ///   失效）；每次 query 不再物化/持有整份文本；
     /// - **常见词两阶段观感**：阶段 1 后台单遍扫集满 cap 即回主线程落地「i/200+」（毫秒
     ///   可见），阶段 2 从停点按字节分块续扫 只补精确 total/桶（每块回主线程查代际，
     ///   可及时响应新词），扫到 EOF 后 `land_detailed` 升级「i/精确N」+ 标尺桶密度；
     /// - **稀有词**：命中 < cap → 阶段 1 即扫到 EOF，一次性 `land_detailed`
     ///   （matches + 精确 total + 桶画像）；
-    /// - **字节恒等**：字面量走整档连续 `memmem`/`memchr2`；正则走逐 `\n` 段匹配
-    ///   （保 `^`/`$`/`[^…]` 行语义）——两条路径均与旧逐行逐字节一致（#[test]
-    ///   `contiguous_byte_identical_to_line_scan` 护）。
+    /// - **字节恒等**：字面量走块内 memmem/ByteFold、跨块接缝窗口；正则走逐 `\n` 段跨块
+    ///   装配（保 `^`/`$`/`[^…]` 行语义）——两条路径均与逐行/整档连续逐字节一致（#[test]
+    ///   三方恒等 `contiguous_byte_identical_to_line_scan` / `rope_three_way_identity_*` 护）。
     ///
     /// 不变式（沿用现有机制）：
     /// - **代际合并**：任一落地前 `find.scan_epoch` 已变（改词/编辑/关条）→ 旧结果
@@ -358,7 +360,8 @@ impl CodeEditor {
         }
         cx.spawn(async move |this, cx| {
             'outer: loop {
-                // 快照：代际代号 + 查词/开关/版本/文档 id + 连续文本缓存（Arc 廉价克隆）。
+                // 快照：代际代号 + 查词/开关/版本/文档 id + rope Arc（廉价克隆）+
+                // 行数（O(1)）+ 无 ſ/K memo。
                 let snap = this.update(cx, |this, _| {
                     (
                         this.find.scan_epoch,
@@ -368,10 +371,23 @@ impl CodeEditor {
                         this.find.whole_word,
                         this.buffer.version(),
                         this.buffer.id(),
-                        this.find_doc_text_cache.clone(),
+                        this.buffer.text().clone(),
+                        this.buffer.line_count(),
+                        this.find_no_special_fold,
                     )
                 });
-                let Ok((epoch, query, regex, case_sensitive, whole_word, ver, doc_id, cached)) = snap
+                let Ok((
+                    epoch,
+                    query,
+                    regex,
+                    case_sensitive,
+                    whole_word,
+                    ver,
+                    doc_id,
+                    rope,
+                    doc_lines,
+                    memo,
+                )) = snap
                 else {
                     return;
                 };
@@ -383,39 +399,45 @@ impl CodeEditor {
                     });
                     return;
                 }
-                // 物化整档连续文本：缓存（同 doc+version）命中 → 复用；否则后台
-                // `materialize_contiguous`（`rope.to_string()` 等价 + 顺带 LF 行数 +
-                // 无 ſ/K 标记，一条遍历；134MB 后台承受，缓存一次后续 query 复用），
-                // 回写带守卫（防陈旧覆盖）。
-                let (text, doc_lines, no_special_fold) = match cached {
-                    Some(c) if c.buffer_id == doc_id && c.version == ver => {
-                        (c.text, c.doc_lines, c.no_special_fold)
+                // 「无 ſ/K」判据：仅 ByteFold 候选（含 s/k 的忽略大小写 ASCII 字面量）需要；
+                // 惰性 memo（同 doc+version 复用），未命中则后台探针一次（`rope_no_special_fold`
+                // 零拷贝、发现即早停），回写带 (id,version) 守卫防陈旧覆盖。其余 matcher
+                // （ByteExact / regex / 无 s/k 的 ByteFold）不消费该值，传 true 无影响。
+                let needs_probe = !regex
+                    && !case_sensitive
+                    && query.is_ascii()
+                    && query.bytes().any(|b| matches!(b, b'k' | b'K' | b's' | b'S'));
+                let no_special_fold = if needs_probe {
+                    let hit = memo.filter(|m| m.buffer_id == doc_id && m.version == ver);
+                    match hit {
+                        Some(m) => m.value,
+                        None => {
+                            let value = cx
+                                .background_executor()
+                                .spawn({
+                                    let rope = rope.clone();
+                                    async move {
+                                        crate::editor::find::rope_no_special_fold(&rope)
+                                    }
+                                })
+                                .await;
+                            let _ = this.update(cx, |this, _| {
+                                if this.buffer.id() == doc_id && this.buffer.version() == ver {
+                                    this.find_no_special_fold = Some(FindSpecialFoldMemo {
+                                        buffer_id: doc_id,
+                                        version: ver,
+                                        value,
+                                    });
+                                }
+                            });
+                            value
+                        }
                     }
-                    _ => {
-                        let rope = this.update(cx, |this, _| this.buffer.text().clone());
-                        let Ok(rope) = rope else {
-                            return;
-                        };
-                        let (text, doc_lines, no_special_fold) = cx
-                            .background_executor()
-                            .spawn(async move { crate::editor::find::materialize_contiguous(&rope) })
-                            .await;
-                        let _ = this.update(cx, |this, _| {
-                            if this.buffer.id() == doc_id && this.buffer.version() == ver {
-                                this.find_doc_text_cache = Some(FindDocTextCache {
-                                    buffer_id: doc_id,
-                                    version: ver,
-                                    text: text.clone(),
-                                    doc_lines,
-                                    no_special_fold,
-                                });
-                            }
-                        });
-                        (text, doc_lines, no_special_fold)
-                    }
+                } else {
+                    true
                 };
                 let doc_lines = doc_lines.max(1);
-                let text_len = text.len();
+                let rope_len = rope.len();
                 let cap = crate::editor::find::FIND_MATCH_CAP;
                 let options = crate::editor::find::FindOptions {
                     regex,
@@ -424,25 +446,25 @@ impl CodeEditor {
                     cap: Some(cap),
                 };
 
-                // —— 阶段 1：整档连续单遍扫（collect 前 cap + 行/桶簿记；后台线程）——
+                // —— 阶段 1：rope chunk 零拷贝整档扫（collect 前 cap + 行/桶簿记；后台）——
                 let part = {
-                    let text = text.clone();
+                    let rope = rope.clone();
                     let query = query.clone();
                     cx.background_executor()
                         .spawn(async move {
-                            crate::editor::find::scan_contiguous(
-                                &text,
+                            crate::editor::find::scan_contiguous_rope(
+                                &rope,
                                 &query,
                                 options,
                                 cap,
                                 0,
                                 0,
-                                text_len,
+                                rope_len,
                                 doc_lines,
                                 crate::editor::find::FIND_BUCKETS,
                                 no_special_fold,
-                                true,  // collect_matches
-                                true,  // stop_at_cap
+                                true, // collect_matches
+                                true, // stop_at_cap
                             )
                         })
                         .await
@@ -494,17 +516,17 @@ impl CodeEditor {
                 let mut next_byte = part.next_byte;
                 let mut next_row = part.next_row;
                 loop {
-                    if next_byte >= text_len {
+                    if next_byte >= rope_len {
                         break;
                     }
-                    let to = (next_byte + B_CHUNK_BYTES).min(text_len);
+                    let to = (next_byte + B_CHUNK_BYTES).min(rope_len);
                     let seg = {
-                        let text = text.clone();
+                        let rope = rope.clone();
                         let query = query.clone();
                         cx.background_executor()
                             .spawn(async move {
-                                crate::editor::find::scan_contiguous(
-                                    &text,
+                                crate::editor::find::scan_contiguous_rope(
+                                    &rope,
                                     &query,
                                     options,
                                     cap,

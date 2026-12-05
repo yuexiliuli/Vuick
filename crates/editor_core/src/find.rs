@@ -34,6 +34,11 @@ pub const FIND_MATCH_CAP: usize = 200;
 /// 聚顶不可见）；再密（1024）只增加标记数、对轨道像素（~几百 px）无增益。
 pub const FIND_BUCKETS: usize = 256;
 
+/// 字面量块扫的 needle 长度上限（= rope 一整叶 MAX_TEXT_SIZE，ropey 默认 1024 字符）：
+/// needle < 此值时跨块命中至多跨 1 块界、一个下一叶的 `head` 恒可覆盖 → 边界窗不漏；
+/// ≥ 此值（可跨 ≥2 块界）在 [`scan_contiguous_rope`] 统一退逐行 regex（转义后等价）。
+pub const LITERAL_MAX_NEEDLE: usize = 1024;
+
 /// [`scan_matches_full`] 的**全档扫描产物**（大档后台路径用）：前 ≤cap 匹配（供高亮/
 /// 导航/状态）+ 全文**精确**命中总数 + 全文桶密度画像。
 #[derive(Debug, Clone, PartialEq)]
@@ -457,8 +462,8 @@ enum LineMatcher {
     /// 该子集与 regex `(?i)` 逐字节恒等——ASCII 折叠 ≡ Unicode 简单折叠限于 ASCII 字母，
     /// 而 UTF-8 非 ASCII 字节永不折叠成 ASCII；s/k 特例：Unicode 简单折叠有 `ſ`(U+017F)
     /// →s、`K`(U+212A)→k 两条**非 ASCII→ASCII** 映射，文档含 ſ/K 时 ASCII 折叠 ≠
-    /// Unicode 折叠（须回 regex）。`no_special_fold`（文档不含 ſ/K，[`materialize_contiguous`]
-    /// 物化时顺带判定）成立 → 放行 s/k 走本快路径；不成立 → s/k 词退回 regex 保恒等。
+    /// Unicode 折叠（须回 regex）。`no_special_fold`（文档不含 ſ/K，[`rope_no_special_fold`]
+    /// 探针判定）成立 → 放行 s/k 走本快路径；不成立 → s/k 词退回 regex 保恒等。
     ByteFold {
         needle: Vec<u8>,
         /// 预折叠后的**小写** needle（逐字节比对用；避免每候选重算 needle 侧折叠）。
@@ -966,10 +971,16 @@ pub fn scan_matches_full<S: LineWalker + ?Sized>(
 // 整档**连续文本**扫描（大档后台主路径，2026-12-05）：消「逐行 ropey B-tree 下降」税。
 //
 // 现状根因：旧后台路径（[`scan_span`]/[`RopeLineWalker`]）每行仍做一次 `slice_line`
-// 树下降（debug ≈8µs/行），3.29M 行 ≈26s。新路径先物化整档单个连续 [`String`]
-// （`rope.to_string()`，按 buffer `(id, version)` 缓存复用），直接在其上单遍扫描——
-// 匹配不再按行触发 B-tree，行号/桶由内置的换行簿记器（[`LineMeter`]）随字节前进累计
-// （O(1) 摊还/字节，优于「每命中一次 ropey offset→line O(log)」）。
+// 树下降（debug ≈8µs/行），3.29M 行 ≈26s。两条无 B-tree 下降的路径：
+// - **[`scan_contiguous`]（&str 视图）**：物化整档单个连续 [`String`]（`rope.to_string()`）
+//   后单遍扫——保留作测试/参照包装；
+// - **[`scan_contiguous_rope`]（终态架构 P1，2026-12-05）**：直接扫 rope 既有 chunk
+//   （零拷贝、不物化、`materialize_contiguous` 已退役），行号用 ropey 行度量
+//   `byte_to_line_idx`（O(logN)、不扫字节），whole_word 用文档绝对坐标字符——134MB×N
+//   全档拷贝与 194ms 物化一并消失。低层原文 [`scan_contiguous`] 的 bytes/lines 窗口参
+//   （win_base/accept_from/at_doc_*）是 &str 视图的占位参数；本 rope 路径另有自己的
+//   块间 seam 处理（块内扫 + 边界窗），长字面量（≥ [`LITERAL_MAX_NEEDLE`]）退逐行 regex。
+//   at_doc_*）复用，oracle 三方恒等（chunk == line == contiguous）护字节恒等。
 //
 // 两种匹配模式（与旧逐行路径**逐字节恒等**的决定性设计）：
 // - **字面量快路径**（[`LineMatcher::ByteExact`]/[`ByteFold`]）：整档连续 `memmem`/
@@ -1139,57 +1150,41 @@ fn mem_find_needle(hay: &[u8], needle: &[u8]) -> Option<usize> {
     }
 }
 
-/// 物化整档连续文本 + 预扫（LF 行数、可放开特殊折叠的标记）**一次遍历合一**
-/// （P8 debug 冲刺，2026-12-05）：`rope.to_string()` 等价字节流（逐 chunk `push_str`，
-/// 与 `to_string` 完全一致），同时顺带统计 `\n` 数与「是否含 ſ/K」——省一次 128MB
-/// 二次遍历（debug 下 `iter().filter().count()` 迭代器链 ≈700ms）。
+/// 探测 rope 是否含 ſ(U+017F，UTF-8 `C5 BF`)/K(U+212A，UTF-8 `E2 84 AA`)：
+/// 这是「ASCII 折叠 ≡ Unicode 简单折叠」对 **s/k** 成立的必要充分条件（非 ASCII→ASCII
+/// 的简单折叠只有 ſ→s、K→k 两条），比「全 ASCII」更强的解禁判据：混合中文档也解禁。
+/// 逐 chunk 字节探针（发现即 false 早停；无则 true）；零拷贝、无分配。
 ///
-/// 返回 `(Arc<String>, lf_lines, no_special_fold)`：
-/// - `lf_lines` = `\n` 数 + 1（与 ropey `LineType::LF` 的 `lines_len` 一致）；
-/// - `no_special_fold` = 文本不含 ſ(U+017F，UTF-8 `C5 BF`)/K(U+212A，UTF-8 `E2 84 AA`)
-///   ——这是「ASCII 折叠 ≡ Unicode 简单折叠」对 **s/k** 成立的必要充分条件（非 ASCII→ASCII
-///   的简单折叠只有 ſ→s、K→k 两条），比「全 ASCII」更强的解禁判据：混合中文档也解禁。
-pub fn materialize_contiguous(rope: &ropey::Rope) -> (std::sync::Arc<String>, usize, bool) {
-    let mut text = String::with_capacity(rope.len());
-    let mut newlines = 0usize;
-    let mut no_special_fold = true;
-    // 逐 chunk 构建 + 同一趟字节遍历顺带统计（LF 行数 + 无 ſ/K；摊薄物化成本）。
+/// 「必须先探针定夺 matcher 再开扫」：ByteFold 候选环只访问首字节 lo/hi 位，且融合
+/// 检测在「先扫的后块已按 ByteFold 提交、后块才见 ſ」时会令前块匹配语义已错——故
+/// 探测与扫描分离，只付给含 s/k 的忽略大小写 ASCII 字面量查询，每 `(buffer_id, version)`
+/// 至多一次（memo，见调用侧）。
+pub fn rope_no_special_fold(rope: &Rope) -> bool {
     for chunk in rope.chunks() {
         let bytes = chunk.as_bytes();
-        // 单趟融合预扫：数 `\n` + 检测 ſ(0xC5BF)/K(0xE284AA)。`no_special_fold`
-        // 一旦假即跳过检测（只留计数）；ſ/K 极罕见 → 多数文档检测全程真跑满。
         let mut i = 0usize;
         while i < bytes.len() {
             let b = bytes[i];
-            if b == b'\n' {
-                newlines += 1;
-                i += 1;
-            } else if no_special_fold {
-                if b == 0xC5 && bytes.get(i + 1) == Some(&0xBF) {
-                    no_special_fold = false;
-                    i += 2;
-                } else if b == 0xE2
-                    && bytes.get(i + 1) == Some(&0x84)
-                    && bytes.get(i + 2) == Some(&0xAA)
-                {
-                    no_special_fold = false;
-                    i += 3;
-                } else {
-                    i += 1;
-                }
-            } else {
-                i += 1;
+            if b == 0xC5 && bytes.get(i + 1) == Some(&0xBF) {
+                return false;
             }
+            if b == 0xE2
+                && bytes.get(i + 1) == Some(&0x84)
+                && bytes.get(i + 2) == Some(&0xAA)
+            {
+                return false;
+            }
+            i += 1;
         }
-        text.push_str(chunk);
     }
-    (std::sync::Arc::new(text), newlines + 1, no_special_fold)
+    true
 }
 
 /// 整档连续文本扫描的单段产物（大档后台新路径；供两阶段组合）。
 ///
-/// 与 [`FindScanResult`] 的区别：匹配直接产自**物化连续文本**（`rope.to_string()` 的
-/// 字节串，与 rope 字节一一对位），`matches` 为**绝对**字节区间（升序非重叠）。
+/// 与 [`FindScanResult`] 的区别：匹配直接产自**整档扫描视图**（`[scan_contiguous]`
+/// 的 &str 视图 / `[scan_contiguous_rope]` 的 rope chunk 零拷贝视图，均与 rope 字节
+/// 一一对位），`matches` 为**绝对**字节区间（升序非重叠）。
 /// 行号/桶由扫描内置行号簿记器得出，**不做每行/每命中 ropey O(log) 下降**。
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContiguousScanResult {
@@ -1270,6 +1265,122 @@ fn line_round_up_end(hay: &[u8], end_byte: usize, len: usize) -> usize {
     }
 }
 
+// =====================================================================
+// 终态架构跨块原语（P1 战役）：用于「rope 既有 chunk 零拷贝扫描」。
+// chunk 边界 ≠ 行边界，跨块扫描需在**全局绝对字节坐标**上跨块簿记/滚动。
+// 本组只**新增**原语 + 单测，未接入任何既有扫描路径；Rope 适配器（下一片
+// 扫 `rope.chunks()`）与扫描器接通另行实现。
+// =====================================================================
+
+/// 跨块行号簿记器：监视一段单调前进的**全局绝对字节**扫描位置，统计已越过的 `\n`
+/// 得到当前行号。与 [`LineMeter`]（绑定单个连续切片）的区别：以「chunk 起始绝对
+/// 偏移 + chunk 字节」为入参，只对 `max(scan_to, chunk_start)..up_to_abs` 这一
+/// 局部绝对区间计数——每绝对区间只计一次，跨块不重不漏。调用方须按绝对顺序
+/// 连续覆盖整篇文本（每区间恰好喂到一次）。
+/// 语义与 ropey `LineType::LF` 一致：仅 `\n` 断行、`\r` 留在行内容、尾换行产生幻影空行。
+/// **终端扫描器未消费本器**（行号改走 ropey 行度量 `byte_to_line_idx`，O(logN) 不扫
+/// 字节）；本器保留供跨块簿记单测与后续消费方复用。
+#[cfg(test)]
+struct ChunkMeter {
+    /// 已计到的最新行号（= `scan_to` 所在行）。
+    row: usize,
+    /// 全局绝对字节；`[新建起点, scan_to)` 的 `\n` 已全部计入 `row`。
+    scan_to: usize,
+    /// 当前 `row` 所在行的**全局绝对行首字节偏移**。
+    line_start: usize,
+}
+
+#[cfg(test)]
+impl ChunkMeter {
+    fn new(start_byte: usize, start_row: usize) -> Self {
+        Self {
+            row: start_row,
+            scan_to: start_byte,
+            line_start: start_byte,
+        }
+    }
+
+    /// 只把 `[max(self.scan_to, chunk_start), up_to_abs)` 区间内的 `\n` 计入（绝对坐标）。
+    /// `chunk_bytes` 覆盖 `[chunk_start, chunk_start + chunk_bytes.len())`；
+    /// `up_to_abs` 须落在 chunk 范围内（含等于 chunk 末尾）。重喂已计区间 → 不重计。
+    fn advance_chunk(&mut self, chunk_start: usize, chunk_bytes: &[u8], up_to_abs: usize) {
+        let from = self.scan_to.max(chunk_start);
+        if from >= up_to_abs {
+            return; // 区间为空（重喂/已计过）→ 不重计
+        }
+        debug_assert!(
+            up_to_abs <= chunk_start + chunk_bytes.len(),
+            "up_to_abs 越出 chunk 范围"
+        );
+        let seg_end = up_to_abs - chunk_start;
+        let mut abs = from;
+        while abs < up_to_abs {
+            let rel = abs - chunk_start;
+            match mem_find_byte(&chunk_bytes[rel..seg_end], b'\n') {
+                Some(r) => {
+                    self.row += 1;
+                    abs += r + 1;
+                    self.line_start = abs;
+                }
+                None => break,
+            }
+        }
+        self.scan_to = up_to_abs;
+    }
+}
+
+/// 块源：按需产出「(全局起始字节偏移, 块内容)」。Rope 适配器（下一片扫
+/// `rope.chunks()`）实现之；测试用 tiny chunk 手工构造。块须按绝对顺序连续覆盖。
+trait ChunkSource {
+    fn next_chunk(&mut self) -> Option<(usize, &[u8])>;
+}
+
+/// 从全局绝对字节 `pos` 起（`pos` 落在某块内/块间皆可），跨块找下一个 `\n` 的
+/// **绝对位置**（不含 `\n`）。滚到整篇结尾都无 `\n` → `None`（= 真文档尾；与
+/// 「当前窗口暂无」显式区分）。实现：按需从 `src` 拉块，直到覆盖 `pos` 所在块，
+/// 再在其后（含跨块继续拉）找 `\n`。
+fn rolling_line_end_abs<S: ChunkSource>(src: &mut S, pos: usize) -> Option<usize> {
+    while let Some((start, bytes)) = src.next_chunk() {
+        let end = start + bytes.len();
+        if end <= pos {
+            continue; // 整块在 pos 之前
+        }
+        // 本块覆盖 pos（或 pos 落在块间空档时从本块首开始扫）
+        let rel = pos.saturating_sub(start);
+        if let Some(r) = mem_find_byte(&bytes[rel..], b'\n') {
+            return Some(start + rel + r);
+        }
+        // 本块无 \n → 下一块（下一页块 rel=0，跨块续找）
+    }
+    None
+}
+
+/// 把全局绝对字节 `end_abs` 上取到「该行行尾 `\n` 之后的字节偏移」（绝对、行对齐）：
+/// 返回 = 下一个 `\n` 的绝对位置 +1；无 `\n` → `None`（= 文档尾，保持在 len 不前进
+/// 则上取到 len）。承诺：续扫可从返回的偏移直接开始，绝不切到某命中中间。
+fn rolling_round_up_line<S: ChunkSource>(src: &mut S, end_abs: usize) -> Option<usize> {
+    rolling_line_end_abs(src, end_abs).map(|e| e + 1)
+}
+
+/// 绝对字节偏移 `at`（字符边界）**左侧紧邻**字符（文档绝对坐标，不受窗口切片/多字节
+/// pad 影响）；`at == 0` → `None`。ropey 直读实现（`byte_to_char_idx` + `char`，
+/// O(log N) 每次；先求对，优化晚做）。
+fn rope_char_before(rope: &Rope, at: usize) -> Option<char> {
+    if at == 0 {
+        return None;
+    }
+    let ci = rope.byte_to_char_idx(at);
+    Some(rope.char(rope.char_to_byte_idx(ci - 1)))
+}
+
+/// 绝对字节偏移 `at`（字符边界）**右侧首**字符；`at >= rope.len()` → `None`。
+fn rope_char_after(rope: &Rope, at: usize) -> Option<char> {
+    if at >= rope.len() {
+        return None;
+    }
+    Some(rope.char(at))
+}
+
 /// 字面量整档**连续单遍**扫描（ByteExact/ByteFold）：在 `[start_byte, probe_end)` 上
 /// `memmem`/`memchr2`+折叠推进，行号/桶由 [`LineMeter`] 累计，无逐行 B-tree 下降。
 /// `stop_at_cap` 集满 cap 时把「cap 触发行」完整计数后停到其下一行行首（与旧逐行
@@ -1285,11 +1396,19 @@ fn scan_contiguous_bytes(
     start_byte: usize,
     start_row: usize,
     probe_end: usize,
+    // 终态架构窗口切片参数（P1）：win_base = 本窗口 [0] 相对全局文档的字节偏移（字节恒等判定/行号簿记基址）；
+    // accept_from = 只把 start >= accept_from（全局坐标）的命中计入 matches/统计；at_doc_start/at_doc_end
+    // 供 whole_word 判定用（本窗口是否整篇文档首/尾，本片只传参占位、后续切片消费）。
+    win_base: usize,
+    accept_from: usize,
+    at_doc_start: bool,
+    at_doc_end: bool,
     doc_lines: usize,
     bucket_count: usize,
     collect_matches: bool,
     stop_at_cap: bool,
 ) -> ContiguousScanResult {
+    let _ = (win_base, at_doc_start, at_doc_end); // 本片占位：窗口切片换算/whole_word 消费留待后续切片
     let div = doc_lines.max(1);
     let hay = text.as_bytes();
     let len = hay.len();
@@ -1325,6 +1444,12 @@ fn scan_contiguous_bytes(
     let mut cap_line_end: Option<usize> = None;
     loop {
         let Some((s, e)) = find_next(pos) else { break };
+        if s < accept_from {
+            // 命中 start 处于前序窗口已处理区（全局坐标 < accept_from）→ 跳过：不推进 LineMeter、
+            // 不计入统计/桶、不触发 cap（不去重、不计）。
+            pos = e;
+            continue;
+        }
         if let Some(cle) = cap_line_end {
             if s >= cle {
                 break; // 已越过 cap 触发行 → 停止（该行已被完整计数）
@@ -1381,11 +1506,18 @@ fn scan_contiguous_lines(
     start_byte: usize,
     start_row: usize,
     probe_end: usize,
+    // 窗口切片参数（P1）：win_base = 本窗口 [0] 全局偏移（seg/row 全局坐标换算基址）；accept_from =
+    // 只计入 start >= accept_from 的命中；at_doc_start/at_doc_end 供 whole_word 判定（本片占位、后续切片消费）。
+    win_base: usize,
+    accept_from: usize,
+    at_doc_start: bool,
+    at_doc_end: bool,
     doc_lines: usize,
     bucket_count: usize,
     collect_matches: bool,
     stop_at_cap: bool,
 ) -> ContiguousScanResult {
+    let _ = (win_base, at_doc_start, at_doc_end); // 本片占位：窗口切片换算/whole_word 消费留待后续切片
     let div = doc_lines.max(1);
     let hay = text.as_bytes();
     let len = hay.len();
@@ -1404,11 +1536,13 @@ fn scan_contiguous_lines(
         for m in LineMatches::new(matcher, &text[seg..nl], whole_word) {
             let s = seg + m.start;
             let e = seg + m.end;
-            let tb = (row.saturating_mul(bucket_count) / div).min(bucket_count - 1);
-            buckets[tb] += 1;
-            total += 1;
-            if collect_matches && matches.len() < cap {
-                matches.push(s..e);
+            if s >= accept_from {
+                let tb = (row.saturating_mul(bucket_count) / div).min(bucket_count - 1);
+                buckets[tb] += 1;
+                total += 1;
+                if collect_matches && matches.len() < cap {
+                    matches.push(s..e);
+                }
             }
         }
         seg = (nl + 1).min(len);
@@ -1478,6 +1612,10 @@ pub fn scan_contiguous(
             start_byte,
             start_row,
             probe_end,
+            start_byte, // win_base = 本窗口 [0] 相对全局文档偏移（本片：整档扫描起点）
+            start_byte, // accept_from = 只计入 start >= 该值命中（本片：起点起全部计入，恒等转发）
+            start_byte == 0, // at_doc_start = 本窗口是否整档起点
+            end_byte == text.len(), // at_doc_end = 本窗口是否到达整档末尾
             doc_lines,
             bucket_count,
             collect_matches,
@@ -1498,6 +1636,10 @@ pub fn scan_contiguous(
             start_byte,
             start_row,
             probe_end,
+            start_byte, // win_base = 本窗口 [0] 相对全局文档偏移（本片：整档扫描起点）
+            start_byte, // accept_from = 只计入 start >= 该值命中（本片：起点起全部计入，恒等转发）
+            start_byte == 0, // at_doc_start = 本窗口是否整档起点
+            end_byte == text.len(), // at_doc_end = 本窗口是否到达整档末尾
             doc_lines,
             bucket_count,
             collect_matches,
@@ -1511,6 +1653,544 @@ pub fn scan_contiguous(
             start_byte,
             start_row,
             probe_end,
+            start_byte, // win_base = 本窗口 [0] 相对全局文档偏移（本片：整档扫描起点）
+            start_byte, // accept_from = 只计入 start >= 该值命中（本片：起点起全部计入，恒等转发）
+            start_byte == 0, // at_doc_start = 本窗口是否整档起点
+            end_byte == text.len(), // at_doc_end = 本窗口是否到达整档末尾
+            doc_lines,
+            bucket_count,
+            collect_matches,
+            stop_at_cap,
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// rope chunk 零拷贝整档扫描（终态架构 P1，2026-12-05）——替代「物化整档 Arc<String>
+// 再扫」：直接在 rope 既有 chunk（连续 &str 段）上扫描，块内零拷贝；跨块接缝用
+// 「块内扫（完全落块内命中）+ 边界小窗（块尾窄带 ++ 下一块头，≤2·needle_len）」处理；
+// 行号用 ropey 行度量 `byte_to_line_idx`（O(logN)、不逐字节数 `\n`）；whole_word 边界
+// 用文档绝对坐标字符（[`rope_char_before`]/[`rope_char_after`]）；长字面量
+// （≥ [`LITERAL_MAX_NEEDLE`] = 一整叶）退逐行 regex（跨 ≥2 块界恒等不破）。与逐行 / 整档
+// 连续扫描逐字节恒等（oracle 三方恒等 chunk == line == contiguous 护）。
+// 连续扫描逐字节恒等（oracle 三方恒等 chunk == line == contiguous 护；本模块注释
+// :965-997 的恒等论证在本路径同构成立）。
+// ---------------------------------------------------------------------------
+
+/// Rope 块源：把 `rope.chunks_at(start)` 块流适配成 [`ChunkSource`]
+/// （[`rolling_line_end_abs`]/[`rolling_round_up_line`] 跨块滚动行尾用）。
+struct RopeChunkSource<'a> {
+    iter: ropey::iter::Chunks<'a>,
+    next_start: usize,
+}
+
+impl<'a> RopeChunkSource<'a> {
+    fn new(rope: &'a Rope, start: usize) -> Self {
+        let (iter, start0) = rope.chunks_at(start);
+        Self { iter, next_start: start0 }
+    }
+}
+
+impl ChunkSource for RopeChunkSource<'_> {
+    fn next_chunk(&mut self) -> Option<(usize, &[u8])> {
+        let c = self.iter.next()?;
+        let out = (self.next_start, c.as_bytes());
+        self.next_start += c.len();
+        Some(out)
+    }
+}
+
+/// whole_word 词边界（rope 版）：与 [`is_valid_word_match`] 逐句一致，只是行首/行尾
+/// 判断的「行界」换成文档绝对坐标（s==0 → `rope_char_before` 为 None；e==len → 右侧
+/// 为 None）。命中不含 `\n`（query 已拒换行），命中所处行即其所在行，文档首/尾是行
+/// 首/行尾的上界——语义逐字节不变。
+fn rope_is_valid_word_match(rope: &Rope, s: usize, e: usize) -> bool {
+    let left_ok = s == 0
+        || rope_char_before(rope, s).is_none_or(|c| !crate::movement::is_word_char(c))
+        || (s < e
+            && rope_char_after(rope, s).is_none_or(|c| !crate::movement::is_word_char(c)));
+    let right_ok = e == rope.len()
+        || rope_char_after(rope, e).is_none_or(|c| !crate::movement::is_word_char(c))
+        || (s < e
+            && rope_char_before(rope, e).is_none_or(|c| !crate::movement::is_word_char(c)));
+    left_ok && right_ok
+}
+
+/// 有效扫描上界：cap 已触发 → cap 行尾位置；否则 → `stop_abs`（本段行对齐硬停点）。
+/// 纯函数（不捕获借用），供 rope 扫描器在 cap 触发后即时收窄上界用。
+#[inline]
+fn scan_bound(cap_line_end: &Option<usize>, stop_abs: usize) -> usize {
+    cap_line_end.unwrap_or(usize::MAX).min(stop_abs)
+}
+
+/// 字面量 rope chunk 扫描（ByteExact/ByteFold）主循环：在 `[start_byte, stop_abs)` 上扫
+/// （`stop_abs` 已行对齐）。每块「块内扫」收完全落块内的命中（零拷贝 memmem/memchr2），
+/// 「边界小窗」收起点在块内、终点越过块缝的命中（含下一块头字节）；命中起点只从各块
+/// 自己的接受区收一次，`pos`（下一候选起点）**跨块携带至命中尾**,绝不重置为块首 →
+/// 前块跨缝命中占据的区间不被重扫重收（不重不漏,与整档单遍一致）。
+#[allow(clippy::too_many_arguments)]
+fn scan_rope_literal(
+    rope: &Rope,
+    needle: &[u8],
+    needle_low: &[u8],
+    fold: Option<(u8, u8)>,
+    whole_word: bool,
+    cap: usize,
+    start_byte: usize,
+    start_row: usize,
+    stop_abs: usize,
+    doc_lines: usize,
+    bucket_count: usize,
+    collect_matches: bool,
+    stop_at_cap: bool,
+) -> ContiguousScanResult {
+    let n = needle.len();
+    let len = rope.len();
+    let div = doc_lines.max(1);
+    let mut matches = Vec::with_capacity(if collect_matches { 64 } else { 0 });
+    let mut total = 0usize;
+    let mut buckets = vec![0u32; bucket_count.max(1)];
+    // 行号直接查 ropey 行度量（`byte_to_line_idx`，O(logN) 树下行、不扫字节；workspace
+    // 已启用 `metric_lines_lf`）——每命中一次、无逐字节计数，debug/release 都便宜。
+    let line_row = |s: usize| rope.byte_to_line_idx(s, ropey::LineType::LF);
+    let mut pos = start_byte;
+    let mut next_byte = stop_abs.min(len);
+    let mut at_cap = false;
+    // cap 触发行**下一行行首**（= 触发行 `\n` 之后，行对齐、即 `next_byte`；无尾换行 →
+    // len）。设后「整行完整计数后停」：此后只计命中、不收集，命中 `s ≥ 该界` 即停。
+    let mut cap_line_end_abs: Option<usize> = None;
+
+    if start_byte >= len {
+        return ContiguousScanResult {
+            matches,
+            total,
+            buckets,
+            at_cap: false,
+            next_byte: start_byte.min(len),
+            next_row: start_row,
+        };
+    }
+
+    let (mut iter, first_start) = rope.chunks_at(start_byte);
+    let mut cs = first_start;
+    let mut cur: Option<&str> = iter.next();
+    let mut next: Option<&str> = iter.next();
+    // 边界窗复用缓冲（跨块扫全程单次分配；131k 块不应各自堆分配）。
+    let mut win: Vec<u8> = Vec::new();
+
+    'outer: while let Some(chunk) = cur {
+        let ce = cs + chunk.len();
+        let bytes = chunk.as_bytes();
+        // 本块真实扫描起点 = max(pos, cs)（pos 可能 < cs：前块尾已扫完且无命中）。
+        pos = pos.max(cs);
+        if pos >= scan_bound(&cap_line_end_abs, stop_abs) {
+            break 'outer;
+        }
+        if pos >= ce {
+            // 本块已被前块跨缝命中含括（pos 越过本块）→ 推进下一块
+            cur = next;
+            cs = ce;
+            next = iter.next();
+            continue 'outer;
+        }
+        // —— 块内扫：起点 ∈ [pos, ce)、命中完全落块内（start+n ≤ ce）——
+        let chunk_len = bytes.len();
+        let mut local = pos - cs;
+        loop {
+            if local + n > chunk_len {
+                break; // 余下不足以「完全落块内」→ 交给边界窗
+            }
+            let candidate: Option<usize> = match fold {
+                None => mem_find_needle(&bytes[local..], needle).map(|f| local + f),
+                Some((lo, hi)) => {
+                    let mut p = local;
+                    let mut found = None;
+                    while p + n <= chunk_len {
+                        match mem_find_byte2(&bytes[p..], lo, hi) {
+                            Some(f) => {
+                                if fold_eq(&bytes[p..], f, needle_low) {
+                                    found = Some(p + f);
+                                    break;
+                                }
+                                p += f + 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    found
+                }
+            };
+            let Some(rel) = candidate else {
+                break;
+            };
+            let s = cs + rel;
+            let e = s + n;
+            if s >= scan_bound(&cap_line_end_abs, stop_abs) {
+                break 'outer; // 已越出本段上界（cap 行尾 / stop_abs）
+            }
+            if whole_word && !rope_is_valid_word_match(rope, s, e) {
+                local = rel + n; // 被滤候选同样推进到命中尾（非重叠）
+                continue;
+            }
+            let r = line_row(s);
+            let tb = (r.saturating_mul(bucket_count) / div).min(bucket_count - 1);
+            buckets[tb] += 1;
+            total += 1;
+            let collecting = collect_matches && cap_line_end_abs.is_none() && matches.len() < cap;
+            if collecting {
+                matches.push(s..e);
+            }
+            pos = e;
+            local = rel + n;
+            if stop_at_cap && cap_line_end_abs.is_none() && matches.len() >= cap {
+                // 集满 cap：触发行下一行行首 = `line_to_byte_idx(r+1)`（O(logN) 度量；无尾
+                // 换行 → len）→ 此后整行剩余命中只计不收集、越过该界即停。
+                cap_line_end_abs = Some(
+                    rope.line_to_byte_idx(r + 1, ropey::LineType::LF).min(len),
+                );
+                at_cap = true;
+            }
+        }
+        // —— 边界窗：只扫「起点在 [wstart, ce)、终点越过块缝」的命中（数量 ≤ n-1 字节
+        // 的窄带 ++ 下一块头），不整块尾拷贝；整块内已扫起点 < ce 的完全落块命中。
+        if pos < ce && pos < scan_bound(&cap_line_end_abs, stop_abs) {
+            let head: &[u8] = next
+                .map(|s| &s.as_bytes()[..s.as_bytes().len().min(n)])
+                .unwrap_or(&[]);
+            let wstart = pos.max(ce.saturating_sub(n.saturating_sub(1)));
+            win.clear();
+            win.extend_from_slice(&bytes[(wstart - cs)..]);
+            win.extend_from_slice(head);
+            let win_base = wstart;
+            let mut lp = 0usize;
+            loop {
+                if win_base + lp + n > win_base + win.len() || win_base + lp >= scan_bound(&cap_line_end_abs, stop_abs) {
+                    break;
+                }
+                let candidate: Option<usize> = match fold {
+                    None => mem_find_needle(&win[lp..], needle).map(|f| lp + f),
+                    Some((lo, hi)) => {
+                        let mut p = lp;
+                        let mut found = None;
+                        loop {
+                            match mem_find_byte2(&win[p..], lo, hi) {
+                                Some(f) => {
+                                    if fold_eq(&win[p..], f, needle_low) {
+                                        found = Some(p + f);
+                                        break;
+                                    }
+                                    p += f + 1;
+                                }
+                                None => break,
+                            }
+                        }
+                        found
+                    }
+                };
+                let Some(f) = candidate else {
+                    break;
+                };
+                let s = win_base + f;
+                let e = s + n;
+                if s >= scan_bound(&cap_line_end_abs, stop_abs) {
+                    break;
+                }
+                if s >= ce {
+                    break; // 起点已入下一块 → 归下一块扫
+                }
+                if whole_word && !rope_is_valid_word_match(rope, s, e) {
+                    lp = f + n;
+                    continue;
+                }
+                let r = line_row(s);
+                let tb = (r.saturating_mul(bucket_count) / div).min(bucket_count - 1);
+                buckets[tb] += 1;
+                total += 1;
+                let collecting =
+                    collect_matches && cap_line_end_abs.is_none() && matches.len() < cap;
+                if collecting {
+                    matches.push(s..e);
+                }
+                pos = e;
+                lp = f + n;
+                if stop_at_cap && cap_line_end_abs.is_none() && matches.len() >= cap {
+                    cap_line_end_abs = Some(
+                        rope.line_to_byte_idx(r + 1, ropey::LineType::LF).min(len),
+                    );
+                    at_cap = true;
+                }
+            }
+        }
+        cur = next;
+        cs = ce;
+        next = iter.next();
+    }
+
+    if let Some(cle) = cap_line_end_abs {
+        next_byte = cle.min(len);
+    }
+    let next_row = line_row(next_byte);
+    ContiguousScanResult {
+        matches,
+        total,
+        buckets,
+        at_cap,
+        next_byte,
+        next_row,
+    }
+}
+
+/// 正则 rope chunk 扫描（LineMatcher::Regex）：逐 `\n` 行跨块装配（单块行零拷贝借用、
+/// 跨块行 scratch 装配），每完整行跑 [`LineMatches`]（保 `^/$/[^…]` 行语义与 whole_word
+/// 后滤、滤零长）。单趟遍历（无每行 B-tree 下降）；cap 行整行计数（逐行处理天然整行）。
+#[allow(clippy::too_many_arguments)]
+fn scan_rope_regex(
+    rope: &Rope,
+    matcher: &LineMatcher,
+    whole_word: bool,
+    cap: usize,
+    start_byte: usize,
+    start_row: usize,
+    stop_abs: usize,
+    doc_lines: usize,
+    bucket_count: usize,
+    collect_matches: bool,
+    stop_at_cap: bool,
+) -> ContiguousScanResult {
+    let len = rope.len();
+    let div = doc_lines.max(1);
+    let mut matches: Vec<Range<usize>> = Vec::with_capacity(if collect_matches { 64 } else { 0 });
+    let mut total = 0usize;
+    let mut buckets = vec![0u32; bucket_count.max(1)];
+    let mut at_cap = false;
+    let mut next_byte = stop_abs.min(len);
+    let mut row = start_row;
+    let mut line_start_abs = start_byte;
+    let mut cap_line_end_abs: Option<usize> = None;
+
+    if start_byte >= len {
+        return ContiguousScanResult {
+            matches,
+            total,
+            buckets,
+            at_cap: false,
+            next_byte: start_byte.min(len),
+            next_row: start_row,
+        };
+    }
+
+    let (mut iter, first_start) = rope.chunks_at(start_byte);
+    let mut cs = first_start;
+    let mut cur: Option<&str> = iter.next();
+    // 跨块行装配缓冲（单块行零拷贝借用、不占缓冲）
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut seek = start_byte; // 下一 `\n` 搜索起点（绝对）
+
+    // 逐行账务（宏展开避免闭包捕获借用冲突）：每完整行跑 LineMatches 后累计。
+    macro_rules! regex_line {
+        ($line:expr, $la:expr, $r:expr) => {{
+            for m in LineMatches::new(matcher, $line, whole_word) {
+                let s = $la + m.start;
+                let e = $la + m.end;
+                let tb = ($r.saturating_mul(bucket_count) / div).min(bucket_count - 1);
+                buckets[tb] += 1;
+                total += 1;
+                if collect_matches && cap_line_end_abs.is_none() && matches.len() < cap {
+                    matches.push(s..e);
+                }
+            }
+        }};
+    }
+
+    'outer: while let Some(chunk) = cur {
+        let ce = cs + chunk.len();
+        let bytes = chunk.as_bytes();
+        if seek >= scan_bound(&cap_line_end_abs, stop_abs) {
+            break 'outer;
+        }
+        if seek >= ce {
+            cur = iter.next();
+            cs = ce;
+            continue 'outer;
+        }
+        let mut rel = seek - cs;
+        loop {
+            if cs + rel >= scan_bound(&cap_line_end_abs, stop_abs) {
+                break 'outer;
+            }
+            match mem_find_byte(&bytes[rel..], b'\n') {
+                Some(r) => {
+                    let ln_abs = cs + rel + r;
+                    if ln_abs >= scan_bound(&cap_line_end_abs, stop_abs) {
+                        break 'outer; // 行尾已越出本段上界（bound 行对齐，恒小于即正常）
+                    }
+                    // 行文本 [line_start_abs, ln_abs)：单块行借用 / 跨块行装配
+                    if line_buf.is_empty() && line_start_abs >= cs {
+                        let line = &chunk[line_start_abs - cs..rel + r];
+                        regex_line!(line, line_start_abs, row);
+                    } else {
+                        line_buf.extend_from_slice(&bytes[rel..rel + r]);
+                        let line = String::from_utf8(std::mem::take(&mut line_buf))
+                            .expect("rope 为合法 UTF-8");
+                        regex_line!(&line, line_start_abs, row);
+                    }
+                    row += 1;
+                    seek = ln_abs + 1;
+                    line_start_abs = ln_abs + 1;
+                    rel = rel + r + 1;
+                    // cap：逐行整行处理完才判满 → 触发行整行已完整计数
+                    if stop_at_cap && cap_line_end_abs.is_none() && matches.len() >= cap {
+                        cap_line_end_abs = Some(ln_abs);
+                        at_cap = true;
+                        break 'outer;
+                    }
+                    if seek >= scan_bound(&cap_line_end_abs, stop_abs) || cs + rel >= ce {
+                        break;
+                    }
+                }
+                None => {
+                    // 本块余段无 `\n` → 并入跨块行缓冲（行跨块续到下块）
+                    line_buf.extend_from_slice(&bytes[rel..]);
+                    seek = ce;
+                    break;
+                }
+            }
+        }
+        cur = iter.next();
+        cs = ce;
+    }
+
+    // 文档尾：最后一行无尾 `\n` → 处理 [line_start_abs, len)
+    if line_start_abs < len && line_start_abs < scan_bound(&cap_line_end_abs, stop_abs) {
+        if line_buf.is_empty() {
+            // 借自最后一块（尾部仅一次 O(logN) 下降，不逐行）
+            let owned = rope.slice(line_start_abs..len).to_string();
+            regex_line!(&owned, line_start_abs, row);
+        } else {
+            let line = String::from_utf8(std::mem::take(&mut line_buf)).expect("rope 为合法 UTF-8");
+            regex_line!(&line, line_start_abs, row);
+        }
+    }
+
+    if let Some(cle) = cap_line_end_abs {
+        next_byte = (cle + 1).min(len);
+        // `row` 已逐 \n 递增到触发行行尾下一行（cap 行整行处理完才 break）→ 即 stop 行号
+    }
+    ContiguousScanResult {
+        matches,
+        total,
+        buckets,
+        at_cap,
+        next_byte,
+        next_row: row,
+    }
+}
+
+/// **rope 既有 chunk 零拷贝整档扫描**（大档两阶段后台主入口；终态架构替代
+/// [`scan_contiguous`] 的物化整档再扫）。
+///
+/// 与逐行 / 整档连续扫描逐字节恒等（oracle `contiguous_byte_identical_to_line_scan`
+/// 演进三方恒等护）。字面量走 [`scan_rope_literal`]（块内零拷贝 + 边界小窗），正则走
+/// [`scan_rope_regex`]（逐 `\n` 行跨块装配）。`start_byte/start_row` 行对齐（首段 0/0；
+/// 续扫取上一段 `next_byte`）；`end_byte` = 本段上界（调用方 +16MiB 提示）；内部把
+/// `end_byte` 跨块上取到真行尾+1 作硬停点（`stop_abs`）,与整档连续扫描分块续扫语义
+/// 一致（停止点行对齐、绝不切到某命中中间）。
+#[allow(clippy::too_many_arguments)]
+pub fn scan_contiguous_rope(
+    rope: &Rope,
+    query: &str,
+    options: FindOptions,
+    cap: usize,
+    start_byte: usize,
+    start_row: usize,
+    end_byte: usize,
+    doc_lines: usize,
+    bucket_count: usize,
+    no_special_fold: bool,
+    collect_matches: bool,
+    stop_at_cap: bool,
+) -> ContiguousScanResult {
+    let bucket_count = bucket_count.max(1);
+    let len = rope.len();
+    let empty_default = || ContiguousScanResult {
+        matches: Vec::new(),
+        total: 0,
+        buckets: vec![0; bucket_count],
+        at_cap: false,
+        next_byte: end_byte.min(len),
+        next_row: start_row,
+    };
+    if query.is_empty() || query.contains(['\n', '\r']) {
+        return empty_default();
+    }
+    // 长字面量（needle ≥ 一整 rope 叶）不走字面量块扫：其命中可跨 ≥2 块界，而字面量
+    // 边界窗的 `head` 只取下一块前 n 字节（n ≤ 叶长时一个下一叶足够；n ≥ 叶长时不够）
+    // → 漏扫。退回逐行 regex（`regex::escape` 后正则等级等价、逐行跨块装配等价，字节
+    // 恒等不破；现实长 needle 只落单行内，逐行扫描亦等价）。
+    let matcher = if !options.regex && query.len() >= LITERAL_MAX_NEEDLE {
+        let source = regex::escape(query);
+        regex::RegexBuilder::new(&source)
+            .case_insensitive(!options.case_sensitive)
+            .build()
+            .ok()
+            .map(LineMatcher::Regex)
+    } else {
+        LineMatcher::build(query, options, no_special_fold)
+    };
+    let Some(matcher) = matcher else {
+        return empty_default(); // 非法正则 → 0 命中、不 panic
+    };
+    let end = end_byte.min(len);
+    let mut src = RopeChunkSource::new(rope, end);
+    let stop_abs = rolling_round_up_line(&mut src, end)
+        .map(|e| e.min(len))
+        .unwrap_or(len)
+        .min(len)
+        .max(start_byte);
+    match &matcher {
+        LineMatcher::ByteExact { needle } => scan_rope_literal(
+            rope,
+            needle,
+            needle,
+            None,
+            options.whole_word,
+            cap,
+            start_byte,
+            start_row,
+            stop_abs,
+            doc_lines,
+            bucket_count,
+            collect_matches,
+            stop_at_cap,
+        ),
+        LineMatcher::ByteFold {
+            needle,
+            needle_low,
+            lo,
+            hi,
+        } => scan_rope_literal(
+            rope,
+            needle,
+            needle_low,
+            Some((*lo, *hi)),
+            options.whole_word,
+            cap,
+            start_byte,
+            start_row,
+            stop_abs,
+            doc_lines,
+            bucket_count,
+            collect_matches,
+            stop_at_cap,
+        ),
+        LineMatcher::Regex(_) => scan_rope_regex(
+            rope,
+            &matcher,
+            options.whole_word,
+            cap,
+            start_byte,
+            start_row,
+            stop_abs,
             doc_lines,
             bucket_count,
             collect_matches,
@@ -3012,6 +3692,486 @@ mod tests {
             buckets.iter().sum::<u32>() as usize,
             total,
             "桶合计 = total"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // 终态架构跨块原语（ChunkMeter / rolling_* / rope_char_*）
+    // -----------------------------------------------------------------
+
+    /// 测试用 tiny chunk 源：把文本按固定宽度切成若干块并记录起始绝对偏移。
+    struct TinyChunkSource {
+        chunks: Vec<(usize, Vec<u8>)>,
+        idx: usize,
+    }
+
+    impl TinyChunkSource {
+        fn new(text: &str, width: usize) -> Self {
+            let bytes = text.as_bytes();
+            let mut chunks = Vec::new();
+            let mut start = 0;
+            for c in bytes.chunks(width) {
+                chunks.push((start, c.to_vec()));
+                start += c.len();
+            }
+            Self { chunks, idx: 0 }
+        }
+    }
+
+    impl ChunkSource for TinyChunkSource {
+        fn next_chunk(&mut self) -> Option<(usize, &[u8])> {
+            let (start, bytes) = self.chunks.get(self.idx)?;
+            self.idx += 1;
+            Some((*start, bytes))
+        }
+    }
+
+    /// 用给定宽度把整篇文本按块喂给 [`ChunkMeter`]，直至扫完，返回 meter。
+    fn meter_scan_all(text: &str, width: usize) -> ChunkMeter {
+        let mut meter = ChunkMeter::new(0, 0);
+        let bytes = text.as_bytes();
+        let mut start = 0;
+        for c in bytes.chunks(width) {
+            meter.advance_chunk(start, c, start + c.len());
+            start += c.len();
+        }
+        meter
+    }
+
+    #[test]
+    fn meter_tiny_chunks_newline_on_boundary_and_multiblock_line() {
+        // 文本："ab" "\n" "cd" "\n" "ef" "\n" "\n" "zzz"（字节索引：
+        // 0a 1b 2\n 3c 4d 5\n 6e 7f 8\n 9\n 10z 11z 12z）
+        // 宽度 2 的块：[\0,2)="ab"、[2,4)="\nc"、[4,6)="d\n"、[6,8)="ef"、
+        // [8,10)="\n\n"、[10,12)="zz"、[12,13)="z"——两个 \n 恰在块边界（2、8）。
+        let text = "ab\ncd\nef\n\nzzz";
+        let mut meter = ChunkMeter::new(0, 0);
+        let bytes = text.as_bytes();
+        let starts = [0usize, 2, 4, 6, 8, 10, 12];
+        let expect: [(usize, usize, usize); 7] = [
+            // (扫描后 scan_to, row, line_start)
+            (2, 0, 0),   // chunk0 "ab" 无 \n
+            (4, 1, 3),   // chunk1 "\nc"：\n@2 → row1，行1（"cd"）行首 3
+            (6, 2, 6),   // chunk2 "d\n"：\n@5 → row2，行2（"ef"）行首 6
+            (8, 2, 6),   // chunk3 "ef" 无 \n
+            (10, 4, 10), // chunk4 "\n\n"：\n@8、\n@9 → row4，行4（"zzz"）行首 10
+            (12, 4, 10), // chunk5 "zz" 无 \n
+            (13, 4, 10), // chunk6 "z" 无 \n
+        ];
+        for (i, c) in bytes.chunks(2).enumerate() {
+            let s = starts[i];
+            meter.advance_chunk(s, c, s + c.len());
+            assert_eq!(
+                (meter.scan_to, meter.row, meter.line_start),
+                expect[i],
+                "第 {} 块后状态",
+                i
+            );
+        }
+        // 全篇 5 行（末行 "zzz"）→ 末行行号 4、行首 10。
+        assert_eq!(meter.row, 4);
+        assert_eq!(meter.line_start, 10);
+
+        // 与 ropey 逐行（LF）语义对齐。
+        use crate::rope_ext::RopeExt;
+        let rope = ropey::Rope::from(text);
+        assert_eq!(meter.row, rope.lines_len() - 1);
+        assert_eq!(meter.line_start, rope.line_start_offset(meter.row));
+    }
+
+    #[test]
+    fn meter_reefing_same_interval_does_not_recount() {
+        // 同一区间喂两次 → row 不变。
+        let mut meter = ChunkMeter::new(0, 0);
+        let c = b"ab\ncdxx\n"; // 0a 1b 2\n 3c 4d 5x 6x 7\n
+        meter.advance_chunk(0, c, 6); // [0,6)："ab\ncd" → 仅 \n@2 → row1，scan_to=6
+        assert_eq!(meter.row, 1);
+        meter.advance_chunk(0, c, 6); // 重喂同区间 → 不重计
+        assert_eq!(meter.row, 1);
+        meter.advance_chunk(0, c, 8); // 扩展 [6,8)："x\n" → \n@7 → row2
+        assert_eq!(meter.row, 2);
+
+        // 两块视图连续覆盖同一段：第一块扫到 5，第二块 from=5 续扫 [5,6)。
+        let mut m2 = ChunkMeter::new(0, 0);
+        m2.advance_chunk(0, b"ab\ncd", 5); // \n@2 → row1，scan_to=5
+        m2.advance_chunk(0, b"ab\ncd\n", 6); // [5,6)："\n" → row2
+        assert_eq!(m2.row, 2);
+        assert_eq!(m2.line_start, 6);
+    }
+
+    #[test]
+    fn meter_crlf_and_phantom_tail_line_match_ropey() {
+        // \r 留在行内容（LF 语义）、尾换行产生幻影空行；行文本跨多块。
+        for (text, width) in ["行中中文🎉a\r\nb\n", "x\r", "a\r\nb\r\n", ""].into_iter().zip([3usize, 4, 4, 4]) {
+            let meter = meter_scan_all(text, width);
+            use crate::rope_ext::RopeExt;
+            let rope = ropey::Rope::from(text);
+            assert_eq!(
+                meter.row,
+                rope.lines_len() - 1,
+                "row（text={text:?}）"
+            );
+            assert_eq!(
+                meter.line_start,
+                rope.line_start_offset(meter.row),
+                "line_start（text={text:?}）"
+            );
+        }
+        // 单行无换行 → row=0、行首 0。
+        let m = meter_scan_all("中文", 2);
+        assert_eq!((m.row, m.scan_to, m.line_start), (0, "中文".len(), 0));
+    }
+
+    #[test]
+    fn rolling_finds_newline_across_chunks() {
+        // "abc\ndef"：0a 1b 2c 3\n 4d 5e 6f；宽度 2 → chunk1 "c\n" 里才有 \n。
+        let mk = || TinyChunkSource::new("abc\ndef", 2);
+        // pos=1（块内）→ 跨块找到 \n@3。
+        assert_eq!(rolling_line_end_abs(&mut mk(), 1), Some(3));
+        // pos=2（恰为块首）→ 仍找 \n@3。
+        assert_eq!(rolling_line_end_abs(&mut mk(), 2), Some(3));
+        // pos=3（恰为 \n 位置本身）→ 找到的是它自己。
+        assert_eq!(rolling_line_end_abs(&mut mk(), 3), Some(3));
+        // pos=4（\n 之后、块尾）→ 无更多 \n → None。
+        assert_eq!(rolling_line_end_abs(&mut mk(), 4), None);
+        // 整篇无 \n → None。
+        assert_eq!(rolling_line_end_abs(&mut TinyChunkSource::new("abcd", 2), 0), None);
+    }
+
+    #[test]
+    fn rolling_blank_chunk_sequence_continues_to_next_block() {
+        // 无 \n 的 chunk 序列跨块续找（每次用全新源，单遍源不回溯）。
+        // "aaaa\naaaa\naaaa\n"（15B）：\n@4、\n@9、\n@14。
+        // 块：[0,4)="aaaa"(无)、[4,8)="\naaa"(\n@4)、[8,12)="a\naa"(\n@9)、[12,15)="aa\n"(\n@14)。
+        assert_eq!(
+            rolling_line_end_abs(&mut TinyChunkSource::new("aaaa\naaaa\naaaa\n", 4), 0),
+            Some(4)
+        );
+        assert_eq!(
+            rolling_line_end_abs(&mut TinyChunkSource::new("aaaa\naaaa\naaaa\n", 4), 5),
+            Some(9)
+        );
+        assert_eq!(
+            rolling_line_end_abs(&mut TinyChunkSource::new("aaaa\naaaa\naaaa\n", 4), 10),
+            Some(14)
+        );
+        assert_eq!(
+            rolling_line_end_abs(&mut TinyChunkSource::new("aaaa\naaaa\naaaa\n", 4), 14),
+            Some(14) // 恰为 \n 本身
+        );
+        assert_eq!(
+            rolling_line_end_abs(&mut TinyChunkSource::new("aaaa\naaaa\naaaa\n", 4), 15),
+            None // 整篇结尾之后
+        );
+    }
+
+    #[test]
+    fn rolling_round_up_line_returns_next_line_start() {
+        // "ab\ncd\nef"：\n@2、\n@5。
+        let mk = || TinyChunkSource::new("ab\ncd\nef", 3);
+        assert_eq!(rolling_round_up_line(&mut mk(), 0), Some(3));
+        assert_eq!(rolling_round_up_line(&mut mk(), 3), Some(6));
+        assert_eq!(rolling_round_up_line(&mut mk(), 6), None); // 尾部无 \n
+        // 无 \n 文本 → None（文档尾）。
+        assert_eq!(
+            rolling_round_up_line(&mut TinyChunkSource::new("abcd", 2), 0),
+            None
+        );
+        // round_up 与 line_end_abs 一致：round_up = line_end + 1。
+        let text = "ab\ncd\nef";
+        for pos in (0..text.len()).step_by(2) {
+            let mut s1 = TinyChunkSource::new(text, 2);
+            let mut s2 = TinyChunkSource::new(text, 2);
+            assert_eq!(
+                rolling_round_up_line(&mut s1, pos),
+                rolling_line_end_abs(&mut s2, pos).map(|e| e + 1)
+            );
+        }
+    }
+
+    #[test]
+    fn rolling_pos_at_block_start_mid_end() {
+        // 块 [0,3)="abc"、[3,6)="def"、[6,9)="g\ni"；逐个 pos 位置核对。
+        let text = "abcdefg\ni";
+        for pos in 0..=text.len() {
+            let mut src = TinyChunkSource::new(text, 3);
+            // 期望 = 从 pos 起的第一个 \n（无 → None），用 ropey 兜底手算。
+            let expected = text.as_bytes()[pos..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map(|r| pos + r);
+            assert_eq!(rolling_line_end_abs(&mut src, pos), expected, "pos={pos}");
+        }
+    }
+
+    #[test]
+    fn rope_char_before_after_multibyte_boundaries() {
+        // "中文a"：中=0..3、文=3..6、a=6..7。
+        let rope = ropey::Rope::from("中文a");
+        assert_eq!(rope_char_before(&rope, 0), None); // 文档首字前
+        assert_eq!(rope_char_before(&rope, 3), Some('中'));
+        assert_eq!(rope_char_before(&rope, 6), Some('文'));
+        assert_eq!(rope_char_before(&rope, 7), Some('a'));
+        assert_eq!(rope_char_after(&rope, 0), Some('中'));
+        assert_eq!(rope_char_after(&rope, 3), Some('文'));
+        assert_eq!(rope_char_after(&rope, 6), Some('a'));
+        assert_eq!(rope_char_after(&rope, 7), None); // 文档尾字后
+
+        // emoji 4 字节：🎉=0..4、x=4..5。
+        let emoji = ropey::Rope::from("🎉x");
+        assert_eq!(rope_char_before(&emoji, 4), Some('🎉'));
+        assert_eq!(rope_char_before(&emoji, 5), Some('x'));
+        assert_eq!(rope_char_after(&emoji, 0), Some('🎉'));
+        assert_eq!(rope_char_after(&emoji, 4), Some('x'));
+    }
+
+    #[test]
+    fn rope_char_ascii_and_cr() {
+        // "ab\rc\n"：0a 1b 2\r 3c 4\n。
+        let rope = ropey::Rope::from("ab\rc\n");
+        assert_eq!(rope_char_after(&rope, 0), Some('a'));
+        assert_eq!(rope_char_after(&rope, 1), Some('b'));
+        assert_eq!(rope_char_after(&rope, 2), Some('\r'));
+        assert_eq!(rope_char_after(&rope, 3), Some('c'));
+        assert_eq!(rope_char_after(&rope, 4), Some('\n'));
+        assert_eq!(rope_char_after(&rope, 5), None);
+        assert_eq!(rope_char_before(&rope, 5), Some('\n'));
+        assert_eq!(rope_char_before(&rope, 0), None);
+
+        // 空 rope。
+        let empty = ropey::Rope::new();
+        assert_eq!(rope_char_before(&empty, 0), None);
+        assert_eq!(rope_char_after(&empty, 0), None);
+    }
+
+    // -----------------------------------------------------------------
+    // 终态架构：`scan_contiguous_rope`（rope chunk 零拷贝）与逐行 / 整档连续三方恒等
+    // -----------------------------------------------------------------
+
+    /// 三方恒等断言：rope chunk 扫描 == 逐行 `scan_matches_full` == 整档连续
+    /// `scan_contiguous`（matches / total / buckets 全等）。全档扫、collect=true。
+    fn assert_rope_identity(corpus: &str, query: &str, options: FindOptions, bucket_count: usize) {
+        let rope = ropey::Rope::from_str(corpus);
+        let doc_lines = corpus.bytes().filter(|&b| b == b'\n').count() + 1;
+        let len = corpus.len();
+        let cap = options.cap.unwrap_or(FIND_MATCH_CAP);
+        let mut walker = RopeLineWalker::new(&rope);
+        let line_res = scan_matches_full(doc_lines, &mut walker, query, options, bucket_count);
+        let contig_res = scan_contiguous(
+            corpus, query, options, cap, 0, 0, len, doc_lines, bucket_count, false, true, false,
+        );
+        let rope_res = scan_contiguous_rope(
+            &rope, query, options, cap, 0, 0, len, doc_lines, bucket_count, false, true, false,
+        );
+        assert_eq!(
+            rope_res.matches, line_res.matches,
+            "匹配集恒等（rope-chunk vs 逐行；q={query:?} opts={options:?}）"
+        );
+        assert_eq!(rope_res.total, line_res.total, "total 恒等（vs 逐行）");
+        assert_eq!(rope_res.buckets, line_res.buckets, "桶画像恒等（vs 逐行）");
+        assert_eq!(
+            rope_res.matches, contig_res.matches,
+            "匹配集恒等（rope-chunk vs 整档连续；q={query:?} opts={options:?}）"
+        );
+        assert_eq!(rope_res.total, contig_res.total, "total 恒等（vs 整档连续）");
+        assert_eq!(rope_res.buckets, contig_res.buckets, "桶画像恒等（vs 整档连续）");
+    }
+
+    #[test]
+    fn rope_three_way_identity_multiblock() {
+        // >大数据 → 多块（1024 字符叶）→ 天然跨块根；覆盖中英/emoji/CRLF/行首行尾。
+        let mut parts = String::new();
+        for i in 0..80 {
+            parts.push_str(&format!("fn f{i}() {{ let x = \"needle test\"; g({i}); }}\n"));
+        }
+        let corpus = format!(
+            "{parts}\n中文查找 needle 测试🎉\r\nanother needle line\nNEEDLE needle end",
+        );
+        let queries: &[(&str, bool, bool, bool)] = &[
+            ("needle", false, false, false), // ByteFold（无 s/k/ſ/K）
+            ("NEEDLE", false, false, false), // 大写同样折叠
+            ("needle", false, false, true),  // whole_word
+            ("needle", false, true, false),  // ByteExact 区分大小写
+            ("test", false, false, false),   // 含 s → no_special_fold=false → 正则兜底
+            ("test", true, false, false),    // 显式正则
+            ("中", false, false, false),     // 非 ASCII → 正则兜底
+        ];
+        for (q, re, cs, ww) in queries {
+            assert_rope_identity(
+                &corpus,
+                q,
+                FindOptions {
+                    regex: *re,
+                    case_sensitive: *cs,
+                    whole_word: *ww,
+                    cap: Some(FIND_MATCH_CAP),
+                },
+                4,
+            );
+        }
+    }
+
+    #[test]
+    fn rope_identity_crlf_and_tail_no_newline() {
+        // CRLF + 末行无尾换行（文档尾尾行处理）+ whole_word。
+        let corpus = "needle\r\nx needle y\nneedle test\nzz needle";
+        for ww in [false, true] {
+            assert_rope_identity(
+                corpus,
+                "needle",
+                FindOptions {
+                    whole_word: ww,
+                    cap: Some(50),
+                    ..Default::default()
+                },
+                3,
+            );
+        }
+        // 空文档 / 单行
+        assert_rope_identity("", "needle", FindOptions::default(), 2);
+        assert_rope_identity("needle", "needle", FindOptions::default(), 2);
+    }
+
+    #[test]
+    fn rope_identity_long_line_cross_chunks() {
+        // 超长单行跨 ≥2 块（千字符叶）+ 行内多处 needle → 单行内接缝覆盖。
+        let mut corpus = String::new();
+        corpus.push_str("head needle ");
+        for _ in 0..400 {
+            corpus.push_str("abcdefghijklmnopqrstuvwxyz0123456789needle ");
+        }
+        corpus.push_str("needle tail");
+        assert_rope_identity(&corpus, "needle", FindOptions::default(), 2);
+        assert_rope_identity(
+            &corpus,
+            "needle",
+            FindOptions {
+                whole_word: true,
+                ..Default::default()
+            },
+            2,
+        );
+        // 长行 + 正则锚（`$` 只在每行末尾命中 = 文档末尾一次）
+        assert_rope_identity(
+            &corpus,
+            "tail$",
+            FindOptions {
+                regex: true,
+                case_sensitive: false,
+                ..Default::default()
+            },
+            2,
+        );
+    }
+
+    #[test]
+    fn rope_two_phase_continuation_equals_full() {
+        // 阶段 1（stop_at_cap）+ 阶段 2（分块续扫补 total/桶）累计 = 一次性全档：
+        // 验证 next_byte/next_row 行对齐、跨块 carry、cap 触发行整行完整计数。
+        let mut corpus = String::new();
+        for i in 0..100 {
+            corpus.push_str(&format!("line{i:03} needle body needle xyz needle {i}\n"));
+        }
+        let rope = ropey::Rope::from_str(&corpus);
+        let doc_lines = corpus.bytes().filter(|&b| b == b'\n').count() + 1;
+        let len = corpus.len();
+        let opts = FindOptions::default();
+        let full = scan_contiguous_rope(
+            &rope, "needle", opts, FIND_MATCH_CAP, 0, 0, len, doc_lines, 8, false, true, false,
+        );
+        let a = scan_contiguous_rope(
+            &rope, "needle", opts, FIND_MATCH_CAP, 0, 0, len, doc_lines, 8, false, true, true,
+        );
+        assert!(a.at_cap, "300 命中 > cap=200 → 阶段 1 早停截断");
+        assert_eq!(a.matches.len(), FIND_MATCH_CAP);
+        let mut total = a.total;
+        let mut buckets = a.buckets.clone();
+        let mut sb = a.next_byte;
+        let mut sr = a.next_row;
+        const BLOCK: usize = 333;
+        while sb < len {
+            let to = (sb + BLOCK).min(len);
+            let seg = scan_contiguous_rope(
+                &rope, "needle", opts, FIND_MATCH_CAP, sb, sr, to, doc_lines, 8, false, false,
+                false,
+            );
+            sb = seg.next_byte;
+            sr = seg.next_row;
+            total += seg.total;
+            for (i, &v) in seg.buckets.iter().enumerate() {
+                buckets[i] += v;
+            }
+        }
+        assert_eq!(a.matches, full.matches, "阶段 1 前 cap 命中与全档一致");
+        assert_eq!(total, full.total, "两阶段累计命中数 = 一次性全档");
+        assert_eq!(buckets, full.buckets, "两阶段累计桶 = 一次性全档");
+        assert_eq!(sb, len);
+    }
+
+    #[test]
+    fn rope_cap_last_line_no_newline() {
+        // cap 恰好在末行命中触发（末行无尾 `\n`）→ cap_line_end=len、next_byte=len。
+        let mut corpus = String::new();
+        for _ in 0..39 {
+            corpus.push_str("needle line\n");
+        }
+        corpus.push_str("needle"); // 第 40 个命中,末行无尾换行
+        let rope = ropey::Rope::from_str(&corpus);
+        let doc_lines = 40;
+        let len = corpus.len();
+        let r = scan_contiguous_rope(
+            &rope, "needle", FindOptions::default(), 40, 0, 0, len, doc_lines, 2, false, true, true,
+        );
+        assert!(r.at_cap, "恰好集满 cap=40 → 截断标记");
+        assert_eq!(r.matches.len(), 40, "收集全部 40 命中");
+        assert_eq!(r.total, 40, "触发行（末行）整行完整计数");
+        assert_eq!(r.next_byte, len, "末行无 `\\n` → next_byte=文档尾");
+        // 与逐行参照 total 对齐
+        let mut walker = RopeLineWalker::new(&rope);
+        let line_res = scan_matches_full(doc_lines, &mut walker, "needle", FindOptions::default(), 2);
+        assert_eq!(line_res.total, 40);
+    }
+
+    #[test]
+    fn rope_seam_sweep_needle_all_offsets() {
+        // 在一条超长行上以多个不同偏移放置 needle（标记密集）→ 任一真实块边把 needle
+        // 切开时三方恒等仍须成立（多偏移同时跨缝 = 天然覆盖接缝 win_base/accept/carry）。
+        let base = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        let mut corpus = base.repeat(120); // ≈7440B → ~8 个 1024 字符叶
+        let mut offset = 7usize;
+        let marker = "AAANEEDLEZZ";
+        while offset + marker.len() < corpus.len() {
+            corpus.replace_range(offset..offset, marker);
+            offset += 257;
+        }
+        assert_rope_identity(&corpus, "NEEDLE", FindOptions::default(), 8);
+        assert_rope_identity(
+            &corpus,
+            "NEEDLE",
+            FindOptions {
+                whole_word: true,
+                ..Default::default()
+            },
+            8,
+        );
+    }
+
+    #[test]
+    fn rope_literal_long_needle_cross_leaves() {
+        // R1 判别式：needle ≥ [`LITERAL_MAX_NEEDLE`]（一整叶；此处 2024 > 1024 且起点距叶
+        // 界 < 1000 → 命中跨 ≥2 块界）——`scan_contiguous_rope` 必须退逐行 regex 保恒等
+        // （撤「长字面量退 regex」路由 → rope 侧漏 0 命中 → 红）。
+        let needle = "K".repeat(LITERAL_MAX_NEEDLE + 1000);
+        let corpus = format!("{}0123456789\n{}tail\n", "x".repeat(500), needle);
+        assert_rope_identity(&corpus, &needle, FindOptions::default(), 3);
+        assert_rope_identity(
+            &corpus,
+            &needle,
+            FindOptions {
+                case_sensitive: true,
+                ..Default::default()
+            },
+            3,
         );
     }
 }
