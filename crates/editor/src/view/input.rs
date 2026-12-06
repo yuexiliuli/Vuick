@@ -8,12 +8,12 @@
 use std::ops::Range;
 
 use gpui::{
-    point, px, size, Bounds, ClipboardItem, Context, EntityInputHandler, Pixels, Point,
-    TextInputConfiguration, UTF16Selection, Window,
+    Bounds, ClipboardItem, Context, EntityInputHandler, Pixels, Point, TextInputConfiguration,
+    UTF16Selection, Window, point, px, size,
 };
 
-use crate::editor::undo::EditIntent;
 use crate::editor::Selection;
+use crate::editor::undo::EditIntent;
 use crate::editor::view::{CARET_WIDTH_PX, CodeEditor};
 use ime::{self, ImeTextHost};
 
@@ -102,7 +102,11 @@ impl EntityInputHandler for CodeEditor {
         Some(ime::selected_text_range(self))
     }
 
-    fn marked_text_range(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
         ime::marked_text_range(self)
     }
 
@@ -155,7 +159,9 @@ impl EntityInputHandler for CodeEditor {
         window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        let off = self.buffer.utf16_to_byte(range_utf16.start.min(self.buffer.len_utf16()));
+        let off = self
+            .buffer
+            .utf16_to_byte(range_utf16.start.min(self.buffer.len_utf16()));
         let row = self.buffer.line_of_offset(off);
         let byte_col = off - self.buffer.line_start(row);
         let lh = self.line_height.as_f32().max(1.);
@@ -185,7 +191,10 @@ impl EntityInputHandler for CodeEditor {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let local = point - self.element_bounds.origin;
-        Some(self.buffer.byte_to_utf16(self.offset_at_point(local, window)))
+        Some(
+            self.buffer
+                .byte_to_utf16(self.offset_at_point(local, window)),
+        )
     }
 
     fn set_selected_text_range(

@@ -172,6 +172,13 @@ impl CodeEditor {
             // 字体/字号变 → 每字符真实宽变 → 前缀宽索引全部作废（宽度与字形挂钩，
             // 与 `RowCache` 的内容缓存正交，独立失效；下帧按需重建）。
             self.row_width_cache.clear();
+            // A1 WordWrap：字形变 → 同一断行宽下的断行段数变 → 断行缓存/段表失效
+            // （下帧按新字形重算可见段）。P4/ISSUE#3：wrap=false 不消费段表 → 不空转
+            // `mark_edit` O(视觉行数)（字库/字号变化仅在 wrap 时重置段表）。
+            self.wrap_cache.clear();
+            if self.wrap {
+                self.wrap_index.mark_edit();
+            }
         }
 
         // 字号缩放（Ctrl+滚轮 / Ctrl+=/-）会同比改变行高：把「用户滚动目标」按行高比
@@ -271,6 +278,11 @@ impl CodeEditor {
         self.hl_dirty = None;
         // 折叠投影总行数跟随文档行数（区间越界由 FoldMap 侧裁剪）。
         self.folds.set_total(new_n);
+        // A1 WordWrap 段表同步到「折叠后可视行数」（占位 1 段/行；可见窗真值由
+        // build_rows 惰性修正）。整篇替换 → 段表回到恒等，wrap 开关语义继承。
+        // `wrap_sync_after_rows` 额外 `mark_edit` 回恒等（撤销/重做的编辑行内容变了，
+        // 既有段数值不再可信，安全低估；可见行下帧自修正）。
+        self.wrap_sync_after_rows();
         if defer_scans {
             // 撤销/重做路径：增量描述由 undo/redo 先行登记（`scan_pending_edit` /
             // `scan_multi_edit`），不在这里整篇重扫（大文档 ~280ms UI 卡顿），
@@ -337,11 +349,16 @@ impl CodeEditor {
     /// 滚动涉及的**全文条目数** = 视觉行数（逻辑行 − 折叠隐藏行）+ 底部预留空行数。
     /// 纵向滚动上限 / 量程 / clamp 全部以它为准（与固定窗口无关——窗口只是
     /// 「从哪里开始渲染」）。折叠会缩小它（与窗口大小无关，thumb 无坍缩）。
+    ///
+    /// A1 WordWrap：wrap=true 条目 = **段数**（`wrap_index.total_rows()`，每段行高
+    /// 恒一行；wrap=false 段表 1:1 = `folds.visual_line_count()`，恒走旧路径）。
     pub(super) fn scroll_item_count(&self) -> usize {
-        self.folds
-            .visual_line_count()
-            .max(1)
-            .saturating_add(self.pad_row_count())
+        let base = if self.wrap {
+            self.wrap_index.total_rows()
+        } else {
+            self.folds.visual_line_count()
+        };
+        base.max(1).saturating_add(self.pad_row_count())
     }
 
     /// 文本区 **绝对**滚动位置 `(绝对行号, 已滚进该行的 px)`。窗口内的相对
@@ -352,9 +369,16 @@ impl CodeEditor {
     }
 
     /// 视口顶部的**源码行**（0 基；绝对视觉行经折叠映射回逻辑行）。编辑区⇄预览
-    /// 滚动同步用——同步单位 = 源码行，两侧都以它对齐。
+    /// 滚动同步用——同步单位 = 源码行，两侧都以它对齐。A1 WordWrap：绝对滚动顶
+    /// 是**段**空间（`abs_scroll_top`），先段→可视化行、再折叠→逻辑行（C12 同口径，
+    /// Sticky 只需「段→逻辑」即自动正确）。
     pub fn viewport_top_line(&self) -> usize {
-        let (vis, _) = self.abs_scroll_top();
+        let (seg, _) = self.abs_scroll_top();
+        let vis = if self.wrap {
+            self.wrap_index.line_of_seg(seg).0
+        } else {
+            seg
+        };
         self.folds.logical_row(vis)
     }
 
@@ -379,7 +403,13 @@ impl CodeEditor {
         self.pending_scroll_line = None;
         let lh = self.line_height.as_f32().max(1.);
         let vis = self.folds.visual_row(line);
-        self.scroll_to_px(vis as f32 * lh);
+        // A1 WordWrap：滚动目标是**段**（视觉行首段起点）；wrap=false 恒等（段=视觉行）。
+        let seg = if self.wrap {
+            self.wrap_index.segment_of_visual(vis)
+        } else {
+            vis
+        };
+        self.scroll_to_px(seg as f32 * lh);
     }
 
     /// ListState **实际**滚动位置（px，绝对坐标；读窗口合成，不读 `desired_scroll`）。
@@ -459,7 +489,7 @@ impl CodeEditor {
                     "to_px={px:.1} prev={prev:.1} lh={:.1} top_vis={} top_logical={}",
                     self.line_height.as_f32().max(1.),
                     self.abs_scroll_top().0,
-                    self.folds.logical_row(self.abs_scroll_top().0),
+                    self.viewport_top_line(),
                 ),
             );
         }
@@ -490,6 +520,12 @@ impl CodeEditor {
     pub(super) fn reveal_row(&mut self, row: usize) {
         let lh = self.line_height.as_f32().max(1.);
         let vis = self.folds.visual_row(row);
+        // A1 WordWrap：reveal 目标是**段**（目标逻辑行取**首段**；wrap=false 恒等）。
+        let seg = if self.wrap {
+            self.wrap_index.segment_of_visual(vis)
+        } else {
+            vis
+        };
         let view = self.list_state.viewport_bounds().size.height.as_f32();
         let scrollbar = ui::scrollbar::scrollbar_width().as_f32();
         // find 卡片（Ctrl+F）已改为编辑区**右上角**小卡片（见 `render_find_card`），
@@ -498,10 +534,10 @@ impl CodeEditor {
         // 现象（VS Code 同款），用户随手滚动即露。
         let rows_visible = ((view - scrollbar) / lh).floor().max(1.) as usize;
         let cur_top = (self.scroll_top_px() / lh).floor() as usize;
-        if vis < cur_top {
-            self.scroll_to_px(vis as f32 * lh);
-        } else if vis >= cur_top + rows_visible {
-            let target = vis.saturating_add(1).saturating_sub(rows_visible);
+        if seg < cur_top {
+            self.scroll_to_px(seg as f32 * lh);
+        } else if seg >= cur_top + rows_visible {
+            let target = seg.saturating_add(1).saturating_sub(rows_visible);
             self.scroll_to_px(target as f32 * lh);
         }
     }
@@ -647,6 +683,43 @@ impl CodeEditor {
         )
     }
 
+    /// 单逻辑行按**当前断行宽**整形（cf. [`Self::row_layout`]，A1 WordWrap 变体）。
+    /// `&self`（不写编辑器级 `wrap_cache`）——命中换算等只读路径用；text_system 行
+    /// 布局缓存兜底同源复用（缓存命中 ≈0.15ms，见 `wrap.rs` 探针）。空行 / 度量未
+    /// 就绪 / 断行宽无效 → `None`。
+    pub(super) fn row_wrap_layout_ref(
+        &self,
+        window: &mut Window,
+        row: usize,
+    ) -> Option<gpui::WrappedLine> {
+        if !self.metrics_ready || self.font_size.as_f32() <= 0. || self.wrap_width_px <= 0. {
+            return None;
+        }
+        let text = self.buffer.line_text(row);
+        if text.is_empty() {
+            return None;
+        }
+        let run = gpui::TextRun {
+            len: text.len(),
+            font: gpui::font(self.mono.clone()),
+            color: Hsla::default(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let wrapped = window
+            .text_system()
+            .shape_text(
+                text.into(),
+                self.font_size,
+                std::slice::from_ref(&run),
+                Some(gpui::px(self.wrap_width_px)),
+                None,
+            )
+            .ok()?;
+        wrapped.into_iter().next()
+    }
+
     pub(super) fn offset_at_point(&self, position: Point<Pixels>, window: &mut Window) -> usize {
         if self.row_count == 0 || self.line_height.as_f32() <= 0. {
             return 0;
@@ -657,15 +730,50 @@ impl CodeEditor {
         // Sticky Scroll：内容叠层整组下移 `sticky_px` → 编辑区本地 y 先扣除钉头高，
         // 再换算正文命中的内容坐标（钉头本身是独立顶层元素消费点击，到不了这里）。
         let content_y = self.scroll_top_px() + (position.y.as_f32() - self.sticky_px());
+        // 命中的文本本地 x（补偿横向滚动像素）：x_text = local.x − gutter + 已滚像素。
+        let x_text = position.x.as_f32() - self.gutter_width_px.as_f32() + self.hscroll_px();
+
+        // A1 WordWrap：命中换算到**段**，再段 → 可视化行 → 逻辑行；x 用
+        // `closest_index_for_position`（段内 y = (seg_i + frac)×lh 选段，D2/R4）。
+        if self.wrap {
+            let seg_idx = (content_y / lh).floor().max(0.) as usize;
+            let seg_idx = seg_idx.min(self.wrap_index.total_rows().saturating_sub(1));
+            let (vis, seg_i) = self.wrap_index.line_of_seg(seg_idx);
+            let row = self
+                .folds
+                .logical_row(vis)
+                .min(self.row_count.saturating_sub(1));
+            let line_start = self.buffer.line_start(row);
+            if x_text <= 0. {
+                return line_start;
+            }
+            if let Some(wl) = self.row_wrap_layout_ref(window, row) {
+                // 段内垂直偏移（px）：`content_y` 相对本段起始的余量。y 叠在整行
+                // 坐标系上 = `seg_i × lh + frac_px`（段下标选择由 gpui 以 y/lh 判定，
+                // 不能把 frac_px 当作分数加进 seg_i）。C5 红测抓回此换算错误。
+                let frac_px = (content_y - seg_idx as f32 * lh).max(0.);
+                let idx = match wl.closest_index_for_position(
+                    point(px(x_text), px(seg_i as f32 * lh + frac_px)),
+                    px(lh),
+                ) {
+                    Ok(i) | Err(i) => i,
+                };
+                return self.buffer.clip(line_start + idx);
+            }
+            // 兜底（度量未就绪等）：段内等宽近似。
+            let col_rel = (x_text / self.char_width.as_f32().max(1.)).floor() as usize;
+            let line_chars = self.buffer.line_text(row).chars().count();
+            let col = col_rel.min(line_chars);
+            return self.buffer.offset_for_char_column(row, col);
+        }
+
         // 命中换算到**视觉行**，再经折叠映射成逻辑行（视觉行可被折叠压缩）。
         let vis = (content_y / lh).floor().max(0.) as usize;
         let vis = vis.min(self.folds.visual_line_count().saturating_sub(1));
         let row = self.folds.logical_row(vis);
         let row = row.min(self.row_count.saturating_sub(1));
 
-        // 命中的文本本地 x（补偿横向滚动像素）：x_text = local.x − gutter + 已滚像素。
         let line_start = self.buffer.line_start(row);
-        let x_text = position.x.as_f32() - self.gutter_width_px.as_f32() + self.hscroll_px();
         if x_text <= 0. {
             return line_start;
         }

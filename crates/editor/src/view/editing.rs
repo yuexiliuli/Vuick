@@ -53,7 +53,7 @@ impl CodeEditor {
     pub(super) fn on_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let k = &event.keystroke;
@@ -73,19 +73,19 @@ impl CodeEditor {
         if m.shift && !m.control && !m.alt && !m.platform {
             match k.key.to_ascii_lowercase().as_str() {
                 "left" => {
-                    self.arrow(true, -1, 0, cx);
+                    self.arrow(true, -1, 0, window, cx);
                     return;
                 }
                 "right" => {
-                    self.arrow(true, 1, 0, cx);
+                    self.arrow(true, 1, 0, window, cx);
                     return;
                 }
                 "up" => {
-                    self.arrow(true, 0, -1, cx);
+                    self.arrow(true, 0, -1, window, cx);
                     return;
                 }
                 "down" => {
-                    self.arrow(true, 0, 1, cx);
+                    self.arrow(true, 0, 1, window, cx);
                     return;
                 }
                 _ => {}
@@ -121,10 +121,19 @@ impl CodeEditor {
     ) {
         let new_head = self.snap_out_of_hidden(new_head);
         if select {
-            let col = self.buffer.char_column(new_head);
             self.selection.set_head(new_head);
-            if preferred.is_some() {
-                self.selection.remember_column(col);
+            if let Some(col) = preferred {
+                // A1 ISSUE#2：wrap 下 select 移动的 `preferred` 是**段相对**目标列（调用方
+                // `wrapped_vertical_move` 已按当前段内列算好、clamp 段尾后回传）；`apply_move`
+                // 若按 `char_column(new_head)`（行级字符列）重写记忆，会把「行级列」当成
+                // 「段级列」消费 → 目标列偏大 → 下次 Up/Down clamp 段尾跳。故 wrap 原样记忆
+                // 调用方的段相对列；非 wrap 维持既有行级口径（落点行字符列，零漂移基线）。
+                let col = if self.wrap {
+                    col
+                } else {
+                    self.buffer.char_column(new_head) as u32
+                };
+                self.selection.remember_column(col as usize);
             }
         } else {
             self.selection.move_cursor(new_head, preferred);
@@ -179,6 +188,9 @@ impl CodeEditor {
         };
         if did {
             self.anchor_top_logical_after_fold(top.0, top.1);
+            // A1 WordWrap（C9/D4）：折叠结构变化 → 可视行动画 index 全变 → 段表
+            // 重同步（回恒等安全低估，首行多段/折叠体 0 段由可见行重算表达）。
+            self.wrap_sync_after_rows();
         }
     }
 
@@ -197,6 +209,8 @@ impl CodeEditor {
             let top = self.capture_top_logical();
             self.folds.toggle(start, end);
             self.anchor_top_logical_after_fold(top.0, top.1);
+            // A1 WordWrap：折叠切换后段表重同步（C9/D4）。
+            self.wrap_sync_after_rows();
             cx.notify();
         }
     }
@@ -208,6 +222,8 @@ impl CodeEditor {
             let top = self.capture_top_logical();
             self.folds.expand_at(line);
             self.anchor_top_logical_after_fold(top.0, top.1);
+            // A1 WordWrap：展开后段表重同步（C9/D4）。
+            self.wrap_sync_after_rows();
             cx.notify();
         }
     }
@@ -1120,16 +1136,30 @@ impl CodeEditor {
         bracket_guide_color(&self.bracket_guide_palette, depth, active)
     }
 
-    pub(super) fn arrow(&mut self, select: bool, dc: isize, dr: isize, cx: &mut Context<Self>) {
+    pub(super) fn arrow(
+        &mut self,
+        select: bool,
+        dc: isize,
+        dr: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.undo.set_cooperative(false);
         if dr != 0 {
-            let (off, col) = movement::move_vertical(
-                &self.buffer,
-                self.selection.head(),
-                dr,
-                self.selection.preferred_column,
-            );
-            self.apply_move(select, off, Some(col), cx);
+            if self.wrap {
+                // A1 WordWrap（C7/D3b）段间上下移动：按全局段下标 ±1 落点，目标列
+                // clamp 段尾；折叠感知由 `wrap_index.line_of_seg`（段→可视行）承担。
+                let (off, col) = self.wrapped_vertical_move(window, self.selection.head(), dr);
+                self.apply_move(select, off, Some(col), cx);
+            } else {
+                let (off, col) = movement::move_vertical(
+                    &self.buffer,
+                    self.selection.head(),
+                    dr,
+                    self.selection.preferred_column,
+                );
+                self.apply_move(select, off, Some(col), cx);
+            }
         } else {
             // 水平：有选区且不按住 Shift → 先收敛到选区起点/终点
             let head = self.selection.head();
@@ -1147,6 +1177,103 @@ impl CodeEditor {
             }
             self.apply_move(select, new_head, None, cx);
         }
+    }
+
+    /// A1 WordWrap（C7/D3b）：段间上下移动——按「目标字符列（相对段首）+ 全局段下标」
+    /// 双轨落点。`head` = 光标绝对字节；`seg_delta` = 段步进（方向键 ±1、翻页 ±页行数）。
+    /// 返回 `(新绝对字节, 目标列（相对段首，clamp 后）)`。
+    ///
+    /// 列口径：目标列**相对段首**（各段宽 ≈ wrap_w，段内列即视觉 x 近似；跨段保持，
+    /// 段短则 clamp 段尾）。首次移动 `preferred_column=None` → 以当前段内列立目标。
+    fn wrapped_vertical_move(
+        &mut self,
+        window: &mut Window,
+        head: usize,
+        seg_delta: isize,
+    ) -> (usize, u32) {
+        let lh = self.line_height.as_f32().max(1.);
+        let logical = self
+            .buffer
+            .line_of_offset(head)
+            .min(self.row_count.saturating_sub(1));
+        let vis = self.folds.visual_row(logical);
+        let byte_col = head - self.buffer.line_start(logical);
+        // 当前光标所在（全局段下标, 段内字符列）。
+        let (cur_global_seg, cur_goal) = if let Some(wl) = self.wrap_row_layout(window, logical) {
+            let ranges = crate::editor::wrap::wrap_segment_ranges(&wl);
+            let seg_i = match wl.position_for_index(byte_col, gpui::px(lh)) {
+                Some(p) => ((p.y.as_f32() / lh) as usize).min(ranges.len().saturating_sub(1)),
+                None => 0,
+            };
+            let base_chars = self.buffer.line_text(logical)[..ranges[seg_i].start]
+                .chars()
+                .count() as u32;
+            // 段内字符列 = 行内字符列 − 段首前字符数。
+            let cur_goal = (self.buffer.char_column(head) as u32).saturating_sub(base_chars);
+            let global = self.wrap_index.segment_of_visual(vis) + seg_i;
+            (global, cur_goal)
+        } else {
+            // 空行/度量未就绪兜底：视为单段。
+            (vis, 0)
+        };
+        // 目标列：已有 `preferred_column`（跨段记忆）→ 沿用；无 → 当前段内列。
+        let goal = self.selection.preferred_column.unwrap_or(cur_goal);
+        // 目标全局段（clamp 段总数内；折叠隐藏段由 line_of_seg 自然跳过）。
+        let total = self.wrap_index.total_rows().max(1);
+        let target_global =
+            (cur_global_seg as isize + seg_delta).clamp(0, total as isize - 1) as usize;
+        let (target_vis, target_seg_i) = self.wrap_index.line_of_seg(target_global);
+        let target_logical = self
+            .folds
+            .logical_row(target_vis)
+            .min(self.row_count.saturating_sub(1));
+        // 目标行段切分（`wrap_row_layout` 缓存命中 ℞ 复用）。
+        let target_ranges = if let Some(wl) = self.wrap_row_layout(window, target_logical) {
+            crate::editor::wrap::wrap_segment_ranges(&wl)
+        } else {
+            let ls = self.buffer.line_start(target_logical);
+            let le = self.buffer.line_end(target_logical);
+            vec![0..le.saturating_sub(ls)]
+        };
+        let seg_range = target_ranges.get(target_seg_i).cloned().unwrap_or_else(|| {
+            let ls = self.buffer.line_start(target_logical);
+            let le = self.buffer.line_end(target_logical);
+            0..le.saturating_sub(ls)
+        });
+        crate::editor::movement::wrapped_segment_target(
+            &self.buffer,
+            target_logical,
+            &seg_range,
+            goal,
+        )
+    }
+
+    /// A1 ISSUE#2：把「绝对字节偏移」换算成**首选列记忆**的目标列（write 端与
+    /// [`Self::wrapped_vertical_move`] 的消费端同口径）——wrap=true 存**段相对**字符列
+    /// （鼠标点击/拖选后按 Up/Down 的落点基准），wrap=false 维持既有**行级**字符列。
+    /// 鼠标 `interaction.rs` 的 `remember_column` 用；空行/度量未就绪 → 0（段内列 0）。
+    pub(super) fn preferred_goal_for_offset(&self, window: &mut Window, offset: usize) -> u32 {
+        if !self.wrap {
+            return self.buffer.char_column(offset) as u32;
+        }
+        let logical = self
+            .buffer
+            .line_of_offset(offset)
+            .min(self.row_count.saturating_sub(1));
+        let Some(wl) = self.row_wrap_layout_ref(window, logical) else {
+            return 0;
+        };
+        let ranges = crate::editor::wrap::wrap_segment_ranges(&wl);
+        let byte_col = offset - self.buffer.line_start(logical);
+        let lh = self.line_height.as_f32().max(1.);
+        let seg_i = match wl.position_for_index(byte_col, gpui::px(lh)) {
+            Some(p) => ((p.y.as_f32() / lh) as usize).min(ranges.len().saturating_sub(1)),
+            None => 0,
+        };
+        let base_chars = self.buffer.line_text(logical)[..ranges[seg_i].start]
+            .chars()
+            .count() as u32;
+        (self.buffer.char_column(offset) as u32).saturating_sub(base_chars)
     }
 
     pub(super) fn move_word_left(&mut self, cx: &mut Context<Self>) {
@@ -1201,16 +1328,28 @@ impl CodeEditor {
         ((vh / lh).floor() as usize).saturating_sub(1).max(1)
     }
 
-    pub(super) fn page(&mut self, select: bool, dir: isize, cx: &mut Context<Self>) {
+    pub(super) fn page(
+        &mut self,
+        select: bool,
+        dir: isize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.undo.set_cooperative(false);
         let rows = self.page_row_count() as isize;
-        let (off, col) = movement::move_vertical(
-            &self.buffer,
-            self.selection.head(),
-            dir * rows,
-            self.selection.preferred_column,
-        );
-        self.apply_move(select, off, Some(col), cx);
+        if self.wrap {
+            // A1 WordWrap：翻页 = 步进「页行数」个**段**（可视行）。
+            let (off, col) = self.wrapped_vertical_move(window, self.selection.head(), dir * rows);
+            self.apply_move(select, off, Some(col), cx);
+        } else {
+            let (off, col) = movement::move_vertical(
+                &self.buffer,
+                self.selection.head(),
+                dir * rows,
+                self.selection.preferred_column,
+            );
+            self.apply_move(select, off, Some(col), cx);
+        }
     }
 
     // -----------------------------------------------------------------

@@ -51,21 +51,38 @@ impl Render for CodeEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity();
         let avail_w = self.sync_render_state(window, cx);
+        // A1 WordWrap：渲染期断行宽 = 文本区可视宽（harea），变化 → 段表/断行缓存
+        // 失效（下一帧按新宽逐行重算可见段，D8a）。
+        if self.wrap {
+            self.sync_wrap_width(avail_w);
+        }
+        // P4/D8：断行宽就绪后，段表「后台摊平分批收敛」（每帧预算行 shape 校正至精确、
+        // 下帧续；wrap=false/已收敛/度量未就绪零开销早退）——在 build_rows/拖选落地
+        // 之前跑，本帧窗口映射即读到最新段表。
+        self.converge_wrap_segments(window);
 
         // 拖选帧级合并（B2）：`on_mouse_move` 只记最新拖点，这里每帧开头统一落地
         // 一次选区/滚动（在行窗口构建**之前** → 当帧即渲染新选区）。详见
         // `flush_pending_drag` 注释。
         self.flush_pending_drag(window, cx);
 
-        // 行级数据窗口（可见 + 过扫）——vis_top 用**绝对视觉行号**（窗口基址 + 相对
-        // 滚动；折叠后视觉行 = 逻辑行 − 其前隐藏行数，行窗口以视觉行为上界）。
+        // 行级数据窗口（可见 + 过扫）——vis_top 用**绝对视觉行号 / 段号**（窗口基址 +
+        // 相对滚动；wrap=false 视觉行 = 逻辑行 − 其前隐藏行数；wrap=true = 段下标）。
         let lh = self.line_height.as_f32().max(1.);
         let (vis_top, vis_off) = self.abs_scroll_top();
         let view_h = self.list_state.viewport_bounds().size.height.as_f32();
         let nrows = ((view_h / lh).ceil() as usize).max(MIN_VISIBLE_ROWS);
         let lo = vis_top.saturating_sub(nrows);
-        let last_v = self.folds.visual_line_count().saturating_sub(1);
-        let hi = vis_top.saturating_add(nrows * 2).min(last_v);
+        let hi = if self.wrap {
+            // A1 WordWrap：行窗口同在**段**空间（B0 不变量 3）。**不夹 `total−1`**——
+            // 占位段表低估时夹掉会把可见窗截成「已算出的那几行」、其余空白；由
+            // `build_rows_wrapped` 按行物化填满目标窗宽或在文末停止（D8a 自我修正）。
+            vis_top.saturating_add(nrows * 2)
+        } else {
+            vis_top
+                .saturating_add(nrows * 2)
+                .min(self.folds.visual_line_count().saturating_sub(1))
+        };
         let show_caret = self.caret.caret_shown_now();
         let rows = self.build_rows(window, lo, hi, vis_top, show_caret, self.caret.focused);
 
@@ -310,7 +327,15 @@ impl CodeEditor {
         gv: std::rc::Rc<GutterView>,
     ) -> gpui::Stateful<gpui::Div> {
         let (g_top_abs, gutter_offset) = self.abs_scroll_top();
-        let gutter_rows = self.folds.visual_line_count().max(1);
+        // A1 WordWrap：gutter 与文本区同坐标系——wrap=true 按**段**铺（续段行号去重
+        // 是 P4/C11；本切片只保证坐标对齐不串位，故续段暂显示同一逻辑行号）。
+        // 行数取「本帧 materialized 的段窗」（占位段表低估时也按实际产出覆盖，
+        // 不把已渲染的续段误判为文档末尾空白）。
+        let gutter_rows = if self.wrap {
+            rv.lo.saturating_add(rv.rows.len()).max(1)
+        } else {
+            self.folds.visual_line_count().max(1)
+        };
         // 可见行号 = 绝对顶行起、覆盖一屏（+1 行抗舍入）。叠层列 top = −已滚进顶行的
         // offset：与 List 把首个可见 item 画在 `origin − offset_in_item` 完全一致。
         // 折叠后 gutter 按**视觉行**取逻辑行号（隐藏行不占视觉行 → 行号呈缺口，
@@ -686,6 +711,81 @@ impl CodeEditor {
         avail_w
     }
 
+    /// A1 WordWrap：渲染期断行宽同步（wrap 分支）。断行宽 = `harea_w = avail_w − gutter`
+    /// （D1）；变化 → 段表/断行缓存失效（下一帧按新宽逐行重算可见段）。
+    ///
+    /// **P4/D8 种子时机**：`wrap_sync_after_rows` 在 `wrap_width_px` 尚未落地（=0）时
+    /// 播种只能给出恒 1 段——这里在断行宽**首帧就绪/变化**时用「字符宽预算」重新播种
+    /// （占位更接近真值），并把收敛前沿复位给后台摊平校正。
+    fn sync_wrap_width(&mut self, avail_w: f32) {
+        let harea_w = (avail_w - self.gutter_width_px.as_f32()).max(0.);
+        let new_px = crate::editor::wrap::wrap_width_from(harea_w).unwrap_or(0.);
+        // `set_width`：存储宽 + 变化（>0.5px）时内部 `mark_edit` 回恒等 + 置脏。
+        let changed = self.wrap_index.set_width(new_px);
+        self.wrap_width_px = new_px;
+        if changed {
+            if self.wrap && new_px > 0. {
+                // 断行宽就绪/按新宽变化：以字符宽预算重种子（当前宽已写入，估计准确）。
+                let vcount = self.folds.visual_line_count().max(1);
+                let estimates: Vec<usize> = (0..vcount)
+                    .map(|v| self.estimate_wrap_segments(v))
+                    .collect();
+                self.wrap_index.rebuild_estimate(&estimates);
+            }
+            // 断行宽变化 → 已缓存的断行结果全部失效。
+            self.wrap_cache.clear();
+        }
+    }
+
+    /// P4/D8：大档段表「后台摊平分批收敛」——每帧按 [`CodeEditor::wrap_converge_budget`]
+    /// 行预算，把段表从「字符宽预算占位」逐行 shape 校正到精确
+    /// （`wrap_index.total_rows() == Σ(boundaries+1)`），下帧从收敛前沿续扫。主线程单帧
+    /// 增量 ≈ 预算×(单行 shape + 段表尾部平移)，默认预算下 ≪ 帧预算（>10ms 单帧卡顿
+    /// 护栏由预算控制；见 `wrap.rs` 探针：全量 ~99ms / 窗口 ~1ms / 缓存 ~0.15ms）。
+    ///
+    /// - 与 `build_rows_wrapped` 同源：shape 走 `wrap_cache` ℞ 复用（滚动帧零重排）；
+    /// - 与可见窗物化正交：`set_segment_count` 是幂等局部真值（delta=0 no-op），后台
+    ///   到可见窗已修正的行时零成本跳过；本前沿只由 [`WrapIndex::advance_converge`]
+    ///   推进，可见窗物化不改它；
+    /// - wrap=false / 度量未就绪 / 断行宽未落地 / 已收敛 → 零开销早退。
+    fn converge_wrap_segments(&mut self, window: &mut Window) {
+        if !self.wrap || !self.metrics_ready || self.wrap_width_px <= 0. {
+            return;
+        }
+        let vcount = self.folds.visual_line_count().max(1);
+        // 空表（未种子，理论上 wrap=true 必有种子）视作「无事可做」收敛；已收敛同理。
+        if self.wrap_index.is_converged() {
+            return;
+        }
+        let start = self.wrap_index.converge_next();
+        if start >= vcount {
+            return;
+        }
+        // 预算 0 = 禁用后台收敛（测试观察“纯种子/可见窗物化”状态用）。
+        let budget = self.wrap_converge_budget;
+        if budget == 0 {
+            return;
+        }
+        let end = (start + budget).min(vcount);
+        let _tg = crate::prof::begin();
+        // ISSUE#5：先收集窗口各行真值段数（够 budget 的 Vec），再一帧一次批量平移
+        // （`set_segment_counts_range`：O(N)/帧 单次尾部平移，**非**每行 O(N) 平移 =
+        // O(budget×N)/帧）。shape 走 `wrap_cache` ℞ 复用。
+        let counts: Vec<usize> = (start..end)
+            .map(|vis| {
+                let logical = self.folds.logical_row(vis);
+                self.wrap_row_layout(window, logical)
+                    .as_deref()
+                    .map(crate::editor::wrap::wrap_segment_count)
+                    .unwrap_or(1)
+            })
+            .collect();
+        self.wrap_index
+            .set_segment_counts_range(start, end, |i| counts[i - start]);
+        crate::prof::end("wrap.converge", _tg);
+        self.wrap_index.advance_converge(end);
+    }
+
     /// 横向内容宽度（整篇最长行，Buffer O(1) 精确，不再量化）+ 内容变短时夹紧 `h_handle`。
     /// 返回 `(content_w_px, harea_w)`（`harea_w` = 文本区可视宽，标尺/括号标尺共用）。
     fn compute_content_width(&mut self, avail_w: f32) -> (f32, f32) {
@@ -698,6 +798,29 @@ impl CodeEditor {
         // 字号变化时才变化。
         let harea_w = (avail_w - self.gutter_width_px.as_f32()).max(0.);
         let cw_max = self.char_width.as_f32().max(1.);
+
+        // A1 WordWrap 横向量程联动（C10）：
+        // - wrap=true 且全部断段 ≤ wrap_w → 内容宽 = 文本区可视宽（`h_handle` 无横滚，
+        //   `max_offset().x == 0`）——断行已把长内容摊进各段，横向量程自然归零；
+        // - 超 wrap_w 的**不可断 token** 段（本帧 `build_rows_wrapped` 物化窗口内最宽段
+        //   `wrap_overflow_px` > harea）→ 保留长行横滚**窗口化**兜底（内容宽 = 最宽段）。
+        // - wrap=false 恒走下方 `max_line_units` 口径（零漂移基线）。
+        if self.wrap {
+            let content_w_px = if self.wrap_overflow_px > harea_w + 0.5 {
+                self.wrap_overflow_px + self.hscroll_tail_gap
+            } else {
+                harea_w
+            };
+            self.content_w_px = content_w_px;
+            let cur_px = self.hscroll_px();
+            let max_px = (content_w_px - harea_w).max(0.);
+            if cur_px > max_px + 1.0 {
+                let cols = (max_px / cw_max).round() as usize;
+                self.set_hscroll(cols);
+            }
+            return (content_w_px, harea_w);
+        }
+
         // `max_line_units` 由 Buffer 行宽直方图（multiset）维护，编辑后**始终精确**
         // O(1) 读 → 内容宽就是最宽行的真实渲染宽（单调等宽：ASCII=1 格、全角=2 格、
         // Tab=4 格，与 `char_width` 同一口径），**不量化、不浮余**。
@@ -731,9 +854,31 @@ impl CodeEditor {
         (content_w_px, harea_w)
     }
 
-    /// 可见行号叠层条目：`Some((逻辑行号, 箭头状态, 行号单元格背景色, 是否折叠行))` 或
-    /// `None`（底部预留区/文档末尾）。第二项 = [`CodeEditor::fold_arrow_state`] 直接
-    /// 透传：`Some(true)`=已折叠首行、`Some(false)`=仅候选起点、`None`=不画箭头（渲染
+    /// 单个「段/视觉行」下标 → gutter 显示的 `(行号值, 折叠箭头)`（**C11 续段去重**，
+    /// 渲染与测试共用同一权威——`gutter_items_for` 与测试探针同源，禁分叉，K153）：
+    /// - wrap=true：段 0（每逻辑行首段）→ `(逻辑行号, 折叠箭头)`；**续段 → 行号 None
+    ///   （空白）+ 无箭头**（VS Code 默认，D9/C11）；
+    /// - wrap=false：每视觉行恒等 → `(逻辑行号, 折叠箭头)`（既有项）。
+    pub(super) fn gutter_seg_display(&self, vix: usize) -> (Option<usize>, Option<bool>) {
+        if self.wrap {
+            let (vis, seg_i) = self.wrap_index.line_of_seg(vix);
+            let logical = self.folds.logical_row(vis);
+            let arrow = if seg_i == 0 {
+                self.fold_arrow_state(logical)
+            } else {
+                None
+            };
+            ((seg_i == 0).then_some(logical), arrow)
+        } else {
+            let logical = self.folds.logical_row(vix);
+            (Some(logical), self.fold_arrow_state(logical))
+        }
+    }
+
+    /// 可见行号叠层条目：`Some((行号显示值, 箭头状态, 行号单元格背景色, 是否折叠行))`
+    /// 或 `None`（底部预留区/文档末尾）。**行号显示值**：wrap 续段为 `None`（空白，
+    /// C11），段 0 / wrap=false 为 `Some(逻辑行号)`。第二项 = [`CodeEditor::fold_arrow_state`]
+    /// 直接透传：`Some(true)`=已折叠首行、`Some(false)`=仅候选起点、`None`=不画箭头（渲染
     /// 口径与测试同源，不在此重判）。第三项 = 光标行/折叠行整行高亮延伸到行号列时的
     /// 单元格底色（折叠优先、否则持焦光标行，互斥口径与 `row_bg_overlay` 一致），无
     /// 高亮为 `None`；第四项 = 该视觉行是否折叠首行（决定 selector，见 `number_element`）。
@@ -744,16 +889,19 @@ impl CodeEditor {
         gutter_rows: usize,
         view_h: f32,
         lh: f32,
-    ) -> Vec<Option<(usize, Option<bool>, Option<Hsla>, bool)>> {
+    ) -> Vec<Option<(Option<usize>, Option<bool>, Option<Hsla>, bool)>> {
         let gutter_count = ((view_h / lh).ceil() as usize).clamp(1, 4096) + 1;
-        let last_v = self.folds.visual_line_count().saturating_sub(1);
+        let last_v = if self.wrap {
+            rv.lo.saturating_add(rv.rows.len()).saturating_sub(1)
+        } else {
+            self.folds.visual_line_count().saturating_sub(1)
+        };
         let fold_bg = rv.fold_bg;
         let active_line_bg = rv.active_line_bg;
         (gutter_start..gutter_start + gutter_count)
             .map(|vix| {
                 if vix < gutter_rows {
-                    let l = self.folds.logical_row(vix);
-                    let arrow = self.fold_arrow_state(l);
+                    let (number, arrow) = self.gutter_seg_display(vix);
                     // 越窗/越过文档末尾（底部预留区）取空行兜底（未激活、无底色）：
                     // 折叠优先于光标行（同 `row_bg_overlay` 口径，两处叠层不打架）。
                     let rd = if vix <= last_v && vix >= rv.lo && vix - rv.lo < rv.rows.len() {
@@ -769,7 +917,7 @@ impl CodeEditor {
                     } else {
                         None
                     };
-                    Some((l, arrow, bg, folded))
+                    Some((number, arrow, bg, folded))
                 } else {
                     None
                 }
@@ -795,7 +943,11 @@ impl CodeEditor {
         lh: f32,
         view_h: f32,
     ) -> gpui::Stateful<gpui::Div> {
-        let last_v = self.folds.visual_line_count().saturating_sub(1);
+        let last_v = if self.wrap {
+            rv.lo.saturating_add(rv.rows.len()).saturating_sub(1)
+        } else {
+            self.folds.visual_line_count().saturating_sub(1)
+        };
         let count = ((view_h / lh).ceil() as usize).clamp(1, 4096) + 1;
         let fold_bg = rv.fold_bg;
         let active_line_bg = rv.active_line_bg;
@@ -812,6 +964,8 @@ impl CodeEditor {
                 } else {
                     &RowData::empty()
                 };
+                // A1 WordWrap：active 底覆盖该逻辑行**全部段**（逐段判 `rd.active`）；
+                // 折叠底仅段 0（`rd.folded` 只在段 0 有值）。
                 if rd.folded.is_some() {
                     div()
                         .debug_selector(|| "ce-fold-row-bg".into())
@@ -987,7 +1141,7 @@ impl CodeEditor {
                         div()
                             .debug_selector(|| "ce-sticky-row-number".into())
                             .w(px(gutter_w))
-                            .child(number_element(*header, None, None, false, &gv)),
+                            .child(number_element(Some(*header), None, None, false, &gv)),
                     )
                     .child(
                         // 文本区：行号列之后开始（= 正文内容列起点），语法 token 配色。
@@ -1555,26 +1709,26 @@ fn attach_input_actions(
         // —— 输入 action（keymap 由 crate::actions::bind_input_keys 在 "Input" 上下文绑定，
         // 与菜单分发（dispatch_action Undo/Cut/…）共用同一套 handler ——
         .on_action(
-            window.listener_for(entity, |ed: &mut CodeEditor, _: &MoveLeft, _w, cx| {
-                ed.arrow(false, -1, 0, cx);
+            window.listener_for(entity, |ed: &mut CodeEditor, _: &MoveLeft, window, cx| {
+                ed.arrow(false, -1, 0, window, cx);
                 cx.stop_propagation()
             }),
         )
         .on_action(
-            window.listener_for(entity, |ed: &mut CodeEditor, _: &MoveRight, _w, cx| {
-                ed.arrow(false, 1, 0, cx);
+            window.listener_for(entity, |ed: &mut CodeEditor, _: &MoveRight, window, cx| {
+                ed.arrow(false, 1, 0, window, cx);
                 cx.stop_propagation()
             }),
         )
         .on_action(
-            window.listener_for(entity, |ed: &mut CodeEditor, _: &MoveUp, _w, cx| {
-                ed.arrow(false, 0, -1, cx);
+            window.listener_for(entity, |ed: &mut CodeEditor, _: &MoveUp, window, cx| {
+                ed.arrow(false, 0, -1, window, cx);
                 cx.stop_propagation()
             }),
         )
         .on_action(
-            window.listener_for(entity, |ed: &mut CodeEditor, _: &MoveDown, _w, cx| {
-                ed.arrow(false, 0, 1, cx);
+            window.listener_for(entity, |ed: &mut CodeEditor, _: &MoveDown, window, cx| {
+                ed.arrow(false, 0, 1, window, cx);
                 cx.stop_propagation()
             }),
         )
@@ -1656,18 +1810,20 @@ fn attach_input_actions(
                 cx.stop_propagation()
             },
         ))
-        .on_action(
-            window.listener_for(entity, |ed: &mut CodeEditor, _: &MovePageUp, _w, cx| {
-                ed.page(false, -1, cx);
+        .on_action(window.listener_for(
+            entity,
+            |ed: &mut CodeEditor, _: &MovePageUp, window, cx| {
+                ed.page(false, -1, window, cx);
                 cx.stop_propagation()
-            }),
-        )
-        .on_action(
-            window.listener_for(entity, |ed: &mut CodeEditor, _: &MovePageDown, _w, cx| {
-                ed.page(false, 1, cx);
+            },
+        ))
+        .on_action(window.listener_for(
+            entity,
+            |ed: &mut CodeEditor, _: &MovePageDown, window, cx| {
+                ed.page(false, 1, window, cx);
                 cx.stop_propagation()
-            }),
-        )
+            },
+        ))
         .on_action(
             window.listener_for(entity, |ed: &mut CodeEditor, _: &Backspace, _w, cx| {
                 ed.backspace(cx);
@@ -2128,7 +2284,8 @@ pub(crate) fn window_bytes_and_offset_with_widths(
 /// 把整行（已对齐）样式段按窗口截取**平移收窄**：与 `[start, start+len)` 无关的段
 /// 丢弃；首/尾被截断的段把越界部分裁掉；剩余段字节偏移整体减 `start`（落在窗口
 /// 子串坐标系）。输出继续交给 [`char_align_highlights`] 做最终字符边界兜底。
-fn shift_highlights(
+/// `pub(super)`：A1 WordWrap 的 `build_rows_wrapped`（段切片）同模块复用。
+pub(super) fn shift_highlights(
     runs: &[(Range<usize>, HighlightStyle)],
     crop_start: usize,
     crop_len: usize,
@@ -2415,14 +2572,20 @@ struct GutterView {
 /// flex-grow 的**数字格**（内部 `justify_end` 右对齐）+ 固定宽**箭头槽**（恒占位）→
 /// 无论有无箭头，数字右缘都钉在「gutter 右缘 − 右内边距 − 槽宽」，有箭头行不把行号
 /// 左推、与无箭头行数字列对齐（避免真机「行号被挤/错位」回归）。
+/// 行号元素。`ix` = 行号显示值（`None` = wrap 续段，空白不显示行号，C11；箭头/底色
+/// 仍按格渲染保持一致高度）。`arrow` = 折叠箭头（`Some(true)` 右向「▸」/`Some(false)`
+/// 下向「▾」/`None` 不画）。`bg` = 折叠/光标行整格底色；`folded` = 折叠首行 selector。
 fn number_element(
-    ix: usize,
+    ix: Option<usize>,
     arrow: Option<bool>,
     bg: Option<Hsla>,
     folded: bool,
     gv: &GutterView,
 ) -> gpui::Div {
-    let number = SharedString::from((ix + 1).to_string());
+    let number = match ix {
+        Some(ix) => SharedString::from((ix + 1).to_string()),
+        None => SharedString::default(),
+    };
     // 活动行 = 有底色且非折叠行（折叠行保持灰显在折叠底色上）。
     let active = bg.is_some() && !folded;
     let number_selector = if active {

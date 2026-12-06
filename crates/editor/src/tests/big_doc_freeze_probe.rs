@@ -1071,3 +1071,79 @@ fn probe_p8b_contiguous_126mb_wallclock() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// A7a：全部替换大档后台化（2026-12-05）——126MB「全部替换」同步扫描墙钟归因分账
+//   （① 匹配扫描 = 重 → 移后台；② 单笔 Atomic 编辑 = 轻 → 主线程。K219 红线 =
+//   用户动作同步路径不得大主线程 IO/重读，同步路径正把 ① 压在主线程上）。
+// 运行：cargo test -p editor a7a_replace_all_126mb_scan_wallclock -- --ignored --nocapture
+//   （release 语义探针例外：cargo test --release -p editor a7a_replace_all -- ...）
+// ---------------------------------------------------------------------------
+
+/// 126MB 档全量匹配扫描墙钟（cap=None 全部替换的①段成本）：同步路径（撤后台化）它
+/// 就压在**主线程**上（秒-十秒级 = 卡死源）；后台路径它跑在后台线程，主线程只担②。
+#[test]
+#[ignore = "126MB 真文件墙钟探针（release 运行）"]
+fn probe_a7a_replace_all_126mb_scan_wallclock() {
+    use crate::editor::find::{
+        rope_no_special_fold, scan_contiguous_rope, FindOptions, FIND_BUCKETS,
+    };
+    use std::path::Path;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/大文档测试126MB.rs");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("[A7a] SKIP 读 {path:?} 失败：{e}");
+            return;
+        }
+    };
+    let rope = Rope::from_str(&text);
+    drop(text);
+    let rope_len = rope.len();
+    let doc_lines = rope.len_lines(ropey::LineType::LF);
+    let nsf = rope_no_special_fold(&rope);
+    eprintln!(
+        "[A7a] bytes={rope_len} MiB={:.1} lines={doc_lines} no_special_fold={nsf}",
+        rope_len as f64 / (1024.0 * 1024.0)
+    );
+
+    // 常见词（test：~19 万命中）与罕见词（test1：2 命中）各测一次全档全量收集。
+    for (q, re) in [("test1", false), ("test", false)] {
+        let options = FindOptions {
+            regex: re,
+            case_sensitive: false,
+            whole_word: false,
+            cap: None, // 全部替换 cap=None 语义
+        };
+        let mut walls = [0f64; 3];
+        let mut matches_n = 0usize;
+        for (i, slot) in walls.iter_mut().enumerate() {
+            let t0 = std::time::Instant::now();
+            let r = scan_contiguous_rope(
+                &rope,
+                q,
+                options,
+                usize::MAX, // cap=None ⇔ 全量收集全部命中
+                0,
+                0,
+                rope_len,
+                doc_lines,
+                FIND_BUCKETS,
+                nsf,
+                true,  // collect_matches
+                false, // stop_at_cap：扫到 EOF
+            );
+            if i == 0 {
+                matches_n = r.matches.len();
+            }
+            *slot = t0.elapsed().as_secs_f64() * 1000.0;
+        }
+        walls.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "[A7a] q={q:?} 同步全量匹配扫描 3轮中位={:.1}ms 全量={:.1}/{:.1}/{:.1} \
+             matches={matches_n}  ← 同步路径=主线程等待此量级（撤后台化=卡死源，K219）",
+            walls[1], walls[0], walls[1], walls[2]
+        );
+    }
+}
+

@@ -408,7 +408,9 @@ impl CodeEditor {
                 let needs_probe = !regex
                     && !case_sensitive
                     && query.is_ascii()
-                    && query.bytes().any(|b| matches!(b, b'k' | b'K' | b's' | b'S'));
+                    && query
+                        .bytes()
+                        .any(|b| matches!(b, b'k' | b'K' | b's' | b'S'));
                 let no_special_fold = if needs_probe {
                     match memo {
                         Some(v) => v,
@@ -417,9 +419,7 @@ impl CodeEditor {
                                 .background_executor()
                                 .spawn({
                                     let rope = rope.clone();
-                                    async move {
-                                        crate::editor::find::rope_no_special_fold(&rope)
-                                    }
+                                    async move { crate::editor::find::rope_no_special_fold(&rope) }
                                 })
                                 .await;
                             let _ = this.update(cx, |this, _| {
@@ -477,7 +477,8 @@ impl CodeEditor {
                     if part.at_cap {
                         // 常见词命中超 cap：先落地「i/200+」（毫秒可见），精确 total/桶
                         // 由阶段 2 扫到 EOF 后 `land_detailed` 升级。
-                        this.find.land(ver, query.clone(), part.matches.clone(), true, true);
+                        this.find
+                            .land(ver, query.clone(), part.matches.clone(), true, true);
                         this.reveal_current_find();
                         cx.notify();
                     } else {
@@ -817,10 +818,22 @@ impl CodeEditor {
     /// 全部替换：以 **cap=None** 取全文升序非重叠匹配，整批替换为替换串。
     /// 整批 = 首匹配起点 → 末匹配终点的**单笔**编辑（单撤销单元，一次 undo 全恢复），
     /// 完成后重扫（版本已变，`fresh_for` 自失效）。只读 / 空查询 / 0 匹配 → no-op。
+    ///
+    /// **大档后台化**：文档行数 > [`config::limits::FIND_ASYNC_MAX_LINES`] 时，把
+    /// 「匹配扫描」（重：126MB 秒-十秒级，K219 红线＝用户动作同步路径不得大主线程
+    /// IO/重读）移到后台线程（复用 [`Self::start_find_background`] 的 scan_epoch 代际
+    /// + 单飞 + rope 零拷贝设施，见 [`Self::start_replace_all_background`]），完成后
+    /// 主线程单笔 Atomic 应用；小档（≤ 阈值）保持**同步**路径逐字节不变（零回归）。
     pub(super) fn find_replace_all(&mut self, cx: &mut Context<Self>) {
         if self.readonly || self.find.query.is_empty() {
             return;
         }
+        // 大档走后台：匹配扫描移后台线程（同 find 查词后台化的同一条门槛，口径一致）。
+        if self.buffer.line_count() > config::limits::FIND_ASYNC_MAX_LINES {
+            self.start_replace_all_background(cx);
+            return;
+        }
+        // —— 小档同步路径（与历史逐字节一致，零回归）——
         let query = self.find.query.clone();
         let repl = self.find_replace_text.clone();
         let (matches, _capped) = crate::editor::find::compute_matches_with(
@@ -854,6 +867,152 @@ impl CodeEditor {
         // 丢弃残留防抖（同单处替换，防把 current 拉回首）。
         self.find.scan_epoch = self.find.scan_epoch.wrapping_add(1);
         cx.notify();
+    }
+
+    /// 大档「全部替换」后台化：把匹配扫描（重）移到**后台线程**，完成后在**主线程**
+    /// 单笔 Atomic 应用并刷新（轻）。复用 [`Self::start_find_background`] 的设施：
+    ///
+    /// - **快照**：代际代号 + 查词/替换串/开关/版本/文档 id + rope Arc（廉价克隆）+
+    ///   行数 + ſ/K memo（镜像 `start_find_background`：需要时才后台探针一次、
+    ///   带 (buffer id, version) 守卫回写，防旧内容占领槽位）；
+    /// - **后台**：[`find::scan_contiguous_rope`] 以 `cap=usize::MAX` + `stop_at_cap=false`
+    ///   **全量收集全部命中**（cap=None 语义，不受 [`FIND_MATCH_CAP`] 上限约束）；
+    ///   命中集合与同步小档路径 `compute_matches_with(cap: None)` 一致
+    ///   （`rope_three_way_identity_*` 三方恒等护，逐字节不破）；
+    /// - **应用守卫（代际）**：落地前校验 `scan_epoch`（扫描期间编辑/改词已变）、
+    ///   buffer 版本 + 文档 id（切文档/编辑双保险）、`open || visible`（关条）——
+    ///   任一变化 → 旧结果作废**不应用**（无半套；用户可重按）。先解单飞再守卫
+    ///   （成败都复位，防单飞标记泄漏）；
+    /// - **应用**：主线程拼接首→末匹配区间 + 单笔 `insert_edit(Atomic)` +
+    ///   `find_scan_land` + 推进 `scan_epoch` 丢残留防抖（镜像同步路径尾部）；
+    /// - **单飞** `find_replace_all_inflight`：连续点击不堆积；句柄 `.detach()` 幂等、
+    ///   随实体 drop 取消（`WeakEntity::update` 失败即退），无泄漏。
+    fn start_replace_all_background(&mut self, cx: &mut Context<Self>) {
+        if self.find_replace_all_inflight {
+            return; // 已有循环在跑（单飞：连续点击不堆积）
+        }
+        self.find_replace_all_inflight = true;
+        // 快照：代际代号 + 查词/替换串/开关/版本/文档 id + rope Arc + 行数 + memo。
+        let epoch = self.find.scan_epoch;
+        let query = self.find.query.clone();
+        let repl = self.find_replace_text.clone();
+        let regex = self.find.regex;
+        let case_sensitive = self.find.case_sensitive;
+        let whole_word = self.find.whole_word;
+        let ver = self.buffer.version();
+        let doc_id = self.buffer.id();
+        let rope = self.buffer.text().clone();
+        let doc_lines = self.buffer.line_count();
+        let memo = self.buffer.find_no_special_fold();
+        cx.spawn(async move |this, cx| {
+            // 空查询（用户已清空）：结束单飞（不扫不应用）。
+            if query.is_empty() {
+                let _ = this.update(cx, |this, _| {
+                    this.find_replace_all_inflight = false;
+                });
+                return;
+            }
+            // 「无 ſ/K」memo（仅 ByteFold 候选需要；缺则后台探针一次带守卫回写）。
+            let needs_probe = !regex
+                && !case_sensitive
+                && query.is_ascii()
+                && query
+                    .bytes()
+                    .any(|b| matches!(b, b'k' | b'K' | b's' | b'S'));
+            let no_special_fold = if needs_probe {
+                match memo {
+                    Some(v) => v,
+                    None => {
+                        let value = cx
+                            .background_executor()
+                            .spawn({
+                                let rope = rope.clone();
+                                async move { crate::editor::find::rope_no_special_fold(&rope) }
+                            })
+                            .await;
+                        let _ = this.update(cx, |this, _| {
+                            if this.buffer.id() == doc_id && this.buffer.version() == ver {
+                                this.buffer.set_find_no_special_fold(value);
+                            }
+                        });
+                        value
+                    }
+                }
+            } else {
+                true
+            };
+            let rope_len = rope.len();
+            let doc_lines = doc_lines.max(1);
+            let options = crate::editor::find::FindOptions {
+                regex,
+                case_sensitive,
+                whole_word,
+                cap: None,
+            };
+            // 后台全档扫：全量收集全部命中（cap=None ⇔ usize::MAX + 不早停）。
+            let scan = {
+                let rope = rope.clone();
+                let query = query.clone();
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::editor::find::scan_contiguous_rope(
+                            &rope,
+                            &query,
+                            options,
+                            usize::MAX,
+                            0,
+                            0,
+                            rope_len,
+                            doc_lines,
+                            crate::editor::find::FIND_BUCKETS,
+                            no_special_fold,
+                            true,  // collect_matches：全量收集
+                            false, // stop_at_cap：扫到 EOF
+                        )
+                    })
+                    .await
+            };
+            // 实体 drop（换 tab / 关档）→ `this.update` 失败 → 静默放弃（无泄漏）。
+            let _ = this.update(cx, |this, cx| {
+                // 先解单飞再守卫（成败都复位，防标记泄漏）。
+                this.find_replace_all_inflight = false;
+                // 代际守卫：扫描期间编辑/改词（scan_epoch 已变）/切文档（id/版本）/关条
+                // （open/visible）→ 旧结果作废不应用（buffer 字节已变，偏移不再有效，
+                // 应用即错位/半套）。无任何半套中间态：要么全新、要么完全不应用。
+                if epoch != this.find.scan_epoch {
+                    return;
+                }
+                if this.buffer.id() != doc_id || this.buffer.version() != ver {
+                    return;
+                }
+                if !(this.find.open || this.find.visible) {
+                    return;
+                }
+                if scan.matches.is_empty() {
+                    return; // 0 匹配 → no-op（与同步路径一致）
+                }
+                // 拼接首匹配起点 → 末匹配终点的「替换后文本」：与原同步路径同一重建
+                // 逻辑，只在代际通过后执行（buffer 未变，偏移仍有效）。
+                let matches = &scan.matches;
+                let first = matches[0].start;
+                let last = matches[matches.len() - 1].end;
+                let mut new_span = String::new();
+                let mut prev = first;
+                for m in matches {
+                    new_span.push_str(&this.buffer.text_in_range(prev..m.start));
+                    new_span.push_str(&repl);
+                    prev = m.end;
+                }
+                new_span.push_str(&this.buffer.text_in_range(prev..last));
+                // 编辑主链（单撤销单元）；完成后重扫（版本已变自失效）。
+                this.insert_edit(first..last, &new_span, EditIntent::Atomic, cx);
+                this.find_scan_land(cx);
+                // 丢弃残留防抖（同同步路径，防把 current 拉回首）。
+                this.find.scan_epoch = this.find.scan_epoch.wrapping_add(1);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// find 卡片按钮悬停：进入登记悬停钮 + 排一单「延迟显示提示」（到点仍悬停该钮

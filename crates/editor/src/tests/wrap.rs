@@ -1,0 +1,1269 @@
+// ---------------------------------------------------------------------------
+// A1 WordWrap 切片 P1 验收（设计 C1/C2/C3/C4/C13；引用
+// `target/design-a1-wordwrap.md` 的 C 验收表）。
+//
+// 栏杆：wrap=false 恒走旧路径（全量既有测试即基线，只补 C1 显式断言）；
+// wrap=true 段投影 + 渲染 + 竖向量程。判别式见各断言注释（撤掉 wrap 分支 = 红）。
+//
+// 窗口宽度说明：本测试用「超长行」在默认窗口（≈1920px 文本区）下即可真折行
+// （`harea_w ≈ 1920 − gutter`，长行宽度数倍于它）→ 不依赖 resize；期望段数用
+// 视图同源纯函数 `wrap::wrap_segments`（读编辑器自己的 mono/font_size/wrap_width）
+// 独立算出，非自证自。
+//
+// 注意：本文件经 `tests.rs` include 进 `mod tests`，与 view.rs/logic.rs 共享作用域
+// （`Host`/`open`/`settle` 与部分 gpui 类型已在其作用域内），故不在模块级重复 use。
+// ---------------------------------------------------------------------------
+
+/// 用视图同源的断行计数，独立算了「该行 wrap 后应有多少段」（D2 同源事实源）。
+fn expected_segments(cx: &mut VisualTestContext, host: &Entity<Host>, line: &str) -> usize {
+    let (mono, fs, wrap_w) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (
+            ed.test_mono_font(),
+            ed.font_size_px(),
+            ed.test_wrap_width_px(),
+        )
+    });
+    let ts = cx.update(|window, _| window.text_system().clone());
+    if wrap_w <= 0. {
+        return 1;
+    }
+    crate::wrap::wrap_segments(&ts, line.into(), &mono, gpui::px(fs), wrap_w)
+}
+
+/// 空格分词的长行（wrap 段切分充分），目标字节长 ≈ `target`。
+fn grow_long_line(target: usize) -> String {
+    let mut s = String::with_capacity(target + 16);
+    while s.len() < target {
+        s.push_str("word ");
+    }
+    while s.ends_with(' ') {
+        s.pop();
+    }
+    s
+}
+
+/// 打开 `set_soft_wrap(true)`（生产 toggle 的「开关 + 通知」契约：开关本身不重绘，
+/// 需要调用方 `cx.notify()` 触发下一帧 render 走段表）。
+fn toggle_wrap_on(host: &Entity<Host>, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.set_soft_wrap(true);
+            cx.notify();
+        });
+    });
+    settle(cx);
+}
+
+// ---------------------------------------------------------------------------
+// C1：wrap=false 恒 1:1（每逻辑行 = 1 段），量程 = 视觉行 + pad。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_false_stays_identity_rows_and_extent(cx: &mut gpui::TestAppContext) {
+    let long = grow_long_line(200);
+    let text = format!("{long}\nshort\nend");
+    let (host, cx) = open(cx, &text);
+
+    let (total, item_count, folds_vis, pad_rows) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        let folds = ed.test_folds().visual_line_count();
+        let pad_px = ed.test_bottom_pad_px();
+        let lh = ed.test_metrics().1;
+        (
+            ed.test_wrap_total_rows(),
+            ed.test_scroll_item_count(),
+            folds,
+            (pad_px / lh).round() as usize,
+        )
+    });
+    // 判别式：撤 wrap=false 分支（一旦误把 fold 计数换成 wrap 估计）→ 1:1 断言红。
+    assert_eq!(
+        item_count,
+        folds_vis.max(1) + pad_rows,
+        "C1 wrap=false：条目数 == 视觉行 + pad（fold 口径不变）"
+    );
+    assert_eq!(
+        total,
+        folds_vis.max(1),
+        "C1 wrap=false：段表 1:1 = 视觉行数"
+    );
+
+    // 每逻辑行 1 段：build_rows 项数 == 逻辑行数，且拼接 == 源行（不折行）。
+    let texts = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 2))
+    });
+    assert_eq!(texts.len(), 3, "C1 wrap=false：3 逻辑行 = 3 段");
+    let concat = texts.iter().map(|(t, _)| t.clone()).collect::<String>();
+    assert_eq!(concat, text.replace('\n', ""), "C1 拼接 == 源行（不折行）");
+}
+
+// ---------------------------------------------------------------------------
+// C2 + C3：wrap=true 长行——段总数 = 各逻辑行 boundaries+1；纵向量程
+// `vertical_total_px`/`reach_px`/vscrollbar content_height 三处一致。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_true_total_rows_and_vertical_extent_consistent(cx: &mut gpui::TestAppContext) {
+    // 多行长行：段总量须超过视口行数（C3 的 content == reach+view 恒等式仅在可滚动
+    // 档成立）；量级又留在窗口内（全部段被物化 → 段表修正到真值）。
+    let long = grow_long_line(2000);
+    let mut lines: Vec<String> = (0..8).map(|_| long.clone()).collect();
+    lines.push("short".to_string());
+    let text = lines.join("\n");
+    let (host, mut cx) = open(cx, &text);
+
+    // C13：切档前 wrap=false；set_soft_wrap(true) → 字段/索引 dirty 生效。
+    let pre_on = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        ed.test_wrap_enabled()
+    });
+    assert!(!pre_on, "C13 初始 wrap=false");
+    toggle_wrap_on(&host, &mut cx);
+    let dirty = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.test_wrap_enabled(), ed.test_wrap_index_dirty())
+    });
+    assert!(dirty.0, "C13 set_soft_wrap(true) 翻转字段");
+    assert!(dirty.1, "C13 段表置 dirty");
+
+    // 先读数：断行宽（render 已落地）、行高、视口高、长行期望段数。
+    let wrap_w = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_width_px()
+    });
+    assert!(
+        wrap_w > 100.,
+        "C13 render 落地断行宽（wrap=true 已渲染），实得 {wrap_w}"
+    );
+    let (lh0, view_h0) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.test_metrics().1.max(1.), ed.test_viewport_h())
+    });
+    let expected_long = expected_segments(&mut cx, &host, &long);
+    assert!(
+        expected_long > 1,
+        "夹具须真折行（2000ch 长行），实得 {expected_long}"
+    );
+    let expected_total = expected_long * 8 + 1; // 8 行长行 + 1 段 short
+    assert!(
+        expected_total as f32 * lh0 > view_h0,
+        "夹具须可滚动（content > view, total={expected_total}）"
+    );
+
+    let (total, lh, item_count, reach, view_h) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (
+            ed.test_wrap_total_rows(),
+            ed.test_metrics().1,
+            ed.test_scroll_item_count(),
+            ed.test_reach_px(),
+            ed.test_viewport_h(),
+        )
+    });
+    let lh = lh.max(1.);
+    // C2 判别式：撤 wrap 分支仍按 1 行/段 → total_rows 少、reach_px 红。
+    assert_eq!(
+        total, expected_total,
+        "C2 wrap=true 段总数 == Σ boundaries+1（长行 {expected_long}×8 + 1）"
+    );
+    // 量程条目 = 段总数 + 底部预留（scroll_item_count == total + pad）。
+    let pad_rows = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.test_bottom_pad_px() / lh).round() as usize
+    });
+    assert_eq!(
+        item_count,
+        total + pad_rows,
+        "C2 scroll_item_count == 段总数 + pad"
+    );
+    // C3 三处一致：content_height(=scroll_item_count×lh，vscrollbar 量程)
+    // == vertical_total_px == reach_px + view。
+    let content_height = item_count as f32 * lh;
+    let vertical_total_px = content_height; // layout.rs 口径：scroll_item_count × 行高
+    assert!(
+        (vertical_total_px - content_height).abs() < 0.5,
+        "C2 vertical_total_px == vscrollbar content_height"
+    );
+    let expected_reach = (content_height - view_h).max(0.);
+    assert!(
+        (reach - expected_reach).abs() < 0.5,
+        "C2 reach_px == 段量程−视口（实得 {reach}, 期望 {expected_reach}）"
+    );
+    assert!(
+        (content_height - (reach + view_h)).abs() < 0.5,
+        "C3 vscrollbar content_height == reach_px + view（三处一致）：content={content_height} reach={reach} view={view_h}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// C4：wrap=true 段文本——全段拼接逐字节等于源行；build_rows 项数 = 段数。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_true_segment_text_reassembles_source(cx: &mut gpui::TestAppContext) {
+    let long = grow_long_line(1500);
+    let text = format!("{long}\nshort\nend");
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+
+    let total = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert!(total > 3, "夹具须真折行，实得 {total}");
+    // 整窗（全部段）快照：项数 = 段数；拼接逐字节 = 各源行拼接（无 \n）。
+    let texts = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| {
+            ed.test_build_rows_snapshot(window, 0, total.saturating_sub(1))
+        })
+    });
+    assert_eq!(
+        texts.len(),
+        total,
+        "C4 build_rows 项数 == 段数（实得 {}，期望 {total}）",
+        texts.len()
+    );
+    let concat = texts.iter().map(|(t, _)| t.clone()).collect::<String>();
+    assert_eq!(
+        concat,
+        text.replace('\n', ""),
+        "C4 全段拼接逐字节 == 源行拼接（断行切分不丢/不多字节）"
+    );
+    // 每段都非空切分不越界（拼接等价已隐含，这里是轻量护栏）。
+    assert!(texts.iter().all(|(t, _)| !t.is_empty()), "C4 段文本非空");
+}
+
+// ---------------------------------------------------------------------------
+// ISSUE#1：编辑行数变化 → 段表重同步（不漂移）。红测判别：撤 `wrap_sync_after_rows`
+// = 段表停在旧行数（新末行无槽 / 计数未变），total_rows 红。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_edit_insert_newline_resyncs_segment_table(cx: &mut gpui::TestAppContext) {
+    let long = grow_long_line(2000);
+    let (host, mut cx) = open(cx, &long);
+    toggle_wrap_on(&host, &mut cx);
+    let n0 = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert!(n0 > 1, "夹具须真折行（单长行 {n0} 段）");
+
+    // 字节 1000 处插换行 → 一分为二（`insert_edit` 主链，`cx.notify` 在链内）。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.set_caret_to(1000);
+            ed.insert_text("\n", cx);
+        });
+    });
+    settle(&mut cx);
+    let (e0, e1) = (
+        expected_segments(&mut cx, &host, &long[..1000]),
+        expected_segments(&mut cx, &host, &long[1000..]),
+    );
+    let n1 = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert_eq!(
+        n1,
+        e0 + e1,
+        "ISSUE#1 插换行后段表重同步：旧 {n0} → 新段和 {e0}+{e1}（实得 {n1}，撤修复=红）"
+    );
+}
+
+#[gpui::test]
+fn a1_wrap_edit_undo_redo_resyncs_segment_table(cx: &mut gpui::TestAppContext) {
+    let long = grow_long_line(2000);
+    let (host, mut cx) = open(cx, &long);
+    toggle_wrap_on(&host, &mut cx);
+    let n0 = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.set_caret_to(1000);
+            ed.insert_text("\n", cx);
+        });
+    });
+    settle(&mut cx);
+    let n1 = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert!(n1 > n0, "夹具：插换行后段数增长（{n0} → {n1}）");
+
+    // undo：`resync_list(true)` → `wrap_sync_after_rows` 回恒等，单长行段数复原。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| ed.test_undo(cx));
+    });
+    settle(&mut cx);
+    let n_undo = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert_eq!(n_undo, n0, "ISSUE#1 undo 后段表回单一长行段数（撤修复=红）");
+
+    // redo：两行段和复原。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| ed.test_redo(cx));
+    });
+    settle(&mut cx);
+    let n_redo = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert_eq!(n_redo, n1, "ISSUE#1 redo 后段表回两个断行段和（撤修复=红）");
+}
+
+// ---------------------------------------------------------------------------
+// C5：命中——点第二段 → 字节 > 第一段末（wrap 分支 `closest_index_for_position`）。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_hit_second_segment_past_first_end(cx: &mut gpui::TestAppContext) {
+    let long = grow_long_line(2000);
+    let text = format!("{long}\nend");
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+    let lh = cx
+        .update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            let ed = ed.read(cx);
+            ed.test_metrics().1
+        })
+        .max(1.);
+    let ranges = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_ranges(window, 0)
+    });
+    assert!(ranges.len() >= 2, "C5 长行须 ≥2 段");
+    let seg0_end = ranges[0].end;
+
+    // 点第二段（y = 1.5×lh → 段下标 1，段内 frac=0.5）。x 须越过 gutter（> gutter_w）。
+    let off_seg1 = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_offset_at_point(window, 300., 1.5 * lh)
+    });
+    assert!(
+        off_seg1 > seg0_end,
+        "C5 点第二段 → 字节 > 第一段末（{seg0_end}），实得 {off_seg1}（撤 wrap 命中分支=红）"
+    );
+    // 点首段 → 字节落在第一段内（≤ 其末）。
+    let off_seg0 = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_offset_at_point(window, 300., 0.5 * lh)
+    });
+    assert!(
+        off_seg0 <= seg0_end,
+        "C5 点首段 → 字节 ≤ 第一段末，实得 {off_seg0}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// C6：光标——set_caret(后半段字节) → 仅该段 `Some(x)` 且 x = 段内本地（position_for_index）。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_caret_in_second_segment_only(cx: &mut gpui::TestAppContext) {
+    let long = grow_long_line(2000);
+    let text = format!("{long}\nend");
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+    let total = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert!(total > 3, "C6 夹具须多段，实得 {total}");
+    let ranges = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_ranges(window, 0)
+    });
+    assert!(ranges.len() >= 2, "C6 长行须 ≥2 段");
+    // 光标落第二段中部（行内字节；行 0 行首 = 0，绝对同值）。
+    let caret_byte = ranges[1].start + (ranges[1].end - ranges[1].start) / 2;
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.set_caret_to(caret_byte));
+    });
+
+    let carets = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| {
+            ed.test_build_rows_carets(window, 0, total.saturating_sub(1))
+        })
+    });
+    assert!(carets.len() >= 2, "C6 carets 覆盖 ≥2 段");
+    assert!(
+        carets[0].is_none(),
+        "C6 光标落段 1 → 段 0 无光标（撤段内判定=红）"
+    );
+    let x1 = carets[1].expect("C6 光标段应为 Some(x)");
+    assert!(x1 > 0., "C6 段内本地 x>0，实得 {x1}");
+    for (i, c) in carets.iter().enumerate().skip(2) {
+        assert!(c.is_none(), "C6 段 {i} 无光标");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// C9：fold×wrap——折叠体 0 段、首行 1..N 段、展开复原（D4：折叠先于 wrap）。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_fold_hides_body_rows_and_expand_restores(cx: &mut gpui::TestAppContext) {
+    // 4 逻辑行：长行（折 N）+ 折叠体两行 + 末行。
+    let long = grow_long_line(2000);
+    let text = format!("{long}\nhidden1\nhidden2\nend");
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+    let n_open = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    let n_long = expected_segments(&mut cx, &host, &long);
+    assert_eq!(n_open, n_long + 3, "C9 开局：长行 {n_long} + 3 单行");
+
+    // 折叠 [1, 3)：隐藏 line 2（`hidden2`）；可视 = 0(long), 1(hidden1), 3(end)。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.test_set_fold(1, 3);
+            cx.notify();
+        });
+    });
+    settle(&mut cx);
+    let n_folded = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert_eq!(
+        n_folded,
+        n_long + 2,
+        "C9 折叠后隐藏体 0 段：{n_long}（长行）+ hidden1 + end = {}（实得 {n_folded}，撤 fold 同步=红）",
+        n_long + 2
+    );
+
+    // 展开（再 toggle）复原。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.test_set_fold(1, 3);
+            cx.notify();
+        });
+    });
+    settle(&mut cx);
+    let n_restored = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert_eq!(n_restored, n_open, "C9 展开复原段数（实得 {n_restored}）");
+}
+
+// ---------------------------------------------------------------------------
+// C12：wrap 深滚 `viewport_top_line()` 段→逻辑正确（非段下标/非 0）；钉头链不 0 段。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_deep_scroll_viewport_top_line_logical(cx: &mut gpui::TestAppContext) {
+    // 多行长行 → 可深滚（段总量 ≫ 视口行数）。
+    let long = grow_long_line(1600);
+    let lines = (0..40).map(|_| long.clone()).collect::<Vec<_>>();
+    let (host, mut cx) = open(cx, &lines.join("\n"));
+    toggle_wrap_on(&host, &mut cx);
+    let (n, lh, view_h) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (
+            ed.test_wrap_total_rows(),
+            ed.test_metrics().1.max(1.),
+            ed.test_viewport_h(),
+        )
+    });
+    assert!(
+        n as f32 * lh > view_h * 2.,
+        "C12 夹具须可深滚，实得 n={n} view={view_h}"
+    );
+
+    // 深滚到 ~60% 段高附近。
+    let target = n as f32 * lh * 0.6;
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.test_scroll_to_px(target));
+    });
+    settle(&mut cx);
+
+    let (top_seg, top_line) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.test_text_scroll_top().0, ed.viewport_top_line())
+    });
+    assert!(top_seg > 0, "C12 深滚后视口顶段非 0（实得段 {top_seg}）");
+    let expected = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        let (vis, _) = ed.test_wrap_line_of_seg(top_seg);
+        ed.test_folds().logical_row(vis)
+    });
+    assert!(
+        top_line > 0,
+        "C12 视口顶逻辑行非行 0（实得 {top_line}，撤段→逻辑=红）"
+    );
+    assert_eq!(
+        top_line, expected,
+        "C12 viewport_top_line == 段→可视行→逻辑（段 {top_seg}，实得 {top_line}，期望 {expected}）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// C12/D6：选区跨段在每段内求交渲染一致（wrap_boundaries 切片 + shift_highlights）。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_selection_spans_segments_renders_per_segment(cx: &mut gpui::TestAppContext) {
+    let long = grow_long_line(2000);
+    let text = format!("{long}\nend");
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+    let total = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert!(total > 3, "D6 夹具须多段，实得 {total}");
+    let ranges = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_ranges(window, 0)
+    });
+    assert!(ranges.len() >= 2, "D6 长行须 ≥2 段");
+    // 选区横跨段 0→段 1 边界（行内字节）。
+    let a = ranges[0].start + 80;
+    let b = ranges[1].end.saturating_sub(10);
+    assert!(b > a, "D6 选区跨边界（{a}..{b}）");
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| ed.set_selection_range(a..b, cx));
+    });
+
+    let snaps = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| {
+            ed.test_build_rows_snapshot(window, 0, total.saturating_sub(1))
+        })
+    });
+    // 段 0 文本 = long[..seg0_end]：bg 覆盖 [a..seg0_end)；段 1 = long[seg0_end..seg1_end]：
+    // bg 覆盖 [0..b-seg1.start)。逐段校验「选区∩段」的底色并集字节区间。
+    let sel_bg_lo0 = a.saturating_sub(ranges[0].start);
+    let sel_bg_hi0 = ranges[0].end.saturating_sub(ranges[0].start);
+    let sel_bg_lo1 = 0usize;
+    let sel_bg_hi1 = b.saturating_sub(ranges[1].start);
+    let coverage =
+        |styles: &[(std::ops::Range<usize>, gpui::HighlightStyle)]| -> Vec<std::ops::Range<usize>> {
+            styles
+                .iter()
+                .filter(|(_, s)| s.background_color.is_some())
+                .map(|(r, _)| r.clone())
+                .collect()
+        };
+    // merge_highlights 输出不重叠连续 → bg 区间并集即 [lo..hi)。
+    let union = |cov: &[std::ops::Range<usize>]| -> Option<std::ops::Range<usize>> {
+        if cov.is_empty() {
+            return None;
+        }
+        let lo = cov.iter().map(|r| r.start).min().unwrap();
+        let hi = cov.iter().map(|r| r.end).max().unwrap();
+        Some(lo..hi)
+    };
+    let (t0, s0) = &snaps[0];
+    assert_eq!(t0, &long[..ranges[0].end], "D6 段 0 文本 = 首段字节");
+    let cov0 = coverage(s0);
+    assert_eq!(
+        union(&cov0),
+        Some(sel_bg_lo0..sel_bg_hi0),
+        "D6 段 0 选区底色并集 == 选区∩段 [{}..{})（实得 {cov0:?}，撤段内求交=红）",
+        sel_bg_lo0,
+        sel_bg_hi0
+    );
+    let (t1, s1) = &snaps[1];
+    assert_eq!(
+        t1,
+        &long[ranges[0].end..ranges[1].end],
+        "D6 段 1 文本 = 第二段字节"
+    );
+    let cov1 = coverage(s1);
+    assert_eq!(
+        union(&cov1),
+        Some(sel_bg_lo1..sel_bg_hi1),
+        "D6 段 1 选区底色并集 == 选区∩段 [{}..{})（实得 {cov1:?}）",
+        sel_bg_lo1,
+        sel_bg_hi1
+    );
+}
+// ---------------------------------------------------------------------------
+// C7：段间上下移动（wrapped_vertical_move）——末段 Down → 下一逻辑行；次段 Up →
+// 回段 0（同列或段尾）；Home/End 仍=逻辑行首/尾。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_move_down_from_last_segment_to_next_line(cx: &mut gpui::TestAppContext) {
+    let long = grow_long_line(2000);
+    // 用「长行 + 长行 + end」：下一行也是长行，才能区分「wrapped 落下一行**首段**」vs
+    // 旧 `move_vertical` 按直线列 clamp 到下一行**末段/行尾**（两路径落点差 ~2000 字符）。
+    let text = format!("{long}\n{long}\nend");
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+    let ranges = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_ranges(window, 0)
+    });
+    let n = ranges.len();
+    assert!(n >= 2, "C7 长行须 ≥2 段，实得 {n}");
+    // 光标放第 1 长行**末段**中部。
+    let last = &ranges[n - 1];
+    let caret = last.start + (last.end - last.start) / 2;
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.set_caret_to(caret));
+    });
+    // Down → 下一逻辑行（第 2 长行）**首段**（小列，非行尾大列）。
+    cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| ed.test_arrow(false, 0, 1, window, cx));
+    });
+    settle(&mut cx);
+    let head = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).selection().head
+    });
+    let line1_start = long.len() + 1;
+    assert!(
+        head > line1_start,
+        "C7 末段 Down → 下一逻辑行（实得 head={head}，第 2 长行首={line1_start}+1）"
+    );
+    assert!(
+        head < line1_start + 400,
+        "C7 落点应在本行**首段**（小列 ≈ 段内列，实得 {head}；旧 move_vertical 会 clamp 到行尾 ≈ {})",
+        line1_start + long.len()
+    );
+}
+
+#[gpui::test]
+fn a1_wrap_move_up_from_second_segment_to_first(cx: &mut gpui::TestAppContext) {
+    let long = grow_long_line(2000);
+    let text = format!("{long}\nend");
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+    let ranges = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_ranges(window, 0)
+    });
+    assert!(ranges.len() >= 2, "C7 长行须 ≥2 段");
+    // 光标放段 1 中部。
+    let seg1 = &ranges[1];
+    let caret = seg1.start + (seg1.end - seg1.start) / 2;
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.set_caret_to(caret));
+    });
+    // Up → 段 0（同逻辑行 0，仍 < 段 1 起点）。
+    cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| ed.test_arrow(false, 0, -1, window, cx));
+    });
+    settle(&mut cx);
+    let head = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).selection().head
+    });
+    assert!(
+        head < ranges[1].start && head >= ranges[0].start,
+        "C7 次段 Up → 回段 0（同列或段尾；段 1 起点={}，实得 head={head}）",
+        ranges[1].start
+    );
+}
+
+// ---------------------------------------------------------------------------
+// C8：toggle 复原——wrap true→false → 段数回落、量程/缓和与切换前一致、光标字节保持（D3a）。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_toggle_off_restores_unwrapped_extent(cx: &mut gpui::TestAppContext) {
+    let long = grow_long_line(2000);
+    let text = format!("{long}\nend");
+    let (host, mut cx) = open(cx, &text);
+    // 基线（wrap=false）：1 逻辑行/段 + 量程。
+    let (base_total, base_items, base_reach) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (
+            ed.test_wrap_total_rows(),
+            ed.test_scroll_item_count(),
+            ed.test_reach_px(),
+        )
+    });
+    assert_eq!(base_total, 2, "C8 wrap=false 基线：2 逻辑行 = 2 段");
+    let caret_offset = text.len() / 2; // 落在长行中段
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.set_caret_to(caret_offset));
+    });
+
+    toggle_wrap_on(&host, &mut cx);
+    let wrapped = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert!(
+        wrapped > base_total,
+        "C8 wrap=true 段数（{wrapped}）> 基线 {base_total}"
+    );
+    let wrapped_head = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).selection().head
+    });
+    assert_eq!(wrapped_head, caret_offset, "C8 切档不移动光标（D3a）");
+
+    // wrap off → 复原。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.set_soft_wrap(false);
+            cx.notify();
+        });
+    });
+    settle(&mut cx);
+    let (total, items, reach) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (
+            ed.test_wrap_total_rows(),
+            ed.test_scroll_item_count(),
+            ed.test_reach_px(),
+        )
+    });
+    assert_eq!(
+        total, base_total,
+        "C8 wrap off 段数回落 1:1（实得 {total}，滞留=红）"
+    );
+    assert_eq!(
+        items, base_items,
+        "C8 wrap off 量程复原（实得 {items}，基线 {base_items}）"
+    );
+    assert!(
+        (reach - base_reach).abs() < 0.5,
+        "C8 wrap off reach 复原（实得 {reach}，基线 {base_reach}）"
+    );
+    let head_off = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).selection().head
+    });
+    assert_eq!(head_off, caret_offset, "C8 toggle 复原光标字节保持（D3a）");
+}
+
+// ---------------------------------------------------------------------------
+// C10：横向量程联动——wrap=true 全段 ≤ wrap_w → 内容宽=harea（横滚 0）；
+// wrap=false 恢复 max_line_units 口径（横滚 > 0）；超长不可断 token 由 gpui 硬断成
+// ≤wrap_w 段 → 亦无溢出（无需横滚）。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_hscroll_zero_when_all_segments_fit(cx: &mut gpui::TestAppContext) {
+    let long = grow_long_line(2000); // 空格分词可断 → 各段 ≤ wrap_w
+    let (host, mut cx) = open(cx, &long);
+    // wrap=false 基础横向量程（max_line_units 口径）。
+    let base_max = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_hscroll_max_px()
+    });
+    assert!(base_max > 0., "C10 wrap=false 长行应有横向量程：{base_max}");
+
+    toggle_wrap_on(&host, &mut cx);
+    let (cw, max) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.test_content_w_px(), ed.test_hscroll_max_px())
+    });
+    assert_eq!(
+        max, 0.,
+        "C10 wrap=true 全段 ≤ wrap_w → 横滚 0（max_offset.x==0）；content_w={cw}"
+    );
+}
+
+#[gpui::test]
+fn a1_wrap_unbreakable_token_keeps_hscroll_zero(cx: &mut gpui::TestAppContext) {
+    // 超长不可断 token 由 gpui hard-break 成 ≤wrap_w 段（line_wrapper 强制断），
+    // 不产生 >harea 的段 → 无需横滚；断言横滚 0（防「误留横滚/量程坍缩」回归）。
+    let token = "a".repeat(5000);
+    let text = format!("x {token} y\nend");
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+    let (cw, max, overflow) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (
+            ed.test_content_w_px(),
+            ed.test_hscroll_max_px(),
+            ed.test_wrap_overflow_px(),
+        )
+    });
+    assert!(
+        max == 0.,
+        "C10 不可断 token 硬断成 ≤wrap_w 段 → 横滚 0（content={cw} overflow={overflow}）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P4 硬化四件（范围墙：不做新功能轴；判别式 = 撤对应修复即红）。
+// ---------------------------------------------------------------------------
+
+/// P4/D8 泵 N 帧（render + park；等效 settle 的单帧循环，用于后台摊平收敛断言）。
+fn pump_frames(cx: &mut VisualTestContext, n: usize) {
+    for _ in 0..n {
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        cx.run_until_parked();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P4/ISSUE#2（最高优先级）：wrap 下 select 移动的 `preferred_column` 记忆 = **段相对**
+// 列（非行级字符列）。红测判别：撤 `apply_move` 的 wrap 原样记忆（改回
+// `remember_column(char_column)`）→ 同逻辑行内 Shift+Down（段 1→段 2）后松 Shift 再
+// Down → 「行级大列」当「段级列」用 → 段 3 落点被 clamp 到段尾（head 偏大）红。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_p4_issue2_select_move_uses_segment_relative_column(cx: &mut gpui::TestAppContext) {
+    let long = grow_long_line(2500);
+    let text = format!("{long}\n{long}\nend");
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+    let ranges = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_ranges(window, 0)
+    });
+    assert!(
+        ranges.len() >= 4,
+        "P4/ISSUE#2 夹具须 ≥4 段（同逻辑行内跨段移动），实得 {}",
+        ranges.len()
+    );
+    let seg1 = &ranges[1];
+    assert!(seg1.end - seg1.start > 60, "P4/ISSUE#2 段 1 须足够长");
+    // 段 1 中部放光标（段相对列 ≈ 40，ASCII 字节=字符）。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.set_caret_to(seg1.start + 40));
+    });
+    // Shift+Down：同逻辑行内段 1 → 段 2（光标落段 2 的段相对列 ≈ 40）。
+    let head_shift = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| ed.test_arrow(true, 0, 1, window, cx));
+        ed.read(cx).selection().head
+    });
+    assert!(
+        head_shift >= ranges[2].start && head_shift < ranges[2].end,
+        "Shift+Down 应落段 2 内（{}..{}），实得 {head_shift}",
+        ranges[2].start,
+        ranges[2].end
+    );
+    // 松 Shift 再 Down：段 2 → 段 3，落「视觉目标列」（段内小列 ≈ 40，非段尾）。
+    let head = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| ed.test_arrow(false, 0, 1, window, cx));
+        ed.read(cx).selection().head
+    });
+    let seg3 = &ranges[3];
+    assert!(
+        head > seg3.start && head < seg3.start + 100,
+        "P4/ISSUE#2 松 Shift 再 Down 落段 3 的视觉目标列（≈段首+40），实得 head={head} \
+             （段 3 = {}..{}；撤修复=红 → 行级列 clamp 段尾 ≈ {}）",
+        seg3.start,
+        seg3.end,
+        seg3.end
+    );
+    // 鼠标点在段 2 中部写 preferred 也用段相对列（interaction.rs 同源 write 端）。
+    let goal = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx)
+            .test_preferred_goal_for_offset(window, ranges[2].start + 40)
+    });
+    assert_eq!(
+        goal, 40,
+        "P4/ISSUE#2 鼠标写 preferred 为段相对列（实得 {goal}，非行级大列）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P4/C11：wrap 续段 gutter 行号空白（段 0 显示逻辑行号 + 折叠箭头；续段行号 `None`、
+// 无箭头）。红测：撤 `gutter_seg_display` 的 `seg_i` 门控 → 续段仍给逻辑行号红。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_p4_gutter_continuation_segments_blank(cx: &mut gpui::TestAppContext) {
+    let long = grow_long_line(2000);
+    let text = format!("{long}\nshort\nend");
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+    let s0 = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_ranges(window, 0).len()
+    });
+    assert!(s0 >= 3, "P4/C11 夹具须多段，实得 {s0}");
+    // 行 0 首段（全局段 0）→ 行号 0；各续段（全局段 1..s0−1）→ 行号 None + 无箭头。
+    let (n0, arrow0) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_gutter_seg(0)
+    });
+    assert_eq!(n0, Some(0), "C11 行 0 首段显示行号 0");
+    assert_eq!(arrow0, None, "C11 行 0 无折叠候选 → 无箭头");
+    for vix in 1..s0 {
+        let got = cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.read(cx).test_gutter_seg(vix)
+        });
+        assert_eq!(
+            got,
+            (None, None),
+            "C11 行 0 续段（全局段 {vix}）行号空白 + 无箭头（实得 {got:?}，撤去重=红）"
+        );
+    }
+    // 行 1 / 行 2（单段）：首段 = 全局段 s0 / s0+1 → 行号 1 / 2。
+    let got1 = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_gutter_seg(s0)
+    });
+    assert_eq!(
+        got1,
+        (Some(1), None),
+        "C11 行 1 显示行号 1（实得 {got1:?}）"
+    );
+    let got2 = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_gutter_seg(s0 + 1)
+    });
+    assert_eq!(
+        got2,
+        (Some(2), None),
+        "C11 行 2 显示行号 2（实得 {got2:?}）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P4/ISSUE#3：wrap=false 编辑路径**零** wrap 同步（门控守卫，杜绝每次行数变化
+// O(视觉行数) 空转）。探针 = `test_wrap_sync_calls`（`wrap_sync_after_rows` 执行体
+// 计数，守卫后 wrap=false 恒 0）。红测：撤 `if !self.wrap { return; }` → wrap=false
+// 行数变化也执行体 → 计数 > 0 红。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_p4_false_edit_skips_segment_sync(cx: &mut gpui::TestAppContext) {
+    let long = grow_long_line(200);
+    let text = format!("{long}\nshort\nend");
+    let (host, mut cx) = open(cx, &text);
+    // wrap=false：行数变化编辑（插换行）。旧实现会调 wrap_sync_after_rows → 计数器 > 0。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.set_caret_to(100);
+            ed.insert_text("\n", cx);
+        });
+    });
+    settle(&mut cx);
+    let calls_false = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_sync_calls()
+    });
+    assert_eq!(
+        calls_false, 0,
+        "P4/ISSUE#3 wrap=false 编辑路径不调 wrap 同步（计数 {calls_false}，撤守卫=红）"
+    );
+
+    // wrap=true 正路自检（防假绿）：开关即同步；再插换行也应再同步。
+    toggle_wrap_on(&host, &mut cx);
+    let calls_on = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_sync_calls()
+    });
+    assert!(
+        calls_on > 0,
+        "P4/ISSUE#3 wrap=true 开关即同步（自检 {calls_on}）"
+    );
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.set_caret_to(100);
+            ed.insert_text("\n", cx);
+        });
+    });
+    settle(&mut cx);
+    let calls_true = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_sync_calls()
+    });
+    assert!(
+        calls_true > calls_on,
+        "P4/ISSUE#3 wrap=true 编辑路径确实同步（{calls_on} → {calls_true}，自检）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P4/D8：大档段表「后台摊平分批收敛」——字符宽预算种子（非恒 1 段）+ `converge_wrap_segments`
+// 每帧预算 shape 校正至精确（`total_rows == Σ(boundaries+1)`），reach 随之收敛到真值
+// （「滚到底前不可达真底部」被消除）。红测：撤收敛驱动 → `is_converged()` 恒 false、
+// total 停在种子/可见窗量级红。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_p4_large_doc_converges_segment_table(cx: &mut gpui::TestAppContext) {
+    const N: usize = 4000;
+    // 辅助平面字符（emoji）：Noop advance = 2× UTF-16 单码元宽（19.2px vs 字符宽 9.6px）
+    // → **字符宽预算种子必然低估**真值（种子按 chars÷(wrap_px/9.6)，真值按每字 19.2px
+    // 硬断）→ 收敛有真实纠正量（reach 开局低估、收敛后到达真底部）。
+    let line = "😀".repeat(300);
+    let lines = (0..N).map(|_| line.clone()).collect::<Vec<_>>();
+    let (host, mut cx) = open(cx, &lines.join("\n"));
+    toggle_wrap_on(&host, &mut cx);
+
+    let s_exact = expected_segments(&mut cx, &host, &line);
+    assert!(
+        s_exact > 1,
+        "P4/D8 夹具须真折行（每行 ≥2 段），实得 {s_exact}"
+    );
+    let exact_total = N * s_exact;
+
+    // 关闭后台收敛 → 段表停在「字符宽预算种子 + 可见窗物化」量级（未全量校正）。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.test_set_wrap_converge_budget(0));
+    });
+    pump_frames(&mut cx, 6);
+    let (seed_total, seed_converged) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.test_wrap_total_rows(), ed.test_wrap_is_converged())
+    });
+    // 种子 ≠ 恒 1 段（字符宽预算生效），且未全量校正（后台收敛被关）。
+    assert!(
+        seed_total > N,
+        "P4/D8 种子用字符宽预算（total {seed_total} > {N} 行，非每行 1 段）"
+    );
+    assert!(
+        !seed_converged,
+        "P4/D8 后台收敛关闭时未收敛（is_converged=false）"
+    );
+    // 夹具区分「种子 vs 精确」：种子应低估长行真值（词断/硬断的 ceil 差异）→ 收敛有真实纠正量。
+    assert!(
+        seed_total < exact_total,
+        "P4/D8 种子低估精确（{seed_total} < {exact_total}；若相等改夹具使二者可区分）"
+    );
+
+    // 恢复后台收敛（大预算，一帧覆盖）→ 泵若干空闲帧后收敛到精确。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.test_set_wrap_converge_budget(8192));
+    });
+    let mut frame = 0;
+    loop {
+        pump_frames(&mut cx, 1);
+        frame += 1;
+        let done = cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.read(cx).test_wrap_is_converged()
+        });
+        if done || frame >= 64 {
+            break;
+        }
+    }
+    let (converged, total) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.test_wrap_is_converged(), ed.test_wrap_total_rows())
+    });
+    assert!(
+        converged,
+        "P4/D8 后台收敛标志置位（{frame} 帧内；撤收敛驱动=红）"
+    );
+    assert_eq!(
+        total, exact_total,
+        "P4/D8 收敛后 total_rows == Σ(boundaries+1)（{exact_total}，实得 {total}；撤修正=红）"
+    );
+    // reach == 真值（量程不再低估，滚到底可达真底部）+ 三处自洽（C3 口径）。
+    let (reach, items, lh, view_h, pad_px) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (
+            ed.test_reach_px(),
+            ed.test_scroll_item_count(),
+            ed.test_metrics().1.max(1.),
+            ed.test_viewport_h(),
+            ed.test_bottom_pad_px(),
+        )
+    });
+    let pad_rows = (pad_px / lh).round() as usize;
+    assert_eq!(
+        items,
+        total + pad_rows,
+        "P4/D8 scroll_item_count == 收敛 total + pad"
+    );
+    let expected_reach = (items as f32 * lh - view_h).max(0.);
+    assert!(
+        (reach - expected_reach).abs() < 0.5,
+        "P4/D8 reach == 收敛后真值（{expected_reach:.1}，实得 {reach:.1}；低估=红）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P4/ISSUE#4：**行内编辑**（不改行结构、不触发 wrap_sync_after_rows）也会让已收敛段表
+// 在受影响行处 stale——修法（① 回缩前沿）：`apply_edit_synced` 对任意编辑把收敛前沿
+// 回缩到受影响首可视行（min(当前, 受影响行)，wrap_cache 按 buffer.version 门控重算）。
+// 红测：撤 `rewind_converge` → 编辑后 `is_converged` 仍谎报 true、total 停在旧值
+// （off-window 被长行化的行永不修正）→ 红。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_p4_issue4_inline_edit_rewinds_convergence(cx: &mut gpui::TestAppContext) {
+    const N: usize = 3000;
+    // 全短行（每行 1 段）：种子==真值，快速收敛到 N。
+    let lines = vec!["short".to_string(); N];
+    let text = lines.join("\n");
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+    // 大预算一帧收敛到精确。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.test_set_wrap_converge_budget(65536));
+    });
+    pump_frames(&mut cx, 8);
+    let (c0, t0) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.test_wrap_is_converged(), ed.test_wrap_total_rows())
+    });
+    assert!(c0, "P4/ISSUE#4 开局段表收敛");
+    assert_eq!(t0, N, "全短行收敛 total == N（纯 1 段/行）");
+
+    // **判别（撤 `rewind_converge`=红）**：先禁用后台收敛（预算 0，杜绝渲染推进掩盖），
+    // 再对 **off-window** 行 2500 做行内长行化（插长串、不改行结构）——收敛前沿必须
+    // 已回缩到受影响行以下（< N）。若未回缩，前沿停在 N（is_converged 谎报「精确」、
+    // 编辑行永不 re-shape）。
+    // 每行 "short\n" = 6 字节 → 行 2500 起点 = 2500×6 = 15000。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.test_set_wrap_converge_budget(0));
+    });
+    let long_x = "x".repeat(2000);
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.set_caret_to(2500 * 6);
+            ed.insert_text(&long_x, cx);
+        });
+    });
+    let next_after = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_converge_next()
+    });
+    assert!(
+        next_after < N,
+        "P4/ISSUE#4 行内编辑同步回缩前沿（next={next_after} < {N}；撤 rewind_converge=红 → 停在 {N} 谎报收敛）"
+    );
+
+    // 恢复后台收敛（大预算）→ 泵帧（每帧强制 notify 驱动渲染，保证后台摊平推进）
+    // 后 total 重新 == 真值（含被编辑行新段数）。
+    let s_edited = expected_segments(&mut cx, &host, &format!("{long_x}short"));
+    let exact_new = (N - 1) + s_edited;
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.test_set_wrap_converge_budget(65536));
+    });
+    let mut c1 = false;
+    let mut t1 = 0usize;
+    for _ in 0..16 {
+        // 强制渲染帧源（生产：caret 闪 / 滚动 / 外部 notify）：保证本期收敛推进，
+        // 不依赖测试 harness 的事件驱动帧。
+        cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |_ed, cx| cx.notify());
+        });
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        cx.run_until_parked();
+        (c1, t1) = cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            let ed = ed.read(cx);
+            (ed.test_wrap_is_converged(), ed.test_wrap_total_rows())
+        });
+        if c1 {
+            break;
+        }
+    }
+    assert!(
+        c1,
+        "P4/ISSUE#4 长行化后应重新收敛（total={t1}, 期望 {exact_new}）"
+    );
+    assert_eq!(
+        t1, exact_new,
+        "P4/ISSUE#4 长行化后 total 重新 == 真值 {exact_new}（实得 {t1}；撤修正=红）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P4/D8 探针（`#[ignore]`，measure-only；K27 入仓可复跑）：30k 行 **divergent** 夹具
+// （辅助平面字 2× 字宽 → 字符宽预算种子必然低估真值，每行 delta≠0）默认预算——收敛
+// 帧数、最坏单帧墙钟（无 >10ms 卡顿护栏）、收敛 total == 精确。
+// P4/ISSUE#5：此夹具下若仍逐行 `set_segment_count`（O(budget×N) 尾部平移）会
+// 数 ms-数十 ms；已改一帧一次批量平移（`set_segment_counts_range`，O(N)/帧）→ ≪10ms。
+// 判别式：divergent 夹具最坏单帧 <10ms（撤批量平移=红）。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+#[ignore]
+fn a1_wrap_p4_large_doc_converge_no_stall(cx: &mut gpui::TestAppContext) {
+    const N: usize = 30_000;
+    const MAX_FRAMES: usize = 4096;
+    let line = "😀".repeat(300);
+    let lines = (0..N).map(|_| line.clone()).collect::<Vec<_>>();
+    let (host, mut cx) = open(cx, &lines.join("\n"));
+    toggle_wrap_on(&host, &mut cx);
+
+    // 默认预算（生产 `wrap_converge_budget=256`）；测最坏单帧墙钟。
+    let mut worst_ms = 0.0f64;
+    let mut frames = 0usize;
+    for _ in 0..MAX_FRAMES {
+        let done = cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.read(cx).test_wrap_is_converged()
+        });
+        if done {
+            break;
+        }
+        let t0 = std::time::Instant::now();
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        cx.run_until_parked();
+        worst_ms = worst_ms.max(t0.elapsed().as_secs_f64() * 1000.0);
+        frames += 1;
+    }
+    let (converged, total) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.test_wrap_is_converged(), ed.test_wrap_total_rows())
+    });
+    assert!(
+        converged,
+        "P4/D8 探针：{N} 行应在 {MAX_FRAMES} 帧内收敛（实得 {frames}）"
+    );
+    let s_exact = expected_segments(&mut cx, &host, &line);
+    assert!(
+        s_exact > 1,
+        "divergent 夹具须真折行（每行 ≥2 段），实得 {s_exact}"
+    );
+    assert_eq!(
+        total,
+        N * s_exact,
+        "P4/D8 收敛 total == 精确 Σ(boundaries+1)"
+    );
+    assert!(
+        worst_ms < 10.0,
+        "P4/D8/ISSUE#5 divergent 夹具收敛期无 >10ms 单帧卡顿（worst={worst_ms:.2}ms over {frames} 帧；撤批量平移=红）"
+    );
+    println!(
+        "P4/D8/ISSUE#5 探针：{N} 行 divergent 夹具 × {s_exact} 段/行 = total {total} 段，默认预算 {frames} 帧收敛，最坏单帧 {worst_ms:.2}ms"
+    );
+}

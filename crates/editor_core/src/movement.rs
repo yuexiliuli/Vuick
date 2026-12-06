@@ -6,6 +6,7 @@
 
 use crate::editor::buffer::Buffer;
 use ropey::Rope;
+use std::ops::Range;
 
 /// 上一个字符的起始字节（已在偏移处或越界则不变）。
 pub fn char_left(rope: &Rope, offset: usize) -> usize {
@@ -132,4 +133,74 @@ pub fn move_vertical(
     let col = preferred_column.unwrap_or_else(|| buffer.char_column(offset) as u32);
     let new_offset = buffer.offset_for_char_column(target_row, col as usize);
     (new_offset, col)
+}
+
+/// A1 WordWrap（C7/D3b）：目标段内按「目标字符列」落字节——cheap MVP：字符列
+/// **clamp 段尾**（跨段后目标段较短则落到段尾，不越界）。语义：
+/// - `row` = 逻辑行；`seg` = 该行内**目标段**字节区间（`seg.start/end` 为行内偏移）；
+/// - `col` = 目标字符列（相对**段首**；由调用方用「像素锚/段内列」双轨给出）；
+/// - 返回 `(绝对字节, 落列（相对段首，clamp 后）)`——落列回传内存，后续步保持目标。
+pub fn wrapped_segment_target(
+    buffer: &Buffer,
+    row: usize,
+    seg: &Range<usize>,
+    col: u32,
+) -> (usize, u32) {
+    let line = buffer.line_text(row);
+    let seg_end = seg.end.min(line.len());
+    let seg_start = seg.start.min(seg_end);
+    let seg_text = &line[seg_start..seg_end];
+    let seg_chars = seg_text.chars().count() as u32;
+    let col = col.min(seg_chars);
+    // 段首之前的行内字符数 → 目标绝对字符下标（行内）→ 字节（`offset_for_char_column`
+    // 恒落在字符边界上，不会劈开 CJK/emoji）。
+    let base_chars = line[..seg_start].chars().count() as u32;
+    let off = buffer.offset_for_char_column(row, (base_chars + col) as usize);
+    (off, col)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::editor::buffer::Buffer;
+
+    #[test]
+    fn wrapped_segment_target_clamps_to_segment_end() {
+        let b = Buffer::new("abcdefghijklmnopqrstuvwxyz");
+        // 段 0 = [0,10)；段 1 = [10,26)。目标列相对**段首**。
+        let seg0 = 0..10usize;
+        let seg1 = 10..26usize;
+        // 列落在段内 → 该列。
+        let (off, col) = wrapped_segment_target(&b, 0, &seg0, 4);
+        assert_eq!((off, col), (4, 4), "段内列 → 同列字节");
+        // 列超段 → clamp 段尾。
+        let (off, col) = wrapped_segment_target(&b, 0, &seg0, 20);
+        assert_eq!((off, col), (10, 10), "段 0 短 → clamp 段尾（字节 10）");
+        // 段 1 列 3 → 绝对字节 13。
+        let (off, col) = wrapped_segment_target(&b, 0, &seg1, 3);
+        assert_eq!((off, col), (13, 3), "段 1 列 3 → 绝对字节 13");
+    }
+
+    #[test]
+    fn wrapped_segment_target_char_boundary_cjk() {
+        // 4 个 3 字节 CJK = [0,12)。
+        let b = Buffer::new("中文测试aaa");
+        let seg = 0..12usize;
+        let (off, col) = wrapped_segment_target(&b, 0, &seg, 2);
+        assert_eq!((off, col), (6, 2), "第 2 个 CJK → 字节 6（字符边界）");
+        // clamp 段尾 4 字符 → 字节 12。
+        let (off, col) = wrapped_segment_target(&b, 0, &seg, 99);
+        assert_eq!((off, col), (12, 4), "clamp 到段尾字符边界（12）");
+    }
+
+    #[test]
+    fn wrapped_segment_target_segment_start_offset_beyond_line() {
+        // 目标段区间越界（调用方防呆）→ clamp 到行内可切片范围。
+        let b = Buffer::new("short");
+        // 段 [start, end) 越出行长：start 已夹到 len。
+        let seg = 5..99usize;
+        let (off, col) = wrapped_segment_target(&b, 0, &seg, 0);
+        // seg.start=5=len → 空段文本 → seg_chars=0 → col 0 → base_chars = 5 字符.
+        assert_eq!((off, col), (5, 0), "越界段 start 夹到行尾、col clamp 0");
+    }
 }

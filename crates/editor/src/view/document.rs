@@ -14,7 +14,7 @@ use ropey::Rope;
 use super::CODE_EDITOR_FULL_RESET_CALLS;
 use super::{
     CodeEditor, EditorEvent, FindTipState, HlFill, LIST_WINDOW_ROWS, RowCache, RowWidthCache,
-    StickyHlCache,
+    StickyHlCache, WrapCache,
 };
 use crate::editor::fold::FoldMap;
 use crate::editor::highlight::Highlighter;
@@ -47,6 +47,14 @@ impl CodeEditor {
             hl_fill: HlFill::default(),
             row_cache: RowCache::default(),
             row_width_cache: RowWidthCache::default(),
+            wrap: false,
+            wrap_index: crate::editor::wrap::WrapIndex::new(),
+            wrap_width_px: 0.,
+            wrap_overflow_px: 0.,
+            wrap_converge_budget: 256,
+            #[cfg(test)]
+            wrap_sync_calls: 0,
+            wrap_cache: WrapCache::default(),
             md_decor: MarkdownDecor::default(),
             md_mode: false,
             language: None,
@@ -124,6 +132,7 @@ impl CodeEditor {
             scan_full_landings: Cell::new(0),
             find: crate::editor::find::FindOverlay::default(),
             find_async_inflight: false,
+            find_replace_all_inflight: false,
             _find_sub: None,
             find_match_bg: ui::theme::Theme::light().colors.editor_find_match_bg.into(),
             find_current_bg: ui::theme::Theme::light()
@@ -303,6 +312,14 @@ impl CodeEditor {
         self.buffer.append_chunk(chunk, chunk_max_chars, chunk_hist);
         self.row_count = self.buffer.line_count().max(1);
         self.folds.set_total(self.row_count);
+        // A1 WordWrap 段表同步到「折叠后可视行数」（占位；可见窗真值由 build_rows
+        // 惰性修正）。P4/ISSUE#3：wrap=false 不消费段表 → 守卫，大档逐块打开不再
+        // 每块 O(视觉行数)（收尾的 `resync_list → wrap_sync_after_rows` 会按 wrap
+        // 状态置种子）。
+        if self.wrap {
+            self.wrap_index
+                .set_total(self.folds.visual_line_count().max(1));
+        }
     }
 
     /// 整篇替换文档后的通用复位（撤销/选区/横向滚动/标记清空 + 列表行数同步）。
@@ -636,8 +653,73 @@ impl CodeEditor {
         self.last_edit.take()
     }
 
-    /// 软换行开关（暂未实现：首版 display 行 ≡ buffer 行，占位保持 API 一致）。
-    pub fn set_soft_wrap(&mut self, _enable: bool) {}
+    /// 软换行开关（A1 WordWrap，设计 B7/C13）。
+    ///
+    /// 本切片只做**状态 + 失效**（断行实际由渲染态驱动——断行宽在 render 期才有）：
+    /// - `wrap` 字段翻转；
+    /// - 段表回到「全体 1 段」恒等态（`WrapIndex::mark_edit`）：wrap=false 恒走旧路径
+    ///   （1 逻辑行 = 1 段 = 现状）；wrap=true 由下一帧 render 按当前可见窗逐行重算
+    ///   段数后惰性修正（D8a 超窗估计占位）；
+    /// - 断行缓存清空（断行结果按档失效）。
+    pub fn set_soft_wrap(&mut self, enable: bool) {
+        if self.wrap == enable {
+            return;
+        }
+        self.wrap = enable;
+        // A1：开关后段表同步到「当前折叠后可视行数」（字符宽预算占位种子；可见窗真值
+        // 由 build_rows / `converge_wrap_segments` 惰性校正）。`wrap_sync_after_rows` 内部
+        // 有 `self.wrap` 门控：enable 时播种、disable 时（wrap=false 不消费段表）早退。
+        self.wrap_sync_after_rows();
+        // 断行缓存按档失效（断行结果按档失效）。
+        self.wrap_cache.clear();
+        // 渲染（段表/窗口/量程随 `scroll_item_count` 在下一帧自动改观）。
+    }
+
+    /// A1 WordWrap：**行数/折叠结构变化**后重同步段表——按「折叠后可视行」逐行重新
+    /// **种子**（字符宽预算占位，P4/D8）并置收敛前沿 0（后台摊平分批校正真值）。
+    /// ISSUE#1 失效源：编辑/undo/redo/fold 切换会改变可视行动画 index 或行内断行数，
+    /// 不失效则段表漂移（total_rows/量程/命中/gutter 错）。
+    ///
+    /// **P4/ISSUE#3 门控**：wrap=false 恒走旧路径（`scroll_item_count`/`build_rows`/
+    /// `gutter`/命中全部按 `self.wrap` 分支，段表完全不消费）——不再每次行数变化整表
+    /// 重建（原 `set_total`+`mark_edit` = O(视觉行数) 空转），false 路径零开销。
+    pub(super) fn wrap_sync_after_rows(&mut self) {
+        if !self.wrap {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.wrap_sync_calls += 1;
+        }
+        let vcount = self.folds.visual_line_count().max(1);
+        // 逐可视行算「字符宽预算」段数近似（比恒 1 段更接近真值）：精确由下一帧
+        // render 的 `converge_wrap_segments` 按预算逐行 shape 校正收敛（D8a）。
+        let estimates: Vec<usize> = (0..vcount)
+            .map(|v| self.estimate_wrap_segments(v))
+            .collect();
+        self.wrap_index.rebuild_estimate(&estimates);
+    }
+
+    /// P4/D8：每（折叠后）可视行按**字符宽预算**近似段数 = `ceil(行字符数 ÷ (断行宽÷字宽))`，
+    /// 恒 ≥1。占位种子口径（非精确真值——真实断行受词断/标点/全角与 gpui 像素断行
+    /// 影响，由后台 shape 校正）；`wrap=false` / 断行宽未就绪 → 恒 1。
+    pub(super) fn estimate_wrap_segments(&self, vis: usize) -> usize {
+        let wa = self.wrap_width_px.max(0.);
+        if !self.wrap || wa <= 1. {
+            return 1;
+        }
+        let logical = self
+            .folds
+            .logical_row(vis.min(self.folds.visual_line_count().saturating_sub(1)));
+        let line = self.buffer.line_text(logical);
+        if line.is_empty() {
+            return 1;
+        }
+        let chars = line.chars().count();
+        let cw = self.char_width.as_f32().max(1.);
+        let per = (wa / cw).max(1.);
+        ((chars as f32 / per).ceil() as usize).max(1)
+    }
 
     /// 字号覆盖（px；`None` 走主题默认）。由应用 Ctrl+=/- 调节。
     pub fn set_font_override(&mut self, size_px: Option<f32>) {
@@ -698,7 +780,24 @@ impl CodeEditor {
             insert_rows as i64 - removed_rows as i64,
         ));
         // 折叠同步：编辑进折叠体 → 自动展开；折叠后整体平移；锚被删 → 丢弃。
+        let visual_before = self.folds.visual_line_count();
         self.folds.sync_edit(line_a, line_b, text, self.row_count);
+        // A1 WordWrap（ISSUE#1 失效源）：`row_count` 变化（插/删换行）**或**折叠同步
+        // 改变了可视行数（编辑进折叠体自动展开）→ 段表按可视行动画 index 全部失效：
+        // 重同步到可视行槽 + 回恒等（安全低估；可见行下帧 `set_segment_count` 自修正）。
+        if self.row_count != prev_rows || self.folds.visual_line_count() != visual_before {
+            self.wrap_sync_after_rows();
+        }
+        // A1 ISSUE#4：**行内编辑**（不改行结构、上面的 wrap_sync_after_rows 不触发）
+        // 也会让已收敛/半收敛段表在受影响行处 stale（`is_converged` 谎报、「长行化后
+        // off-window 该区 total/reach/line_of_seg 全偏」）。把收敛前沿回缩到受影响
+        // 首可视行（min(当前, 受影响行)），后台摊平自该行重算——wrap_cache 按
+        // buffer.version 门控：编辑推进版本后该行 re-shape 即给新段数（`rewind_converge`
+        // 与上面的整表重建幂等；行内编辑 + 折叠展开两路径都覆盖）。
+        if self.wrap {
+            let vis_affected = self.folds.visual_row(line_a);
+            self.wrap_index.rewind_converge(vis_affected);
+        }
         // 折叠候选 / 括号配对：**不再同步整篇重扫**（大文档逐键卡顿）。行数变了或
         // 文本含括号字符 → 登记**单个**受影响行段描述，由下一帧 render 挂起一轮
         // 后台**增量**刷新（受影响包络局部重扫 + 尾部行号平移，见 `fold.rs`）。

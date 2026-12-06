@@ -85,12 +85,14 @@ impl CodeEditor {
         let offset = self.offset_at_point(local, window);
         if event.modifiers.shift {
             self.selection.set_head(offset);
+            // A1 ISSUE#2：wrap 下点击/拖选的首选列记忆走**段相对**目标列（与上下移动
+            // 消费端同口径，防「行级列当段级列」clamp 段尾跳）。
             self.selection
-                .remember_column(self.buffer.char_column(offset));
+                .remember_column(self.preferred_goal_for_offset(window, offset) as usize);
         } else {
             self.selection.place(offset);
             self.selection
-                .remember_column(self.buffer.char_column(offset));
+                .remember_column(self.preferred_goal_for_offset(window, offset) as usize);
         }
         self.dragging = true;
         self.pending_drag = None;
@@ -135,8 +137,9 @@ impl CodeEditor {
         self.drag_flush_calls.set(self.drag_flush_calls.get() + 1);
         let offset = self.offset_at_point(local, window);
         self.selection.set_head(offset);
+        // A1 ISSUE#2：wrap 下拖选扩选的首选列记忆走段相对目标列（同上）。
         self.selection
-            .remember_column(self.buffer.char_column(offset));
+            .remember_column(self.preferred_goal_for_offset(window, offset) as usize);
         self.caret.kick();
         self.reveal_caret_vertical();
         // 拖拽扩选过程实时刷新（状态栏选区头跟随鼠标）。

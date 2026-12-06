@@ -10,3 +10,4 @@ include!("tests/focus_caret.rs");
 include!("tests/row_layout_cache_probe.rs");
 include!("tests/big_doc_freeze_probe.rs");
 include!("tests/find_state_probe.rs");
+include!("tests/wrap.rs");

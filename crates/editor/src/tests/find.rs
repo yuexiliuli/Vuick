@@ -1586,6 +1586,156 @@ fn find_big_doc_async_generation_discards_stale(cx: &mut TestAppContext) {
     drop(text);
 }
 
+// ---------------------------------------------------------------------------
+// A7a：全部替换大档后台化（2026-12-05）——匹配扫描移后台线程 + 主线程单笔 Atomic
+// 应用；小档同步路径零回归。判别式 = 撤后台化（`find_replace_all` 改回同步扫）红。
+// ---------------------------------------------------------------------------
+
+/// A7a 大档行数：远超 FIND_ASYNC_MAX_LINES(200k) 且不爆测试时间（每 5 行一处
+/// needle ≈ 46k 命中，扫描/替换量级可控）。
+const A7A_BIG_ROWS: usize = 230_000;
+
+/// 构造 A7a 大档：首行与末行必含 needle（验证跨档首尾替换），其余每 5 行一处。
+fn a7a_big_doc() -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(A7A_BIG_ROWS);
+    for i in 0..A7A_BIG_ROWS {
+        if i % 5 == 0 || i == A7A_BIG_ROWS - 1 {
+            lines.push("xxxx needle yyyy".to_string());
+        } else {
+            lines.push("xxxx plain".to_string());
+        }
+    }
+    lines.join("\n")
+}
+
+/// A7a-1 判别式：大档「全部替换」= **后台**（dispatch 返回时未同步应用）+ 泵后台后
+/// **整档全量替换**（字节恒等 = 同步路径同语义，含匹配间原文保留/首尾命中）+ 一次
+/// undo 全恢复 + 计数归 0。
+/// 判别红：把 `find_replace_all` 改回同步扫 cap=None → dispatch 返回时文本已改 →
+/// `editor_text == text` 断言红；`run_until_parked` 后非预期全量 → ② 红。
+#[gpui::test]
+fn find_replace_all_big_doc_background_deferred_then_applies_full(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    let text = a7a_big_doc();
+    let expected = text.replace("needle", "ZZ");
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "needle", &input);
+    type_replace(&host, cx, "ZZ");
+    let ed = ed_of(&host, cx);
+
+    let w = window_handle(cx);
+    let t0 = Instant::now();
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
+    let call_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    // 判别式 ①（后台化）：dispatch 同步阶段只起后台任务、不阻塞不应用——此刻文本
+    // 必须仍是原文。若同步全档扫+替换发生了，此处 `editor_text` 已含 "ZZ" → 红。
+    assert_eq!(
+        editor_text(&host, cx),
+        text,
+        "大档全部替换 dispatch 返回时不得同步应用（应后台化；call_ms={call_ms:.1}）"
+    );
+
+    // 泵后台扫描到完成 → 主线程单笔 Atomic 应用（全量替换，字节恒等 = 同步语义）。
+    cx.run_until_parked();
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(
+        editor_text(&host, cx),
+        expected,
+        "大档后台替换必须整档全量替换（含匹配间原文保留、首尾命中）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_state().2),
+        0,
+        "替换全部后匹配归 0"
+    );
+
+    // 一次 undo 全恢复（整批 = 单撤销单元）。
+    focus(&host, cx);
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), text, "一次 undo 恢复原文");
+    let _ = input;
+}
+
+/// A7a-2 判别式：大档后台替换期间**用户编辑**（scan_epoch + buffer 版本双变）→ 旧
+/// 扫描结果**不应用**（无半套/错位；用户可重按）。构造：dispatch 起后台替换 → 单个
+/// exec tick 让后台任务取好旧快照并等待扫描 → 主线程 `insert_text`（epoch/版本双变）
+/// → 泵后台到完成 → 代际守卫判 stale 丢弃 → 文本 = 原文+插入（"needle" 未被替换）。
+/// 判别红：撤代际守卫（epoch 失配仍应用旧偏移）→ 对已编辑偏移应用旧结果 =
+/// 错位替换/半套 → `after` 出现 "ZZ" 或 ≠ "XX{text}" → 红。
+#[gpui::test]
+fn find_replace_all_big_doc_stale_discards_on_edit(cx: &mut TestAppContext) {
+    let text = a7a_big_doc();
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "needle", &input);
+    type_replace(&host, cx, "ZZ");
+    let ed = ed_of(&host, cx);
+
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
+    // 一个 tick 推进后台任务到「取好旧快照 + 等待后台扫描」（应用回调尚未执行）——
+    // 保证「编辑」发生在扫描与应用之间（确定性，不靠真实墙钟）。
+    assert!(
+        cx.executor().tick(),
+        "replace-all 后台任务应可推进一 tick（快照取后即等待后台扫描）"
+    );
+    // 用户介入编辑：版本 + scan_epoch 双变 → 后台完成时代际守卫须判 stale 丢弃。
+    cx.update(|_, cx| {
+        ed.update(cx, |e, ecx| e.insert_text("XX", ecx));
+    });
+    // 泵后台到完成：代际守卫 → 不应用（不做任何替换；防抖重扫另起，不影响文本）。
+    cx.run_until_parked();
+    cx.run_until_parked();
+    cx.run_until_parked();
+    let after = editor_text(&host, cx);
+    assert!(
+        !after.contains("ZZ"),
+        "后台替换期间插入编辑 → 旧扫描结果不得应用（出现 ZZ = 应用了错误代际结果）"
+    );
+    assert_eq!(
+        after,
+        format!("XX{text}"),
+        "编辑后的文本 = 原文+插入（needle 未被替换）"
+    );
+    let _ = input;
+}
+
+/// A7a-3 判别式：大档后台替换期间**关闭 find 条**（open/visible 守卫）→ 结果不应用。
+/// dispatch 起后台任务后**同步** close_find（无任何泵后台）→ 后台完成时代际守卫判
+/// open||visible 不成立 → 丢弃 → 文本保持原文。判别红：撤 open/visible 守卫 → 后台
+/// 完成后仍对 closed 条应用替换 → 文本被改 → 红。
+#[gpui::test]
+fn find_replace_all_big_doc_stale_discards_on_close(cx: &mut TestAppContext) {
+    let text = a7a_big_doc();
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "needle", &input);
+    type_replace(&host, cx, "ZZ");
+    let ed = ed_of(&host, cx);
+
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
+    // 关条（open=false + visible=false；同步，后台完成时守卫拒绝应用）。
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.close_find(window, ecx));
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    cx.run_until_parked();
+    assert_eq!(
+        editor_text(&host, cx),
+        text,
+        "后台替换期间关条 → 结果不得应用（文本保持原文）"
+    );
+    let _ = input;
+}
+
 /// F3：高频词（cap 触发）在 ≥50 万行档 → 桶密度画像存在、标尺标记覆盖全档（t_max ≥ 0.9）。
 #[gpui::test]
 fn find_big_doc_density_ruler_covers_full_doc(cx: &mut TestAppContext) {

@@ -25,6 +25,7 @@ pub mod movement;
 pub mod rope_ext;
 pub mod selection;
 pub mod undo;
+pub mod wrap;
 
 #[allow(unused_imports)]
 pub use buffer::{Buffer, Edit};

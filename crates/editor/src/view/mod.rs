@@ -61,7 +61,7 @@ use std::{
 
 use gpui::{
     Bounds, FocusHandle, HighlightStyle, Hsla, ListState, Pixels, Point, ScrollHandle,
-    SharedString, Window,
+    SharedString, Window, point, px,
 };
 
 use crate::editor::fold::{BracketChar, BracketPair, Fold, FoldMap};
@@ -338,6 +338,50 @@ impl RowWidthCache {
     }
 }
 
+/// A1 WordWrap：单逻辑行断行结果缓存（键 = `(buffer.version(), 逻辑行, 断行宽 px)`）。
+///
+/// 目标（R6 滚动零重排）：`build_rows` 每帧按「段」物化时，同一逻辑行同一断行宽下
+/// 的 gpui `WrappedLine` ℞ 浅复用——滚动只换窗，命中行零重 shape、零分配。
+///
+/// 结构与选型理由（仿 [`RowCache`]）：
+/// - 键含**断行宽**（`f32::to_bits()` 精确相等）：宽是 wrap 几何的事实源之一，
+///   换宽（视口 resize / 字体变）即失效；不用近似键，避免「≈ 同宽却复用错几何」。
+/// - `HashMap` + 有界 FIFO 淘汰（`CAP` 同 [`RowCache`]，滚动访问近似单调）。
+/// - 编辑 / 整篇替换通过 `buffer.version()` 键失配（+1）自然失效；整篇替换由
+///   [`Self::clear`] 显式兜底（防「新旧文档同 version=0」命中上一份，同 `RowCache`）。
+/// - wrap 开关（`set_soft_wrap`）显式 [`Self::clear`]（宽未变、只是档变 → 旧断行
+///   结果不再可信）。
+#[derive(Default)]
+struct WrapCache {
+    entries: HashMap<(u64, usize, u32), Rc<gpui::WrappedLine>>,
+    order: VecDeque<(u64, usize, u32)>,
+}
+
+impl WrapCache {
+    const CAP: usize = 512;
+
+    fn get(&self, key: (u64, usize, u32)) -> Option<Rc<gpui::WrappedLine>> {
+        self.entries.get(&key).cloned()
+    }
+
+    fn put(&mut self, key: (u64, usize, u32), wl: Rc<gpui::WrappedLine>) {
+        if !self.entries.contains_key(&key) {
+            self.order.push_back(key);
+        }
+        self.entries.insert(key, wl);
+        while self.entries.len() > Self::CAP
+            && let Some(old) = self.order.pop_front()
+        {
+            self.entries.remove(&old);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+}
+
 /// `list` 闭包捕获的只读渲染上下文。
 struct RowView {
     lo: usize,
@@ -466,6 +510,32 @@ pub struct CodeEditor {
     /// 超长行「每字符前缀真实宽」索引缓存（深横滚窗口化快道的宽度来源，见
     /// [`RowWidthCache`]）；字体/字号变化与整篇替换显式清空。
     row_width_cache: RowWidthCache,
+    /// A1 WordWrap 开关（`set_soft_wrap` 设置；`false` = 既有「1 逻辑行 = 1 可视行」
+    /// 路径，段表 1:1，本批全部既有测试即基线）。
+    wrap: bool,
+    /// A1 WordWrap 段索引（折叠后可视行 → wrap 断行段数前缀表；见 `wrap::WrapIndex`）。
+    wrap_index: crate::editor::wrap::WrapIndex,
+    /// 渲染期断行宽（px，= 文本区可视宽 `harea_w`；`sync_wrap_width` 每帧写入，
+    /// 变化 → 段表/断行缓存失效）。wrap=false 时恒 0（不被消费）。
+    wrap_width_px: f32,
+    /// A1 WordWrap 横向量程联动（C10）：上一帧 `build_rows_wrapped` 物化窗口内
+    /// **最宽断段**（px）。全部断段 ≤ wrap_w → 0（content_w=harea，横滚 0）；
+    /// 超 wrap_w 的不可断 token 段 → 保留长行横滚**窗口化**兜底（内容宽=最宽段）。
+    /// wrap=false 恒 0（不被消费）。
+    wrap_overflow_px: f32,
+    /// P4/D8：大档段表「后台摊平分批收敛」每帧行预算（`converge_wrap_segments` 每帧
+    /// 至少校正这些（折叠后）可视行段数到精确真值，下帧续；默认 256 → 30k 行约
+    /// 117 帧 ≈ 2s（@60fps）收敛，单帧增量（shape+段表尾部平移）≪ 10ms 卡顿线
+    /// （见 `wrap.rs` 探针 + `a1_wrap_p4_large_doc_converge_no_stall`）。测试可调大
+    /// 加快收敛断言、置 0 禁用。
+    wrap_converge_budget: usize,
+    /// 测试用：P4/ISSUE#3 —— `wrap_sync_after_rows` 实际执行体次数（wrap=false 门控
+    /// 守卫后恒 0；判别「false 编辑路径不调 wrap 同步」的探针）。
+    #[cfg(test)]
+    wrap_sync_calls: usize,
+    /// A1 WordWrap 断行缓存：`(buffer.version(), 逻辑行, 断行宽 px)` → `Rc<WrappedLine>`
+    /// （仿 [`RowCache`]：滚动帧命中 `Rc` 浅复用、零重 shape；见 [`WrapCache`]）。
+    wrap_cache: WrapCache,
     /// Markdown「所见即所得」滤镜：.md 时替代 syntect 行高亮，把记号画淡、正文
     /// 应用加粗/斜体/代码/链接/标题等富样式（只改样式，文本/光标/选区不变）。
     md_decor: MarkdownDecor,
@@ -643,6 +713,10 @@ pub struct CodeEditor {
     /// 镜像 [`Self::scan_inflight`] 折叠扫描的同一姿势）。代际合并用 `FindOverlay`
     /// 的 `scan_epoch`（`invalidate` 每次 +1）判新弃旧，不另设字段。
     find_async_inflight: bool,
+    /// 是否已有一轮大档「全部替换」后台扫描在进行（单飞，镜像 `find_async_inflight`；
+    /// 连续点击「全部替换」不堆积多个后台任务）。代际合并用同一 `find.scan_epoch`：
+    /// 扫描期间编辑/改词/关条 → 结果作废不应用（旧结果的 `scan_epoch` 已失配）。
+    find_replace_all_inflight: bool,
     // —— 长文档阅读导航（概览标尺 + Sticky Scroll，2026-12-04）——
     /// Sticky Scroll 的「块头行」缓存：合并自折叠候选（`Fold.start/end`）与括号配对
     /// （`BracketPair.open_line/close_line`），按 `start` 升序、`(start, end)` 半开区间，
@@ -694,6 +768,148 @@ impl CodeEditor {
         )
     }
 
+    /// 测试用：当前等宽字体族。
+    pub fn test_mono_font(&self) -> SharedString {
+        self.mono.clone()
+    }
+
+    /// 测试用：A1 WordWrap 开关状态。
+    pub fn test_wrap_enabled(&self) -> bool {
+        self.wrap
+    }
+
+    /// 测试用：A1 WordWrap 段总数（`WrapIndex::total_rows`；未修正行占位下可为
+    /// 估计值，可见窗行被 `build_rows` 惰性修正后收敛真值）。
+    ///
+    /// **P4/ISSUE#3**：wrap=false 时段表不再被维护（门控守卫后可为过期/空表）→ 按
+    /// 折叠可视行恒等口径返回（1 逻辑行 = 1 段，与 C1 断言一致）；wrap=true 读段表真值。
+    pub fn test_wrap_total_rows(&self) -> usize {
+        if self.wrap {
+            self.wrap_index.total_rows()
+        } else {
+            self.folds.visual_line_count().max(1)
+        }
+    }
+
+    /// 测试用：P4/D8 段表是否已全量收敛（`total_rows == Σ(boundaries+1)` 精确；
+    /// 后台摊平 `converge_wrap_segments` 跑完）。
+    pub fn test_wrap_is_converged(&self) -> bool {
+        self.wrap_index.is_converged()
+    }
+
+    /// 测试用：P4/D8 后台收敛前沿（下一个待 shape 校正的可视行；= 可视行数 = 已收敛）。
+    pub fn test_wrap_converge_next(&self) -> usize {
+        self.wrap_index.converge_next()
+    }
+
+    /// 测试用：P4/D8 设后台收敛每帧行预算（越大收敛越快；默认 64。置 0 禁用收敛）。
+    pub fn test_set_wrap_converge_budget(&mut self, rows: usize) {
+        self.wrap_converge_budget = rows;
+    }
+
+    /// 测试用：P4/C11 —— 全局段/视觉行下标 → gutter 显示 `(行号值, 折叠箭头)`。
+    /// 与渲染 `gutter_items_for` 同源（`gutter_seg_display`）：wrap 续段行号值 = `None`
+    /// （空白）、无箭头；段 0 / wrap=false = 逻辑行号。
+    pub fn test_gutter_seg(&self, vix: usize) -> (Option<usize>, Option<bool>) {
+        self.gutter_seg_display(vix)
+    }
+
+    /// 测试用：P4/ISSUE#2 —— 「偏好列记忆」目标列（wrap=true 为**段相对**字符列；
+    /// 与 `interaction.rs` 鼠标点击/拖选写 `preferred_column` 同源；wrap=false 为行级列）。
+    pub fn test_preferred_goal_for_offset(&self, window: &mut Window, offset: usize) -> u32 {
+        self.preferred_goal_for_offset(window, offset)
+    }
+
+    /// 测试用：A1 WordWrap 当前断行宽（px）。
+    pub fn test_wrap_width_px(&self) -> f32 {
+        self.wrap_width_px
+    }
+
+    /// 测试用：A1 WordWrap 段表是否待重算（`set_soft_wrap` / 换宽置位）。
+    pub fn test_wrap_index_dirty(&self) -> bool {
+        self.wrap_index.is_dirty()
+    }
+
+    /// 测试用：A1 WordWrap 可视行 `vis` 的段数（`WrapIndex::segment_count`）。
+    pub fn test_wrap_segment_count(&self, vis: usize) -> usize {
+        self.wrap_index.segment_count(vis)
+    }
+
+    /// 测试用：A1 WordWrap 命中换算（`offset_at_point` 段内 `closest_index_for_position`；
+    /// `(x, y)` 为元素本地坐标，y 落在第几段即命中该段）。C5 判别用。
+    pub fn test_offset_at_point(&self, window: &mut Window, x: f32, y: f32) -> usize {
+        self.offset_at_point(point(px(x), px(y)), window)
+    }
+
+    /// 测试用：逻辑行 wrap 段字节区间（`row_wrap_layout_ref` + `wrap_segment_ranges`；
+    /// 行内字节、`[0]` = 首段）。空行/未 shape → 单段 `[0..len]`。
+    pub fn test_wrap_ranges(
+        &self,
+        window: &mut Window,
+        logical: usize,
+    ) -> Vec<std::ops::Range<usize>> {
+        match self.row_wrap_layout_ref(window, logical) {
+            Some(wl) => crate::editor::wrap::wrap_segment_ranges(&wl),
+            None => {
+                let line_start = self.buffer.line_start(logical);
+                let line_end = self.buffer.line_end(logical);
+                vec![0..line_end.saturating_sub(line_start)]
+            }
+        }
+    }
+
+    /// 测试用：全局段下标 → `(可视行, 段内下标)`（`WrapIndex::line_of_seg`；C12 用）。
+    pub fn test_wrap_line_of_seg(&self, seg: usize) -> (usize, usize) {
+        self.wrap_index.line_of_seg(seg)
+    }
+
+    /// 测试用：当前竖向量程（px）= 全文条目数 × 行高 − 视口（`reach_px`）。
+    pub fn test_reach_px(&self) -> f32 {
+        self.reach_px()
+    }
+
+    /// 测试用：当前视口高（px，`list_state.load_render_bounds` 的视口）。
+    pub fn test_viewport_h(&self) -> f32 {
+        self.list_state.viewport_bounds().size.height.as_f32()
+    }
+
+    /// 测试用：A1 WordWrap 物化窗口内最宽断段（px；C10 横向量程联动输入）。
+    pub fn test_wrap_overflow_px(&self) -> f32 {
+        self.wrap_overflow_px
+    }
+
+    /// 测试用：P4/ISSUE#3 —— `wrap_sync_after_rows` 实际执行体次数（wrap=false 恒 0）。
+    #[cfg(test)]
+    pub fn test_wrap_sync_calls(&self) -> usize {
+        self.wrap_sync_calls
+    }
+
+    /// 测试用：撤销（文本变更 → 段表重同步，ISSUE#1 红测通道）。
+    #[cfg(test)]
+    pub(crate) fn test_undo(&mut self, cx: &mut gpui::Context<Self>) {
+        self.undo(cx);
+    }
+
+    /// 测试用：重做（文本变更 → 段表重同步，ISSUE#1 红测通道）。
+    #[cfg(test)]
+    pub(crate) fn test_redo(&mut self, cx: &mut gpui::Context<Self>) {
+        self.redo(cx);
+    }
+
+    /// 测试用：方向移动（A1 C7：wrap=true 走 `wrapped_vertical_move` 段间路径；
+    /// `window` 供断行整形；`dr` = 纵向 ±1，`dc` = 横向 ±1）。
+    #[cfg(test)]
+    pub(crate) fn test_arrow(
+        &mut self,
+        select: bool,
+        dc: isize,
+        dr: isize,
+        window: &mut Window,
+        cx: &mut gpui::Context<Self>,
+    ) {
+        self.arrow(select, dc, dr, window, cx);
+    }
+
     /// 测试用：字体度量全量重算次数（含首帧）。指纹未变即跳过，计数应保持不变。
     pub fn test_metric_compute_count(&self) -> usize {
         self.metric_compute_count
@@ -707,6 +923,8 @@ impl CodeEditor {
     /// 测试用：程序化添加折叠 `[start, end)`（半开逻辑行）。
     pub fn test_set_fold(&mut self, start: usize, end: usize) {
         self.folds.toggle(start, end);
+        // A1 WordWrap：折叠结构变化后段表重同步（与生产 fold 切换同称，C9/D4）。
+        self.wrap_sync_after_rows();
     }
 
     /// 测试用：自动探测的折叠候选（只读）。
