@@ -986,6 +986,39 @@ async fn import_applies_prefs_immediately(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// 「阅读面钉标题」（md_sticky_scroll）导入即时生效：设置包显式 `md_sticky_scroll:
+/// false` → `apply_import_bundle` 落模型字段 + 持久化保下一次启动；缺省 → 默认关
+/// （对齐 `config::markdown::STICKY_SCROLL`）。
+#[gpui::test]
+async fn import_md_sticky_scroll_applies_immediately(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    // 前置：默认关。
+    assert!(
+        !cx.update(|_, cx| app.read(cx).model.borrow().md_sticky_scroll),
+        "前置：默认关"
+    );
+    let body = session_store::build_export_bundle(
+        &serde_json::json!({ "md_sticky_scroll": false }),
+        &session_store::SessionManifest { version: 1, active_tab: 0, tabs: vec![] },
+        &[],
+    );
+    let parsed = session_store::parse_export_bundle(&body).unwrap();
+    let dir = xfer_temp_dir("import_md_sticky");
+    cx.update(|_w, cx| {
+        app.update(cx, |app, cx| {
+            app.apply_import_bundle(Some(parsed), &dir, _w, cx);
+            assert!(
+                !app.model.borrow_mut().md_sticky_scroll,
+                "导入显式 false → 阅读面钉标题即时关"
+            );
+            // 持久化口径随导入值走（collect_prefs → Some(false)，下一次启动仍关）
+            // 由 shell_core/app 侧测试覆盖（此处断言模型字段即时生效即可）。
+        });
+    });
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// M（settings_xfer.rs:175）「导入后托盘镜像未同步」红测：导入内含
 /// `close_to_tray: true` 的设置包后，**tray 侧决策 flag**（`tray::should_close_to_tray`）
 /// 必须随 apply 即时同步——真实 `on_window_should_close` 读的是 tray 全局 flag

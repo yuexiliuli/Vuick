@@ -422,6 +422,7 @@ impl EditorApp {
         ))
         .separator()
         .item(Self::wrap_menu_item(weak.clone()))
+        .item(Self::sticky_menu_item(weak.clone()))
         .separator()
         .item(Self::menu_action_item(
             THEME.menu_label,
@@ -738,6 +739,29 @@ impl EditorApp {
         })
     }
 
+    /// "章节标题吸顶"菜单项（阅读面 Sticky）：动态显示当前是否开启（前导 ☑/☐），点击切换并立即持久化
+    /// （同 [`Self::wrap_menu_item`] 的 ☑/☐ 动态项模式）。语义区与「自动换行」相邻
+    /// （查看菜单排版开关组）；无快捷键（命令表无对应项）。
+    fn sticky_menu_item(weak: gpui::WeakEntity<Self>) -> PopupMenuItem {
+        let weak2 = weak.clone();
+        PopupMenuItem::element(move |_, cx| {
+            let on = weak
+                .upgrade()
+                .map(|e| e.read(cx).model.borrow().md_sticky_scroll)
+                .unwrap_or(true);
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(Self::toggle_item(on, "章节标题吸顶"))
+        })
+        .on_click(move |_, window, cx| {
+            let _ = weak2.update(cx, |this, cx| this.toggle_md_sticky_scroll(window, cx));
+        })
+    }
+
     /// "恢复上次会话"菜单项：动态显示当前开关状态（前导 ☑/☐），点击切换并立即持久化
     /// （同 [`Self::wrap_menu_item`] 的 ☑/☐ 动态项模式）。
     fn session_restore_menu_item(weak: gpui::WeakEntity<Self>) -> PopupMenuItem {
@@ -959,13 +983,13 @@ impl RecentPanelHost for EditorApp {
 mod tests {
     use super::*;
 
-    /// 守护：六个 ☑/☐ 切换项统一走 `toggle_item`（glyph 独立元素 + 统一 Segoe UI Symbol
+    /// 守护：七个 ☑/☐ 切换项统一走 `toggle_item`（glyph 独立元素 + 统一 Segoe UI Symbol
     /// 字族 + 文本独立元素）。headless `NoopTextSystem` 是 mock 指标——真实字库逐字符回退/
     /// 字族解析/尺寸测不出（K137 平台陷阱），此层只能由真机观感确认；本测试守护 headless
     /// 可断言的部分：
     ///   ① `TOGGLE_ON_MARK`/`TOGGLE_OFF_MARK` 分别是 U+2611/U+2610 且互异（按字面实现，
     ///     若有人把 on/off 写成同字即红）；
-    ///   ② 六个全真 label 的 on/off 两个分支都能经 `toggle_item` 构建为 `AnyElement`
+    ///   ② 七个全真 label 的 on/off 两个分支都能经 `toggle_item` 构建为 `AnyElement`
     ///     （结构/类型回归护栏：签名或元素装配出错即编译/运行红）。
     #[test]
     fn toggle_items_keep_distinct_marks_and_build_for_all_items() {
@@ -980,6 +1004,7 @@ mod tests {
             "媒体在新窗口打开",
             "复用已有媒体窗口",
             "自动换行",
+            "章节标题吸顶",
             "恢复上次会话",
             "关闭时最小化到系统托盘",
             "记住阅读进度",

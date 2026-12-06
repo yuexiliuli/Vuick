@@ -20,6 +20,7 @@ pub mod model;
 pub mod paint;
 pub mod prewarm;
 pub mod shape;
+pub mod sticky;
 pub mod theme;
 
 /// 根级便捷重导出：宿主经 `pub use …::{WyTheme, WyRenderHost}` 保持既有路径。

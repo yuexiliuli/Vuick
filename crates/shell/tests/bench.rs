@@ -1190,12 +1190,24 @@ fn new_style_scan(content: &str, q: &str) -> usize {
         // 测试构建 cfg 掉，量「构造 + 首次 render」的剩余同步成本）。
         let holder: std::rc::Rc<std::cell::RefCell<Option<gpui::Entity<EditorApp>>>> =
             std::rc::Rc::default();
+        let laps: std::rc::Rc<std::cell::RefCell<Vec<(f64, f64, &'static str)>>> =
+            std::rc::Rc::default();
         let t_start = Instant::now();
         let (_root, cx) = cx.add_window_view(|window, cx| {
+            let t_e = Instant::now();
             let app = cx.new(|cx| EditorApp::new(window, cx));
+            laps.borrow_mut().push((t_e.elapsed().as_secs_f64() * 1000.0, t_start.elapsed().as_secs_f64() * 1000.0, "EditorApp::new"));
             *holder.borrow_mut() = Some(app.clone());
-            ui::root::Root::new(app, window, cx)
+            let t_r = Instant::now();
+            let root = ui::root::Root::new(app, window, cx);
+            laps.borrow_mut().push((t_r.elapsed().as_secs_f64() * 1000.0, t_start.elapsed().as_secs_f64() * 1000.0, "Root::new"));
+            root
         });
+        let after_view_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        for (dur, since, name) in laps.borrow().iter() {
+            println!("  [构造分段] {name}: {dur:.2} ms（距 start {since:.2} ms）");
+        }
+        let construct_ms = after_view_ms;
         let app = holder.borrow().clone().unwrap();
         cx.simulate_resize(gpui::size(px(1200.), px(800.)));
         for _ in 0..3 {
@@ -1255,6 +1267,8 @@ fn new_style_scan(content: &str, q: &str) -> usize {
         assert_eq!(restored, (5, 2), "恢复应得 5 选项卡（3 文件 + 2 未命名）");
         let _ = std::fs::remove_dir_all(&dir);
         println!("==== 启动→首帧墙钟基准（debug，headless；真机以 VUICK_STARTUP_DIAG=1 的 [STARTUP] 行为准） ====");
+        println!("  窗口构造(EditorApp::new 同步):        {construct_ms:.1} ms");
+        println!("  首帧 render(resize+refresh 真实布局):  {:.1} ms", construct_frame_ms - construct_ms);
         println!("  窗口构造 + 首帧 render(refresh 真实布局): {construct_frame_ms:.1} ms");
         println!("  会话恢复段(3 文件 + 2 未命名):            {restore_ms:.1} ms");
         println!(

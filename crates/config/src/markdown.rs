@@ -37,6 +37,24 @@ pub const QUOTE_BAR_COLOR: u32 = 0xa8b1bd;
 pub const EPUB_IMG_SCHEME: &str = "epubimg://";
 
 // ---------------------------------------------------------------------------
+// 阅读面 Sticky Scroll（设计 A2：WyEditor 元素树路径，连续滚动档）
+// ---------------------------------------------------------------------------
+
+/// 阅读面（WyEditor 元素树路径，连续滚动档）Sticky Scroll 开关：纵向滚动时把当前
+/// 所在章节的标题**祖先链**钉在预览顶部（外层→内层逐行叠，内容下移 `sticky_px`，
+/// 行可点击跳回标题）。对齐 `layout::STICKY_SCROLL`（编辑器侧）的命名与「默认值
+/// 一键回退」姿势；**默认关**（新装未设置时阅读面不渲染 Sticky band，查看菜单
+/// 「阅读面钉标题」可手动开启，随 `md_sticky_scroll` 偏好持久化）。范围墙：EPUB
+/// 翻页档、编辑器编辑面 Sticky 不在本开关范围（设计 A2）。
+pub const STICKY_SCROLL: bool = false;
+
+/// 阅读面 Sticky band 的**行高系数**（× 当前正文字号）：阅读面行高不统一，band 用
+/// 固定等高（`sticky_row_h = font_size * 本值`）便于链高叠加（`sticky_px = 链长 × 行高`）
+/// 与条数上限计算（决策 D5；`font_size` 由 [`crate::markdown::reading_col_px`] 同源驱动，
+/// Ctrl+滚轮缩放时 band 随字号同步伸缩）。
+pub const MD_STICKY_ROW_H_COEFF: f32 = 1.6;
+
+// ---------------------------------------------------------------------------
 // 标题排版（预览 view / WYSIWYG 共用，见 `markdown::view::style::heading_metrics_for_size`）
 // ---------------------------------------------------------------------------
 

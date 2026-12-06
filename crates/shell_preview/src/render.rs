@@ -25,6 +25,7 @@ use gpui::{
 use markdown_wysiwyg::WyEditor;
 use shell_core::{AppModel, EditorTab, MediaReader, LIVE_BODY_PAD_Y};
 
+use crate::sticky::sticky_overlay;
 use crate::PreviewHost;
 
 /// 当前选项卡的预览视图：图片选项卡用 `ImageViewer`（自处理滚轮），
@@ -119,6 +120,17 @@ pub fn live_pending_input_overlay() -> gpui::AnyElement {
 /// 内衬），再 `prepare_font_zoom`——字号变化时 WyEditor 在 render 期按新字号重建帧
 /// 并把锚点块的精确位置写回宿主滚动句柄（prepaint 读偏移之前完成），
 /// Ctrl+滚轮缩放**无缝**、不带动滚动位置（收敛自驱动在 WyEditor 元素 prepaint）。
+///
+/// **Sticky Scroll pad 链审计（设计 E2 / A2，最高风险面）**：先以**当前帧**宿主偏移
+/// 算 `local_top`（**base pad 语义** = `LIVE_BODY_PAD_Y`，它是「内容坐标」视口顶，
+/// 供链判定/锚点）调 `sync_sticky` 得 `sticky_px`；随后写宿主的偏移写入 pad 恒为
+/// **base**（`set_host_scroll(…, LIVE_BODY_PAD_Y)`）——「写宿主 offset 用的 pad」与
+/// local_top 的 base pad 二者各司其职；**视觉下移 `sticky_px` 完全交给宿主滚动容器
+/// `#*-body` 的顶部内衬 `pt(LIVE_BODY_PAD_Y + sticky_px)` 承载（底部 `pb` 钉底不变）**。
+/// 校验：`scroll_to_line` / `advance_zoom_restore` 以 base pad 写回 → 目标「内容顶」落到
+/// band 之下（无 ±sticky 漂移，见设计 C1#4/#7）；底部最大滚动 offset 只多 sticky_px
+/// （C1#5）；若把含 sticky pad 塞进 offset 写入路径，目标会落到 band 后面（视觉 y=0）
+/// 且滚动同步键偏移 sticky_px——故**不改 offset 写入 pad**。
 pub fn drive_wy_host<H: 'static>(
     model: &Rc<RefCell<AppModel>>,
     ed: &gpui::Entity<WyEditor>,
@@ -127,8 +139,21 @@ pub fn drive_wy_host<H: 'static>(
     cx: &mut Context<H>,
 ) {
     let fs = model.borrow().font_size;
+    // 「阅读面钉标题」门控：关 = 不调 `sync_sticky`（band 不渲染、内容 pad 回
+    // `LIVE_BODY_PAD_Y`），开 = 现有 A2 行为（每帧重算链 + 缓存 sticky_px）。
+    let md_sticky_scroll = model.borrow().md_sticky_scroll;
     let local_top = (-vhand.offset().y).max(gpui::px(0.)).as_f32() - LIVE_BODY_PAD_Y;
+    // cap 用的可视高优先取**滚动容器真实视口高**（`vhand.bounds()` 上一帧 paint 写）——
+    // 对齐 editor `sticky_cap`（≤25% 视口）；未就绪（首帧 bounds=0）回退窗口高。
+    let view_h = if vhand.bounds().size.height > gpui::px(0.) {
+        vhand.bounds().size.height.as_f32()
+    } else {
+        window.viewport_size().height.as_f32()
+    };
     ed.update(cx, |ed, _| {
+        if md_sticky_scroll {
+            ed.sync_sticky(local_top, view_h);
+        }
         ed.set_host_scroll(Some(vhand.clone()), LIVE_BODY_PAD_Y);
         ed.set_viewport_top(local_top); // 用缩放前旧顶捕捉锚点
         ed.prepare_font_zoom(gpui::px(fs), window);
@@ -163,6 +188,13 @@ pub fn render_live_area<H: PreviewHost>(
     let live_ed = ed.clone();
     let text_color = text_primary;
     let fs = model.borrow().font_size;
+    // Sticky Scroll（设计 A2）：内容下移 `sticky_px`（D3）——顶 pad =
+    // `LIVE_BODY_PAD_Y + sticky_px`（`drive_wy_host` 已先 sync_sticky，链/占高为本帧）。
+    // band 叠层见容器子件（`sticky_overlay`，位于 zoom_overlay 之下）。
+    // 「阅读面钉标题」门控：关 = 不渲染 band + 内容 pad 回 `LIVE_BODY_PAD_Y`
+    // （`drive_wy_host` 同步不调 `sync_sticky`，此处也不再读旧 sticky_px）。
+    let md_sticky_scroll = model.borrow().md_sticky_scroll;
+    let sticky_px = if md_sticky_scroll { ed.read(cx).sticky_px() } else { 0.0 };
     // 纵向滚动句柄（跨帧稳定）：`#live-scroll` 原生 `overflow_y_scroll` 在此
     // GPUI 不绘制可见滚动条，右侧 `Scrollbar::vertical` 自绘跟随它。
     let vhand = model.borrow().tabs[active].live_vscroll.clone();
@@ -202,12 +234,23 @@ pub fn render_live_area<H: PreviewHost>(
                 .debug_selector(|| "live-body".into())
                 .w_full()
                 .px(px(12.))
-                .py(px(LIVE_BODY_PAD_Y))
+                // 内容下移 sticky_px 只加**顶部**内衬（`pt(P+S)`），**底部保持 base**
+                // （`pb(P)`，对齐 editor「bottom 钉底不变」）→ 底部最大滚动 offset 只多
+                // sticky_px（C1#5），而非对称 py 的 +2×（底部会多出无关留白）。
+                .pt(px(LIVE_BODY_PAD_Y + sticky_px))
+                .pb(px(LIVE_BODY_PAD_Y))
                 .text_size(px(fs))
                 .text_color(text_color)
                 .child(live_any),
         )
         .into_any_element();
+    // 「阅读面钉标题」门控：关 = 不挂 band 叠层（空元素占位，零绘制/零命中），
+    // 开 = 现有 A2 band。
+    let sticky = if md_sticky_scroll {
+        sticky_overlay(&ed, panel_bg, text_primary)
+    } else {
+        div().into_any_element()
+    };
     div()
         .id("editor-area")
         .debug_selector(|| "editor-area".into())
@@ -221,6 +264,7 @@ pub fn render_live_area<H: PreviewHost>(
         .bg(panel_bg)
         .overflow_hidden()
         .child(live_scroll)
+        .child(sticky)
         .child(zoom_overlay::<H>(cx))
         .into_any_element()
 }
@@ -254,6 +298,12 @@ pub fn md_wy_host_children<H: PreviewHost>(
     let fs = model.borrow().font_size;
     let any = ed.clone().into_any_element();
     let text_color = text_primary;
+    // Sticky Scroll（设计 A2）：内容下移 `sticky_px`（D3）——顶 pad =
+    // `LIVE_BODY_PAD_Y + sticky_px`（`drive_wy_host` 已先 sync_sticky）。band 叠层见
+    // 容器子件（`sticky_overlay`，位于 zoom_overlay 之下）。
+    // 「阅读面钉标题」门控：关 = 不渲染 band + 内容 pad 回 `LIVE_BODY_PAD_Y`。
+    let md_sticky_scroll = model.borrow().md_sticky_scroll;
+    let sticky_px = if md_sticky_scroll { ed.read(cx).sticky_px() } else { 0.0 };
     // 滚动面板收敛到 ui::scroll_panel::ScrollPanelBuilder（wrap/bar id 用原值，测试按
     // 这些 id 断言调试 bounds）；无容器事件钩子（md-wy 面无容器级点击处理）。
     let scroll = ui::scroll_panel::ScrollPanelBuilder::new("md-wy-scroll", vhand)
@@ -268,12 +318,19 @@ pub fn md_wy_host_children<H: PreviewHost>(
                 // （与 `markdown::view` 同源）：右侧留出肉眼可见间距，标题/正文最右字
                 // 不贴右缘、不被自绘滚动条带盖住；滚动条叠层贴外层右缘，gap 在其内侧。
                 .px(px(config::markdown::PREVIEW_SIDE_GAP_PX))
-                .py(px(LIVE_BODY_PAD_Y))
+                .pt(px(LIVE_BODY_PAD_Y + sticky_px))
+                .pb(px(LIVE_BODY_PAD_Y))
                 .text_size(px(fs))
                 .text_color(text_color)
                 .child(any),
         )
         .into_any_element();
+    // 「阅读面钉标题」门控：关 = 不挂 band 叠层（空元素占位，零绘制/零命中）。
+    let sticky = if md_sticky_scroll {
+        sticky_overlay(&ed, panel_bg, text_primary)
+    } else {
+        div().into_any_element()
+    };
     let zoom_overlay = zoom_overlay::<H>(cx);
     if fullscreen {
         return div()
@@ -286,6 +343,7 @@ pub fn md_wy_host_children<H: PreviewHost>(
             .bg(panel_bg)
             .overflow_hidden()
             .child(scroll)
+            .child(sticky)
             .child(zoom_overlay)
             .into_any_element();
     }
@@ -311,6 +369,7 @@ pub fn md_wy_host_children<H: PreviewHost>(
         .can_drop(|drag: &dyn Any, _w, _c| drag.downcast_ref::<ExternalPaths>().is_some())
         .on_drop(drop_paths)
         .child(scroll)
+        .child(sticky)
         .child(zoom_overlay)
         .into_any_element()
 }/// Step2：右栏 `md_wy` 未就绪（大文档后台整篇解析在途）时的「正在排版」占位。
@@ -359,4 +418,200 @@ pub fn md_wy_pending_placeholder(
         .justify_center()
         .child(label)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{
+        AppContext as _, Render, StatefulInteractiveElement as _, TestAppContext,
+        VisualTestContext, point, size,
+    };
+
+    /// md 门控测试宿主：渲染期调**真实生产函数** `drive_wy_host` + 镜像生产 pad/band
+    /// 装配（同 `md_wy_host_children` 的 pad 门控语义），只读模型 `md_sticky_scroll`
+    /// 决定 body `pt` 与 band 是否挂载。`last_gated_sticky_px` 记录本帧渲染实际使用的
+    /// 门控后 sticky 高（= 生产 pad 的 `sticky_px` 变量），供测试断言「关 = pad 回 base」。
+    struct MdStickyGateHost {
+        model: Rc<RefCell<AppModel>>,
+        ed: gpui::Entity<WyEditor>,
+        vhand: gpui::ScrollHandle,
+        panel_bg: Hsla,
+        text_fg: Hsla,
+        last_gated_sticky_px: f32,
+    }
+    impl Render for MdStickyGateHost {
+        fn render(
+            &mut self,
+            window: &mut Window,
+            cx: &mut Context<Self>,
+        ) -> impl gpui::IntoElement {
+            drive_wy_host(&self.model, &self.ed, &self.vhand, window, cx);
+            let md_sticky = self.model.borrow().md_sticky_scroll;
+            let sticky_px = if md_sticky { self.ed.read(cx).sticky_px() } else { 0.0 };
+            self.last_gated_sticky_px = sticky_px;
+            let body = div()
+                .id("md-gate-body")
+                .w_full()
+                .h_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.vhand)
+                .child(
+                    div()
+                        .id("md-gate-content")
+                        .w_full()
+                        .pt(px(LIVE_BODY_PAD_Y + sticky_px))
+                        .pb(px(LIVE_BODY_PAD_Y))
+                        .child(self.ed.clone()),
+                );
+            let band = if md_sticky {
+                sticky_overlay(&self.ed, self.panel_bg, self.text_fg)
+            } else {
+                div().into_any_element()
+            };
+            div()
+                .id("md-gate-root")
+                .size_full()
+                .relative()
+                .overflow_hidden()
+                .bg(self.panel_bg)
+                .child(body)
+                .child(band)
+        }
+    }
+
+    fn gate_mount<'a>(
+        cx: &'a mut TestAppContext,
+        text: &str,
+        md_sticky: bool,
+    ) -> (
+        gpui::Entity<MdStickyGateHost>,
+        gpui::Entity<WyEditor>,
+        gpui::ScrollHandle,
+        &'a mut VisualTestContext,
+        Rc<RefCell<AppModel>>,
+    ) {
+        let scheme = ui::theme::ColorScheme::light();
+        let panel_bg = scheme.surface.into();
+        let text_fg = scheme.fg.into();
+        let model = Rc::new(RefCell::new(AppModel::default()));
+        model.borrow_mut().md_sticky_scroll = md_sticky;
+        // 正文字号给真实默认值（AppModel::default 为 0.0；drive_wy_host 经
+        // prepare_font_zoom 用 font_size 建帧——0 会把内容坍缩，滚动量程失效）。
+        model.borrow_mut().font_size = config::layout::DEFAULT_FONT_SIZE;
+        let vhand = gpui::ScrollHandle::new();
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let ed = cx.new(|cx| WyEditor::new(window, cx).with_text(text));
+            MdStickyGateHost {
+                model: model.clone(),
+                ed,
+                vhand: vhand.clone(),
+                panel_bg,
+                text_fg,
+                last_gated_sticky_px: 0.0,
+            }
+        });
+        let ed = host.read_with(vcx, |h, _| h.ed.clone());
+        (host, ed, vhand, vcx, model)
+    }
+
+    fn long_body_gate(n: usize, tag: &str) -> String {
+        (0..n)
+            .map(|i| format!("段落 {tag}-{i}：这是第 {i} 段的正文内容，用于让章节有足够的块深度。\n"))
+            .collect()
+    }
+
+    /// 「阅读面钉标题」门控判别（撤 `if md_sticky_scroll` = 红）：`drive_wy_host` 在
+    /// 模型 `md_sticky_scroll=false` 时不调 `sync_sticky` → 滚入深层 body（否则链会激活）
+    /// 后 raw `sticky_px()` 恒 0 / 链空；翻转 true 后照常算链恢复 band；再翻回 false →
+    /// 即便 chain 缓存残留，渲染门控 pad 仍回 base（band 不渲染）。
+    #[gpui::test]
+    fn drive_wy_host_skips_sync_sticky_when_md_sticky_off(cx: &mut TestAppContext) {
+        let text = String::from("# 甲 顶层\n") + &long_body_gate(2, "甲") + "## 乙 中层\n"
+            + &long_body_gate(2, "乙") + "### 丙 底层\n" + &long_body_gate(40, "丙");
+        let (host, ed, vhand, vcx, model) = gate_mount(cx, &text, false);
+        vcx.simulate_resize(size(px(620.), px(400.)));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        // 滚入深层 body（丙）——若 gate 被撤（drive 恒调 sync_sticky），链应激活。
+        vhand.set_offset(point(px(0.), px(-360.)));
+        for _ in 0..3 {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        let (px_off, chain_off) =
+            ed.read_with(vcx, |e, _| (e.sticky_px(), e.sticky_chain().len()));
+        assert_eq!(px_off, 0.0, "关：raw sticky_px 恒 0（drive 未调 sync_sticky）");
+        assert_eq!(chain_off, 0, "关：链恒空（band 不渲染）");
+        assert_eq!(
+            host.read_with(vcx, |h, _| h.last_gated_sticky_px),
+            0.0,
+            "关：渲染门控 pad 回 base"
+        );
+        // 开 → 恢复：下一帧 drive 照常算链，渲染 pad = sticky_px。
+        model.borrow_mut().md_sticky_scroll = true;
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        let (px_on, chain_on) =
+            ed.read_with(vcx, |e, _| (e.sticky_px(), e.sticky_chain().len()));
+        assert!(px_on > 0.0, "开：sticky_px 恢复 >0（px_on={px_on}）");
+        assert!(chain_on >= 1, "开：链恢复（chain={chain_on}）");
+        assert!(
+            host.read_with(vcx, |h, _| h.last_gated_sticky_px) > 0.0,
+            "开：渲染 pad 恢复 sticky_px"
+        );
+        // 关 → 开→关幂等：即便 editor internal chain 缓存残留（drive 不调 sync_sticky），
+        // 渲染门控 pad 仍强制回 base（band 不渲染）——撤 render 的 `else { 0.0 }` = 红。
+        model.borrow_mut().md_sticky_scroll = false;
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        assert_eq!(
+            host.read_with(vcx, |h, _| h.last_gated_sticky_px),
+            0.0,
+            "关→开→关：渲染门控 pad 回归 base"
+        );
+    }
+
+    /// 默认关判别（撤 `AppModel::default()` 默认断言 = 红）：全新模型（无任何 prefs）经
+    /// 单一真值 `config::markdown::STICKY_SCROLL` 落 `md_sticky_scroll=false` →
+    /// `drive_wy_host` 不调 `sync_sticky` → 滚入深层 body 链恒空、渲染 pad 回 base、band
+    /// 不渲染（default 链路 const → model → 宿主门控 全链默认关）。
+    #[gpui::test]
+    fn drive_wy_host_default_is_sticky_off_no_band(cx: &mut TestAppContext) {
+        assert!(
+            !AppModel::default().md_sticky_scroll,
+            "默认链路：AppModel::default().md_sticky_scroll 默认为关（单一真值 \
+             config::markdown::STICKY_SCROLL）"
+        );
+        let text = String::from("# 甲 顶层\n") + &long_body_gate(2, "甲") + "## 乙 中层\n"
+            + &long_body_gate(2, "乙") + "### 丙 底层\n" + &long_body_gate(40, "丙");
+        let (host, ed, vhand, vcx, _model) =
+            gate_mount(cx, &text, AppModel::default().md_sticky_scroll);
+        vcx.simulate_resize(size(px(620.), px(400.)));
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        // 滚入深层 body（丙）——若默认被翻回开（门控失效），链应激活 → 红。
+        vhand.set_offset(point(px(0.), px(-360.)));
+        for _ in 0..3 {
+            vcx.update(|window, cx| {
+                let _ = window.draw(cx);
+            });
+        }
+        let (px_off, chain_off) =
+            ed.read_with(vcx, |e, _| (e.sticky_px(), e.sticky_chain().len()));
+        assert_eq!(px_off, 0.0, "默认关：raw sticky_px 恒 0（drive 未调 sync_sticky）");
+        assert_eq!(chain_off, 0, "默认关：链恒空（band 不渲染）");
+        assert_eq!(
+            host.read_with(vcx, |h, _| h.last_gated_sticky_px),
+            0.0,
+            "默认关：渲染门控 pad 回 base"
+        );
+    }
 }

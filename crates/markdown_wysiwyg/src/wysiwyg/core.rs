@@ -56,7 +56,10 @@ impl WyEditor {
             code_parse: std::sync::Arc::new(std::sync::Mutex::new(CodeParseCache::new(
                 config::limits::CODE_PARSE_CACHE_CAP,
             ))),
-            code_parse_need: RefCell::new(Vec::new()),
+            code_parse_reg: RefCell::new(std::collections::HashMap::new()),
+            code_parse_clock_override: Cell::new(None),
+            code_parse_spawn_count: Cell::new(0),
+            code_parse_no_spawn: Cell::new(false),
             code_parse_pins: RefCell::new(std::collections::HashMap::new()),
             pending_math_drop: RefCell::new(Vec::new()),
             math_epoch: Cell::new(0),
@@ -93,6 +96,10 @@ impl WyEditor {
             note_down: Cell::new(None),
             note_down_seq: Cell::new(0),
             cit: RefCell::new(None),
+            // 阅读面 Sticky Scroll（设计 A2）：链/派生索引/占高初值全空。
+            sticky_chain: RefCell::new(Vec::new()),
+            sticky_index: RefCell::new(None),
+            sticky_px_cur: Cell::new(0.),
         }
     }
 
@@ -484,7 +491,8 @@ impl WyEditor {
         // 作废新文档的块）。
         self.code_parse.lock().unwrap().clear();
         self.code_epoch.set(self.code_epoch.get().wrapping_add(1));
-        self.code_parse_need.borrow_mut().clear();
+        // 节流注册表（待解析登记 + 在途标志）随源作废。
+        self.code_parse_reg.borrow_mut().clear();
         // 换源：代码块内容指纹钉随行号/内容整体作废（旧文档已完成/在途回调按旧钉作废
         // 会落到新文档无关块上；未登记的 src_line 由 `on_code_parse_ready` 兜底反查）。
         self.code_parse_pins.borrow_mut().clear();

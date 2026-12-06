@@ -118,6 +118,7 @@ pub(crate) use self::cache::{zoom_band_for_top};
 #[cfg(test)]
 pub(crate) use self::cache::{NOTDEF_RETRY_ATTEMPTS, height_epoch};
 pub(crate) use self::cache_host::{CodeParseCache, MathSlotCache};
+pub(crate) use self::content_sync::CodeParseReg;
 pub(crate) use self::code_parse::{CodeParseKey, CodeParseLookup, CodeParseState};
 pub(crate) use self::prewarm::Prewarm;
 pub(crate) use self::theme::{CaretVis, caret_vis, math_color, set_caret_vis};
@@ -127,8 +128,8 @@ pub use self::types::{TocEntries, WyOpenResult};
 pub use self::types::ImageEditTarget;
 pub(crate) use self::types::{
     BlockLayoutRef, BlockMathPin, BlockRegion, EditKind, ImageEditPopup, ImageResizeDrag,
-    ImageSrcBlocks, InlineImageRef, MathEditDrag, MathEditPopup, PrebuildPass1, TocCacheEntry,
-    UNDO_LIMIT, UndoUnit, WyDerived, is_plain_region_line, region_line_sig,
+    ImageSrcBlocks, InlineImageRef, MathEditDrag, MathEditPopup, PrebuildPass1, StickyIndex,
+    TocCacheEntry, UNDO_LIMIT, UndoUnit, WyDerived, is_plain_region_line, region_line_sig,
 };
 pub(crate) use self::warm::{warm_emoji_is_done, warm_emoji_rasterizer};
 
@@ -137,7 +138,8 @@ pub(crate) use self::warm::{warm_emoji_is_done, warm_emoji_rasterizer};
 // 才能让 `build_frame` 的返回值跨 crate 可遍历（E0446 要求字段类型 ≥ 容器可见性）。
 pub use self::element::{
     BlockCard, BlockLayout, Frame, InlineImageHit, NoteMarker, RowExtra, RowGutter, RowLink,
-    ShapedImage, ShapedRow, ShapedTable, TableCellLayout, TableCellsLayout, TableRowCellsLayout,
+    ShapedImage, ShapedRow, ShapedTable, StickyRow, TableCellLayout, TableCellsLayout,
+    TableRowCellsLayout,
 };
 /// 数学渲染子系统（自 `wysiwyg/math` + `math_typeset` 拆为独立 crate `markdown_wysiwyg_math`）：
 /// `InlineMathText` 是 `Frame`（pub）携带的字段类型，保持 pub 重导出；其余原
@@ -359,9 +361,17 @@ pub struct WyEditor {
     /// `on_code_parse_ready` **定向作废该代码块的行整形缓存条目**（非全局代数）→ 下帧
     /// 重建用高亮行替换占位纯文本行。
     code_parse: std::sync::Arc<std::sync::Mutex<CodeParseCache>>,
-    /// 本帧登记的待后台解析队列 `((语言, 代码), 块 src_line)`（`sync_code_parse` 每帧
-    /// 清空消费）。`src_line` 用于完成时的**带内门控**（块还在带内才立即重建帧上色）。
-    code_parse_need: RefCell<Vec<(CodeParseKey, usize)>>,
+    /// 代码块高亮「节流/合并」注册表（围栏 `src_line` → 最近一次请求：内容键 + 围栏开关态
+    /// + 请求时刻 + 在途标志）。`request_code_parse` 每次请求覆盖（跨键并入最近一次），
+    /// `sync_code_parse` 每帧依据它做「开放态延后到静止 / 闭合立即 / 运行中合并」，替代旧
+    /// 「每帧 drain 全部登记 job 逐键 spawn」——大围栏快速键入不再产生多份整块解析。
+    code_parse_reg: RefCell<std::collections::HashMap<usize, CodeParseReg>>,
+    /// 代码块解析节流时钟的测试覆盖（生产恒 `None` = 真实墙钟）。
+    code_parse_clock_override: Cell<Option<std::time::Instant>>,
+    /// 代码块解析已 spawn 任务计数（判别式测试断言「快键合并后有界」；生产仅自增、无消费）。
+    code_parse_spawn_count: Cell<u64>,
+    /// 测试开关：真跑后台解析改为只登记占位（确定性断言，K26；生产恒 `false`）。
+    code_parse_no_spawn: Cell<bool>,
     /// 代码块高亮请求的「块内容指纹」钉（`request_code_parse` 时 `src_line →
     /// `frame::block_content_id` 快照）。`on_code_parse_ready` 完成回调按此钉作废整形
     /// 缓存、替代「当刻 `src_line → block`」反查——增量编辑行平移后旧 src_line 反查会
@@ -506,6 +516,18 @@ pub struct WyEditor {
     /// 引文跳转索引缓存：`(content_gen, Rc<CitationIndex>)`——懒建（首次交互到注记才
     /// O(块数) 建一次），内容变更后自动失效重建。「行」字段语义 = **源码行**。
     cit: RefCell<Option<(u64, std::rc::Rc<crate::markdown::parse::CitationIndex>)>>,
+    /// —— 阅读面 Sticky Scroll（设计 A2，连续滚动档）——
+    /// 本帧应钉的标题**祖先链**（外层→内层；band 渲染 + 点击跳回用）。`sync_sticky`
+    /// 每帧以宿主**当前帧**内容顶 px 重算写入（frame 未就绪 / 无标题 / Sticky 关闭 →
+    /// 清空）。梯队数据按 [`Self::content_gen`] 缓存于 [`Self::sticky_index`]，换源/重装
+    /// 自动失效——阅读面标题无 syntax 高亮，无需 editor `sticky_hl` 式版本键缓存。
+    sticky_chain: RefCell<Vec<element::StickyRow>>,
+    /// 派生索引缓存 `(content_gen, 可共享索引)`（标题章节区间表 + end 段树 + 行元数据）。
+    /// 每帧只重算链（O(log + 被钉数)），区间表本身跨帧/跨带复用。
+    sticky_index: RefCell<Option<(u64, std::rc::Rc<StickyIndex>)>>,
+    /// 本帧钉头占高（px = 链长 × 行高；`sync_sticky` 写入，`sticky_px()` 读本缓存，
+    /// 与 band 渲染的几何单一来源口径一致，禁另算）。
+    sticky_px_cur: Cell<f32>,
 }
 /* ---------- 键盘 / IME 输入 ---------- */
 

@@ -147,6 +147,20 @@ impl EditorApp {
         shell_preview::toggle::toggle_wrap(&self.model, cx);
     }
 
+    /// 切换「阅读面钉标题」（阅读面 Sticky Scroll，设计 A2）开/关：翻转 model 字段 +
+    /// 立即持久化 + notify（预览宿主下一帧按开关重建 band：关 = 不调 `sync_sticky`
+    /// sticky_px=0 + 不渲染 band，内容 pad 回 `LIVE_BODY_PAD_Y`；开 = 现有 A2 行为）。
+    /// 与其它偏好开关（`toggle_close_to_tray` / `toggle_session_restore`）同款三件套
+    /// （翻转 - 落盘 - notify）。
+    #[doc(hidden)]
+    pub fn toggle_md_sticky_scroll(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.model.borrow().md_sticky_scroll;
+        self.model.borrow_mut().md_sticky_scroll = next;
+        // 与其它偏好同款落盘（persist_prefs 已纳入 md_sticky_scroll 字段）。
+        self.persist_prefs();
+        cx.notify();
+    }
+
     /// 是否 Markdown 文件（编辑区/预览默认换行的依据）。
     pub(super) fn is_markdown_path(p: &Path) -> bool {
         shell_preview::classify::is_markdown_path(p)

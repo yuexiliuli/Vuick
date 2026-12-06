@@ -3682,3 +3682,49 @@
         let _ = std::fs::remove_file(&md);
     }
 
+    /// 「阅读面钉标题」开关（查看菜单项）：
+    /// ① 默认关（对齐 `config::markdown::STICKY_SCROLL`，模型字段单一真值）；
+    /// ② `toggle_md_sticky_scroll` 翻转模型字段 + 走 collect_prefs 持久化口径（含
+    /// `Some(..)` 防清空）；经 `collect_prefs → JSON → 读回` 往返值一致；
+    /// ③ 开→关→开幂等（菜单 ☑/☐ 依据同一模型字段）。
+    #[gpui::test]
+    async fn md_sticky_scroll_toggle_flips_persists_and_is_idempotent(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(500.), px(500.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let model_flag = |cx: &mut VisualTestContext| {
+            cx.update(|_w, cx| app.read(cx).model.borrow().md_sticky_scroll)
+        };
+        // ① 默认关。
+        assert!(!model_flag(cx), "阅读面钉标题默认关");
+        // ② toggle 开 → 模型字段 + collect_prefs 落盘口径 + 往返。
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_md_sticky_scroll(window, cx));
+        });
+        assert!(model_flag(cx), "toggle 一次 → 开");
+        cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let prefs = a.collect_prefs();
+            assert_eq!(prefs.md_sticky_scroll, Some(true), "开 → 落盘 Some(true)");
+            let back = config::user::UserPrefs::from_json_value(&prefs.to_json_value());
+            assert_eq!(back.md_sticky_scroll, Some(true), "开 → 往返一致");
+        });
+        // ③ 开→关→开幂等。
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_md_sticky_scroll(window, cx));
+        });
+        assert!(!model_flag(cx), "开→关 → 关");
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_md_sticky_scroll(window, cx));
+        });
+        assert!(model_flag(cx), "开→关→开 → 开（幂等）");
+        // 收尾回默认关，避免影响同进程后续 shell 测试（模型字段全局共享）。
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_md_sticky_scroll(window, cx));
+        });
+        assert!(!model_flag(cx), "收尾回默认关");
+    }
+

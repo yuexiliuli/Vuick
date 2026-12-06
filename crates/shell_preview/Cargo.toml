@@ -31,3 +31,8 @@ default = []
 # video：与根包同名 feature 一致——shell 经 `shell_preview/video` 显式转发开启。
 # --no-default-features 时关闭 → 视频整链关闭、不拉 FFmpeg 依赖。
 video = ["dep:video", "shell_core/video"]
+
+[dev-dependencies]
+# Sticky band 渲染/命中 headless 测试（`#[gpui::test]` 真 ScrollHandle 挂载，对齐
+# markdown_wysiwyg element/tests 姿势）。仅 dev 叠加 feature，生产构建不受影响。
+gpui = { workspace = true, features = ["test-support"] }

@@ -2333,7 +2333,12 @@
         assert!(all.contains(&"subdir".to_string()) && all.contains(&"alpha.txt".to_string()));
         // 过滤 "be"（Beta 子串，大小写不敏感）→ 只剩 beta.md（根恒在），subdir/alpha 隐藏。
         cx.update(|window, cx| {
-            let input = app.read(cx).files_filter_state.clone();
+            let input = app
+                .read(cx)
+                .files_filter_state
+                .as_ref()
+                .expect("文件面板已打开（render 触发惰性创建）")
+                .clone();
             input.update(cx, |s, cx| s.set_value("be", window, cx));
         });
         cx.executor()
@@ -2353,7 +2358,12 @@
         );
         // 清空 → 恢复全树。
         cx.update(|window, cx| {
-            let input = app.read(cx).files_filter_state.clone();
+            let input = app
+                .read(cx)
+                .files_filter_state
+                .as_ref()
+                .expect("文件面板已打开（render 触发惰性创建）")
+                .clone();
             input.update(cx, |s, cx| s.set_value("", window, cx));
         });
         cx.executor()
@@ -2363,7 +2373,12 @@
         assert!(restored.contains(&"alpha.txt".to_string()) && restored.contains(&"subdir".to_string()));
         // 过滤无匹配 → 「无匹配结果」空态文案（仅剩根 + 占位）。
         cx.update(|window, cx| {
-            let input = app.read(cx).files_filter_state.clone();
+            let input = app
+                .read(cx)
+                .files_filter_state
+                .as_ref()
+                .expect("文件面板已打开（render 触发惰性创建）")
+                .clone();
             input.update(cx, |s, cx| s.set_value("zzz_nomatch", window, cx));
         });
         cx.executor()
@@ -2375,6 +2390,69 @@
             "过滤无匹配应显示空态文案，实际={none:?}"
         );
         assert_eq!(none.len(), 2, "只剩根行 + 无匹配占位，实际={none:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A4 启动分级惰性：文件树过滤输入 = 惰性项。首帧 render 后（文件面板未打开）
+    /// `files_filter_state` 应为 `None`（惰性项不在首帧构造组件清单）；首次打开「文件」
+    /// 面板（render 走 Files 分支）才创建，且创建后过滤照常可用（对拍打开流程：开文件夹
+    /// → 文件树仍可过滤）。
+    #[gpui::test]
+    async fn files_filter_input_lazy_until_files_panel(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+        }
+        // 首帧可渲染侧栏外壳但「文件」面板默认收起 → 惰性输入不得被创建。
+        assert!(
+            cx.update(|_w, cx| app.read(cx).files_filter_state.is_none()),
+            "文件过滤输入应惰性（文件面板未打开不得创建），实际已创建"
+        );
+        // 打开文件夹 + 文件面板 → render 触发惰性创建。
+        let dir = std::env::temp_dir().join(format!("gpui-ft-lazy-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("subdir")).unwrap();
+        std::fs::write(dir.join("alpha.txt"), "A").unwrap();
+        std::fs::write(dir.join("beta.md"), "B").unwrap();
+        ft_open_folder(&app, cx, &dir);
+        assert!(
+            cx.update(|_w, cx| app.read(cx).files_filter_state.is_some()),
+            "打开文件面板后过滤输入应已惰性创建"
+        );
+        // 惰性创建后过滤仍可用（typeahead 防抖提交 + 树内过滤生效）。
+        cx.update(|window, cx| {
+            let input = app
+                .read(cx)
+                .files_filter_state
+                .as_ref()
+                .expect("文件面板已打开（render 触发惰性创建）")
+                .clone();
+            input.update(cx, |s, cx| s.set_value("beta", window, cx));
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(150));
+        ft_wait_layout(&app, cx);
+        let filtered = cx.update(|_w, cx| {
+            app.read(cx)
+                .sidebar
+                .files_layout
+                .as_ref()
+                .expect("布局应生成")
+                .1
+                .iter()
+                .map(|r| r.label.to_string())
+                .collect::<Vec<_>>()
+        });
+        assert!(
+            filtered.iter().any(|l| l.contains("beta")),
+            "过滤应生效（beta.md 保留），实际={filtered:?}"
+        );
+        assert!(
+            !filtered.iter().any(|l| l.contains("alpha.txt")),
+            "alpha.txt 不应在过滤结果中，实际={filtered:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

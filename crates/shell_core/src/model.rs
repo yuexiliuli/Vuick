@@ -231,6 +231,14 @@ pub struct AppModel {
     /// 「记住阅读进度」开关（文件 → 菜单切换，随 [`UserPrefs`] 持久化）：开 = 重开
     /// 文件回到上次阅读位置（md/txt 行、EPUB 行、PDF 页+比例+缩放），关 = 重开回顶部。
     pub restore_reading_progress: bool,
+    /// 「减少动效」开关（随 [`UserPrefs`] 持久化）：启动/导入时落地 gpui App
+    /// `reduce_motion` 旗标，全站 `cx.reduce_motion()` 消费者一致落在端点上。
+    pub reduce_motion: bool,
+    /// 「阅读面钉标题」（阅读面 Sticky Scroll，设计 A2）开关（随 [`UserPrefs`]
+    /// 持久化，默认关对齐 `config::markdown::STICKY_SCROLL`）：开 = 阅读面（WyEditor
+    /// 预览宿主）渲染 Sticky band + 内容下移 `sticky_px`；关 = 不调 `sync_sticky`
+    /// （sticky_px=0）+ 不渲染 band（内容 pad 回 `LIVE_BODY_PAD_Y`）。
+    pub md_sticky_scroll: bool,
     /// 阅读进度存储（规范化路径 → 进度）。启动经 `load_cached` 注入；各保存点
     /// （关 tab / 滚动防抖）更新并落盘；重开文件时恢复读取。
     pub reading_progress: HashMap<String, ReadingProgress>,
@@ -350,6 +358,8 @@ impl AppModel {
         media_new_window: bool,
         reuse_media_window: bool,
         restore_reading_progress: bool,
+        reduce_motion: bool,
+        md_sticky_scroll: bool,
         music_window_size: Option<Size<Pixels>>,
         video_window_size: Option<Size<Pixels>>,
         main_window_size: Option<Size<Pixels>>,
@@ -376,6 +386,8 @@ impl AppModel {
             media_new_window,
             reuse_media_window,
             restore_reading_progress,
+            reduce_motion,
+            md_sticky_scroll,
             reading_progress,
             music_window_size,
             video_window_size,
@@ -566,6 +578,9 @@ impl Default for AppModel {
             media_new_window: true,
             reuse_media_window: true,
             restore_reading_progress: true,
+            reduce_motion: false,
+            // 阅读面钉标题默认关（单一真值 config::markdown::STICKY_SCROLL）。
+            md_sticky_scroll: config::markdown::STICKY_SCROLL,
             reading_progress: HashMap::new(),
             music_window_size: None,
             video_window_size: None,

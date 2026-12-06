@@ -40,6 +40,7 @@ pub mod live;
 pub mod mdwy;
 pub mod render;
 pub mod scroll;
+pub mod sticky;
 pub mod toggle;
 
 pub use host::PreviewHost;

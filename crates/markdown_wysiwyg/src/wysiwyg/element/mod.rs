@@ -54,7 +54,10 @@ use crate::markdown::parse::recognition::LinkHit;
 pub use markdown_wysiwyg_engine::element::*;
 pub use markdown_wysiwyg_engine::element::geom;
 pub(crate) use geom::*;
-
+// 阅读面 Sticky Scroll 的纯数据行（band 渲染 / 点击跳回）：`StickyRow` 定义在引擎
+// `sticky` 模块（纯函数核心），宿主元素命名空间显式收进（供 `wysiwyg::StickyRow`
+// 跨 crate 重导出给宿主渲染 band）。
+pub use markdown_wysiwyg_engine::sticky::StickyRow;
 mod paint;
 mod hit;
 pub(crate) use paint::*;

@@ -299,6 +299,131 @@ impl WyEditor {
             .map(|m| m.src_line as usize)
             .unwrap_or(line)
     }
+
+    /// —— 阅读面 Sticky Scroll（设计 A2，连续滚动档）——
+    /// 每帧以宿主**当前帧**内容顶 px（= `drive_wy_host` 算的 `local_top`，**base pad
+    /// 语义**）与可视高重算应钉的标题祖先链并缓存（供宿主 band 渲染 / 点击跳回），
+    /// 返回钉头占高 `sticky_px`（= 链长 × [`Self::sticky_row_h`]）。
+    ///
+    /// 链判定域 = **块下标**（`block_top` 单调 → 段树成立）：`top_block = block_of_px
+    /// (content_top_px)`，标题恰「越过自身块顶」即钉，无行粒度滞后。标题数据 =
+    /// [`Self::toc_entries`]（content_gen 缓存）+ `sticky_derived` 派生章节区间
+    ///（`start < top < end` 开区间，端=下一个同/外级标题块）。
+    ///
+    /// 帧未就绪 / 无标题 / 空链 → 返回 0 且清链（band 不渲染、占高回
+    /// `LIVE_BODY_PAD_Y`）。「阅读面钉标题」开关（默认关，见
+    /// [`config::markdown::STICKY_SCROLL`]）由宿主 `drive_wy_host` 侧门控：关 = 不调
+    /// 本方法（链恒空、pad 回 base），开 = 每帧调本方法重算链——本方法只负责「被调时
+    /// 算出应钉链」，不再读编译期常量开关（常量仅作默认值）。
+    pub fn sync_sticky(&self, content_top_px: f32, view_h: f32) -> f32 {
+        self.sticky_chain.borrow_mut().clear();
+        self.sticky_px_cur.set(0.);
+        let Some((top_block, _)) = self.block_of_px(content_top_px) else {
+            return 0.;
+        };
+        let idx = self.sticky_derived();
+        if idx.headers.is_empty() {
+            return 0.;
+        }
+        let row_h =
+            markdown_wysiwyg_engine::sticky::sticky_row_h(self.rd.borrow().theme.font_size.as_f32());
+        let cap = markdown_wysiwyg_engine::sticky::sticky_cap(view_h, row_h);
+        let chain = markdown_wysiwyg_engine::sticky::ancestor_chain(
+            &idx.headers,
+            &idx.end_tree,
+            idx.seg_size,
+            top_block,
+            cap,
+        );
+        if chain.is_empty() {
+            return 0.;
+        }
+        let mut rows = Vec::with_capacity(chain.len());
+        for &start in &chain {
+            // chain 的 start 值必属 headers（ancestor_chain 只返回表内 start）；
+            // 升序 + 唯一 → partition_point 直接定位行元数据（异常兜底取首行）。
+            let gi = idx.headers.partition_point(|r| r.start < start);
+            rows.push(match idx.rows.get(gi) {
+                Some(r) => r.clone(),
+                None => idx.rows.first().cloned().unwrap(),
+            });
+        }
+        let sticky_px = rows.len() as f32 * row_h;
+        *self.sticky_chain.borrow_mut() = rows;
+        self.sticky_px_cur.set(sticky_px);
+        sticky_px
+    }
+
+    /// 当前应钉的标题祖先链（外层→内层；无 → 空）。宿主 band 每帧读本方法（
+    /// [`Self::sync_sticky`] 写入的缓存快照）渲染。
+    pub fn sticky_chain(&self) -> Vec<element::StickyRow> {
+        self.sticky_chain.borrow().clone()
+    }
+
+    /// 当前钉头占高（px；`sync_sticky` 结果缓存，band 几何与 `sticky_px` 单一来源）。
+    pub fn sticky_px(&self) -> f32 {
+        self.sticky_px_cur.get()
+    }
+
+    /// Sticky band 行高（px）= 固定的 `f(正文字号)`（决策 D5；系数见
+    /// [`config::markdown::MD_STICKY_ROW_H_COEFF`]）——band 渲染与链占高共用本方法的
+    /// 单一口径，禁两处各算。
+    pub fn sticky_row_h(&self) -> f32 {
+        markdown_wysiwyg_engine::sticky::sticky_row_h(
+            self.rd.borrow().theme.font_size.as_f32(),
+        )
+    }
+
+    /// 当前正文字体（Sticky band 行文本与阅读正文同字体）。
+    pub fn body_font(&self) -> gpui::Font {
+        self.rd.borrow().theme.font.clone()
+    }
+
+    /// 当前正文字号（px；Sticky band 行文本字号）。
+    pub fn body_font_size(&self) -> f32 {
+        self.rd.borrow().theme.font_size.as_f32()
+    }
+
+    /// 阅读列在**窗口坐标**中的 `(左缘, 宽)`（元素 bounds 未就绪 → `None`）。宿主
+    /// Sticky band 据此与正文水平对齐（band 自身 bounds 换算到窗口坐标后叠减即 band
+    /// 局部 x）。
+    pub fn reading_column_screen(&self) -> Option<(f32, f32)> {
+        let b = self.last_bounds()?;
+        let elem_w = f32::from(b.size.width);
+        let col_w = config::markdown::reading_col_px(self.rd.borrow().theme.font_size.as_f32())
+            .min(elem_w);
+        Some((self.content_origin().x.as_f32(), col_w))
+    }
+
+    /// 由 [`Self::toc_entries`] 派生 Sticky 索引（标题章节区间表 + end 段树 + 行元数据），
+    /// 按 `content_gen` 缓存（换源/重装自动失效——阅读面标题无 syntax 高亮，无需
+    /// editor `sticky_hl` 式显式 clear）。
+    fn sticky_derived(&self) -> std::rc::Rc<StickyIndex> {
+        let genv = self.content_gen();
+        if let Some((g, idx)) = &*self.sticky_index.borrow()
+            && *g == genv
+        {
+            return idx.clone();
+        }
+        let entries = self.toc_entries();
+        let n = self.doc.block_count();
+        let mut blocks: Vec<usize> = Vec::with_capacity(entries.len());
+        let mut levels: Vec<u8> = Vec::with_capacity(entries.len());
+        let mut rows: Vec<element::StickyRow> = Vec::with_capacity(entries.len());
+        for &(src_line, level, ref text) in entries.iter() {
+            let b = self.doc.block_index_for_line(src_line).min(n.saturating_sub(1));
+            blocks.push(b);
+            levels.push(level);
+            rows.push(element::StickyRow { src_line, level, text: text.clone() });
+        }
+        let headers =
+            markdown_wysiwyg_engine::sticky::md_section_ranges(&blocks, &levels, n);
+        let (end_tree, seg_size) =
+            markdown_wysiwyg_engine::sticky::build_ancestor_index(&headers);
+        let idx = std::rc::Rc::new(StickyIndex { headers, end_tree, seg_size, rows });
+        *self.sticky_index.borrow_mut() = Some((genv, idx.clone()));
+        idx
+    }
     /// 重排前捕捉缩放锚点：当前视口顶部 px → 落在的块 + 块内比例。
     pub(crate) fn capture_zoom_anchor(&self) {
         if let Some(a) = self.block_of_px(self.viewport_top_px.get()) {

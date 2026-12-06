@@ -260,6 +260,39 @@ impl EditorApp {
         self.sidebar_view.read(cx).render_file_tree_prompt()
     }
 
+    /// 惰性创建文件树「过滤文件名」输入框（A4 启动分级）：文件面板默认收起、首帧不渲染
+    /// 该输入框 → 实体与防抖订阅不再启动即建，首次打开「文件」面板（render 走 `Files`
+    /// 分支；用户点活动栏或启动恢复文件夹）到这里时创建，幂等。行为与旧 eager 期一致：
+    /// 占位/默认值/变化→`schedule_files_filter_debounce` 订阅逐一照搬（触发路径有单测
+    /// `files_filter_input_lazy_until_files_panel` 守护）。
+    pub(crate) fn ensure_files_filter(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(ent) = &self.files_filter_state {
+            return ent.clone();
+        }
+        let ent = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("过滤文件名…")
+                .default_value("")
+        });
+        let sub = cx.subscribe(&ent, |this, _emitter, _ev: &InputEvent, cx| {
+            let value = this
+                .files_filter_state
+                .as_ref()
+                .expect("过滤输入实体应已由 ensure_files_filter 创建")
+                .read(cx)
+                .value()
+                .to_string();
+            this.schedule_files_filter_debounce(value, cx);
+        });
+        self.files_filter_state = Some(ent.clone());
+        self._files_filter_sub = Some(sub);
+        ent
+    }
+
     /// 内容区整行：侧边栏展开时在左侧停靠（紧贴标题栏下），右侧为一「右列」——
     /// 上方选项卡栏 + 下方正文 `body`（正文块承载）；收起时仅返回右列本身。 `hide_sidebar`
     /// = 视频选项卡激活时的**渲染级守卫**（宿主在 `render_shell_children` 求值传入）：
@@ -312,7 +345,7 @@ impl EditorApp {
                     })
                 }
                 SidebarView::Files => {
-                    let filter_state = self.files_filter_state.clone();
+                    let filter_state = self.ensure_files_filter(window, cx);
                     let sb = &mut self.sidebar;
                     self.sidebar_view.update(cx, |v, cx| {
                         v.render_sidebar_files(sb, filter_state, window, cx)

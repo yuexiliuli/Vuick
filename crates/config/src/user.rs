@@ -127,6 +127,15 @@ pub struct UserPrefs {
     /// 「记住阅读进度」开关。`None` = 未设置，默认开（重开文件回到上次阅读位置）；
     /// `Some(false)` = 显式关闭（重开回到顶部）。
     pub restore_reading_progress: Option<bool>,
+    /// 「减少动效」开关。`None` = 未设置，默认关（动画照常）；`Some(true)` =
+    /// 显式开启：启动时写入 gpui App `reduce_motion` 旗标，全站弹簧/切换覆盖层/动图
+    /// 时钟等 `cx.reduce_motion()` 消费者一致落在端点上（见 shell `init.rs`）。
+    pub reduce_motion: Option<bool>,
+    /// 「阅读面钉标题」（阅读面 Sticky Scroll）开关。`None` = 未设置，默认关
+    /// （对齐 `config::markdown::STICKY_SCROLL`）；`Some(true)` = 显式开启（阅读面
+    /// MD/EPUB 预览渲染 Sticky band、内容下移 `sticky_px`）；`Some(false)` = 显式
+    /// 关闭（不渲染 Sticky band、内容不因 sticky 下移）。
+    pub md_sticky_scroll: Option<bool>,
     /// 「媒体在新窗口打开」开关。`None` = 未设置过，默认开（打开音乐/视频进同进程新窗口
     /// 或复用已有媒体窗口）；`Some(false)` = 显式关闭，保持现行行为（当前窗口打开）。
     pub media_new_window: Option<bool>,
@@ -187,6 +196,8 @@ impl Default for UserPrefs {
             session_restore: None,
             close_to_tray: None,
             restore_reading_progress: None,
+            reduce_motion: None,
+            md_sticky_scroll: None,
             media_new_window: None,
             reuse_media_window: None,
             music_window_size: None,
@@ -383,6 +394,12 @@ impl UserPrefs {
         if let Some(Value::Bool(b)) = map.get("restore_reading_progress") {
             prefs.restore_reading_progress = Some(*b);
         }
+        if let Some(Value::Bool(b)) = map.get("reduce_motion") {
+            prefs.reduce_motion = Some(*b);
+        }
+        if let Some(Value::Bool(b)) = map.get("md_sticky_scroll") {
+            prefs.md_sticky_scroll = Some(*b);
+        }
         if let Some(Value::Bool(b)) = map.get("media_new_window") {
             prefs.media_new_window = Some(*b);
         }
@@ -536,6 +553,8 @@ impl UserPrefs {
             "session_restore": self.session_restore,
             "close_to_tray": self.close_to_tray,
             "restore_reading_progress": self.restore_reading_progress,
+            "reduce_motion": self.reduce_motion,
+            "md_sticky_scroll": self.md_sticky_scroll,
             "media_new_window": self.media_new_window,
             "reuse_media_window": self.reuse_media_window,
             "music_window_size": self.music_window_size,
@@ -651,6 +670,8 @@ mod tests {
             session_restore: Some(false),
             close_to_tray: None,
             restore_reading_progress: None,
+            reduce_motion: None,
+            md_sticky_scroll: None,
             media_new_window: None,
             reuse_media_window: None,
             music_window_size: None,
@@ -745,6 +766,68 @@ mod tests {
         // 非对象 → 全默认。
         let back = UserPrefs::from_json_value(&Value::Null);
         assert_eq!(back.restore_reading_progress, None);
+    }
+
+    /// 「减少动效」开关字段 roundtrip：None = 默认关（不写入、读回 None）；
+    /// Some(false/true) 显式保留；缺字段 / 非法值回退默认。走纯函数
+    /// （`to_json_value` / `from_json_value`），不触碰真实配置路径。
+    #[test]
+    fn reduce_motion_json_roundtrip() {
+        // None（从未设置）= 默认关：不写入 JSON、读回为 None。
+        let v = UserPrefs::default().to_json_value();
+        assert_eq!(v["reduce_motion"], Value::Null);
+        let back = UserPrefs::from_json_value(&v);
+        assert_eq!(back.reduce_motion, None);
+
+        // Some(false/true) 显式持久化并读回。
+        let p = UserPrefs { reduce_motion: Some(false), ..UserPrefs::default() };
+        let back = UserPrefs::from_json_value(&p.to_json_value());
+        assert_eq!(back.reduce_motion, Some(false));
+        assert_eq!(p.to_json_value()["reduce_motion"], serde_json::json!(false));
+        assert_eq!(back.theme, ThemePref::Follow, "其余字段不受影响");
+        let p2 = UserPrefs { reduce_motion: Some(true), ..UserPrefs::default() };
+        assert_eq!(
+            UserPrefs::from_json_value(&p2.to_json_value()).reduce_motion,
+            Some(true)
+        );
+
+        // 非法值（非布尔）→ 回退 None。
+        let v = serde_json::json!({ "reduce_motion": "yes" });
+        assert_eq!(UserPrefs::from_json_value(&v).reduce_motion, None);
+        // 非对象 → 全默认。
+        let back = UserPrefs::from_json_value(&Value::Null);
+        assert_eq!(back.reduce_motion, None);
+    }
+
+    /// 「阅读面钉标题」（Sticky Scroll）开关字段 roundtrip：None = 默认开（不写入、
+    /// 读回 None）；Some(false/true) 显式保留；缺字段 / 非法值回退默认。走纯函数
+    /// （`to_json_value` / `from_json_value`），不触碰真实配置路径。
+    #[test]
+    fn md_sticky_scroll_json_roundtrip() {
+        // None（从未设置）= 默认开：不写入 JSON、读回 None。
+        let v = UserPrefs::default().to_json_value();
+        assert_eq!(v["md_sticky_scroll"], Value::Null);
+        let back = UserPrefs::from_json_value(&v);
+        assert_eq!(back.md_sticky_scroll, None);
+
+        // Some(false/true) 显式持久化并读回。
+        let p = UserPrefs { md_sticky_scroll: Some(false), ..UserPrefs::default() };
+        let back = UserPrefs::from_json_value(&p.to_json_value());
+        assert_eq!(back.md_sticky_scroll, Some(false));
+        assert_eq!(p.to_json_value()["md_sticky_scroll"], serde_json::json!(false));
+        assert_eq!(back.theme, ThemePref::Follow, "其余字段不受影响");
+        let p2 = UserPrefs { md_sticky_scroll: Some(true), ..UserPrefs::default() };
+        assert_eq!(
+            UserPrefs::from_json_value(&p2.to_json_value()).md_sticky_scroll,
+            Some(true)
+        );
+
+        // 非法值（非布尔）→ 回退 None。
+        let v = serde_json::json!({ "md_sticky_scroll": "yes" });
+        assert_eq!(UserPrefs::from_json_value(&v).md_sticky_scroll, None);
+        // 非对象 → 全默认。
+        let back = UserPrefs::from_json_value(&Value::Null);
+        assert_eq!(back.md_sticky_scroll, None);
     }
 
     /// 「媒体打开位置」两个开关字段 roundtrip：media_new_window / reuse_media_window 均

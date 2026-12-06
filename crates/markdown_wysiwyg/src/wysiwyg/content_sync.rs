@@ -17,10 +17,28 @@
 use super::*;
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::RenderImage;
 
 use markdown_wysiwyg_math;
+
+use crate::markdown::parse::RowKind;
+
+/// 一个围栏的最近解析请求（代码块解析「节流/合并」注册表条目，字段见
+/// [`WyEditor::request_code_parse`] / [`WyEditor::sync_code_parse`]）。
+/// `request_code_parse` 每次请求**覆盖**条目——即「跨键合并到最近一次」：未 spawn 的旧
+/// 内容键被最新键取代；`in_flight` 跨覆盖保留，防同围栏旧键在途期间并发提新键。
+pub(crate) struct CodeParseReg {
+    /// 最近一次请求的内容键 `(语言, 代码全文)`。
+    key: CodeParseKey,
+    /// 最近一次请求时围栏是否未闭合（开放态延后；否则闭合立即）。
+    open: bool,
+    /// 最近一次请求时刻（开放态节流窗口判定：静止 ≥ 窗口才 spawn）。
+    last_ts: Instant,
+    /// 该围栏是否有一枚在途解析任务（任一旧键）；完成回调释放后下帧才评估新键。
+    in_flight: bool,
+}
 
 /// WyEditor 数学排版 / mermaid 缩放 / 代码高亮后台解析（M2.1 自 mod.rs 拆出）。
 impl WyEditor {
@@ -128,23 +146,49 @@ impl WyEditor {
         }
     }
 
-    /// shape 期登记一个需要后台解析的代码块（幂等：已在途/已就绪则跳过）。
-    /// `src_line` 供完成时的带内门控使用。
+    /// 代码块整块解析的节流窗口：同一围栏连续键入（内容逐击变化）时，窗口内多次触发
+    /// 合并为一次解析；未闭合的开放态围栏延后到「内容静止 ≥ 本窗口」才发起，闭合则取消
+    /// 延迟立即解析。参照 StreamMark.CodeBlockState.HighlightThrottle = 40ms。
+    const CODE_PARSE_THROTTLE: Duration = Duration::from_millis(40);
+
+    /// 节流时钟：生产用真实墙钟；测试可注入覆盖（确定性断言，K26——禁真后台时钟竞态）。
+    fn code_parse_clock_now(&self) -> Instant {
+        self.code_parse_clock_override.get().unwrap_or_else(Instant::now)
+    }
+
+    /// 判定某源行所属代码块是否「围栏未闭合」（开放态）。开放 = 关闭围栏行的下标
+    /// （`src_line + code行数 + 1`）已到/越过文档末尾——增量解析器把未闭合围栏折叠到
+    /// EOF（`parse/rows` 的 while 循环消费到 body 末尾），故「闭合行存不存在」即开关态。
+    /// 闭合 = 后续可一次整块着色（取消节流）；未闭合 = 内容仍在生长，延后到静止再解析。
+    /// 参照 StreamMark.CodeBlockState 的 `isOpen`。仅 Code 块有意义；非 Code 一律按
+    /// 「已闭合」→ 立即解析。
+    fn fence_is_open(&self, src_line: usize) -> bool {
+        let doc = &self.doc;
+        let bi = doc.block_index_for_line(src_line);
+        match doc.block_meta(bi) {
+            Some(m) if m.kind == RowKind::Code => {
+                (m.src_line as usize + m.aux as usize + 1) >= doc.line_count()
+            }
+            _ => false,
+        }
+    }
+
+    /// shape 期登记一个需要后台解析的代码块（幂等：已就绪则跳过）。`src_line` 供完成时的
+    /// 带内门控使用。只登记到节流注册表、**不立即 spawn**——`sync_code_parse` 按「开放态
+    /// 延后 / 闭合立即 / 运行中合并」调速：大围栏快速键入不产生多份整块解析。
     pub(crate) fn request_code_parse(&self, lang: &str, code: &str, src_line: usize) {
         let key: CodeParseKey = (lang.into(), code.into());
-        {
-            let mut m = self.code_parse.lock().unwrap();
-            if !m.contains_key(&key) {
-                // 满容量且键不在场 → LRU 淘汰最久未用（runs 是纯 CPU 数据，直接弃）。
-                let _ = m.insert(key.clone(), CodeParseState::Pending);
-            }
-        }
-        // 记录**每个**请求块的 src_line：同一内容键可被多个内容完全相同的代码块请求
-        // （sync_code_parse 按键分组、就绪时对全部同内容块定向作废缓存，否则滚回带内
-        // 第二个相同副本因 request 去重永不重上色、永久保持纯文本）。
-        let mut need = self.code_parse_need.borrow_mut();
-        if !need.iter().any(|(k, s)| k == &key && *s == src_line) {
-            need.push((key, src_line));
+        // 已就绪（Done）：无需再解析；顺带清掉可能残留的节流登记（防 sync 评估旧键）。
+        if matches!(self.code_parse.lock().unwrap().lookup(&key), Some(CodeParseState::Done(_))) {
+            self.code_parse_reg.borrow_mut().remove(&src_line);
+        } else {
+            // 开放态 = 围栏未闭合（延后到静止）；闭合态 = 下次 sync 立即解析。
+            let open = self.fence_is_open(src_line);
+            let now = self.code_parse_clock_now();
+            let mut reg = self.code_parse_reg.borrow_mut();
+            // 覆盖 = 跨键合并（并入最近一次）；保留 in_flight：旧键在途期间新键不并发。
+            let in_flight = reg.get(&src_line).is_some_and(|r| r.in_flight);
+            reg.insert(src_line, CodeParseReg { key, open, last_ts: now, in_flight });
         }
         // 捕获请求时刻该块的**内容指纹**（`block_content_id`：kind+跨度+首末行文本）——
         // 不随块下标/行号位移。`on_code_parse_ready` 完成回调按此钉作废整形缓存，替代
@@ -156,28 +200,75 @@ impl WyEditor {
     }
 
     /// 消费本帧登记的代码块后台解析请求（paint 期调用，对齐 `sync_math` 的可见带
-    /// 懒解析）。syntect 整块解析是纯计算 → background executor 跑，完成后写缓存
-    /// 并定向作废该块整形缓存 + 失效帧 → 主线程下一帧用高亮行重建该块（不再
-    /// ~300ms 阻塞滚动/整形帧）。
+    /// 懒解析）。调度仿 StreamMark.CodeBlockState 的三机制：
+    /// - **时间节流**：窗口（[Self::CODE_PARSE_THROTTLE]）内多次触发合并为一次；
+    /// - **开放态合并**：未闭合围栏（内容持续变化）延后到静止 ≥ 窗口才 spawn；运行中
+    ///   结果对过时内容做定向作废（`on_code_parse_ready` 按内容指纹，见下）；
+    /// - **闭合立即**：闭合/定格内容取消延迟立即 spawn；
+    /// - **运行中合并**：同围栏有在途解析（`in_flight`/cache Pending）时**不并发**提新键，
+    ///   在途完成后仅评估**最近一次**登记键（未开始的旧键并入最新）。
+    /// 每键只 spawn 一个任务（同内容键可由多个相同代码块登记 → 完成后对全部 src_line
+    /// 定向作废再上色）。syntect 整块解析是纯计算 → background executor 跑，完成后写缓存
+    /// 并定向作废该块整形缓存 + 失效帧 → 主线程下一帧用高亮行重建该块。
     pub(crate) fn sync_code_parse(&mut self, cx: &mut Context<Self>) {
-        let jobs = std::mem::take(&mut *self.code_parse_need.borrow_mut());
-        if jobs.is_empty() {
-            return;
-        }
-        // 按内容键分组（同一键可由多个相同代码块请求）：每个键只 spawn 一个解析任务，
-        // 完成时对全部同内容块的 src_line 一并定向作废再上色。
-        let mut groups: Vec<(CodeParseKey, Vec<usize>)> = Vec::new();
-        for (key, src_line) in jobs {
-            match groups.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, lines)) if !lines.contains(&src_line) => lines.push(src_line),
-                Some(_) => {}
-                None => groups.push((key, vec![src_line])),
+        let now = self.code_parse_clock_now();
+        let cache = self.code_parse.clone();
+        // 第一遍：对每个登记围栏做「spawn / 延后 / 撤登记（Done）」判定，按键归并
+        // （同一内容键的相同代码块合并为一个解析任务，完成时对全部副本定向作废）。
+        let mut to_spawn: Vec<(CodeParseKey, Vec<usize>)> = Vec::new();
+        let mut drop_lines: Vec<usize> = Vec::new();
+        {
+            let mut reg = self.code_parse_reg.borrow_mut();
+            for (&src, e) in reg.iter_mut() {
+                let state = cache.lock().unwrap().lookup(&e.key).cloned();
+                match state {
+                    // 已就绪：撤登记（内容已解析，shape 直接命中缓存，无需再解析）。
+                    Some(CodeParseState::Done(_)) => drop_lines.push(src),
+                    // 已在途：同键不重复 spawn（保留登记，完成回调负责释放）。
+                    Some(CodeParseState::Pending) => {}
+                    None => {
+                        // 同围栏仍有一枚在途任务（旧键）：不并发提新键——等完成回调清
+                        // `in_flight` 后，下帧只评估最近的登记键（跨键运行合并）。
+                        if e.in_flight {
+                            continue;
+                        }
+                        // 闭合立即（取消节流延迟）；开放态需内容静止 ≥ 窗口才 spawn。
+                        let spawn_now = !e.open
+                            || now.saturating_duration_since(e.last_ts)
+                                >= Self::CODE_PARSE_THROTTLE;
+                        if !spawn_now {
+                            continue; // 窗口内：延后（下帧再判）。
+                        }
+                        match to_spawn.iter_mut().find(|(k, _)| *k == e.key) {
+                            Some((_, lines)) => lines.push(src),
+                            None => to_spawn.push((e.key.clone(), vec![src])),
+                        }
+                        e.in_flight = true;
+                    }
+                }
             }
         }
-        for ((lang, code), src_lines) in groups {
-            let cache = self.code_parse.clone();
+        for l in drop_lines {
+            self.code_parse_reg.borrow_mut().remove(&l);
+        }
+        // spawn 每枚键（每键一个后台整块解析；占位 Pending 防重复）。
+        for (key, src_lines) in to_spawn {
+            let (lang, code) = key.clone();
+            {
+                let mut m = cache.lock().unwrap();
+                if !m.contains_key(&key) {
+                    let _ = m.insert(key.clone(), CodeParseState::Pending);
+                }
+            }
+            self.code_parse_spawn_count.set(self.code_parse_spawn_count.get() + 1);
+            if self.code_parse_no_spawn.get() {
+                // 测试模式：只登记不真跑后台（确定性断言，K26）——完成由测试经
+                // `finish_code_parse` 模拟。
+                continue;
+            }
             // 换源守卫代号：request 后若 `install_open` 换过源，本次解析结果即属旧文档。
             let claim_epoch = self.code_epoch.get();
+            let cache2 = cache.clone();
             cx.spawn(async move |this, cx| {
                 // 内层 async move 需要 'static 自有值：克隆一份进去，外层保留原值插缓存。
                 let lang2 = lang.clone();
@@ -197,13 +288,77 @@ impl WyEditor {
                     return;
                 }
                 {
-                    let mut m = cache.lock().unwrap();
+                    let mut m = cache2.lock().unwrap();
                     let _ = m.insert((lang.clone(), code.clone()), CodeParseState::Done(result));
                 }
-                let _ = this.update(cx, |e, ecx| e.on_code_parse_ready(&src_lines, ecx));
+                let _ = this.update(cx, |e, ecx| {
+                    e.finish_code_parse(&src_lines, &(lang.clone(), code.clone()), ecx)
+                });
             })
             .detach();
         }
+    }
+
+    /// 代码块解析任务完成的收尾：先释放节流注册表（清在途标志 / 移除已就绪登记），再走
+    /// 既有 [`Self::on_code_parse_ready`] 定向作废 + 带内门控。`key` = 本任务解析的键：
+    /// 期间内容未变（登记仍指本键）→ 登记已完成，直接移除；内容又变（登记已覆盖为新键）
+    /// → 只清在途标志，让下帧评估新键（运行中合并：不并发、不丢更新）。测试模拟完成
+    /// 也走本入口。
+    pub(crate) fn finish_code_parse(
+        &mut self,
+        src_lines: &[usize],
+        key: &CodeParseKey,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let mut reg = self.code_parse_reg.borrow_mut();
+            for &s in src_lines {
+                let newer = reg.get(&s).is_some_and(|e| &e.key != key);
+                if newer {
+                    if let Some(e) = reg.get_mut(&s) {
+                        e.in_flight = false;
+                    }
+                } else {
+                    reg.remove(&s);
+                }
+            }
+        }
+        self.on_code_parse_ready(src_lines, cx);
+    }
+
+    /// 测试注入：固定节流时钟（`Some` = 用该值作「当前时刻」，`None` = 回真实墙钟）。
+    #[cfg(test)]
+    pub(crate) fn code_parse_set_clock(&self, t: Option<Instant>) {
+        self.code_parse_clock_override.set(t);
+    }
+
+    /// 测试注入：把代码块解析调度状态归零（缓存/注册表/钉/spawn 计数），使判别式断言
+    /// 不被 `add_window_view` 首次 paint 自动 request+spawn 的中间态干扰（确定性，K26）。
+    #[cfg(test)]
+    pub(crate) fn code_parse_reset_for_test(&self) {
+        self.code_parse.lock().unwrap().clear();
+        self.code_parse_reg.borrow_mut().clear();
+        self.code_parse_pins.borrow_mut().clear();
+        self.code_parse_spawn_count.set(0);
+    }
+
+    /// 测试注入：真跑后台解析改为只登记（`spawns` 照计、缓存占位 Pending）——确定性断言
+    /// 用，完成由 `finish_code_parse` 手动模拟（K26 规避真后台竞态）。
+    #[cfg(test)]
+    pub(crate) fn code_parse_set_no_spawn(&self, v: bool) {
+        self.code_parse_no_spawn.set(v);
+    }
+
+    /// 已发起的代码块解析任务计数（判别式断言：快键合并后 spawn 次数有界）。
+    #[cfg(test)]
+    pub(crate) fn code_parse_spawns(&self) -> u64 {
+        self.code_parse_spawn_count.get()
+    }
+
+    /// 测试访问：围栏开关态（判别式断言：编辑闭合围栏后开放位翻转）。
+    #[cfg(test)]
+    pub(crate) fn fence_dbg_open(&self, src_line: usize) -> bool {
+        self.fence_is_open(src_line)
     }
 
     /// 一个/多个代码块高亮就绪：**定向作废这些块的行整形缓存条目**（替代旧

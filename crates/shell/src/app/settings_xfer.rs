@@ -204,6 +204,14 @@ impl EditorApp {
             // 「记住阅读进度」开关：以导入值为准（诚实跟随，含显式 false），即时生效。
             self.model.borrow_mut().restore_reading_progress =
                 prefs.restore_reading_progress.unwrap_or(true);
+            // 「减少动效」开关：以导入值为准（诚实跟随），落地 App 级 flag 即时生效
+            //（各 `cx.reduce_motion()` 消费者不再切动画）；随 persist 落盘保下一次启动。
+            self.model.borrow_mut().reduce_motion = prefs.reduce_motion.unwrap_or(false);
+            cx.set_reduce_motion(prefs.reduce_motion.unwrap_or(false));
+            // 「阅读面钉标题」（阅读面 Sticky Scroll）开关：以导入值为准（诚实跟随，
+            // 含显式关），即时生效（预览宿主下一帧按开关重建 band）；随 persist 落盘。
+            self.model.borrow_mut().md_sticky_scroll =
+                prefs.md_sticky_scroll.unwrap_or(config::markdown::STICKY_SCROLL);
             // 媒体打开位置两个开关：以导入值为准（诚实跟随，含显式 false），即时生效。
             self.model.borrow_mut().media_new_window = prefs.media_new_window.unwrap_or(true);
             self.model.borrow_mut().reuse_media_window = prefs.reuse_media_window.unwrap_or(true);

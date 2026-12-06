@@ -21,6 +21,20 @@ pub(crate) type BlockLayoutRef = Rc<std::cell::RefCell<element::BlockLayout>>;
 pub type TocEntries = Vec<(usize, u8, SharedString)>;
 /// A4：目录缓存条目（`content_gen` + 条目；侧边栏目录每帧渲染消费用）。
 pub(crate) type TocCacheEntry = (u64, TocEntries);
+/// A2：阅读面 Sticky Scroll 的**派生索引**（标题章节区间表 + end 段树 + 行元数据），
+/// 按 [`crate::wysiwyg::WyEditor::content_gen`] 缓存（换源/重装自动失效）。链判定用
+/// `headers`/`end_tree`/`seg_size` 三件（引擎 `sticky::ancestor_chain` 投喂面），行元数据
+/// 供 band 渲染（`src_line` 点击跳回 / `level` 缩进 / `text` 标题文本）。区间域 = **块下标**。
+pub(crate) struct StickyIndex {
+    /// 标题章节区间 `(标题块 .. 下一个同/外级标题块)`（严格升序、同 start 唯一）。
+    pub(crate) headers: Vec<std::ops::Range<usize>>,
+    /// `ancestor_chain` 用的 end 段树索引。
+    pub(crate) end_tree: Vec<usize>,
+    /// 段树叶数（扩至 2 的幂；0 = 空树）。
+    pub(crate) seg_size: usize,
+    /// 每条标题的钉头行元数据（与 `headers` 一一对应；band 渲染 + 点击跳回）。
+    pub(crate) rows: Vec<element::StickyRow>,
+}
 /// 撤销/重做单元：**精确逆操作**（整组净一次编辑）——撤销/重做走 `replace_range` 同款
 /// 增量管道（`Doc::edit` 增量块扫描 + Pass1 三段式 + derived 小修补 + 单块整形作废），
 /// 不再像旧快照那样整体重建模型（`Doc::open_rope` 全量重索引 + 全毁派生/布局 → 实测

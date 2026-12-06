@@ -621,6 +621,11 @@ impl AppModel {
             close_to_tray: Some(self.close_to_tray),
             // 「记住阅读进度」开关随其它偏好一并落盘（否则一次字号/主题保存就重置回默认开）。
             restore_reading_progress: Some(self.restore_reading_progress),
+            // 「减少动效」随其它偏好一并落盘（否则一次字号/主题保存就把它重置回默认关）。
+            reduce_motion: Some(self.reduce_motion),
+            // 「阅读面钉标题」随其它偏好一并落盘（否则一次字号/主题保存就把它重置
+            // 回默认开；collect_prefs 是持久化唯一口径）。
+            md_sticky_scroll: Some(self.md_sticky_scroll),
             // 媒体打开位置两个开关随其它偏好一并落盘（否则一次字号/主题保存就把开关重置
             // 回默认开；collect_prefs 是持久化唯一口径）。
             media_new_window: Some(self.media_new_window),
@@ -769,5 +774,70 @@ mod tests {
                 gpui::px(MIN_MAIN_WIN_H)
             ))
         );
+    }
+
+    /// 极简假宿主：满足 `AppHost` 最小面，`collect_prefs` 只取 `files_root` /
+    /// `sidebar_width_manual` 两个纯取值（其余方法不会被调用）。
+    struct PrefsHost;
+    impl AppHost for PrefsHost {
+        fn self_entity_id(&self) -> gpui::EntityId {
+            unreachable!("collect_prefs 不调用")
+        }
+        fn self_weak(&self) -> gpui::AnyWeakEntity {
+            unreachable!("collect_prefs 不调用")
+        }
+        fn notify_host(&self, _cx: &mut gpui::App) {}
+        fn is_constructing(&self) -> bool {
+            false
+        }
+        fn is_detached(&self) -> bool {
+            false
+        }
+        fn is_session_persist(&self) -> bool {
+            true
+        }
+        fn root_focus_handle(&self, _cx: &gpui::App) -> gpui::FocusHandle {
+            unreachable!("collect_prefs 不调用")
+        }
+        fn subscribe_editor(
+            &self,
+            _editor: &gpui::Entity<editor::CodeEditor>,
+            _cx: &mut gpui::App,
+        ) -> gpui::Subscription {
+            unreachable!("collect_prefs 不调用")
+        }
+        fn files_root(&self) -> Option<std::path::PathBuf> {
+            None
+        }
+        fn sidebar_width_manual(&self) -> Option<f32> {
+            None
+        }
+        fn is_test_build(&self) -> bool {
+            true
+        }
+    }
+
+    /// 「阅读面钉标题」开关 collect_prefs 汇总往返：默认关（对齐
+    /// `config::markdown::STICKY_SCROLL`）；显式关/开 → `collect_prefs` 以 `Some(..)` 落盘
+    /// 防清空（撤掉 `Some(self.md_sticky_scroll)` 一行 → 本断言红）；经 `to_json_value` /
+    /// `from_json_value` 往返值一致（与 config 侧 roundtrip 互补，本测试覆盖模型 → prefs 面）。
+    #[test]
+    fn md_sticky_scroll_collect_prefs_roundtrip() {
+        let host = PrefsHost;
+        // 默认关。
+        let m = AppModel::default();
+        assert_eq!(
+            m.md_sticky_scroll,
+            config::markdown::STICKY_SCROLL,
+            "模型默认 = 阅读面 Sticky Scroll 单一真值"
+        );
+        assert_eq!(m.collect_prefs(&host).md_sticky_scroll, Some(false), "默认关 → 落盘 Some(false)");
+        // 显式开 → 落盘 Some(true) 且往返一致；toggle 幂等核心（关→开→关）在 shell 侧测试。
+        let mut on = AppModel::default();
+        on.md_sticky_scroll = true;
+        let prefs = on.collect_prefs(&host);
+        assert_eq!(prefs.md_sticky_scroll, Some(true), "开 → 落盘 Some(true)");
+        let back = config::user::UserPrefs::from_json_value(&prefs.to_json_value());
+        assert_eq!(back.md_sticky_scroll, Some(true), "collect_prefs → JSON → 读回一致");
     }
 }

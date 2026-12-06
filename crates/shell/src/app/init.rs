@@ -58,17 +58,10 @@ impl EditorApp {
         });
         // 加载持久化用户偏好（主题三态 / 字号 / 侧边栏宽度；缺失或损坏 → 默认）。
         let prefs = UserPrefs::load();
-        // 文件树「过滤文件名」输入框：内容变化 → 登记防抖待提交过滤词（typeahead）。
-        let files_filter = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("过滤文件名…")
-                .default_value("")
-        });
-        let files_filter_sub =
-            cx.subscribe(&files_filter, |this, _emitter, _ev: &InputEvent, cx| {
-                let value = this.files_filter_state.read(cx).value().to_string();
-                this.schedule_files_filter_debounce(value, cx);
-            });
+        // 「减少动效」偏好（config.json `reduce_motion`）→ gpui App 级旗标。所有消费者
+        // （with_spring / PDF 切换覆盖层 / 动图时钟 / 滚动条 / 滑条）统一读
+        // `cx.reduce_motion()`，声明一次全站一致生效；None（未设置）= 动画照常。
+        cx.set_reduce_motion(prefs.reduce_motion.unwrap_or(false));
         // 打开文件夹根路径（启动恢复文件树；`prefs` 随后被逐字段消费，先取出）。
         let opened_folder = prefs.opened_folder.clone();
         // 最近打开（文件夹 / 文件）：新→旧的路径列表，跨重启恢复「打开最近」面板。
@@ -107,6 +100,12 @@ impl EditorApp {
             prefs.reuse_media_window.unwrap_or(true),
             // 「记住阅读进度」开关：None = 默认开。
             prefs.restore_reading_progress.unwrap_or(true),
+            // 「减少动效」开关：None = 默认关（动画照常）；与上面 `set_reduce_motion` 同值。
+            prefs.reduce_motion.unwrap_or(false),
+            // 「阅读面钉标题」开关：None = 默认关（对齐 config::markdown::STICKY_SCROLL）。
+            prefs
+                .md_sticky_scroll
+                .unwrap_or(config::markdown::STICKY_SCROLL),
             // 媒体窗口记录尺寸：None（未记录）= 新开跟随发起窗口大小。
             prefs.music_window_size.map(|(w, h)| gpui::size(px(w), px(h))),
             prefs.video_window_size.map(|(w, h)| gpui::size(px(w), px(h))),
@@ -187,8 +186,10 @@ impl EditorApp {
             tab_bar_menu: Default::default(),
             file_tree_menu_entity: None,
             file_tree_prompt: None,
-            files_filter_state: files_filter,
-            _files_filter_sub: files_filter_sub,
+            // 文件树「过滤文件名」输入框（A4 惰性）：启动不建（文件面板默认收起、首帧不
+            // 渲染该输入框），首次打开「文件」面板经 `ensure_files_filter` 创建（sidebar 模块）。
+            files_filter_state: None,
+            _files_filter_sub: None,
             recent_panel: None,
             _recent_panel_sub: None,
             focus_handle,

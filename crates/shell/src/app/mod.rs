@@ -326,9 +326,12 @@ pub struct EditorApp {
     #[doc(hidden)]
     pub file_tree_prompt: Option<gpui::Entity<shell_sidebar::FileTreePrompt<EditorApp>>>,
     /// 文件树「过滤文件名」输入框（typeahead 按名过滤树；防抖后提交生效）。
-    files_filter_state: gpui::Entity<InputState>,
-    /// 过滤输入框变化订阅（防抖调度）。
-    _files_filter_sub: Subscription,
+    /// **惰性（A4 启动分级）**：启动不建（`None`），首次打开「文件」面板（首帧 render 或
+    /// 用户点活动栏「文件」）经 [`Sidebar::ensure_files_filter`] 创建；测试经
+    /// `app.read(cx).files_filter_state` 直读（须先打开文件面板，否则 `None`）。
+    files_filter_state: Option<gpui::Entity<InputState>>,
+    /// 过滤输入框变化订阅（防抖调度）；随输入框一并惰性创建（启动 `None`）。
+    _files_filter_sub: Option<Subscription>,
     /// 「打开最近」居中大面板（反馈 2）：打开时为 `Some`，择项 / Esc / 点击外
     /// （`DismissEvent`）关闭后清空。面板是独立 [`session_store::RecentPanel`] 实体
     /// （mode/选中/最近列表快照自持；More/返回 单实体切模式），`<EditorApp>` 为
