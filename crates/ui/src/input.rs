@@ -415,6 +415,23 @@ impl InputState {
                 if self.marked.is_none() {
                     self.composition_anchor = Some((self.text.clone(), self.selection.clone()));
                 }
+                // 组合取消 = 空文本替换（`ime::replace` mark 分支空串，前面 no-op 早退已
+                // 排除「空区间删空」）：把组合文本删回组合前状态。组合前**替换了非空选区**
+                // 时（锚及其选段非空），取消 = 对该选区的净删除——重建一单元还原「组合前
+                // 被选段」，否则原选区文本永久丢失、undo 无处找回（对齐 editor
+                // `cancel_ime_compose` / WYSIWYG finish 的 `text != pre_text` 守卫）；
+                // 纯插入中取消（无净变更）不落单元。无组合态（无锚）退化为普通原子删除。
+                if folded.is_empty() {
+                    match self.composition_anchor.take() {
+                        Some((anchor_text, anchor_sel)) if anchor_sel.start != anchor_sel.end => {
+                            self.redo_stack.clear();
+                            self.flush_undo_open();
+                            self.push_undo((anchor_text, anchor_sel));
+                        }
+                        Some(_) => {} // 纯插入中取消：无净变更，不落单元
+                        None => self.record_undo(UndoClass::Atomic),
+                    }
+                }
             }
             UndoClass::Inline | UndoClass::Atomic => self.record_undo(class),
         }
@@ -1181,7 +1198,14 @@ impl ImeTextHost for InputState {
     }
 
     fn set_marked_bytes(&mut self, range: Option<Range<usize>>) {
+        let ended = range.is_none();
         self.marked = range;
+        if ended {
+            // marked 清空 = 组合结束（提交/取消/unmark）：清组合起点快照，防下一组合跳过
+            // 锚定、或陈旧锚污染后续粘贴/输入的 before 态（对齐 editor `set_marked_bytes`
+            // 结束时 `clear_ime_compose` 的复位姿势；提交路径的锚已由记录 undo 时 take）。
+            self.composition_anchor = None;
+        }
     }
 
     fn supports_marked(&self) -> bool {
@@ -2929,6 +2953,126 @@ mod tests {
             wcx.update(|_, cx| input.read(cx).value().to_string()),
             "ab",
             "一次 Ctrl+Z 应整体撤销 IME 组合提交"
+        );
+    }
+
+    /// 组合取消语义（对齐 editor `ime_compose_cancel_over_selection_restores_text`）：
+    /// 组合**替换了非空选区**后取消（空文本替换，`UndoClass::ImeCompose`），原选区文本
+    /// 被永久丢弃（旧实现只清组合文本、不留撤销单元，undo 无处找回）。修复 = 重建一单元
+    /// 还原「组合前被选段」：取消后一次 Ctrl+Z 应把原选区文本整段找回（不得仍为 'ab' 丢
+    /// 数据）；取消后 `composition_anchor` 必须已清（防陈旧锚污染，见下两个测试）。
+    #[gpui::test]
+    async fn ime_compose_cancel_over_selection_restores_text(cx: &mut TestAppContext) {
+        cx.update(crate::test_support::bind_local_keymaps);
+        let (input, wcx, _) = add_input(cx, "abxx");
+        settle_window(wcx);
+        // 选中 "xx"（字节 2..4），组合替换选区 → 空文本取消。
+        wcx.update(|_, cx| {
+            input.update(cx, |s, _| {
+                s.selection = 2..4;
+                s.selection_head = 4;
+            });
+        });
+        wcx.update(|window, cx| {
+            input.update(cx, |s, cx| {
+                s.replace_and_mark_text_in_range(None, "你", None, window, cx);
+                s.replace_and_mark_text_in_range(None, "", None, window, cx);
+            });
+        });
+        // 取消后组合文本被清掉（选区暂未还原）——但必须可撤销找回。
+        assert_eq!(wcx.update(|_, cx| input.read(cx).value().to_string()), "ab");
+        assert_eq!(
+            wcx.update(|_, cx| input.read(cx).undo_stack.len()),
+            1,
+            "替换选区后取消必须有撤销单元（否则原选区 'xx' 永久丢失、undo 无处找回）"
+        );
+        assert!(
+            wcx.update(|_, cx| input.read(cx).composition_anchor.is_none()),
+            "取消后 composition_anchor 必须清空（防陈旧锚污染后续编辑 before 态）"
+        );
+        let w = focus_input_for_keys(&input, wcx);
+        wcx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
+        assert_eq!(
+            wcx.update(|_, cx| input.read(cx).value().to_string()),
+            "abxx",
+            "一次撤销应找回原选区文本 'xx'（不得仍为 'ab' 丢数据）"
+        );
+        assert_eq!(
+            wcx.update(|_, cx| input.read(cx).selection.clone()),
+            2..4,
+            "撤销后选区应恢复到组合前 (2..4)"
+        );
+    }
+
+    /// 组合取消的锚清理（编辑区空替换路径）：取消后 `composition_anchor` 若悬置，陈旧锚
+    /// 会污染后续 Atomic 编辑（粘贴）的 before 态——粘贴撤销会错误回退到「组合前旧文本
+    /// 'abxx'」而非「粘贴前 'ab'」。
+    #[gpui::test]
+    async fn ime_compose_cancel_clears_anchor_for_later_edit(cx: &mut TestAppContext) {
+        cx.update(crate::test_support::bind_local_keymaps);
+        let (input, wcx, _) = add_input(cx, "abxx");
+        settle_window(wcx);
+        wcx.update(|_, cx| {
+            input.update(cx, |s, _| {
+                s.selection = 2..4;
+                s.selection_head = 4;
+            });
+        });
+        wcx.update(|window, cx| {
+            input.update(cx, |s, cx| {
+                s.replace_and_mark_text_in_range(None, "你", None, window, cx);
+                s.replace_and_mark_text_in_range(None, "", None, window, cx);
+            });
+        });
+        assert_eq!(wcx.update(|_, cx| input.read(cx).value().to_string()), "ab");
+        // 取消后粘贴（Atomic）：撤销 before 态应是粘贴前 "ab"，而非被陈旧锚污染的 "abxx"。
+        wcx.update(|_, cx| input.update(cx, |s, cx| s.do_paste("P", cx)));
+        assert_eq!(wcx.update(|_, cx| input.read(cx).value().to_string()), "abP");
+        let w = focus_input_for_keys(&input, wcx);
+        wcx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
+        assert_eq!(
+            wcx.update(|_, cx| input.read(cx).value().to_string()),
+            "ab",
+            "粘贴撤销 before 态应为粘贴前 'ab'（陈旧 composition_anchor 不得污染为 'abxx'）"
+        );
+    }
+
+    /// 组合取消的锚清理（unmark_text 平台路径，无空文本替换）：`ime::unmark` 只清 marked、
+    /// 不复位文本——但同样必须清 `composition_anchor`（对齐 editor `set_marked_bytes`
+    /// 结束时 `clear_ime_compose` 的复位姿势），否则陈旧锚污染后续粘贴/输入的 before 态。
+    #[gpui::test]
+    async fn ime_compose_unmark_cancel_clears_anchor(cx: &mut TestAppContext) {
+        cx.update(crate::test_support::bind_local_keymaps);
+        let (input, wcx, _) = add_input(cx, "abxx");
+        settle_window(wcx);
+        wcx.update(|_, cx| {
+            input.update(cx, |s, _| {
+                s.selection = 2..4;
+                s.selection_head = 4;
+            });
+        });
+        // 组合替换选区后不提交，而是 unmark 取消（Windows 组合取消常见路径之一）。
+        let text_after_unmark = wcx.update(|window, cx| {
+            input.update(cx, |s, cx| {
+                s.replace_and_mark_text_in_range(None, "你", None, window, cx);
+                s.unmark_text(window, cx);
+                s.value().to_string()
+            })
+        });
+        assert_eq!(text_after_unmark, "ab你");
+        assert!(
+            wcx.update(|_, cx| input.read(cx).composition_anchor.is_none()),
+            "unmark 取消后 composition_anchor 必须清空（防陈旧锚污染后续编辑 before 态）"
+        );
+        // 取消后再粘贴：撤销 before 态 = 粘贴前文本（不被旧锚 "abxx" 污染）。
+        let w = focus_input_for_keys(&input, wcx);
+        wcx.update(|_, cx| input.update(cx, |s, cx| s.do_paste("P", cx)));
+        assert_eq!(wcx.update(|_, cx| input.read(cx).value().to_string()), "ab你P");
+        wcx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
+        assert_eq!(
+            wcx.update(|_, cx| input.read(cx).value().to_string()),
+            "ab你",
+            "粘贴撤销 before 态应为粘贴前 'ab你'（陈旧 composition_anchor 不得污染为 'abxx'）"
         );
     }
 }
