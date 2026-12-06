@@ -49,6 +49,12 @@ pub trait WyRenderHost {
     fn code_parse_lookup(&self, lang: &str, code: &str) -> CodeParseLookup;
     /// shape 期登记一个需要后台解析的代码块（幂等）。**只碰宿主独有缓存态，不碰 rd**。
     fn request_code_parse(&self, lang: &str, code: &str, src_line: usize);
+    /// 查代码块「上一份就绪高亮」：内容刚被编辑、新解析键 MISS（NotReady）时，shape
+    /// 的 NotReady 分支复用旧 runs 撑住彩色（压「彩色→素色→回色」为「旧彩色→新彩色」；
+    /// 后台完成由 `on_code_parse_ready` 静默替换）。仅当 `src_line` 处仍是**同一代码块**
+    /// （kind=Code 且围栏代码行数/语言未变）才返回——字符编辑不改行数/语言 → 可用；
+    /// 换块（含删除重建为段落）、换源后返回 `None`（旧结果不跨块、不跨文档残留）。
+    fn code_parse_stale(&self, lang: &str, src_line: usize) -> Option<syntax::CodeLineRuns>;
     /// 当前获得焦点的 mermaid 卡（`src_line`；滚轮缩放门控用）。
     fn focused_mermaid(&self) -> Option<usize>;
     /// 当前悬浮的图片行（编辑铅笔按钮亮显）。

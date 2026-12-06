@@ -1613,6 +1613,9 @@ impl CodeEditor {
     /// 调此）与 legacy `tx.revert_text` 快照分支共用。`target` = 旧全文 Rope；调用时
     /// buffer 仍持 undo 前文本（= 新文），`(a_off, oe_off)` = 新坐标被替换区。
     fn undo_whole_tree(&mut self, target: ropey::Rope, tx: &Transaction, cx: &mut Context<Self>) {
+        // 整树回退会把滚动整体重排（`resync_list(true)` 回顶）——先捕获视口顶行
+        // 逻辑行（buffer 修改前），回退 + 选区恢复后按新折叠结构锚回，防视口跳走。
+        let top = self.capture_top_logical();
         let (a_off, oe_off) = tx
             .replace_meta
             .map(|m| (m.start, m.start + m.new_len))
@@ -1666,6 +1669,7 @@ impl CodeEditor {
         self.mark_scan_dirty_incremental(line_a, min_stop, delta);
         self.selection = Selection::from_range(tx.before.0, tx.before.1);
         self.resync_list(true);
+        self.anchor_top_logical_after_fold(top.0, top.1);
         self.caret.kick();
         self.reveal_caret();
         // 撤销 = 文本变更：查找匹配表失效重算。
@@ -1678,6 +1682,8 @@ impl CodeEditor {
     /// buffer 持旧文，`(a_off, oe_off)` = 旧坐标被替换区 `[start, start+old_len)`；恢复
     /// 选区取 `tx.after`）。供惰性事务落地与 legacy `tx.redo_text` 快照分支共用。
     fn redo_whole_tree(&mut self, target: ropey::Rope, tx: &Transaction, cx: &mut Context<Self>) {
+        // 镜像 `undo_whole_tree`：重做前捕获视口顶行逻辑行，换装后锚回防跳走。
+        let top = self.capture_top_logical();
         let (a_off, oe_off) = tx
             .replace_meta
             .map(|m| (m.start, m.start + m.old_len))
@@ -1723,6 +1729,7 @@ impl CodeEditor {
         self.mark_scan_dirty_incremental(line_a, min_stop, delta);
         self.selection = Selection::from_range(tx.after.0, tx.after.1);
         self.resync_list(true);
+        self.anchor_top_logical_after_fold(top.0, top.1);
         self.caret.kick();
         self.reveal_caret();
         // 重做 = 文本变更：查找匹配表失效重算。
@@ -1801,6 +1808,10 @@ impl CodeEditor {
         if self.lazy_replace_inflight {
             return;
         }
+        // 撤销会把滚动整体重排（`resync_list(true)` 回顶）——先把视口顶行逻辑行
+        // 捕获下来（buffer 修改前），重放 + 选区恢复后按新折叠结构锚回（防「撤销后
+        // 视口跳回顶部」；`reveal_caret` 仅在光标出屏时才补滚。）
+        let top = self.capture_top_logical();
         let Some(tx) = self.undo.undo() else {
             return;
         };
@@ -1874,6 +1885,7 @@ impl CodeEditor {
         self.mark_scan_dirty_incremental(line_a, min_stop, delta);
         self.selection = Selection::from_range(tx.before.0, tx.before.1);
         self.resync_list(true);
+        self.anchor_top_logical_after_fold(top.0, top.1);
         self.caret.kick();
         self.reveal_caret();
         // 撤销 = 文本变更：查找匹配表失效重算。
@@ -1887,6 +1899,8 @@ impl CodeEditor {
         if self.lazy_replace_inflight {
             return;
         }
+        // 镜像 `undo`：重做前捕获视口顶行逻辑行（buffer 修改前），换回后锚回防跳走。
+        let top = self.capture_top_logical();
         let Some(tx) = self.undo.redo() else {
             return;
         };
@@ -1956,6 +1970,7 @@ impl CodeEditor {
         self.mark_scan_dirty_incremental(line_a, min_stop, delta);
         self.selection = Selection::from_range(tx.after.0, tx.after.1);
         self.resync_list(true);
+        self.anchor_top_logical_after_fold(top.0, top.1);
         self.caret.kick();
         self.reveal_caret();
         // 重做 = 文本变更：查找匹配表失效重算。

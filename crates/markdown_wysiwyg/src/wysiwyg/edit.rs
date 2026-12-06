@@ -683,6 +683,114 @@ impl WyEditor {
         self.undo_stack.push(u);
     }
 
+    /// IME 组合撤销统一入口（`ImeTextHost::apply_edit` 唯一转发点，见 input.rs）：
+    /// 按 `ime::replace` 给的意图分发——
+    /// - `Atomic` = 组合更新/确认（mark=true）：首条更新先锚定「截断深度 + 组合起
+    ///   点净编辑锚点」，随后照常进 `replace_range` 逐条记录 = 安全兜底（组合被打断
+    ///   未走提交/取消时逐单元可撤销不失效）；
+    /// - `Atomic + 空文本` = 组合取消（`ime::replace` 空替换分支）：删除组合占位、
+    ///   截断回组合起点、不留孤儿撤销单元；
+    /// - `Typing` + 组合进行中 = 组合提交（mark=false）：接管为「整段组合 = 单一
+    ///   撤销单元」。
+    /// 普通英文打字的撤销合并行为不变（不经本入口的 `replace_range` 原样）。
+    pub(crate) fn ime_host_apply_edit(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        intent: base::EditIntent,
+        cx: &mut Context<Self>,
+    ) {
+        match intent {
+            base::EditIntent::Atomic if text.is_empty() => {
+                // 组合取消。仅当组合真正在途（marked 仍占位）才走「截断 + 无孤儿
+                // 单元」；组合被普通编辑打断后（marked 已清）到的空替换 = 普通原子
+                // 删除（原语义）。
+                if self.ime_compose_undo_depth.is_some() && self.marked.is_some() {
+                    self.finish_ime_compose(range, text, cx);
+                } else {
+                    self.replace_range(range, text, cx);
+                }
+            }
+            base::EditIntent::Atomic => {
+                // 组合更新替换的是 marked 区间；marked 已空 = 首条组合，或被普通编辑
+                // 打断后重开 → 重锚定组合起点与截断深度（防拿陈旧锚点做整段合并）。
+                if self.ime_compose_undo_depth.is_none() || self.marked.is_none() {
+                    self.begin_ime_compose(range.clone());
+                }
+                self.replace_range(range, text, cx);
+            }
+            base::EditIntent::Typing
+                if self.ime_compose_undo_depth.is_some() && self.marked.is_some() =>
+            {
+                self.finish_ime_compose(range, text, cx);
+            }
+            _ => self.replace_range(range, text, cx),
+        }
+    }
+
+    /// 组合首条更新：先把组合前滞留的未提交单元固化（保证截断深度 = 栈长包含组合前
+    /// 全部已输入内容，且首条组合更新——常见为 Typing 意图——不会并入组合前的开放
+    /// 单元），再记录「已提交栈长」为截断深度 + 组合起点净编辑锚点。
+    fn begin_ime_compose(&mut self, range: Range<usize>) {
+        if let Some(prev) = self.open_unit.take() {
+            self.push_undo_unit(prev);
+        }
+        // 清 last_edit 合并链：组合前最后一次打字与首条组合更新坐标相邻易误判「同意图
+        // 邻接」、但 open_unit 已关 → 合并分支会对 None 的 open_unit panic（撤销/重做
+        // 收敛的同一姿势）。
+        self.last_edit = None;
+        self.last_edit_at = None;
+        self.ime_compose_undo_depth = Some(self.undo_stack.len());
+        let old_text = self.doc.slice_str(range.clone());
+        self.ime_compose_anchor = Some((range.start, old_text, self.caret));
+    }
+
+    /// 组合提交/取消共用：应用最终替换（提交：组合内容 → 最终文本；取消：→ 空）→
+    /// 截断回组合起点（丢弃组合期间逐条单元 + 末条滞留开放单元，保留组合前历史）→
+    /// 以「组合前被替换文本 → 最终文本」重建单条**净撤销单元**（无净变更不落单元）。
+    /// 无组合状态却收到提交/取消（异常时序）→ 走普通编辑主链。
+    fn finish_ime_compose(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        let Some(depth) = self.ime_compose_undo_depth else {
+            self.replace_range(range, text, cx);
+            return;
+        };
+        let anchor = self.ime_compose_anchor.take();
+        let r_start = range.start;
+        // 应用最终替换（照常进 record_undo_unit，产生的栈内单元/开放单元随后一并截断）。
+        self.replace_range(range, text, cx);
+        self.undo_stack.truncate(depth.min(self.undo_stack.len()));
+        // 组合末条更新/提交通常仍滞留 open_unit——连同丢弃，防止组合期间的悬空内容被
+        // 后续编辑二次并入（孤儿单元），由下方净单元单点承接。
+        self.open_unit = None;
+        let (start, pre_text, caret_before) =
+            anchor.unwrap_or((r_start, String::new(), self.caret));
+        if text != pre_text {
+            self.push_undo_unit(UndoUnit {
+                range: start..start + text.len(),
+                insert: text.to_string(),
+                delete: pre_text,
+                caret_before,
+                forward_caret: 0,
+            });
+        }
+        // 清 last_edit 合并链（同 `begin_ime_compose`）：组合结束 = 干净断点。取消的空
+        // 替换在 `record_undo_unit` 记下 Backspace 意图、而本次开放单元已连同截断丢弃
+        // ——若不清零，300ms 内「同意图邻接」的后续编辑（取消后立即退格）会命中
+        // `should_merge_undo=true`、对 None 的 `open_unit` expect 崩溃；
+        // 提交路径末次替换记 Atomic（永不合并）本不可达，这里统一复位收口两路径。
+        self.last_edit = None;
+        self.last_edit_at = None;
+        self.clear_ime_compose();
+    }
+
+    /// 复位组合撤销追踪（组合结束：提交/取消/unmark）。仅复位追踪字段——组合期间
+    /// 逐条记录的单元由调用方决定：`finish_ime_compose` 截断重建，纯 unmark（无编辑
+    /// 缓冲回滚）保留为逐单元可撤销 = 安全兜底（见 input.rs `set_marked_bytes`）。
+    pub(crate) fn clear_ime_compose(&mut self) {
+        self.ime_compose_undo_depth = None;
+        self.ime_compose_anchor = None;
+    }
+
     /// Pass1 增量重估定位 + 整形/预热缓存作废：编辑行的**前一内容行**之后的块全部未变
     /// （前缀高度复用，不整篇重估）；结构编辑保留 < edit_blk 前缀的整形/重试缓存并归零
     /// 预热，非结构编辑只作废受影响块（块下标稳定）。

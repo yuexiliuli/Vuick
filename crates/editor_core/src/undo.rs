@@ -486,6 +486,24 @@ impl UndoManager {
         self.last_edit_at = None;
     }
 
+    /// 已提交事务数（**不含**滞留 pending）。IME 组合起点锚定用：组合首条更新先
+    /// 把组合前滞留 pending 落盘，再记 `committed_len()` 为截断深度（见
+    /// `editor/src/view/input.rs::begin_ime_compose`）。
+    pub fn committed_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// 撤销栈截断回 `len`（IME 组合提交合并专用，见
+    /// `editor/src/view/input.rs::commit_ime_compose`）：丢弃「组合期间逐条压栈事务 +
+    /// 未提交 pending」，保留组合前历史，随后由调用方重建「整段组合 = 单一撤销单元」。
+    /// `len` 超长安全（clamp 到栈长）。仅动撤销栈；重做分支由随后开启的新事务自然作废。
+    pub fn truncate_to(&mut self, len: usize) {
+        self.undo_stack.truncate(len.min(self.undo_stack.len()));
+        // 组合期间的末条 Atomic 仍滞留 pending（尚未被 commit 触发）——连同丢弃，
+        // 防截断后它再被后续编辑 commit 成孤儿事务。
+        self.pending = None;
+    }
+
     /// 测试/诊断用（只读探针，非生产路径）：undo 栈当前事务数。
     pub fn test_undo_tx_count(&self) -> usize {
         self.undo_stack.len()
@@ -583,5 +601,60 @@ mod tests {
             total,
             UNDO_BYTE_CAP
         );
+    }
+
+    /// IME 组合合并助手：`truncate_to(len)` 把撤销栈截断回 len、连同丢弃滞留 pending，
+    /// 组合前历史完整保留（随后由 editor 侧重建「整段组合 = 单一撤销单元」）。
+    #[test]
+    fn truncate_to_keeps_prefix_and_drops_pending() {
+        let mut buf = Buffer::new("");
+        let mut mgr = UndoManager::new();
+        // 组合前：一次打字事务 A（已提交）。
+        mgr.start_tx(EditIntent::Typing, (0, 0));
+        mgr.push_edit(buf.apply_edit(0..0, "ab"));
+        mgr.commit((2, 2));
+        assert_eq!(mgr.committed_len(), 1, "组合前历史 = 1 条已提交事务");
+        // 组合期间：两条 Atomic 逐条压栈（末条滞留 pending，境内非默认 cooperative）。
+        mgr.start_tx(EditIntent::Atomic, (2, 2));
+        mgr.push_edit(buf.apply_edit(2..2, "n"));
+        mgr.start_tx(EditIntent::Atomic, (3, 3));
+        mgr.push_edit(buf.apply_edit(3..3, "i"));
+        assert_eq!(mgr.committed_len(), 2, "组合期间已提交 2 条 Atomic");
+        assert!(mgr.test_undo_pending_exists(), "末条 Atomic 滞留 pending");
+
+        // 截断回 A：丢弃组合期间事务 + pending，组合前历史保留可正常撤销。
+        mgr.truncate_to(1);
+        assert_eq!(mgr.committed_len(), 1, "截断后只剩组合前历史");
+        assert!(!mgr.test_undo_pending_exists(), "pending 随截断一并丢弃");
+        let tx = mgr.undo().expect("保留的历史仍可撤销");
+        assert_eq!(tx.edits.len(), 1);
+        assert_eq!(tx.edits[0].new_text, "ab");
+    }
+
+    /// IME 组合合并助手：`truncate_to` 超长输入安全（clamp 到栈长，不越界）。
+    #[test]
+    fn truncate_to_beyond_len_is_safe() {
+        let mut buf = Buffer::new("");
+        let mut mgr = UndoManager::new();
+        mgr.start_tx(EditIntent::Typing, (0, 0));
+        mgr.push_edit(buf.apply_edit(0..0, "x"));
+        mgr.commit((1, 1));
+        mgr.truncate_to(999);
+        assert_eq!(mgr.committed_len(), 1, "超长截断不删任何事务");
+        assert!(mgr.can_undo());
+    }
+
+    /// IME 组合合并助手：`committed_len` 不含滞留 pending（组合起点锚定语义）。
+    #[test]
+    fn committed_len_ignores_pending() {
+        let mut buf = Buffer::new("");
+        let mut mgr = UndoManager::new();
+        mgr.start_tx(EditIntent::Typing, (0, 0));
+        mgr.push_edit(buf.apply_edit(0..0, "a"));
+        mgr.commit((1, 1));
+        // 新 pending（未提交）。
+        mgr.start_tx(EditIntent::Typing, (1, 1));
+        mgr.push_edit(buf.apply_edit(1..1, "b"));
+        assert_eq!(mgr.committed_len(), 1, "pending 不计入已提交事务数");
     }
 }

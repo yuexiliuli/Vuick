@@ -712,7 +712,11 @@ pub fn shape_code_row(
                     CodeParseLookup::Ready(runs) => runs,
                     CodeParseLookup::NotReady => {
                         host.request_code_parse(l, &code_join, r.src_line);
-                        None
+                        // 编辑间隙（内容已变、新解析键未就绪）：复用该块**上一份**就绪
+                        // runs 撑住彩色，替代旧「整块降级纯基色」素色帧——后台整块重解析
+                        // 完成由 `on_code_parse_ready` 定向作废 + notify 静默替换
+                        // （压「彩色→素色→回色」为「旧彩色→新彩色」）。
+                        host.code_parse_stale(l, r.src_line)
                     }
                 }
             } else {

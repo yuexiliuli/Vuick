@@ -88,6 +88,8 @@ impl CodeEditor {
                 .into(),
             caret_color: ui::theme::Theme::light().colors.fg.into(),
             marked_range: None,
+            ime_compose_undo_depth: None,
+            ime_compose_anchor: None,
             last_edit: None,
             font_override: None,
             dragging: false,
@@ -359,6 +361,7 @@ impl CodeEditor {
         self.cancel_mouse_drag();
         self.hscroll_cols = 0;
         self.marked_range = None;
+        self.clear_ime_compose();
         self.last_edit = None;
         // 整篇替换：高亮增量登记 + 高亮缓存一并作废（下一帧整段重解析；
         // 防「新旧文档同 version=0」命中上一份文档的颜色）。
@@ -443,6 +446,7 @@ impl CodeEditor {
         self.selection = Selection::collapsed(0);
         self.last_edit = None;
         self.marked_range = None;
+        self.clear_ime_compose();
         // 批量写回 = 文档在光标下被整篇改写：查找匹配表作废、关条清高亮（保留 last_query）。
         self.find.close_bar();
     }
@@ -493,6 +497,7 @@ impl CodeEditor {
         self.selection = Selection::collapsed(0);
         self.last_edit = None;
         self.marked_range = None;
+        self.clear_ime_compose();
         // 批量写回 = 文档被整篇改写：查找匹配表作废、关条清高亮（保留 last_query）。
         self.find.close_bar();
         self.live_replay_calls.set(self.live_replay_calls.get() + 1);
@@ -666,6 +671,14 @@ impl CodeEditor {
     /// 供预览增量扫描累积 dirty；取走后清空。
     pub fn take_last_edit(&mut self) -> Option<(usize, usize, usize)> {
         self.last_edit.take()
+    }
+
+    /// 清空 IME 组合撤销状态（组合非正常提交结束：取消/unmark/失焦/整篇替换/写回）。
+    /// 组合起点锚定与截断深度随之失义，必须复位——否则下一组合会被当成旧组合的
+    /// 延续、跳过锚定、提交时按旧深度过度截断（见 `view/input.rs` 组合状态机）。
+    pub(super) fn clear_ime_compose(&mut self) {
+        self.ime_compose_undo_depth = None;
+        self.ime_compose_anchor = None;
     }
 
     /// 软换行开关（A1 WordWrap，设计 B7/C13）。

@@ -46,7 +46,15 @@ impl ImeTextHost for WyEditor {
     }
 
     fn set_marked_bytes(&mut self, range: Option<Range<usize>>) {
+        let ended = range.is_none();
         self.marked = range;
+        if ended {
+            // marked 清空 = 组合结束（提交/取消/unmark）。提交/取消已先经
+            // `finish_ime_compose` 截断重建净单元；此处只复位组合撤销追踪——纯 unmark
+            // （无编辑缓冲回滚）时组合期间逐条记录的单元保留可撤销 = 安全兜底，不留
+            // 孤儿 marked/锚点（K26 同款：不把组合追踪雷留在后编辑链）。
+            self.clear_ime_compose();
+        }
     }
 
     /// 只取 `new_selected_range.start` 作组合内光标、不建立选区。
@@ -72,16 +80,17 @@ impl ImeTextHost for WyEditor {
         self.caret_phase.kick();
     }
 
-    /// 落地编辑：`replace_range` 承载全部意图（undo 事务粒度按 `removed/text`
-    /// 自推导 `EditKind`，与 editor 的 `EditIntent` 无关——`intent` 无需透传）。
+    /// 落地编辑：`ime::replace` 唯一调用点。undo 事务粒度不再由 `removed/text`
+    /// 自推导兜底——`intent` 区分组合更新（`Atomic`）/提交与直输（`Typing`），
+    /// 转发 `ime_host_apply_edit`（edit.rs）承载「整段组合 = 单一撤销单元」语义。
     fn apply_edit(
         &mut self,
         range: Range<usize>,
         text: &str,
-        _intent: EditIntent,
+        intent: EditIntent,
         cx: &mut Context<Self>,
     ) {
-        self.replace_range(range, text, cx);
+        self.ime_host_apply_edit(range, text, intent, cx);
     }
 }
 

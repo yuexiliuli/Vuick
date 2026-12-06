@@ -1455,6 +1455,9 @@ mod tests {
             crate::code_parse::CodeParseLookup::NotReady
         }
         fn request_code_parse(&self, _lang: &str, _code: &str, _src_line: usize) {}
+        fn code_parse_stale(&self, _lang: &str, _src_line: usize) -> Option<syntax::CodeLineRuns> {
+            None
+        }
         fn focused_mermaid(&self) -> Option<usize> {
             None
         }

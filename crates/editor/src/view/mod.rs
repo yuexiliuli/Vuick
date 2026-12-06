@@ -583,6 +583,14 @@ pub struct CodeEditor {
 
     // —— IME ——
     marked_range: Option<Range<usize>>,
+    /// IME 组合撤销合并（本线）：组合期间每次更新（Atomic）逐条压栈（安全兜底），
+    /// 组合提交时 `truncate_to` 截断回该深度并重建「整段组合 = 单一撤销单元」。
+    /// `Some(depth)` = 组合进行中（起点锚定的**已提交**事务数，见
+    /// `view/input.rs::begin_ime_compose`）；`None` = 非组合。
+    ime_compose_undo_depth: Option<usize>,
+    /// 组合开始前的净编辑锚点：`(替换起点, 组合前被替换文本, 组合前选区)`。组合提交
+    /// 时据此重建单条净 `Edit`（起点 + 组合前旧文本 + 最终提交文本）。
+    ime_compose_anchor: Option<(usize, String, (usize, usize))>,
     /// 最近一次编辑的字节区间 `(start, old_end, new_end)`（当前文本坐标），
     /// 由插入/撤销/重做写，供预览增量同步取走累积 dirty。
     last_edit: Option<(usize, usize, usize)>,

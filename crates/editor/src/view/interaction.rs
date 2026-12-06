@@ -38,6 +38,9 @@ impl CodeEditor {
         self.cancel_mouse_drag();
         self.undo.set_cooperative(false);
         self.marked_range = None;
+        // 失焦 = IME 组合非正常结束（无提交事件）：组合锚定/截断深度复位，
+        // 防下一组合跳过锚定（组合内容按逐条 Atomic 保留可撤销 = 安全兜底）。
+        self.clear_ime_compose();
         cx.emit(EditorEvent::Blur);
     }
 

@@ -378,6 +378,18 @@ pub struct WyEditor {
     /// 作废同一位置的无关块、漏作废真正的内容块（P1-7 编辑错位）；内容指纹不随块
     /// 下标/行号位移，`src_line` 值经请求队列传到完成回调时仍可反查回对的快照。
     code_parse_pins: RefCell<std::collections::HashMap<usize, u64>>,
+    /// 代码块「上一份就绪高亮」钉（`src_line → (围栏代码行数 aux, 语言, runs)`）：每次
+    /// 整块解析完成（`finish_code_parse`）写入。shape 的 NotReady 分支（内容刚被编辑、
+    /// 新解析键 MISS）经 `WyRenderHost::code_parse_stale` 查询——复用旧 runs 撑住彩色，
+    /// 后台完成后静默替换（压「彩色→素色→回色」为「旧彩色→新彩色」）。换源整清；
+    /// 消费方按「块仍是 Code 且 aux/语言未变」判定同一块（字符编辑不改变行数/语言），
+    /// 防陈旧结果跨块/跨文档残留。
+    code_parse_stale: RefCell<
+        std::collections::HashMap<usize, (u32, gpui::SharedString, syntax::CodeLineRuns)>,
+    >,
+    /// 测试注入：`code_parse_stale_runs` 命中复用计数（判别式断言「shape NotReady 走了
+    /// 陈旧复用分支」；生产仅自增、无消费，对齐 `code_parse_spawn_count` 惯例）。
+    code_parse_stale_hits: Cell<u64>,
     /// 换源（`install_open`）清 `math_slots` 时收拢的旧文档 Ready 位图纹理：
     /// `install_open` 无 `cx`，纹理释放推迟到下一帧 `sync_math` 用 `cx.drop_image`
     /// 统一释放（Arc 未 drop 前字节仍在、可重传，不丢渲染）。有界：每次换源一批、
@@ -444,6 +456,16 @@ pub struct WyEditor {
     /// 上一个编辑发生的时刻（I1 时间窗）：与它停顿 ≥`UNDO_GROUP_MS`（300ms）即新起
     /// 撤销单元（持续打字合并、停顿打断，对齐 `editor/undo.rs`）。与 `last_edit` 同生共灭。
     last_edit_at: Option<std::time::Instant>,
+    /// IME 组合撤销追踪（「整段组合 = 单一撤销单元」）：组合开始时的**已提交栈长**
+    /// （截断深度）。`Some` = 组合进行中（首条组合更新已锚定）；提交/取消/纯 unmark
+    /// 复位为 `None`。编辑器 `ime_compose_undo_depth` 同款语义（editor_core::undo
+    /// `committed_len`），此处对应 WYSIWYG `undo_stack.len()`——首条组合更新先把组合
+    /// 前滞留 `open_unit` 固化入栈，故截断深度含组合前全部已输入内容。
+    ime_compose_undo_depth: Option<usize>,
+    /// IME 组合起点的净编辑锚点 `(起点字节, 组合前被替换文本, 组合前光标)`：提交时
+    /// 截断回 [`Self::ime_compose_undo_depth`] 后，用「组合前原文 → 提交文本」重建单条
+    /// 净撤销单元。`pre_text` = 首条组合更新实际替换的原文（通常是空串/选中文本）。
+    ime_compose_anchor: Option<(usize, String, usize)>,
     /// WYSIWYG「编辑日志」（方案2：切回编辑区按序重放，取代行级 diff 的主路径）。
     /// `Some` = 正在收集（仅 live2 实例被 App 开启，`md_wy` 右栏预览等非 live 编辑不
     /// 收集）；`None` = 关闭。收集内容 = `replace_range` / undo / redo 统一缴存的

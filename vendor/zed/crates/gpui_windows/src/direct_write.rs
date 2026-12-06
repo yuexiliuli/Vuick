@@ -582,14 +582,16 @@ impl DirectWriteState {
                 layout
             };
 
+            // fork: CJK 基线恒定（本仓 fork 方言）。整行 ascent/descent 固定取首 run
+            // （主字体）的字模度量，不再取整行 GetLineMetrics。SetFontFallback 替换的
+            // CJK fallback 字体 ascent 更大，会让整行基线随行内是否含中文而浮动
+            // （输入中文后整行下移）；改用主字体恒定度量后，fallback 字形对齐同一基线。
             let (ascent, descent) = {
-                let mut first_metrics = [DWRITE_LINE_METRICS::default(); 4];
-                let mut line_count = 0u32;
-                text_layout.GetLineMetrics(Some(&mut first_metrics), &mut line_count)?;
-                (
-                    px(first_metrics[0].baseline),
-                    px(first_metrics[0].height - first_metrics[0].baseline),
-                )
+                let metrics = self.font_metrics(font_runs[0].font_id);
+                // metrics.descent(font_size) 为负值（FontMetrics.descent 字段在
+                // direct_write::font_metrics 里存为 -(Base.descent)），取负得到与
+                // 既有 line.descent 一致的正数约定。
+                (metrics.ascent(font_size), -metrics.descent(font_size))
             };
             let mut break_ligatures = true;
             for run in &font_runs[1..] {
@@ -1969,7 +1971,8 @@ mod tests {
     use crate::directx_devices::DirectXDevices;
     use anyhow::Result;
     use gpui::{
-        DevicePixels, Font, PlatformTextSystem, RenderGlyphParams, Rgba, bounds, point, px, size,
+        DevicePixels, Font, FontRun, PlatformTextSystem, RenderGlyphParams, Rgba, bounds, font,
+        point, px, size,
     };
     use std::ffi::c_void;
     use windows::Win32::Graphics::Direct3D11::{
@@ -2166,6 +2169,27 @@ mod tests {
             &rasterized[corner..corner + 4],
             &[0, 0, 0, 0],
             "uncovered texel retained the poison from the uninitialized render target"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn cjk_fallback_does_not_lift_line_baseline() -> Result<()> {
+        // 本仓 fork 的 CJK 基线恒定回归红测（先红后绿）：
+        // 源码编辑器某行输入中文后整行不得再下移。行内出现 CJK（SetFontFallback
+        // 替换的 fallback 字体 ascent 更大）时，同一行的纯 ASCII 与含 CJK 文本
+        // 的 ascent（基线距行顶）必须相等。
+        let text_system = DirectWriteTextSystem::new(None)?;
+        let font_id = text_system.font_id(&font("Consolas"))?;
+        let font_size = px(16.0);
+        let runs = |text: &str| vec![FontRun { len: text.len(), font_id }];
+        let ascii = text_system.layout_line("abc", font_size, &runs("abc"));
+        let with_cjk = text_system.layout_line("abc测试", font_size, &runs("abc测试"));
+        assert_eq!(
+            ascii.ascent,
+            with_cjk.ascent,
+            "CJK fallback must not change the line baseline (ascent); \
+             a taller fallback font currently lifts the whole line"
         );
         Ok(())
     }

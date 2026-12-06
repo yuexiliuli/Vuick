@@ -323,6 +323,26 @@ impl WyEditor {
                 }
             }
         }
+        // 写入「上一份就绪高亮」钉：本任务完成后该块内容即「最新已解析版本」，shape 的
+        // NotReady 分支（内容再次被编辑、新键 MISS）复用此 runs 撑住彩色（压闪烁）。
+        // 只存 Code 块（src_lines 在解析期间行号位移时如实取当前块）；只存
+        // `Done(Some(..))`——语言无高亮（None）等价「无旧可复用」，不占钉。值记录
+        // aux + 语言供消费方「同块判定」（字符编辑不改变行数/语言 → 可用；
+        // 换块/换语言 → 不复用，防跨块残留）。
+        if let Some(CodeParseState::Done(Some(runs))) =
+            self.code_parse.lock().unwrap().lookup(key).cloned()
+        {
+            let lang = key.0.clone();
+            let mut stale = self.code_parse_stale.borrow_mut();
+            for &s in src_lines {
+                let bi = self.doc.block_index_for_line(s);
+                if let Some(m) = self.doc.block_meta(bi) {
+                    if m.kind == RowKind::Code {
+                        stale.insert(m.src_line as usize, (m.aux, lang.clone(), runs.clone()));
+                    }
+                }
+            }
+        }
         self.on_code_parse_ready(src_lines, cx);
     }
 
@@ -332,14 +352,48 @@ impl WyEditor {
         self.code_parse_clock_override.set(t);
     }
 
-    /// 测试注入：把代码块解析调度状态归零（缓存/注册表/钉/spawn 计数），使判别式断言
+    /// 测试注入：把代码块解析调度状态归零（缓存/注册表/钉/stale/spawn 计数），使判别式断言
     /// 不被 `add_window_view` 首次 paint 自动 request+spawn 的中间态干扰（确定性，K26）。
     #[cfg(test)]
     pub(crate) fn code_parse_reset_for_test(&self) {
         self.code_parse.lock().unwrap().clear();
         self.code_parse_reg.borrow_mut().clear();
         self.code_parse_pins.borrow_mut().clear();
+        self.code_parse_stale.borrow_mut().clear();
+        self.code_parse_stale_hits.set(0);
         self.code_parse_spawn_count.set(0);
+    }
+
+    /// 代码块「上一份就绪高亮」查询（shape NotReady 分支复用旧 runs 的宿主实现；非
+    /// `WyRenderHost::code_parse_stale` 的另有壳名——后者转发本方法）。同块判定：`src_line`
+    /// 处仍须是 Code 块且围栏代码行数（aux）、语言未变（字符编辑不改变两者）→ 复用；
+    /// 换块（含删除重建为段落）/换语言/行数增减 → `None`（陈旧结果不跨块）。
+    /// 命中即自增 `code_parse_stale_hits`（测试判别「shape 走了陈旧复用分支」）。
+    pub(crate) fn code_parse_stale_runs(
+        &self,
+        lang: &str,
+        src_line: usize,
+    ) -> Option<syntax::CodeLineRuns> {
+        let bi = self.doc.block_index_for_line(src_line);
+        let m = self.doc.block_meta(bi)?;
+        if m.kind != RowKind::Code {
+            return None;
+        }
+        let aux = m.aux;
+        let stale = self.code_parse_stale.borrow();
+        match stale.get(&src_line) {
+            Some((s_aux, s_lang, runs)) if *s_aux == aux && s_lang.as_ref() == lang => {
+                self.code_parse_stale_hits.set(self.code_parse_stale_hits.get() + 1);
+                Some(runs.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// 测试访问：`code_parse_stale_runs` 命中复用次数（判别式断言 NotReady 走了陈旧复用）。
+    #[cfg(test)]
+    pub(crate) fn code_parse_stale_hits(&self) -> u64 {
+        self.code_parse_stale_hits.get()
     }
 
     /// 测试注入：真跑后台解析改为只登记（`spawns` 照计、缓存占位 Pending）——确定性断言

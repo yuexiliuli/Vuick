@@ -79,6 +79,11 @@ impl WyRenderHost for WyEditor {
         self.request_code_parse(lang, code, src_line);
     }
 
+    fn code_parse_stale(&self, lang: &str, src_line: usize) -> Option<syntax::CodeLineRuns> {
+        // 只碰宿主独有缓存态（doc + code_parse_stale），不触碰 rd（seam 硬约束）。
+        self.code_parse_stale_runs(lang, src_line)
+    }
+
     fn focused_mermaid(&self) -> Option<usize> {
         self.focused_mermaid()
     }

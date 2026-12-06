@@ -61,6 +61,8 @@ impl WyEditor {
             code_parse_spawn_count: Cell::new(0),
             code_parse_no_spawn: Cell::new(false),
             code_parse_pins: RefCell::new(std::collections::HashMap::new()),
+            code_parse_stale: RefCell::new(std::collections::HashMap::new()),
+            code_parse_stale_hits: Cell::new(0),
             pending_math_drop: RefCell::new(Vec::new()),
             math_epoch: Cell::new(0),
             code_epoch: Cell::new(0),
@@ -79,6 +81,8 @@ impl WyEditor {
             open_unit: None,
             last_edit: None,
             last_edit_at: None,
+            ime_compose_undo_depth: None,
+            ime_compose_anchor: None,
             live_ops: None,
             hover_image: Cell::new(None),
             selected_image: Cell::new(None),
@@ -496,6 +500,9 @@ impl WyEditor {
         // 换源：代码块内容指纹钉随行号/内容整体作废（旧文档已完成/在途回调按旧钉作废
         // 会落到新文档无关块上；未登记的 src_line 由 `on_code_parse_ready` 兜底反查）。
         self.code_parse_pins.borrow_mut().clear();
+        // 换源：代码块「上一份就绪高亮」钉随源作废——新文档 `src_line` 映射不同，旧钉
+        // 绝不跨源复用（换文档后不残留）。
+        self.code_parse_stale.borrow_mut().clear();
         // 换源：图片加载缓存（`paint.rs` 经 `host.image_cache().load` 所得旧文档 GPU
         // 纹理）整批作废——`RetainAllImageCache` 是 HashMap 无淘汰，漏清 → 同一标签页
         // 反复打开不同含图文档时纹理只涨不降（内存 bug 根因）。置脏即可：

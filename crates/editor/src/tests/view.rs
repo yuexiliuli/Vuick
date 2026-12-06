@@ -450,6 +450,70 @@ fn undo_then_edit_invalidates_redo(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn undo_preserves_scroll_position(cx: &mut TestAppContext) {
+    // 回归（用户实测「源码编辑区撤销后视口跳回顶部」）：undo 尾段 `resync_list(true)`
+    // 强制回顶、随后 `reveal_caret` 只把光标滚回可视区——正在编辑的附近内容被无端
+    // 重置。修复 = 编辑前捕获视口顶行逻辑行、重放 + 选区恢复后锚回：撤销前后滚动
+    // 位置必须**逐像素不变**。
+    let text = (0..200).map(|i| format!("line{i:03}")).collect::<Vec<_>>().join("\n");
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    settle(cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let lh = cx.update(|_, cx| ed.read(cx).test_metrics().1).max(1.);
+    // 滚动到中段（第 60 行顶），光标定位到该可见行行首。
+    ed.update(cx, |ed, _| ed.test_scroll_to_px(60.0 * lh));
+    let off = cx.update(|_, cx| host.read(cx).ed.read(cx).offset_for_line_col(60, 0));
+    ed.update(cx, |ed, _| ed.set_caret_to(off));
+    settle(cx);
+    let before = cx.update(|_, cx| ed.read(cx).test_text_scroll_top());
+    assert_eq!(before, (60, 0.0), "初始滚动顶 = 第 60 行（{before:?}）");
+    // 在可见行输入一个字符（不改行结构），随即撤销。
+    ed.update(cx, |ed, cx| ed.insert_text("x", cx));
+    settle(cx);
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, Keystroke::parse("ctrl-z").unwrap());
+    settle(cx);
+    let after = cx.update(|_, cx| ed.read(cx).test_text_scroll_top());
+    assert_eq!(
+        before, after,
+        "撤销后视口滚动位置应保持不变（{before:?} → {after:?}）"
+    );
+    assert_eq!(editor_text(&host, cx), text, "撤销应还原刚输入的字符");
+}
+
+#[gpui::test]
+fn redo_preserves_scroll_position(cx: &mut TestAppContext) {
+    // 镜像 `undo_preserves_scroll_position`：Ctrl+Y 重做同样不得跳走视口。
+    let text = (0..200).map(|i| format!("line{i:03}")).collect::<Vec<_>>().join("\n");
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    settle(cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let lh = cx.update(|_, cx| ed.read(cx).test_metrics().1).max(1.);
+    ed.update(cx, |ed, _| ed.test_scroll_to_px(60.0 * lh));
+    let off = cx.update(|_, cx| host.read(cx).ed.read(cx).offset_for_line_col(60, 0));
+    ed.update(cx, |ed, _| ed.set_caret_to(off));
+    settle(cx);
+    let before = cx.update(|_, cx| ed.read(cx).test_text_scroll_top());
+    assert_eq!(before, (60, 0.0), "初始滚动顶 = 第 60 行（{before:?}）");
+    ed.update(cx, |ed, cx| ed.insert_text("x", cx));
+    settle(cx);
+    let w = window_handle(cx);
+    // 撤销 + 重做一轮：视口滚动位置应始终不变。
+    cx.dispatch_keystroke(w, Keystroke::parse("ctrl-z").unwrap());
+    settle(cx);
+    cx.dispatch_keystroke(w, Keystroke::parse("ctrl-y").unwrap());
+    settle(cx);
+    let after = cx.update(|_, cx| ed.read(cx).test_text_scroll_top());
+    assert_eq!(
+        before, after,
+        "重做后视口滚动位置应保持不变（{before:?} → {after:?}）"
+    );
+    assert_ne!(editor_text(&host, cx), text, "重做应恢复刚输入的字符");
+}
+
+#[gpui::test]
 fn caret_and_backspace(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "ab");
     focus(&host, cx);
@@ -2658,6 +2722,124 @@ fn ime_composition_replaces_marked_text_and_commits(cx: &mut TestAppContext) {
         });
     });
     assert_eq!(editor_text(&host, cx), "prefix 你好!");
+}
+
+#[gpui::test]
+fn ime_composition_commit_is_single_undo_group(cx: &mut TestAppContext) {
+    // 回归（用户实测「中文一次撤销退回拼音中间态」）：组合每次更新（n→ni→你）逐条
+    // 压栈 Atomic + 提交又压一个 Typing → 一次 Ctrl+Z 只退一格/回 "abni" 中间态。
+    // 修复 = 组合起点锚定 + 提交时截断合并为单一净事务：一次 Ctrl+Z 整段移除组合。
+    let (host, cx) = open(cx, "ab");
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    ed.update(cx, |ed, _| ed.set_caret_to(2));
+    settle(cx);
+    // 模拟组合 n→ni→你 + 提交（组合更新 = Atomic、提交 = Typing，全经 `ime::replace`）。
+    cx.update(|window, app| {
+        ed.update(app, |ed, cx| {
+            ed.replace_and_mark_text_in_range(None, "n", None, window, cx);
+            ed.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            ed.replace_and_mark_text_in_range(None, "你", None, window, cx);
+            ed.replace_text_in_range(None, "你", window, cx);
+        });
+    });
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "ab你");
+    // 组合提交后：组合期间逐条 Atomic 应已截断（栈上无残留），净事务滞留 pending。
+    let (tx_n, pending) = cx.update(|_, cx| {
+        let e = host.read(cx).ed.read(cx);
+        (e.test_undo_tx_count(), e.test_undo_pending_exists())
+    });
+    assert_eq!(tx_n, 0, "组合期间逐条 Atomic 应被截断（栈无残留，实测 {tx_n}）");
+    assert!(pending, "整段组合应记为单一净事务（pending={pending}）");
+
+    // 一次 Ctrl+Z：整段组合被移除（回到组合前 "ab"，绝不能退回拼音 "abni"）。
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, Keystroke::parse("ctrl-z").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "ab", "一次撤销应整段移除组合（不是 'abni'）");
+    assert!(
+        !cx.update(|_, cx| host.read(cx).ed.read(cx).can_undo()),
+        "组合移除后已无可撤销内容"
+    );
+    // 再 Ctrl+Z：已无可撤，文本保持。
+    cx.dispatch_keystroke(w, Keystroke::parse("ctrl-z").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "ab", "已无可撤，文本保持");
+    // Ctrl+Y：整段恢复。
+    cx.dispatch_keystroke(w, Keystroke::parse("ctrl-y").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "ab你", "重做应整段恢复组合");
+}
+
+#[gpui::test]
+fn ime_composition_cancel_leaves_no_undo_unit(cx: &mut TestAppContext) {
+    // 组合取消（IME 空替换）：把组合内容删回组合前状态，不留撤销单元、不产生孤儿
+    // 事务——取消后 Ctrl+Z 应为 no-op。
+    let (host, cx) = open(cx, "ab");
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    ed.update(cx, |ed, _| ed.set_caret_to(2));
+    settle(cx);
+    cx.update(|window, app| {
+        ed.update(app, |ed, cx| {
+            ed.replace_and_mark_text_in_range(None, "n", None, window, cx);
+            ed.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            ed.replace_and_mark_text_in_range(None, "你", None, window, cx);
+            // 取消：空替换把组合内容删回 "ab"。
+            ed.replace_and_mark_text_in_range(None, "", None, window, cx);
+        });
+    });
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "ab", "取消后回到组合前文本");
+    assert!(
+        !cx.update(|_, cx| host.read(cx).ed.read(cx).can_undo()),
+        "组合取消后无撤销单元"
+    );
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, Keystroke::parse("ctrl-z").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "ab", "取消后 Ctrl+Z 应为 no-op");
+}
+
+#[gpui::test]
+fn ime_compose_cancel_over_selection_restores_text(cx: &mut TestAppContext) {
+    // 评审缺陷 A：组合**替换了非空选区**后取消，原选区文本被永久丢弃（旧 cancel 只
+    // `apply_edit_synced("")` + `truncate_to`，栈空不可撤销）。修复 = 重建一条净删除
+    // 撤销单元：取消后一次 Ctrl+Z 应把原选区文本整段找回（对齐 WYSIWYG finish 的
+    // `text != pre_text` 重建 delete 单元）。
+    let (host, cx) = open(cx, "abxx");
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    ed.update(cx, |ed, _| ed.set_caret_to(2));
+    settle(cx);
+    // 选中 "xx"（2..4），组合替换选区 → 空 Atomic 取消。
+    cx.update(|_, cx| ed.update(cx, |ed, cx| ed.set_selection_range(2..4, cx)));
+    settle(cx);
+    cx.update(|window, app| {
+        ed.update(app, |ed, cx| {
+            ed.replace_and_mark_text_in_range(None, "你", None, window, cx);
+            ed.replace_and_mark_text_in_range(None, "", None, window, cx);
+        });
+    });
+    settle(cx);
+    // 取消后组合文本被清掉（选区暂未还原）——但必须可撤销找回。
+    assert_eq!(editor_text(&host, cx), "ab", "取消应清掉组合文本");
+    assert!(
+        cx.update(|_, cx| host.read(cx).ed.read(cx).can_undo()),
+        "替换选区后取消必须有撤销单元（否则原选区 'xx' 永久丢失、undo 无处找回）"
+    );
+    // 一次 Ctrl+Z：整段找回原选区文本 "xx"。
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, Keystroke::parse("ctrl-z").unwrap());
+    settle(cx);
+    assert_eq!(
+        editor_text(&host, cx),
+        "abxx",
+        "一次撤销应找回原选区文本 'xx'（不得仍为 'ab' 丢数据）"
+    );
+    let sel = editor_selection(&host, cx);
+    assert_eq!(sel.range(), 2..4, "撤销后选区应恢复到组合前 (2..4)");
 }
 
 #[gpui::test]

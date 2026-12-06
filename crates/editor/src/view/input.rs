@@ -12,9 +12,10 @@ use gpui::{
     UTF16Selection, Window, point, px, size,
 };
 
+use crate::editor::Edit;
 use crate::editor::Selection;
 use crate::editor::undo::EditIntent;
-use crate::editor::view::{CARET_WIDTH_PX, CodeEditor};
+use crate::editor::view::{CARET_WIDTH_PX, CodeEditor, EditorEvent};
 use ime::{self, ImeTextHost};
 
 impl CodeEditor {
@@ -66,7 +67,14 @@ impl ImeTextHost for CodeEditor {
     }
 
     fn set_marked_bytes(&mut self, range: Option<Range<usize>>) {
+        let ended = range.is_none();
         self.marked_range = range;
+        if ended {
+            // marked 清空 = 组合结束（提交/取消/unmark）：组合锚定与截断深度复位，
+            // 防下一组合跳过锚定（提交/取消路径已自行 truncate；unmark 无缓冲回滚 →
+            // 组合期间逐条 Atomic 保留可撤销 = 安全兜底，见 `clear_ime_compose`）。
+            self.clear_ime_compose();
+        }
     }
 
     fn apply_edit(
@@ -76,7 +84,131 @@ impl ImeTextHost for CodeEditor {
         intent: EditIntent,
         cx: &mut Context<Self>,
     ) {
-        self.insert_edit(range, text, intent, cx);
+        // IME 宿主入口（`ime::replace` 唯一调用点）：`Atomic` = 组合更新（mark=true），
+        // `Typing` = 直输/组合提交（mark=false）。组合期间每次更新逐条压栈（Atomic
+        // 永不合并 = 安全兜底），组合提交/取消时截断回组合起点、重建/丢弃撤销单元。
+        match intent {
+            EditIntent::Atomic if text.is_empty() => {
+                // 组合取消（`ime::replace` 空替换分支）：把组合内容删回组合前状态，
+                // 不留撤销单元、清组合状态。
+                self.cancel_ime_compose(range, cx);
+            }
+            EditIntent::Atomic => {
+                if self.ime_compose_undo_depth.is_none() {
+                    // 组合首条更新：先把组合前滞留 pending 落盘、锚定组合起点。
+                    self.begin_ime_compose(range.clone());
+                }
+                self.insert_edit(range, text, intent, cx);
+            }
+            EditIntent::Typing if self.ime_compose_undo_depth.is_some() => {
+                // 组合提交：接管为「整段组合 = 单一撤销单元」。
+                self.commit_ime_compose(range, text, cx);
+            }
+            _ => self.insert_edit(range, text, intent, cx),
+        }
+    }
+}
+
+impl CodeEditor {
+    /// 组合首条更新：把组合前滞留的未提交事务落盘（保证截断深度含组合前全部已输入
+    /// 内容——否则首条 Atomic 的 `start_tx` 会把它并入组合段、组合提交截断时被误删），
+    /// 再记录「已提交栈长」为截断深度 + 组合起点净编辑锚点，照常进编辑主链。
+    fn begin_ime_compose(&mut self, range: Range<usize>) {
+        self.undo.commit((self.selection.anchor, self.selection.head));
+        self.ime_compose_undo_depth = Some(self.undo.committed_len());
+        let old_text = self.buffer.text_in_range(range.clone()).to_string();
+        self.ime_compose_anchor = Some((
+            range.start,
+            old_text,
+            (self.selection.anchor, self.selection.head),
+        ));
+    }
+
+    /// 组合提交：接管 `insert_edit` 的自动记录——应用最终替换 → 截断回组合起点 →
+    /// 重建单条净 `Edit`（组合前被替换文本 → 最终提交文本）为「整段组合 = 一个撤销
+    /// 单元」，并复刻 `insert_edit` 尾段（last_edit/选区/caret/查找失效/通知）。
+    fn commit_ime_compose(&mut self, range: Range<usize>, text: &str, cx: &mut Context<Self>) {
+        let Some(depth) = self.ime_compose_undo_depth else {
+            // 防御：无组合状态却收到提交（异常时序）→ 走普通编辑主链。
+            self.insert_edit(range, text, EditIntent::Typing, cx);
+            return;
+        };
+        let anchor = self.ime_compose_anchor.take();
+        // 应用最终替换（组合内容 → 提交文本；通常净零改动，因末次组合更新已是提交文本）。
+        let edit = self.apply_edit_synced(range, text);
+        let head = edit.inserted_range().end;
+        // 截断回组合起点：丢弃组合期间逐条 Atomic 事务 + 滞留 pending。
+        self.undo.truncate_to(depth);
+        let (start, old_text, before_sel) = anchor.unwrap_or((
+            edit.start,
+            edit.old_text.clone().to_string(),
+            (self.selection.anchor, self.selection.head),
+        ));
+        let net = Edit {
+            start,
+            old_text: old_text.into(),
+            new_text: text.into(),
+        };
+        // 净编辑几何先取再 move（防 push_edit 移走后借用冲突）；head 与真实应用一致。
+        let old_end = net.replaced_range().end;
+        let start = net.start;
+        // 「整段组合 = 单一撤销单元」：Typing 意图、组合前选区、单条净编辑。
+        self.undo.start_tx(EditIntent::Typing, before_sel);
+        self.undo.push_edit(net);
+        // 组合提交永不与后续打字合并（对齐 ui/input「IME 组合提交：各自独立一组」）。
+        self.undo.set_cooperative(false);
+        self.last_edit = Some((start, old_end, head));
+        self.selection.place(head);
+        self.caret.kick();
+        self.reveal_caret();
+        self.find_edit_invalidate(cx);
+        self.clear_ime_compose();
+        cx.emit(EditorEvent::Edited);
+        cx.notify();
+    }
+
+    /// 组合取消（IME 空替换）：空替换把组合内容删回组合前状态（`ime::replace` 的
+    /// 取消分支），截断回组合起点并清状态。组合前**替换了非空选区**时（`anchor.old_text`
+    /// 非空），取消 = 对该选区的净删除——按 commit 路径同款姿势重建一条净删除撤销
+    /// 单元，否则原选区文本被永久丢弃、undo 无处找回（对齐 WYSIWYG `finish` 的
+    /// `text != pre_text` 守卫）。纯插入中取消（无净变更）不落单元。无组合状态时
+    /// 退化为普通原子删除。
+    fn cancel_ime_compose(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let Some(depth) = self.ime_compose_undo_depth else {
+            self.insert_edit(range, "", EditIntent::Atomic, cx);
+            return;
+        };
+        let anchor = self.ime_compose_anchor.take();
+        // 应用取消替换（组合内容 → 空；先删组合文本，选区还原交给撤销单元，见下）。
+        let edit = self.apply_edit_synced(range, "");
+        let head = edit.inserted_range().end;
+        // 截断回组合起点：丢弃组合期间逐条 Atomic 事务 + 滞留 pending。
+        self.undo.truncate_to(depth);
+        // last_edit 记**物理**取消区间（组合文本被删，供预览增量同步）。
+        let old_end = edit.replaced_range().end;
+        self.last_edit = Some((edit.start, old_end, head));
+        // 组合前替换了非空选区 → 取消 = 对该选区的净删除，重建单一撤销单元
+        // （对齐 commit 路径：Typing + 组合前选区 + 单条净 Edit + 永不合并），
+        // 否则原选区文本被永久丢弃、undo 无处找回。纯插入中取消无净变更、不落单元。
+        if let Some((start, old_text, before_sel)) = anchor
+            && !old_text.is_empty()
+        {
+            let net = Edit {
+                start,
+                old_text: old_text.into(),
+                new_text: "".into(),
+            };
+            self.undo.start_tx(EditIntent::Typing, before_sel);
+            self.undo.push_edit(net);
+            self.undo.set_cooperative(false);
+        }
+        self.selection.place(head);
+        self.caret.kick();
+        self.reveal_caret();
+        self.find_edit_invalidate(cx);
+        self.clear_ime_compose();
+        cx.emit(EditorEvent::Edited);
+        cx.notify();
     }
 }
 
