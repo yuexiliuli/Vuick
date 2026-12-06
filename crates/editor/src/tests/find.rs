@@ -1736,6 +1736,385 @@ fn find_replace_all_big_doc_stale_discards_on_close(cx: &mut TestAppContext) {
     let _ = input;
 }
 
+/// RPX 判别式：大档「全部替换」的**主线程提交毫秒级**（`finish_replace_all_background`
+/// 的整树 O(1) 交换替代 `replace_region` 两次全档行扫，见 `find_replace_probe` B1 卡点
+/// 取证 ≈4.2s）+ 新文本**逐字节恒等**（test→test666 手动期望）+ 一次 undo 全恢复 +
+/// 派生一致（行宽统计后台补齐、查找重扫不残留 stale）。
+/// 判别红：① 撤 `replace_text_full` 整树交换改回 `apply_edit_synced` 全行扫 → 240k 行
+/// 提交墙钟 ~4200ms → `commit_ms < 200` 红；② 撤后台构建（主线程重新拼 240k span）→
+/// `dispatch_ms < 100` 红（span 拼接 ≈0.43s）。
+#[gpui::test]
+fn find_replace_all_big_doc_async_commit_fast_and_byte_identical(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    // 240k 行、每行 1 处 "test" → 240k 命中（> FIND_ASYNC_MAX_LINES，走大档后台路径）。
+    let rows = 240_000usize;
+    let text = replace_probe_doc(rows);
+    let expected = text.replace("test", "test666");
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "test", &input);
+    type_replace(&host, cx, "test666");
+    let ed = ed_of(&host, cx);
+    let w = window_handle(cx);
+
+    let v_before = cx.update(|_, cx| ed.read(cx).version());
+    let t0 = Instant::now();
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
+    let dispatch_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    // ①后台化判别：dispatch 同步阶段不回塞主线程（不拼 240k span、不扫全文）。
+    assert!(
+        dispatch_ms < 100.0,
+        "大档全部替换 dispatch 主线程阻塞 {dispatch_ms:.1}ms ≥ 100ms（应后台化）"
+    );
+
+    // 泵到「已应用」（buffer 版本推进 = 主线程提交落地）。
+    let mut pumps = 0u32;
+    loop {
+        let v = cx.update(|_, cx| ed.read(cx).version());
+        if v > v_before {
+            break;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        pumps += 1;
+        if pumps > 6000 {
+            panic!("大档全部替换应用落地超时");
+        }
+    }
+
+    // ②主线程提交墙钟 < 200ms（整树 O(1) 交换判别）。
+    let commit_ms = cx.update(|_, cx| ed.read(cx).test_replace_all_commit_ms());
+    assert!(
+        commit_ms < 200.0,
+        "大档全部替换主线程提交墙钟 {commit_ms:.1}ms ≥ 200ms（应整树 O(1) 交换不做全行扫）"
+    );
+    // ③字节恒等：新文 = 手算 test→test666 全量替换（含匹配间原文保留、首尾命中）。
+    let after_text = cx.update(|_, cx| host.read(cx).ed.read(cx).text_string());
+    assert_eq!(after_text, expected, "大档后台替换须逐字节恒等于手动期望");
+
+    // ④派生一致：行宽统计后台补齐（替换后缓冲回抽样占位 → ensure_stats_completed 补齐）。
+    let stats_ok = {
+        let mut ok = false;
+        for _ in 0..400 {
+            if !cx.update(|_, cx| ed.read(cx).test_buffer_stats_pending()) {
+                ok = true;
+                break;
+            }
+            cx.executor().advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            let _ = cx.refresh();
+        }
+        ok
+    };
+    assert!(stats_ok, "替换后行宽统计应后台补齐（stats_pending 不残留 stale）");
+
+    // ⑤一次 undo 全恢复（大档新路径：Delta 3 整树 Rope 回退 O(1)，非 replace_region 重放）。
+    focus(&host, cx);
+    let v_after_apply = cx.update(|_, cx| ed.read(cx).version());
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
+    let mut pumps = 0u32;
+    loop {
+        let v = cx.update(|_, cx| ed.read(cx).version());
+        if v > v_after_apply {
+            break;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        pumps += 1;
+        if pumps > 6000 {
+            panic!("undo 落地超时");
+        }
+    }
+    assert_eq!(
+        editor_text(&host, cx),
+        text,
+        "一次 ctrl-z 应恢复原文（undo Edit 回路正确）"
+    );
+    // Delta 3 判别：undo 走整树 Rope 回退（<100ms），非 `replace_region` 两次全行扫。
+    let undo_ms = cx.update(|_, cx| ed.read(cx).test_undo_rope_revert_ms());
+    assert!(
+        undo_ms < 100.0,
+        "大档全部替换 undo 整树回退墙钟 {undo_ms:.1}ms ≥ 100ms（应 O(1) Rope 快照换回）"
+    );
+    // Delta 4：redo 走整树 Rope 换回（对称 `tx.redo_text`），逐字节 = 替换结果。
+    focus(&host, cx);
+    let v_after_undo = cx.update(|_, cx| ed.read(cx).version());
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-y").unwrap());
+    let mut pumps = 0u32;
+    loop {
+        let v = cx.update(|_, cx| ed.read(cx).version());
+        if v > v_after_undo {
+            break;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        pumps += 1;
+        if pumps > 6000 {
+            panic!("redo 落地超时");
+        }
+    }
+    assert_eq!(
+        editor_text(&host, cx),
+        expected,
+        "一次 ctrl-y 应恢复替换结果（redo 整树 Rope 换回回路正确）"
+    );
+    // 再 ctrl-z 回原文（整树第三态闭环）。
+    focus(&host, cx);
+    let v_after_redo = cx.update(|_, cx| ed.read(cx).version());
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
+    let mut pumps = 0u32;
+    loop {
+        let v = cx.update(|_, cx| ed.read(cx).version());
+        if v > v_after_redo {
+            break;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        pumps += 1;
+        if pumps > 6000 {
+            panic!("再次 undo 落地超时");
+        }
+    }
+    assert_eq!(editor_text(&host, cx), text, "redo 后再 ctrl-z 应恢复原文");
+    let _ = input;
+}
+
+/// RPX delta-1 判别式：**中等档（> 新阈值 20k、< 检索后台阈值 200k）**也走后台替换
+/// 整链 + O(1) 提交（替换应用远比检索重，这个区间同步 `replace_region` 两次全行扫
+/// 就是用户实测 `大文档测试.rs` 156k 行卡死源）。合成 40k 行×每行 1 处 "test"：
+/// 判别红①（走新路径）：撤 `find_replace_all` 分流改回同步 → dispatch 内同步全扫+
+/// 替换 → `dispatch_ms < 100` 红；判别红②（O(1) 提交）：改回 `apply_edit_synced` →
+/// `commit_ms < 200` 红；判别红③（undo O(1)）：撤 Rope 快照 → `undo_ms < 100` 红。
+#[gpui::test]
+fn find_replace_all_mid_doc_async_path_below_find_scan_threshold(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    // 40k 行，> REPLACE_ALL_ASYNC_MIN_LINES(20k) 且 < FIND_ASYNC_MAX_LINES(200k)。
+    let rows = 40_000usize;
+    let text = replace_probe_doc(rows);
+    let expected = text.replace("test", "test666");
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "test", &input);
+    type_replace(&host, cx, "test666");
+    let ed = ed_of(&host, cx);
+    let w = window_handle(cx);
+
+    let v_before = cx.update(|_, cx| ed.read(cx).version());
+    let t0 = Instant::now();
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
+    let dispatch_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        dispatch_ms < 100.0,
+        "中等档全部替换 dispatch 主线程阻塞 {dispatch_ms:.1}ms ≥ 100ms（应走后台整链）"
+    );
+
+    // 泵到「已应用」（版本推进 = 主线程提交落地）。
+    let mut pumps = 0u32;
+    loop {
+        let v = cx.update(|_, cx| ed.read(cx).version());
+        if v > v_before {
+            break;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        pumps += 1;
+        if pumps > 6000 {
+            panic!("中等档全部替换应用落地超时");
+        }
+    }
+    let commit_ms = cx.update(|_, cx| ed.read(cx).test_replace_all_commit_ms());
+    assert!(
+        commit_ms < 200.0,
+        "中等档全部替换主线程提交墙钟 {commit_ms:.1}ms ≥ 200ms（应 O(1) 整树交换）"
+    );
+    let after_text = cx.update(|_, cx| host.read(cx).ed.read(cx).text_string());
+    assert_eq!(after_text, expected, "中等档后台替换须逐字节恒等于手动期望");
+    // 前后行数不变（test→test666 无换行插入）。
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).line_count()),
+        rows,
+        "替换不应改动行数（无换行插入/删除）"
+    );
+
+    // undo：整树 Rope 回退 <100ms + 逐字节回原文。
+    focus(&host, cx);
+    let v_after_apply = cx.update(|_, cx| ed.read(cx).version());
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
+    let mut pumps = 0u32;
+    loop {
+        let v = cx.update(|_, cx| ed.read(cx).version());
+        if v > v_after_apply {
+            break;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        pumps += 1;
+        if pumps > 6000 {
+            panic!("undo 落地超时");
+        }
+    }
+    assert_eq!(editor_text(&host, cx), text, "一次 ctrl-z 应恢复原文");
+    let undo_ms = cx.update(|_, cx| ed.read(cx).test_undo_rope_revert_ms());
+    assert!(
+        undo_ms < 100.0,
+        "中等档全部替换 undo 整树回退墙钟 {undo_ms:.1}ms ≥ 100ms（应 O(1) Rope 快照换回）"
+    );
+    let _ = input;
+}
+
+/// RPX delta-fix ISSUE-1 判别式：大档「全部替换」→ undo（整树 Rope 回退）后，行宽统计
+/// 必须能**再次后台补全**（`editing.rs::undo` revert 分支复位 `stats_completion_attempted`，
+/// 同 `apply_replace_all_swap` 前向提交姿势）——否则 `swap_rope` 置的 `stats_pending=true`
+/// 永久滞留（横向量程保守 1.2×、max_line_chars 为采样值）。
+/// 判别红：撤 revert 分支的 `stats_completion_attempted = false` →
+/// `ensure_stats_completed` 被「已尝试过」门禁跳过 → undo 后 stats_pending 恒 true → ②红。
+#[gpui::test]
+fn find_replace_all_undo_re_completes_line_stats(cx: &mut TestAppContext) {
+    let rows = 40_000usize; // > REPLACE_ALL_ASYNC_MIN_LINES(20k) → 走后台整链
+    let text = replace_probe_doc(rows);
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "test", &input);
+    type_replace(&host, cx, "test666");
+    let ed = ed_of(&host, cx);
+    let w = window_handle(cx);
+
+    // ①替换落地 + 行宽统计后台补全完成（前置：确认替换本身能补全）。
+    let v_before = cx.update(|_, cx| ed.read(cx).version());
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
+    let mut pumps = 0u32;
+    loop {
+        let v = cx.update(|_, cx| ed.read(cx).version());
+        if v > v_before {
+            break;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        pumps += 1;
+        if pumps > 6000 {
+            panic!("替换落地超时");
+        }
+    }
+    let stats_ok_after_replace = {
+        let mut ok = false;
+        for _ in 0..400 {
+            if !cx.update(|_, cx| ed.read(cx).test_buffer_stats_pending()) {
+                ok = true;
+                break;
+            }
+            cx.executor().advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            let _ = cx.refresh();
+        }
+        ok
+    };
+    assert!(
+        stats_ok_after_replace,
+        "替换后行宽统计应后台补全（前置：前向提交的 stats_completion_attempted 复位）"
+    );
+
+    // ②undo（整树 Rope 回退）→ 文本恢复原文。
+    focus(&host, cx);
+    let v2 = cx.update(|_, cx| ed.read(cx).version());
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
+    let mut pumps = 0u32;
+    loop {
+        let v = cx.update(|_, cx| ed.read(cx).version());
+        if v > v2 {
+            break;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        pumps += 1;
+        if pumps > 6000 {
+            panic!("undo 落地超时");
+        }
+    }
+    assert_eq!(editor_text(&host, cx), text, "undo 后文本应恢复原文");
+
+    // ③ undo 后统计必须**又能**后台补全（ISSUE-1 判别：撤 revert 分支复位行 → 恒 true 红）。
+    let stats_ok_after_undo = {
+        let mut ok = false;
+        for _ in 0..600 {
+            if !cx.update(|_, cx| ed.read(cx).test_buffer_stats_pending()) {
+                ok = true;
+                break;
+            }
+            cx.executor().advance_clock(std::time::Duration::from_millis(16));
+            cx.run_until_parked();
+            let _ = cx.refresh();
+        }
+        ok
+    };
+    assert!(
+        stats_ok_after_undo,
+        "undo 恢复后行宽统计应能再次后台补全（stats_pending 不得滞留 true）"
+    );
+    let _ = input;
+}
+
+/// RPX delta-fix ISSUE-1（2）判别式：**大档 >20k 触发 0 匹配「全部替换」** → payload=None
+/// 早退路径必须复位 `find_replace_all_inflight` + 通知（按钮「替换中…」态不滞留）。
+/// 判别红：该早退路径不复位 inflight（或移除复位+notify）→ `inflight` 恒 true = 按钮
+/// 永久「替换中…」（`test_find_replace_all_inflight` 红）。
+/// 注：notify 本身（调度自动重绘）在测试假窗口需显式 `refresh()` 才落帧、无法直接断言；
+/// 本测试锁其上游不变式「任意一次替换发起→结束后 inflight 必复位」（按钮不滞留的真因）。
+#[gpui::test]
+fn find_replace_all_big_doc_zero_match_resets_inflight(cx: &mut TestAppContext) {
+    let rows = 40_000usize; // > REPLACE_ALL_ASYNC_MIN_LINES(20k) → 走后台整链（payload=None 路径可达）
+    let text = replace_probe_doc(rows);
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "zzz-not-in-doc", &input); // 0 匹配
+    type_replace(&host, cx, "test666");
+    let ed = ed_of(&host, cx);
+    let w = window_handle(cx);
+    let v_before = cx.update(|_, cx| ed.read(cx).version());
+
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
+    // 发起后：单飞在途应立即置位（按钮进「替换中…」的驱动条件）。
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_find_replace_all_inflight()),
+        "大档 0 匹配全部替换发起后 inflight 应置 true"
+    );
+    // 泵到后台完成（0 匹配 → payload=None 早退：复位 + notify）。
+    let mut pumps = 0u32;
+    loop {
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        pumps += 1;
+        if pumps > 1200 {
+            break; // 不 panic：下面单独断言 inflight，避免把「后台慢」误记为复位失败
+        }
+        if !cx.update(|_, cx| ed.read(cx).test_find_replace_all_inflight()) {
+            break;
+        }
+    }
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_replace_all_inflight()),
+        "大档 0 匹配全部替换结束后 inflight 必须复位（按钮不滞留『替换中…』）"
+    );
+    let v_after = cx.update(|_, cx| ed.read(cx).version());
+    assert_eq!(
+        v_after, v_before,
+        "0 匹配全部替换不得推进版本（no-op）"
+    );
+    let _ = input;
+}
+
 /// F3：高频词（cap 触发）在 ≥50 万行档 → 桶密度画像存在、标尺标记覆盖全档（t_max ≥ 0.9）。
 #[gpui::test]
 fn find_big_doc_density_ruler_covers_full_doc(cx: &mut TestAppContext) {

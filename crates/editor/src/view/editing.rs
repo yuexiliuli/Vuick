@@ -15,7 +15,7 @@ use crate::editor::fold::{
     BracketPair, BracketPairLite, Fold, blank_guide_level, indent_guide_level, leading_indent,
 };
 use crate::editor::movement;
-use crate::editor::undo::EditIntent;
+use crate::editor::undo::{EditIntent, Transaction};
 use config::layout::{
     BRACKET_GUIDE_CLOSE_TAIL_LINES, BRACKET_GUIDE_OPEN_HEAD_LINES, BracketGuidesMode,
     INDENT_GUIDE_INDENT_SIZE,
@@ -397,11 +397,19 @@ impl CodeEditor {
                 let (folds, brackets, bracket_chars, nfb, npb, nfsnaps, nbsnaps, was_incremental) =
                     cx.background_executor()
                         .spawn(async move {
-                            // 增量：受影响包络小，逐行 `line_shared` 即可；整篇全扫兜底
-                            // （多编辑段累积 / 无编辑描述）且行数 ≤ 阈值才一次 chunk 扫描
+                            // 访问器 gate（`use_chunked_full_accessor`，P2 + FOLDRX 扩展）：
+                            // 整篇扫描兜底（多编辑段累积 / 无编辑描述）或增量受影响包络
+                            // 巨大（大档替换后 dirty 覆盖大部分文档）时，一次 chunk 扫描
                             // 物化行序列 + 索引访问器，消除逐行 `slice_line` B-tree 下降税
-                            // （行数 > 阈值时引擎短路不读行，物化白付 → 仍走 line_shared）。
-                            if (pending.is_none() || multi) && row_count <= SCAN_LIMIT {
+                            // （大档 ≈4.9s→≈0.44s）；小增量包络走逐行 `line_shared`（只读
+                            // 几行，物化整档反而浪费）。行数 > 上限时引擎短路不读行，
+                            // gate 判不物化（物化白付）。输出集合逐位不变（fold.rs 恒等测护）。
+                            if crate::editor::fold::use_chunked_full_accessor(
+                                row_count,
+                                SCAN_LIMIT,
+                                pending,
+                                multi,
+                            ) {
                                 let lines = crate::editor::rope_ext::rope_line_texts(&rope);
                                 let line = crate::editor::rope_ext::line_texts_accessor(&lines);
                                 return crate::editor::fold::compute_fold_brackets(
@@ -1599,24 +1607,238 @@ impl CodeEditor {
         }
     }
 
+    /// 大档替换「整树 Rope 换装撤销」公共实现：把 buffer 整树换回目标 Rope + 全部派生
+    /// 失效 + 选区/光标/查找/通知尾段。**与既有 `undo()` 整树分支逐行同构**；供惰性事务
+    /// 后台重建落地（`tx.replace_matches` 为 Some、走 `start_lazy_apply` 异步重建后
+    /// 调此）与 legacy `tx.revert_text` 快照分支共用。`target` = 旧全文 Rope；调用时
+    /// buffer 仍持 undo 前文本（= 新文），`(a_off, oe_off)` = 新坐标被替换区。
+    fn undo_whole_tree(&mut self, target: ropey::Rope, tx: &Transaction, cx: &mut Context<Self>) {
+        let (a_off, oe_off) = tx
+            .replace_meta
+            .map(|m| (m.start, m.start + m.new_len))
+            .unwrap_or_else(|| {
+                let a = tx.edits.iter().map(|e| e.start).min().unwrap_or(0);
+                let oe = tx
+                    .edits
+                    .iter()
+                    .map(|e| e.start + e.new_text.len())
+                    .max()
+                    .unwrap_or(0)
+                    .min(self.buffer.len());
+                (a, oe)
+            });
+        let pre_rows = self.row_count;
+        let line_a = self.buffer.line_of_offset(a_off);
+        let line_b = self.buffer.line_of_offset(oe_off);
+        #[cfg(test)]
+        let _t_undo = std::time::Instant::now();
+        self.buffer.restore_rope_snapshot(target);
+        self.row_count = self.buffer.line_count().max(1);
+        // sync_edit_lines 的 insert_lines（旧文在包络内换行数）从净行增量 O(1) 推导
+        // （整树换回后真实行差 = 包络内换行差；免 undo 侧再扫 6MB `old_text`）。
+        let delta_rows = self.row_count as i64 - pre_rows as i64;
+        let insert_lines = (line_b.saturating_sub(line_a) as i64 + delta_rows).max(0) as usize;
+        self.folds
+            .sync_edit_lines(line_a, line_b, insert_lines, self.row_count);
+        // 整树换回 = 新内容 → 行宽统计回抽样占位，允许新一轮后台补全
+        // （同 `apply_replace_all_swap`；否则 `ensure_stats_completed` 因
+        // `stats_completion_attempted` 已置位而永久跳过 → stats_pending 滞留 true）。
+        self.stats_completion_attempted = false;
+        #[cfg(test)]
+        self.undo_rope_revert_ms
+            .set(_t_undo.elapsed().as_secs_f64() * 1000.0);
+        // 撤销：被替换区 = 新坐标 `[start, start+new_len)`，恢复文本末 = `start + old_len`；
+        // 非替换（legacy 快照，无 replace_meta）则按编辑 bounding box 推导（同既有尾段）。
+        if let Some(m) = tx.replace_meta {
+            self.last_edit = Some((m.start, m.start + m.new_len, m.start + m.old_len));
+        } else if let (Some(a), Some(oe)) = (
+            tx.edits.iter().map(|e| e.start).min(),
+            tx.edits.iter().map(|e| e.start + e.new_text.len()).max(),
+        ) {
+            let restored = tx.edits.iter().map(|e| e.old_text.len()).sum::<usize>();
+            self.last_edit = Some((a, oe, a + restored));
+        }
+        // 折叠候选 / 括号配对增量：行段 = [line_a, min_stop)（conservative 偏大）。
+        let delta = self.row_count as i64 - pre_rows as i64;
+        let min_stop = line_b
+            .saturating_add(delta.max(0) as usize)
+            .saturating_add(1);
+        self.mark_scan_dirty_incremental(line_a, min_stop, delta);
+        self.selection = Selection::from_range(tx.before.0, tx.before.1);
+        self.resync_list(true);
+        self.caret.kick();
+        self.reveal_caret();
+        // 撤销 = 文本变更：查找匹配表失效重算。
+        self.find_edit_invalidate(cx);
+        cx.emit(EditorEvent::Edited);
+        cx.notify();
+    }
+
+    /// 大档替换「整树 Rope 换装重做」公共实现：镜像 [`Self::undo_whole_tree`]（重做前
+    /// buffer 持旧文，`(a_off, oe_off)` = 旧坐标被替换区 `[start, start+old_len)`；恢复
+    /// 选区取 `tx.after`）。供惰性事务落地与 legacy `tx.redo_text` 快照分支共用。
+    fn redo_whole_tree(&mut self, target: ropey::Rope, tx: &Transaction, cx: &mut Context<Self>) {
+        let (a_off, oe_off) = tx
+            .replace_meta
+            .map(|m| (m.start, m.start + m.old_len))
+            .unwrap_or_else(|| {
+                let a = tx.edits.iter().map(|e| e.start).min().unwrap_or(0);
+                let oe = tx
+                    .edits
+                    .iter()
+                    .map(|e| e.start + e.old_text.len())
+                    .max()
+                    .unwrap_or(0)
+                    .min(self.buffer.len());
+                (a, oe)
+            });
+        let pre_rows = self.row_count;
+        let line_a = self.buffer.line_of_offset(a_off);
+        let line_b = self.buffer.line_of_offset(oe_off);
+        self.buffer.restore_rope_snapshot(target);
+        self.row_count = self.buffer.line_count().max(1);
+        // sync_edit_lines 的 insert_lines（新文在包络内换行数）从净行增量 O(1) 推导
+        // （镜像 undo；免 redo 侧再扫 6MB `new_text`）。
+        let delta_rows = self.row_count as i64 - pre_rows as i64;
+        let insert_lines = (line_b.saturating_sub(line_a) as i64 + delta_rows).max(0) as usize;
+        self.folds
+            .sync_edit_lines(line_a, line_b, insert_lines, self.row_count);
+        // 整树换回 = 新内容 → 行宽统计回抽样占位，允许新一轮后台补全（镜像 undo）。
+        self.stats_completion_attempted = false;
+        // 重做：被替换区 = 旧坐标 `[start, start+old_len)`，重做后新文本末 = `start + new_len`；
+        // 非替换（legacy 快照，无 replace_meta）则按编辑 bounding box 推导（同既有尾段）。
+        if let Some(m) = tx.replace_meta {
+            self.last_edit = Some((m.start, m.start + m.old_len, m.start + m.new_len));
+        } else if let (Some(a), Some(oe)) = (
+            tx.edits.iter().map(|e| e.start).min(),
+            tx.edits.iter().map(|e| e.start + e.old_text.len()).max(),
+        ) {
+            let inserted = tx.edits.iter().map(|e| e.new_text.len()).sum::<usize>();
+            self.last_edit = Some((a, oe, a + inserted));
+        }
+        let delta = self.row_count as i64 - pre_rows as i64;
+        let min_stop = line_b
+            .saturating_add(delta.max(0) as usize)
+            .saturating_add(1);
+        self.mark_scan_dirty_incremental(line_a, min_stop, delta);
+        self.selection = Selection::from_range(tx.after.0, tx.after.1);
+        self.resync_list(true);
+        self.caret.kick();
+        self.reveal_caret();
+        // 重做 = 文本变更：查找匹配表失效重算。
+        self.find_edit_invalidate(cx);
+        cx.emit(EditorEvent::Edited);
+        cx.notify();
+    }
+
+    /// 大档替换**惰性事务**的异步 undo/redo：事务不持全文 Rope（只持匹配表 KB，见
+    /// `undo::attach_replace_lazy`，128MB 档替换后用户内存回落的目的）。同步弹出并已
+    /// 由 `UndoManager::undo/redo` 压入对栈（clone = KB），此处**后台**从「当前活文本 +
+    /// 匹配表」逆 / 正向重建目标全文 Rope（126MB 档不得在主线程同步重建——与替换前向
+    /// 卡顿同源），完成后回主线程校验代际（重建期间用户又编辑 / 切档 → 放弃落地、把
+    /// 事务归还 undo 栈）并 O(1) 整树换装 + 既有整树分支派生失效（[`Self::undo_whole_tree`]
+    /// / [`Self::redo_whole_tree`]）。
+    /// `is_undo`：true = 撤销（从新文逆建旧文），false = 重做（从旧文正向建新文）。
+    fn start_lazy_apply(&mut self, tx: Transaction, is_undo: bool, cx: &mut Context<Self>) {
+        let Some(matches) = tx.replace_matches.clone() else {
+            return;
+        };
+        let orig = tx.replace_orig.clone().unwrap_or_default();
+        let repl = tx.replace_repl.clone().unwrap_or_default();
+        let start = tx.replace_meta.map(|m| m.start).unwrap_or(0);
+        self.lazy_replace_inflight = true;
+        // 代际守卫快照：重建期间编辑/切档（buffer id/版本已变）→ 重建基准失效不应用。
+        let ver = self.buffer.version();
+        let doc_id = self.buffer.id();
+        let live = self.buffer.text().clone();
+        cx.spawn(async move |this, cx| {
+            // 后台重建全文（真实 126MB 档：~1s 以下后台完成，主线程只付 O(1) 换装）。
+            let target = cx
+                .background_executor()
+                .spawn(async move {
+                    if is_undo {
+                        super::find_goto::rebuild_undo_rope(&live, &matches, &orig, &repl, start)
+                    } else {
+                        super::find_goto::rebuild_redo_rope(&live, &matches, &orig, &repl, start)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.lazy_replace_inflight = false;
+                // 代际守卫（评审 REQUEST-CHANGES 修复，2026-12-06）：
+                // 重建期间 buffer id / 版本任一变化 ⇒ 重建基准失效、在途撤销被新历史取代
+                // ——**一律丢弃**（事务随闭包 drop），不做「还栈重试」：
+                //  1) id 变 = 切档/关档/整篇换装（`set_rope_with_stats` 新 id；
+                //     `reset_document_impl` 已 `undo.clear()`）。若还栈会把旧档事务塞进新档
+                //     已清空的 undo 栈 → 新档 Ctrl+Z 把旧档原文 restore 进新档 = 文本损坏。
+                //  2) version 变 = 在途重建期间真实编辑（可已 submit 成 committed 事务）或
+                //     再次替换（`find_replace_all` 不受 `lazy_replace_inflight` 门控）在栈上
+                //     已有新事务。undo 方向若还栈会把旧替换事务压到新事务**之上** → ①LIFO
+                //     破坏（先撤更旧替换）②matches 旧坐标相对含新编辑的活文本失效、错位
+                //     重建写坏全文——与 redo 方向/switch-doc 同一损坏机理，此路径一并丢弃。
+                //     （`UndoManager::redo()` 方向在弹栈时已把事务压回 undo_stack，另行还栈
+                //     会双压栈 → no-op undo 步骤，同弃。）
+                if this.buffer.id() != doc_id {
+                    return;
+                }
+                if this.buffer.version() != ver {
+                    return;
+                }
+                if is_undo {
+                    this.undo_whole_tree(target, &tx, cx);
+                } else {
+                    this.redo_whole_tree(target, &tx, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
+        // 惰性撤销后台重建在途（大档替换 undo = 后台重建全文 → 主线程 O(1) 换装）：
+        // 本次撤销忽略——落地后栈态已就绪，用户再按一次即生效（防第二下 undo 作用于
+        // 尚未换装的 buffer，重建基准错位）。
+        if self.lazy_replace_inflight {
+            return;
+        }
         let Some(tx) = self.undo.undo() else {
             return;
         };
         crate::prof::op_start("ed_undo");
+        // 大档替换**惰性事务**（不持全文 Rope，只持匹配表 KB，见 `undo::attach_replace_lazy`）：
+        // **后台**逆重建旧全文 → 主线程 O(1) 整树换装。不做主线程同步重建（126MB 档会
+        // 卡主线程，与替换前向卡顿同源——本方案的动机）。
+        if tx.replace_matches.is_some() {
+            self.start_lazy_apply(tx, true, cx);
+            return;
+        }
         // 整组撤销的受替换区**bounding box**（撤销前坐标，见下方 last_edit 注）：
         // 编辑前先取首行/末行，供折叠候选 / 括号配对后台**增量**刷新登记行段。
-        let a_off = tx.edits.iter().map(|e| e.start).min().unwrap_or(0);
-        let oe_off = tx
-            .edits
-            .iter()
-            .map(|e| e.start + e.new_text.len())
-            .max()
-            .unwrap_or(0)
-            .min(self.buffer.len());
+        // 大档替换事务的 Edit 已瘦身（文本空）→ 由 `replace_meta` 几何推导（新坐标
+        // 区间 `[start, start+new_len)`，因为 undo 前 buffer 持新文）。
+        let (a_off, oe_off) = if let Some(m) = tx.replace_meta {
+            (m.start, m.start + m.new_len)
+        } else {
+            let a = tx.edits.iter().map(|e| e.start).min().unwrap_or(0);
+            let oe = tx
+                .edits
+                .iter()
+                .map(|e| e.start + e.new_text.len())
+                .max()
+                .unwrap_or(0)
+                .min(self.buffer.len());
+            (a, oe)
+        };
         let pre_rows = self.row_count;
         let line_a = self.buffer.line_of_offset(a_off);
         let line_b = self.buffer.line_of_offset(oe_off);
+        // 大档「find 全部替换」撤销（legacy `revert_text` 快照路径，向后兼容；惰性路径
+        // 已在上方 `start_lazy_apply` 分流）：整树 Rope 回退 + 全部派生失效由
+        // `undo_whole_tree` 完成（O(1) 字段交换，免 `replace_region` 两次全档行扫）。
+        if let Some(original) = tx.revert_text.clone() {
+            self.undo_whole_tree(original, &tx, cx);
+            return;
+        }
         for edit in tx.edits.iter().rev() {
             // 撤销前该编辑处于「新文本已插入」状态：被替换区 = inserted_range。
             let la = self.buffer.line_of_offset(edit.start);
@@ -1632,7 +1854,11 @@ impl CodeEditor {
         // = min start .. max(start + new_text.len)，恢复文本末 = start + 恢复字节和
         // （旧实现误用 old_text.len 当被替换区长 → 纯插入的撤销得到零宽 (a,a,a)，
         // App 增量桥/预览同步在撤销时收不到正确区间）。
-        if let (Some(a), Some(oe)) = (
+        if let Some(m) = tx.replace_meta {
+            // 大档替换（Edit 瘦身）：被替换区 = 新坐标 `[start, start+new_len)`，
+            // 恢复文本末 = `start + old_len`（= 旧坐标区间终点）。
+            self.last_edit = Some((m.start, m.start + m.new_len, m.start + m.old_len));
+        } else if let (Some(a), Some(oe)) = (
             tx.edits.iter().map(|e| e.start).min(),
             tx.edits.iter().map(|e| e.start + e.new_text.len()).max(),
         ) {
@@ -1657,23 +1883,46 @@ impl CodeEditor {
     }
 
     pub(super) fn redo(&mut self, cx: &mut Context<Self>) {
+        // 同 `undo`：惰性重建在途时忽略本次重做（落地后栈态就绪，再按一次即生效）。
+        if self.lazy_replace_inflight {
+            return;
+        }
         let Some(tx) = self.undo.redo() else {
             return;
         };
         crate::prof::op_start("ed_redo");
+        // 大档替换惰性事务：后台**正向**重建新全文 → 主线程 O(1) 整树换装（镜像 undo）。
+        if tx.replace_matches.is_some() {
+            self.start_lazy_apply(tx, false, cx);
+            return;
+        }
         // 整组重做的受替换区 bounding box（重做前坐标，见下方 last_edit 注）：先取
         // 首行/末行供折叠候选 / 括号配对后台**增量**刷新登记行段。
-        let a_off = tx.edits.iter().map(|e| e.start).min().unwrap_or(0);
-        let oe_off = tx
-            .edits
-            .iter()
-            .map(|e| e.start + e.old_text.len())
-            .max()
-            .unwrap_or(0)
-            .min(self.buffer.len());
+        // 大档替换事务的 Edit 已瘦身（文本空）→ 由 `replace_meta` 几何推导（旧坐标
+        // 区间 `[start, start+old_len)`，因为 redo 前 buffer 持旧文）。
+        let (a_off, oe_off) = if let Some(m) = tx.replace_meta {
+            (m.start, m.start + m.old_len)
+        } else {
+            let a = tx.edits.iter().map(|e| e.start).min().unwrap_or(0);
+            let oe = tx
+                .edits
+                .iter()
+                .map(|e| e.start + e.old_text.len())
+                .max()
+                .unwrap_or(0)
+                .min(self.buffer.len());
+            (a, oe)
+        };
         let pre_rows = self.row_count;
         let line_a = self.buffer.line_of_offset(a_off);
         let line_b = self.buffer.line_of_offset(oe_off);
+        // 大档「find 全部替换」重做（legacy `redo_text` 快照路径，向后兼容；惰性路径
+        // 已在上方分流）：整树 Rope 换回 + 全部派生失效由 `redo_whole_tree` 完成（镜像
+        // undo 整树分支，免逐 edit `redo_edit` 重放 `replace_region` 的两侧全档行扫）。
+        if let Some(new_rope) = tx.redo_text.clone() {
+            self.redo_whole_tree(new_rope, &tx, cx);
+            return;
+        }
         for edit in tx.edits.iter() {
             // 重做前该编辑处于「旧文本被移除」状态：被替换区 = replaced_range。
             let la = self.buffer.line_of_offset(edit.start);
@@ -1688,7 +1937,11 @@ impl CodeEditor {
         // = min start .. max(start + old_text.len)，新文本末 = start + 新文本字节和。
         // （与撤销同款修正：旧实现误用 new_text.len 当被替换区，交叉删除/粘贴的重做
         // 同样给不出正确区间。）
-        if let (Some(a), Some(oe)) = (
+        if let Some(m) = tx.replace_meta {
+            // 大档替换（Edit 瘦身）：被替换区 = 旧坐标 `[start, start+old_len)`，
+            // 重做后新文本末 = `start + new_len`。
+            self.last_edit = Some((m.start, m.start + m.old_len, m.start + m.new_len));
+        } else if let (Some(a), Some(oe)) = (
             tx.edits.iter().map(|e| e.start).min(),
             tx.edits.iter().map(|e| e.start + e.old_text.len()).max(),
         ) {

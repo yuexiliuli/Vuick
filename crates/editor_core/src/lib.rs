@@ -32,7 +32,7 @@ pub use buffer::{Buffer, Edit};
 #[allow(unused_imports)]
 pub use selection::Selection;
 #[allow(unused_imports)]
-pub use undo::{EditIntent, Transaction, UndoManager};
+pub use undo::{EditIntent, ReplaceMeta, Transaction, UndoManager};
 #[allow(unused_imports)]
 pub use highlight::Highlighter;
 #[allow(unused_imports)]

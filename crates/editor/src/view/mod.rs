@@ -38,6 +38,9 @@ mod rows;
 mod find_goto;
 
 pub(crate) use find_goto::{FindBtn, FindTipState, FindToggle};
+// 惰性撤销/重做全文重建（生产 `editing::start_lazy_apply` 调用；探针经 crate 级 re-export
+// 复用同一函数做逐字节恒等判别）。
+pub(crate) use find_goto::{rebuild_redo_rope, rebuild_undo_rope};
 
 pub(crate) use render::merge_highlights;
 // 超长行深横滚快道的前缀宽索引类型（RowData 携带、`build_rows` 建/取，见
@@ -717,6 +720,21 @@ pub struct CodeEditor {
     /// 连续点击「全部替换」不堆积多个后台任务）。代际合并用同一 `find.scan_epoch`：
     /// 扫描期间编辑/改词/关条 → 结果作废不应用（旧结果的 `scan_epoch` 已失配）。
     find_replace_all_inflight: bool,
+    /// 惰性撤销/重做后台重建是否在途（单飞）：大档替换事务不持全文 Rope（只持匹配表），
+    /// undo/redo 时**后台重建**目标全文 → 主线程 O(1) 换装（见 `editing.rs`/`find_goto.rs`
+    /// rebuild）。重建期间再按 undo/redo 直接忽略（栈态就绪后按一次即生效——防重建基准
+    /// 错位）；落地前 buffer id/版本已变 → 放弃并归还事务（守卫）。
+    lazy_replace_inflight: bool,
+    /// （仅测试）最近一次大档「全部替换」后台化的**主线程提交墙钟**（ms）——
+    /// [`Self::finish_replace_all_background`] 的整树交换 + 派生失效段耗时（判别式探针：
+    /// 撤 O(1) 交换改回 `apply_edit_synced` 全行扫 → 大档升至 ~4200ms → 红）。
+    #[cfg(test)]
+    replace_all_commit_ms: Cell<f64>,
+    /// （仅测试）最近一次大档「全部替换」撤销的**整树 Rope 回退墙钟**（ms）——editing
+    /// `undo` 的 `tx.revert_text` 分支耗时（判别式：撤 Rope 回退改回 `replace_region` 重放
+    /// → 大档升至 ~4100ms → 红）。
+    #[cfg(test)]
+    undo_rope_revert_ms: Cell<f64>,
     // —— 长文档阅读导航（概览标尺 + Sticky Scroll，2026-12-04）——
     /// Sticky Scroll 的「块头行」缓存：合并自折叠候选（`Fold.start/end`）与括号配对
     /// （`BracketPair.open_line/close_line`），按 `start` 升序、`(start, end)` 半开区间，

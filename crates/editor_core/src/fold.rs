@@ -1147,6 +1147,44 @@ where
     (folds, pairs, chars, new_fb, new_pb, new_fsnaps, new_bsnaps)
 }
 
+/// 行访问器选择 gate：是否用 chunked `rope_line_texts` 物化访问器（一次性顺序扫描
+/// 物化 + 按行索引访问）替换逐行 `line_shared`（每行 ropey B-tree 下降税）。
+///
+/// 决策口径（P2 既有 + FOLDRX 扩展）：
+/// - `row_count > full_limit`（超扫描上限）→ 引擎短路清空、不读行 → **不物化**
+///   （物化白付）；
+/// - 整篇扫描兜底（无待编辑段 / 多段累积）→ **物化**（既有）：整篇全扫逐行下降税最高；
+/// - 增量单段（`pending = (line_a, min_stop, delta)` 有值）：受影响包络覆盖
+///   `≈ min_stop - line_a` 行。覆盖 ≥ **半档**（`row_count/2`）→ 也**物化**——
+///   大档「find 全部替换」/大段编辑后 dirty 覆盖大部分文档，增量重扫仍要读该大段
+///   全部行（大档实测 line_shared ≈4.9s vs 物化 ≈0.44s，~10×）；小于半档 → **逐行**
+///   （小增量段只读几行，物化整档反而浪费）。物化 = 读 `row_count` 行、逐行税与读取
+///   行数成正比 → 断点取半档：任意扫描段下物化最劣 ≈ 2× 所需行、仍比逐行省 ~5×。
+///
+/// 产出对两种访问器**逐位恒等**（`full_scan_output_identical_...` 全扫 + 新增
+/// `incremental_big_span_output_identical_between_accessors` 增量大包络恒等测试护）。
+/// 两处消费（`editing.rs` 生产后台 / `document.rs` 测试同步落地）共用本决策，防
+/// 生产测试两条分支口径漂移（K153）。
+pub fn use_chunked_full_accessor(
+    row_count: usize,
+    full_limit: usize,
+    pending: Option<(usize, usize, i64)>,
+    multi: bool,
+) -> bool {
+    if row_count > full_limit {
+        // 超限路径引擎短路清空：不读行，物化徒增内存/墙钟。
+        return false;
+    }
+    if pending.is_none() || multi {
+        // 整篇扫描兜底：整篇全扫，物化降税最多。
+        return true;
+    }
+    let (line_a, min_stop, _delta) = pending.expect("pending.is_some() 已在上分支排除");
+    let span = min_stop.saturating_sub(line_a);
+    // 受影响包络覆盖 ≥ 半档 → 物化；否则逐行（小增量段）。
+    span >= row_count / 2
+}
+
 /// 单轮「折叠候选 + 括号配对 + 括号字符」重算的**统一计算入口**（供后台刷新与测试同步
 /// 落地共用，避免两处口径漂移）：返回 `(folds, pairs, chars, fold_boundaries,
 /// bracket_boundaries, fold_snapshots, bracket_snapshots, was_incremental)`。
@@ -1361,8 +1399,22 @@ impl FoldMap {
     /// 3. 折叠整体在编辑之前 → 原样保留；
     /// 4. 折叠整体在编辑之后 → 按净行增量平移（越界截断/丢弃）。
     pub fn sync_edit(&mut self, line_a: usize, line_b: usize, new_text: &str, new_total: usize) {
+        self.sync_edit_lines(line_a, line_b, new_text.matches('\n').count(), new_total);
+    }
+
+    /// [`Self::sync_edit`] 的「新文换行数已由调用方预知」变体：大档「find 全部替换」
+    /// 后台化提交（`view/document.rs::apply_replace_all_swap`）的新文可达 ~8MB，若照旧
+    /// 在方法内 `new_text.matches('\n')` 会带回一次 O(新文) 主线程扫描；由后台已算好的
+    /// `insert_lines`（= 新文换行数）直接传入，主线程剩 O(折叠数)。`new_text` 入参省去
+    /// 后二者行为逐位一致（`delta = insert_lines - remove_lines` 口径不变）。
+    pub fn sync_edit_lines(
+        &mut self,
+        line_a: usize,
+        line_b: usize,
+        insert_lines: usize,
+        new_total: usize,
+    ) {
         self.total = new_total.max(1);
-        let insert_lines = new_text.matches('\n').count();
         let remove_lines = line_b.saturating_sub(line_a);
         let delta = insert_lines as isize - remove_lines as isize;
         let mut keep: Vec<Fold> = Vec::with_capacity(self.ranges.len());
@@ -2090,6 +2142,114 @@ mod tests {
             full_fold_brackets(new_acc, row_count),
             "跨叶长行整篇全扫应逐位恒等"
         );
+    }
+
+    /// FOLDRX gate 判别式：受影响包络巨大（覆盖大部分文档）→ 选 chunked 物化访问器；
+    /// 小增量段 → 逐行 `line_shared`；整篇兜底恒 chunked；超限短路清空不物化。
+    /// 撤掉「大包络也走 chunked」的 gate 扩展 → 本测试的第一组 assert 即红（K201 判别）。
+    #[test]
+    fn full_scan_gate_chooses_chunked_on_huge_span() {
+        let limit = 200_000usize;
+        // 整篇兜底（无待编辑段 / multi）→ 恒物化。
+        assert!(use_chunked_full_accessor(100_000, limit, None, false));
+        assert!(use_chunked_full_accessor(100_000, limit, Some((0, 10, 0)), true));
+        // 增量单段：受影响包络 ≥ 半档 → 物化。
+        assert!(
+            use_chunked_full_accessor(100_000, limit, Some((0, 100_000, 0)), false),
+            "整档替换（span=全档）→ 物化"
+        );
+        assert!(
+            use_chunked_full_accessor(100_000, limit, Some((20_000, 80_000, 0)), false),
+            "span=60k ≥ 半档 → 物化"
+        );
+        assert!(
+            use_chunked_full_accessor(100_000, limit, Some((0, 50_000, 0)), false),
+            "span 恰半档 → 物化"
+        );
+        // 增量单段：span < 半档 → 逐行（小编辑物化整档反而浪费）。
+        assert!(
+            !use_chunked_full_accessor(100_000, limit, Some((0, 49_999, 0)), false),
+            "span < 半档 → 逐行"
+        );
+        assert!(!use_chunked_full_accessor(100_000, limit, Some((0, 1_000, 0)), false));
+        // 超限短路清空：一律不物化（引擎不读行）。
+        assert!(!use_chunked_full_accessor(300_000, limit, None, false));
+        assert!(!use_chunked_full_accessor(300_000, limit, Some((0, 200_000, 0)), false));
+        // 小文档（< limit）整篇仍物化（物化成本可忽略）。
+        assert!(use_chunked_full_accessor(1_000, limit, None, false));
+    }
+
+    /// FOLDRX gate 恒等判别式：同一「受影响包络巨大」的增量描述 + 同一 prev 落地结果，
+    /// 用两种访问器（逐行 `line_shared` vs chunked `rope_line_texts` 物化）跑
+    /// `incremental_fold_brackets` → 七份输出逐位恒等（撤「大包络走 chunked」仍绿 = 假绿，
+    /// K201）。大包络 = 整档重排/替换（line_a=0、min_stop=全档、delta=0，无换行增删的
+    /// 「全部替换 test→test666」型增量描述形态）。
+    #[test]
+    fn incremental_big_span_output_identical_between_accessors() {
+        let src = "\
+fn outer() {
+    let x = {
+        inner();
+        more();
+    };
+    /* block { comment */
+    z();
+    // tail }
+    {
+        b1();
+    }
+    end();
+}
+fn after() {
+    tail();
+}";
+        let rope = ropey::Rope::from_str(src);
+        let n = rope.lines_len().max(1);
+        let line_shared_acc = |r: usize| crate::buffer::line_shared(&rope, r);
+        let pending = Some((0usize, n, 0i64));
+        assert!(
+            use_chunked_full_accessor(n, usize::MAX, pending, false),
+            "本恒等用例须落在被扩展的「大包络物化」gate 分支上才有判别力"
+        );
+        // prev = 上次落地结果（替换前整篇扫描）。
+        let prev = full_fold_brackets(line_shared_acc, n);
+        let multi = false;
+        let out_old = incremental_fold_brackets(
+            line_shared_acc,
+            n,
+            usize::MAX,
+            &prev.0,
+            &prev.1,
+            &prev.2,
+            &prev.3,
+            &prev.4,
+            &prev.5,
+            &prev.6,
+            pending,
+            multi,
+        );
+        let lines = crate::rope_ext::rope_line_texts(&rope);
+        let chunked_acc = |r: usize| -> SharedString {
+            match lines.get(r) {
+                Some(lt) => SharedString::from(lt.as_str()),
+                None => SharedString::new_static(""),
+            }
+        };
+        let out_new = incremental_fold_brackets(
+            chunked_acc,
+            n,
+            usize::MAX,
+            &prev.0,
+            &prev.1,
+            &prev.2,
+            &prev.3,
+            &prev.4,
+            &prev.5,
+            &prev.6,
+            pending,
+            multi,
+        );
+        assert_eq!(out_old, out_new, "大包络增量重扫两访问器输出应逐位恒等");
     }
 
     /// 对拍核心：`prev`（上次落地结果，含快照网格）经一次「受影响行段描述

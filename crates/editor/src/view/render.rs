@@ -1404,10 +1404,15 @@ impl CodeEditor {
             hover_fill,
             cx,
         ));
+        // FOLDRX（Task C）：大档「全部替换」后台扫描/提交进行中 → 按钮文案「替换中…」
+        // + 整路置灰（单飞守卫本就防重复触发；此处给用户可见反馈，后台完成/失败复位
+        // `find_replace_all_inflight` 后下一帧恢复。小档同步路径瞬时完成、恒不闪文案）。
+        let replace_all_inflight = self.find_replace_all_inflight;
+        let replace_all_label = if replace_all_inflight { "替换中…" } else { "全部替换" };
         row2 = row2.child(self.find_replace_button(
             "find-replace-all-btn",
-            "全部替换",
-            replace_enabled,
+            replace_all_label,
+            replace_enabled && !replace_all_inflight,
             true,
             fg,
             fg_disabled,
@@ -1477,11 +1482,11 @@ impl CodeEditor {
     }
 
     /// find 卡片「替换 / 全部替换」按钮：文本钮——可用 = 前景色 + 命中标记底（动作感）；
-    /// 禁用（只读/空查询）置灰。点击走 `find_replace_clicked`（单处 / 全部）。
+    /// 禁用（只读/空查询/替换进行中）置灰。点击走 `find_replace_clicked`（单处 / 全部）。
     fn find_replace_button(
         &self,
         id: &'static str,
-        label: &'static str,
+        label: &str,
         enabled: bool,
         all: bool,
         fg: Hsla,

@@ -8,6 +8,15 @@ pub const EDITOR_WRAP_MAX_LINES: usize = 30_000;
 /// [`FOLD_CANDIDATE_FULL_MAX_LINES`]（200k）同量级：≤ 此档的空扫毫秒级、同步
 /// 保持现状逐字节不变（零回归）；越过即后台 + 代际合并（只服务最新 query）。
 pub const FIND_ASYNC_MAX_LINES: usize = 200_000;
+/// 编辑区内「**全部替换**」的**后台化阈值**：文档行数**超过**该值时，「全部替换」
+/// 整链（匹配收集 + 替换产物构建 + undo 文本）下沉后台线程，主线程只做 O(1) 整树
+/// Rope 交换提交（见 `find_goto::start_replace_all_background`）。
+///
+/// **独立于 [`FIND_ASYNC_MAX_LINES`] 且更低**——替换**应用**远比检索重：检索（`find_scan_land`）
+/// 200k 行同步全扫毫秒级可接受；替换应用是 `replace_region` 两次**全档行扫**（行宽直方图
+/// 维护），156k 行 debug ≈3-4s 主线程卡死（用户实测 `大文档测试.rs` 6.1MB / 156,764 行
+/// test→test666 卡死即此）。取 20k：替换应用在 20k 行内同步 <~100ms 可接受；越过即后台。
+pub const REPLACE_ALL_ASYNC_MIN_LINES: usize = 20_000;
 /// 超过该字节数的**文本类文件**（元数据判断，无需读盘）走「后台打开」流水线：
 /// 读盘→归一化→Rope→行宽统计→(md)scan_blocks 全部在后台线程（统计与 scan_blocks
 /// 还并行跑），UI 线程只做 O(1) 装配（`Buffer::from_parts`）。低于此值保持同步打开

@@ -9,6 +9,169 @@ use gpui::{AppContext, Context, HighlightStyle, Window};
 use crate::editor::undo::EditIntent;
 
 use super::CodeEditor;
+use super::document::is_bracket_byte;
+
+/// 把 rope 的一段切片文本 push 进目标 String（单 chunk 借用零拷贝；跨 chunk 拼接兜底）。
+/// 供 [`CodeEditor::build_replace_all_payload`] 后台装配替换产物用（可能在诊断期调用，
+/// 保证不 panic、逐字节与 `slice.to_string()` 一致）。
+fn push_rope_slice(out: &mut String, rope: &ropey::Rope, range: Range<usize>) {
+    let s = rope.slice(range);
+    match s.as_str() {
+        Some(a) => out.push_str(a),
+        None => out.push_str(&s.to_string()),
+    }
+}
+
+/// 大档「find 全部替换」的**后台构建产物**（[`CodeEditor::start_replace_all_background`]
+/// 派后台线程逐件装配，主线程提交零重构建）：新全文 Rope + undo `Edit` 三分量。
+/// 供 [`CodeEditor::build_replace_all_payload`] 产出、[`CodeEditor::finish_replace_all_background`]
+/// （`view/document.rs`）消费——主线程提交只剩 O(1) 整树交换。
+pub(super) struct AsyncReplacePayload {
+    /// 整树交换目标：= 原文 `[..start)` + `new_span` + 原文 `[start+old_span.len())`
+    /// （逐字节恒等于同步小档路径 `apply_edit` 后的全文，判别测试断言）。
+    pub new_text: ropey::Rope,
+    /// 首匹配起点（= undo `Edit.start`，新旧文中均锚定 `new_span` 起点）。
+    pub start: usize,
+    /// 被替换区间旧文（undo 回放文本）：`text_in_range(start..start+old_span.len())`。
+    pub old_span: gpui::SharedString,
+    /// 插入的新文（redo 回放文本；替换串 + 匹配间原文交替拼接）。
+    pub new_span: gpui::SharedString,
+    /// 新文行数（=`new_span` 换行数 + 1，注意行尾换行会产生幻影空行，同 `Buffer` 行模型）；
+    /// 后台算好，主线程提交免一次 O(新文) `matches('\n')` 全扫（新文可达 ~8MB）。
+    pub insert_rows: usize,
+    /// 新文或旧文是否含括号字符（折叠候选/括号配对扫描登记触发）；后台算好（见
+    /// `apply_replace_all_swap`——主线程免两次 O(新文) 字节扫描）。
+    pub has_bracket: bool,
+    /// **惰性撤销**匹配表：逐处命中的**旧坐标**（与 `orig`/`repl` 三件套随替换事务保存；
+    /// 替代旧的 `original_rope` 全文快照——事务不持任何全文 Rope，undo/redo 时后台由
+    /// 活文本 + 三件套重建，用户 126MB 档替换后内存回落 ≈ 活文本 + 匹配表）。
+    pub matches: Vec<Range<usize>>,
+    /// 惰性撤销二：逐处命中的**原文匹配段**（`Box<str>`，与 `matches` 平行；大小写不
+    /// 敏感/正则下命中原段 ≠ 查词，逐段保存才可逐字节重建旧文）。
+    pub orig: Vec<Box<str>>,
+    /// 惰性撤销三：替换串（重建新文时逐段插入）。
+    pub repl: Box<str>,
+}
+
+/// **后台**装配 [`AsyncReplacePayload`]：逐字复刻同步小档路径的「首→末匹配区间重建」
+/// （[`CodeEditor::find_replace_all`] 的 new_span 拼接，匹配间原文保留）——但移到后台
+/// 线程执行（主线程 240k 命中 span 拼接 ≈0.43s → 0），顺带产出整树交换目标 `new_text`
+/// （原文 `[..first)` + `new_span` + 原文 `[last..)`）与 undo 用的 `old_span`（`[first..last]`
+/// 单切片）**以及惰性撤销三件套**（`matches` 旧坐标 + 逐处原文段 `orig` + 替换串 `repl`——
+/// 随替换事务保存，替代旧 `original_rope` 全文快照，见 [`AsyncReplacePayload`]）。
+/// `matches` 须非空（调用方保证）：0 匹配与同词短路由调用方在后台先滤掉。
+/// 构建在后台线程，内存开销（~3× 文档）落在后台栈/堆，主线程零大拷贝。
+pub(super) fn build_replace_all_payload(
+    rope: &ropey::Rope,
+    matches: &[Range<usize>],
+    repl: &str,
+) -> AsyncReplacePayload {
+    let first = matches[0].start;
+    let last = matches[matches.len() - 1].end;
+    // new_span：首→末匹配区间重建（与同步路径同逻辑；匹配间原文保留）。
+    let mut new_span = String::new();
+    let mut prev = first;
+    for m in matches {
+        push_rope_slice(&mut new_span, rope, prev..m.start);
+        new_span.push_str(repl);
+        prev = m.end;
+    }
+    push_rope_slice(&mut new_span, rope, prev..last);
+    // 惰性撤销：逐命中原文段（旧坐标 matches 平行保存；供 undo/redo 后台重建旧文）。
+    let mut orig: Vec<Box<str>> = Vec::with_capacity(matches.len());
+    for m in matches {
+        let mut seg = String::new();
+        push_rope_slice(&mut seg, rope, m.clone());
+        orig.push(seg.into_boxed_str());
+    }
+    // old_span（undo）：被替换区间旧文单切片。
+    let old_span = rope.slice(first..last).to_string();
+    // 行数与括号触发在后台顺带算好（主线程提交免 O(新文) 全扫，见 `apply_replace_all_swap`）。
+    let insert_rows = new_span.matches('\n').count() + 1;
+    let has_bracket = new_span.bytes().any(is_bracket_byte)
+        || old_span.bytes().any(is_bracket_byte);
+    // 整树交换目标：= 原文 [..first) + new_span + 原文 [last..)（逐字节恒等判别）。
+    let mut new_full = String::with_capacity(first + new_span.len() + (rope.len() - last));
+    push_rope_slice(&mut new_full, rope, 0..first);
+    new_full.push_str(&new_span);
+    push_rope_slice(&mut new_full, rope, last..rope.len());
+    AsyncReplacePayload {
+        new_text: ropey::Rope::from(new_full),
+        start: first,
+        old_span: old_span.into(),
+        new_span: new_span.into(),
+        insert_rows,
+        has_bracket,
+        matches: matches.to_vec(),
+        orig,
+        repl: repl.into(),
+    }
+}
+
+/// 惰性撤销的**后台逆重建**（undo）：从「替换后活文本」+ 惰性三件套逐字节还原
+/// 「替换前旧文本」全文 Rope。
+///
+/// 增量映射公式（替换为**非重叠左→右逐处**）：新坐标下第 k 段 repl 的起点
+/// `ns_k = matches[k].start + shift_k`，`shift_k = Σ_{j<k}(repl.len() − orig[j].len())`；
+/// 两侧 inter-match 原文逐字节不变 → 直接切片搬移。逆重建 = `live[..start]` +
+/// Σ(inter-match 段 + orig[k]) + `live` 尾部。逐字节恒等（含大小写/正则命中原段）。
+pub(crate) fn rebuild_undo_rope(
+    live: &ropey::Rope,
+    matches: &[Range<usize>],
+    orig: &[Box<str>],
+    repl: &str,
+    start: usize,
+) -> ropey::Rope {
+    let mut out = String::with_capacity(live.len());
+    // [..start] 前缀（首个命中前原文）逐字节保留（start = matches[0].start）。
+    push_rope_slice(&mut out, live, 0..start);
+    // prev = 上一 repl 段（新坐标）终点；shift = 累计 `repl.len−orig.len`（旧→新偏移）。
+    let mut prev: isize = start as isize;
+    let mut shift: isize = 0;
+    for (k, m) in matches.iter().enumerate() {
+        let orig_len = m.end - m.start;
+        let ns = m.start as isize + shift;
+        if ns > prev {
+            push_rope_slice(&mut out, live, (prev as usize)..(ns as usize));
+        }
+        out.push_str(&orig[k]);
+        shift += repl.len() as isize - orig_len as isize;
+        prev = ns + repl.len() as isize;
+    }
+    if (live.len() as isize) > prev {
+        push_rope_slice(&mut out, live, (prev as usize)..live.len());
+    }
+    ropey::Rope::from(out)
+}
+
+/// 惰性撤销的**后台正向重建**（redo）：从「替换前活文本」+ 惰性三件套逐字节还原
+/// 「替换后新文本」全文 Rope。`matches` 为本事务**旧坐标**（＝ redo 前活文本坐标，
+/// 匹配即在原位、**无需位移**——undo 重建才需要把旧坐标按累计增量映射进新坐标）。
+/// 正向重建 = `old[..start]` + Σ(inter-match 段 + repl) + `old` 尾部；逐字节恒等。
+/// `orig` 仅作对称签名保留（redo 只需 `matches` 的长度 `end-start`，不读原文段）。
+pub(crate) fn rebuild_redo_rope(
+    old: &ropey::Rope,
+    matches: &[Range<usize>],
+    _orig: &[Box<str>],
+    repl: &str,
+    start: usize,
+) -> ropey::Rope {
+    let mut out = String::with_capacity(old.len());
+    // [..start] 前缀（首个命中前原文）逐字节保留（start = matches[0].start）。
+    push_rope_slice(&mut out, old, 0..start);
+    let mut prev: usize = start;
+    for m in matches {
+        if m.start > prev {
+            push_rope_slice(&mut out, old, prev..m.start);
+        }
+        out.push_str(repl);
+        prev = m.end;
+    }
+    if old.len() > prev {
+        push_rope_slice(&mut out, old, prev..old.len());
+    }
+    ropey::Rope::from(out)
+}
 
 // -------------------------------------------------------------------------
 // 编辑区内查找（Ctrl+F / F3 / Shift+F3）——接线层：状态机在 `crate::editor::find`，
@@ -819,17 +982,18 @@ impl CodeEditor {
     /// 整批 = 首匹配起点 → 末匹配终点的**单笔**编辑（单撤销单元，一次 undo 全恢复），
     /// 完成后重扫（版本已变，`fresh_for` 自失效）。只读 / 空查询 / 0 匹配 → no-op。
     ///
-    /// **大档后台化**：文档行数 > [`config::limits::FIND_ASYNC_MAX_LINES`] 时，把
-    /// 「匹配扫描」（重：126MB 秒-十秒级，K219 红线＝用户动作同步路径不得大主线程
-    /// IO/重读）移到后台线程（复用 [`Self::start_find_background`] 的 scan_epoch 代际
+    /// **大档后台化**：替换应用远比检索重（检索同步全扫毫秒级、替换应用是 `replace_region`
+    /// 两次全档行扫 ≈3-4s），故「全部替换」独立走更低的 [`config::limits::REPLACE_ALL_ASYNC_MIN_LINES`]
+    /// 门槛（默认 20k 行）——文档行数**超过**它时，把整链（匹配扫描 + 替换产物构建 +
+    /// undo 文本）移到后台线程（复用 [`Self::start_find_background`] 的 scan_epoch 代际
     /// + 单飞 + rope 零拷贝设施，见 [`Self::start_replace_all_background`]），完成后
-    /// 主线程单笔 Atomic 应用；小档（≤ 阈值）保持**同步**路径逐字节不变（零回归）。
+    /// 主线程单笔 O(1) 整树交换提交；小档（≤ 门槛）保持**同步**路径逐字节不变（零回归）。
     pub(super) fn find_replace_all(&mut self, cx: &mut Context<Self>) {
         if self.readonly || self.find.query.is_empty() {
             return;
         }
-        // 大档走后台：匹配扫描移后台线程（同 find 查词后台化的同一条门槛，口径一致）。
-        if self.buffer.line_count() > config::limits::FIND_ASYNC_MAX_LINES {
+        // 全部替换 → 应用远比检索重：独立低门槛（默认 20k 行），越过即后台整链。
+        if self.buffer.line_count() > config::limits::REPLACE_ALL_ASYNC_MIN_LINES {
             self.start_replace_all_background(cx);
             return;
         }
@@ -905,10 +1069,11 @@ impl CodeEditor {
         let doc_lines = self.buffer.line_count();
         let memo = self.buffer.find_no_special_fold();
         cx.spawn(async move |this, cx| {
-            // 空查询（用户已清空）：结束单飞（不扫不应用）。
+            // 空查询（用户已清空）：结束单飞（不扫不应用），并通知复位「替换中…」按钮态。
             if query.is_empty() {
-                let _ = this.update(cx, |this, _| {
+                let _ = this.update(cx, |this, cx| {
                     this.find_replace_all_inflight = false;
+                    cx.notify();
                 });
                 return;
             }
@@ -972,6 +1137,28 @@ impl CodeEditor {
                     })
                     .await
             };
+            // 同词短路（[C4]）：字面量 + 大小写敏感 + 查词==替换串 → 每个命中必与替换串
+            // 逐字节恒等 → 整档无变化，跳过整树交换与替换后重扫（免「为字面 no-op 再
+            // background 整档重扫一轮」）。仅字面 + 大小写敏感可静态判定（不区分大小写
+            // 时命中可能与原词大小写不同、正则时命中≠模式串，都不能断定无变化）。
+            let noop_repl = !regex && case_sensitive && query == repl;
+            // 后台装配替换产物（新全文 Rope + undo Edit 文本）：主线程 240k 命中 span
+            // 拼接 ≈0.43s + undo old 文本拷贝 → 全部移后台（`build_replace_all_payload`）。
+            // `None` = 0 匹配（与同步路径 no-op 一致）或同词短路（跳过提交）。
+            let payload = cx
+                .background_executor()
+                .spawn({
+                    let rope = rope.clone();
+                    let repl = repl.clone();
+                    let matches = scan.matches;
+                    async move {
+                        if noop_repl || matches.is_empty() {
+                            return None;
+                        }
+                        Some(build_replace_all_payload(&rope, &matches, &repl))
+                    }
+                })
+                .await;
             // 实体 drop（换 tab / 关档）→ `this.update` 失败 → 静默放弃（无泄漏）。
             let _ = this.update(cx, |this, cx| {
                 // 先解单飞再守卫（成败都复位，防标记泄漏）。
@@ -988,24 +1175,17 @@ impl CodeEditor {
                 if !(this.find.open || this.find.visible) {
                     return;
                 }
-                if scan.matches.is_empty() {
-                    return; // 0 匹配 → no-op（与同步路径一致）
-                }
-                // 拼接首匹配起点 → 末匹配终点的「替换后文本」：与原同步路径同一重建
-                // 逻辑，只在代际通过后执行（buffer 未变，偏移仍有效）。
-                let matches = &scan.matches;
-                let first = matches[0].start;
-                let last = matches[matches.len() - 1].end;
-                let mut new_span = String::new();
-                let mut prev = first;
-                for m in matches {
-                    new_span.push_str(&this.buffer.text_in_range(prev..m.start));
-                    new_span.push_str(&repl);
-                    prev = m.end;
-                }
-                new_span.push_str(&this.buffer.text_in_range(prev..last));
-                // 编辑主链（单撤销单元）；完成后重扫（版本已变自失效）。
-                this.insert_edit(first..last, &new_span, EditIntent::Atomic, cx);
+                let Some(payload) = payload else {
+                    // 0 匹配 → no-op；或同词短路 → 整档无变化、跳过提交与重扫。与其他
+                    // 复位路径（空查 :995 / 成功路径 :1107 后）一致：通知一次重绘，防
+                    // 「替换中…」按钮态在 inflight 复位后滞留到下一次无关重绘。
+                    cx.notify();
+                    return;
+                };
+                // 主线程提交（毫秒级）：整树 Rope 交换（O(1)）+ 派生状态定向失效 +
+                // 撤销记录安装（undo 文本已在后台备好，主线程零大拷贝）——替代原
+                // `insert_edit(Atomic)` 的 `replace_region` 两次全档行扫（大档 ≈4.2s）。
+                this.finish_replace_all_background(payload, cx);
                 this.find_scan_land(cx);
                 // 丢弃残留防抖（同同步路径，防把 current 拉回首）。
                 this.find.scan_epoch = this.find.scan_epoch.wrapping_add(1);
@@ -1170,9 +1350,32 @@ impl CodeEditor {
         self.find_replace_text.clone()
     }
 
+    /// 最近一次大档「全部替换」后台化的**主线程提交墙钟**（ms；测试探针）：判别式
+    /// 断言「整树 O(1) 交换」——撤 O(1) 交换改回 `apply_edit_synced`（replace_region
+    /// 两次全行扫）→ 大档升至 ~4.2s → 红。未做过大档替换 = 0。
+    #[cfg(test)]
+    pub(crate) fn test_replace_all_commit_ms(&self) -> f64 {
+        self.replace_all_commit_ms.get()
+    }
+
+    /// 最近一次大档「全部替换」撤销的**整树 Rope 回退墙钟**（ms；测试探针）：判别式
+    /// 断言「O(1) 整树换回」——撤 Rope 回退改回 `replace_region` 重放 → 大档升至
+    /// ~4.1s → 红。未做过大档替换撤销 = 0。
+    #[cfg(test)]
+    pub(crate) fn test_undo_rope_revert_ms(&self) -> f64 {
+        self.undo_rope_revert_ms.get()
+    }
+
     /// 替换按钮可用态（测试探针：只读/空查询 → 禁用断言）。
     pub(crate) fn test_find_replace_allowed(&self) -> bool {
         self.find_replace_allowed()
+    }
+
+    /// 大档「全部替换」单飞在途标志（测试探针：判别「任意一次替换结束后 inflight 必复位
+    /// ——按钮不滞留『替换中…』」，含 0 匹配 / 同词短路的 payload=None 早退路径）。
+    #[cfg(test)]
+    pub(crate) fn test_find_replace_all_inflight(&self) -> bool {
+        self.find_replace_all_inflight
     }
 
     /// 同步执行单处替换（测试探针：等价「替换」按钮点击）。

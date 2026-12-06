@@ -10,6 +10,7 @@
 //!   拷贝累计），双双超出丢最早；单条超限大事务至少保留一条（防空栈失守）。
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use crate::editor::buffer::Edit;
@@ -61,6 +62,21 @@ pub fn should_merge_undo(intent: EditIntent, adjacent: bool, since_last_ms: u64,
         && since_last_ms < UNDO_GROUP_MS.as_millis() as u64
 }
 
+/// 大档「find 全部替换」事务的**几何元数据**：整树交换所改动区间 = `[start, start+old_len)`
+/// （旧坐标）↔ `[start, start+new_len)`（新坐标）。替换事务的 `Edit` 已**瘦身**（old/new
+/// 近全文置空，见 [`crate::editor::buffer::Buffer::replace_text_full`]），导出 undo/redo 的
+/// `last_edit` / 折叠同步 bounding box 据此推导，不再依赖 Edit 文本长度。普通编辑 = `None`
+/// （既有逐 edit 重放路径零回归）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReplaceMeta {
+    /// 首匹配起点（旧/新坐标中均锚定替换区间起点）。
+    pub start: usize,
+    /// 被替换区间旧文长度（= 后台 `old_span.len()`）。
+    pub old_len: usize,
+    /// 插入的新文长度（= 后台 `new_span.len()`）。
+    pub new_len: usize,
+}
+
 /// 一个已提交的撤销/重做单元。
 #[derive(Clone, Debug)]
 pub struct Transaction {
@@ -70,6 +86,63 @@ pub struct Transaction {
     pub before: (usize, usize),
     /// 事务结束后的选区 `(anchor, head)`。
     pub after: (usize, usize),
+    /// 大档「find 全部替换」专用：**替换前全文 Rope 快照**（O(1) Arc 克隆）。`Some` 时
+    /// 撤销应做**整树 Rope 回退**（主线程 O(1) 字段交换，见
+    /// `view/editing.rs::undo` + `Buffer::restore_rope_snapshot`），而非逐 edit `undo_edit`
+    /// 重放 `replace_region`（大档两次全档行扫 ≈4.1s 卡顿同源）。仅替换事务置位；
+    /// 普通编辑 = `None`（既有重放路径不变，零回归）。
+    pub revert_text: Option<ropey::Rope>,
+    /// 大档「find 全部替换」专用：**重做目标 = 替换后的新全文 Rope**（提交时
+    /// `self.buffer.text().clone()` O(1) Arc 共享——替换后 buffer 活文本即它，零新增物化）。
+    /// undo 后 buffer 换成旧文，redo 分支据此整树换回（镜像 revert 分支）。
+    /// 仅替换事务置位；普通编辑 = `None`（既有重放路径不变，零回归）。
+    pub redo_text: Option<ropey::Rope>,
+    /// 大档「find 全部替换」专用：替换区间几何元数据（见 [`ReplaceMeta`]）。仅替换事务
+    /// 置位；普通编辑 = `None`。
+    pub replace_meta: Option<ReplaceMeta>,
+    /// 大档「find 全部替换」**惰性撤销**匹配表：逐处命中的**旧坐标**（与
+    /// [`Self::replace_orig`]/[`Self::replace_repl`] 三件套可在任意时刻逐字节重建
+    /// undo/redo 目标全文——用户 126MB 档替换后内存从「随次数涨 2×/3× 全文 Rope」回落到
+    /// 「≈ 活文本 + 匹配表（KB）」）。`Some` ⇔ 替换事务（惰性三件套同时 Some）；普通编辑 =
+    /// `None`。undo/redo 在 `view/editing.rs` 据此**后台逆/正向重建**全文 → 主线程 O(1)
+    /// 整树换装（`Buffer::restore_rope_snapshot`），重建基准 = 弹出时 buffer 活文本。
+    pub replace_matches: Option<Vec<Range<usize>>>,
+    /// 惰性撤销二：逐处命中的**原文匹配段**（`Box<str>`，与 [`Self::replace_matches`] 平行）。
+    /// 大小写不敏感 / 正则查找下命中原段 ≠ 查词（如 "Test"/"TEST"），须逐段保存才能
+    /// 逐字节重建旧文（仅存 `old_query` 会丢大小写/正则信息 → 重建失真）。
+    pub replace_orig: Option<Vec<Box<str>>>,
+    /// 惰性撤销三：替换串（重建新文时逐段插入）。
+    pub replace_repl: Option<Box<str>>,
+}
+
+impl Transaction {
+    /// 该事务在撤销栈中的「真正」常驻字节：
+    /// - 普通编辑 = 每条 `Edit` 的 `old_text.len() + new_text.len()` 全量拷贝累计；
+    /// - 大档替换（惰性）= 瘦身 `Edit`（空文本，0） + 匹配表（`matches.len() × 16B`）
+    ///   + 逐段原文 + 替换串——**不再持有任何全文 Rope**（`revert_text`/`redo_text`
+    ///   对替换路径恒 `None`；此处仍计入仅防其余 legacy 路径设值）。
+    pub fn retained_bytes(&self) -> usize {
+        let edits: usize = self
+            .edits
+            .iter()
+            .map(|e| e.old_text.len() + e.new_text.len())
+            .sum();
+        let ropes = self
+            .revert_text
+            .as_ref()
+            .map(ropey::Rope::len)
+            .unwrap_or(0)
+            + self.redo_text.as_ref().map(ropey::Rope::len).unwrap_or(0);
+        let lazy = match (&self.replace_matches, &self.replace_orig, &self.replace_repl) {
+            (Some(m), Some(o), Some(r)) => {
+                m.len() * std::mem::size_of::<Range<usize>>()
+                    + o.iter().map(|s| s.len()).sum::<usize>()
+                    + r.len()
+            }
+            _ => 0,
+        };
+        edits + ropes + lazy
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -77,6 +150,17 @@ struct PendingTx {
     intent: EditIntent,
     edits: Vec<Edit>,
     before: (usize, usize),
+    /// 同 [`Transaction::revert_text`]：未提交事务里暂存的大档替换旧全文快照。
+    revert_text: Option<ropey::Rope>,
+    /// 同 [`Transaction::redo_text`]：未提交事务里暂存的大档替换新全文快照。
+    redo_text: Option<ropey::Rope>,
+    /// 同 [`Transaction::replace_meta`]：未提交事务里暂存的大档替换几何元数据。
+    replace_meta: Option<ReplaceMeta>,
+    /// 同 [`Transaction::replace_matches`] / `replace_orig` / `replace_repl`：未提交事务里
+    /// 暂存的大档替换**惰性三件套**（匹配表 + 逐段原文 + 替换串；不持全文 Rope）。
+    replace_matches: Option<Vec<Range<usize>>>,
+    replace_orig: Option<Vec<Box<str>>>,
+    replace_repl: Option<Box<str>>,
 }
 
 /// 撤销栈。文本本身的回放由调用方用 [`crate::editor::buffer::Buffer`] 的
@@ -127,6 +211,12 @@ impl UndoManager {
             intent,
             edits: Vec::new(),
             before,
+            revert_text: None,
+            redo_text: None,
+            replace_meta: None,
+            replace_matches: None,
+            replace_orig: None,
+            replace_repl: None,
         });
         false
     }
@@ -141,6 +231,12 @@ impl UndoManager {
                 intent: EditIntent::Atomic,
                 edits: Vec::new(),
                 before: (0, 0),
+                revert_text: None,
+                redo_text: None,
+                replace_meta: None,
+                replace_matches: None,
+                replace_orig: None,
+                replace_repl: None,
             });
         }
 
@@ -177,8 +273,64 @@ impl UndoManager {
             intent,
             edits: vec![edit],
             before,
+            revert_text: None,
+            redo_text: None,
+            replace_meta: None,
+            replace_matches: None,
+            replace_orig: None,
+            replace_repl: None,
         });
         self.last_edit_at = Some(Instant::now());
+    }
+
+    /// 大档「find 全部替换」专用：把**替换前全文 Rope 快照**挂到当前未提交事务上
+    /// （调用方须在 `push_edit` 后**同一同步块**内调用——此时 pending 必为本替换事务；
+    /// 随事务提交/撤销一路携带）。撤销时据此做 O(1) 整树回退而非重放 `replace_region`。
+    /// ⚠️ 已被 [`Self::attach_replace_lazy`] 取代（惰性撤销：不持全文 Rope，只持匹配表）。
+    /// 保留此 API 仅为向后兼容（普通编辑恒不调用；替换路径一律走惰性三件套）。
+    pub fn attach_revert_text(&mut self, rope: ropey::Rope) {
+        if let Some(p) = self.pending.as_mut() {
+            p.revert_text = Some(rope);
+        }
+    }
+
+    /// 大档「find 全部替换」专用：把**重做目标新全文 Rope**挂到当前未提交事务上
+    /// （调用方须在 `attach_revert_text` 同块调用；提交时 = buffer 活文本 O(1) Arc 克隆，
+    /// 与 buffer 共享全部 chunk、零新增物化）。重做时据此做 O(1) 整树换回（镜像 revert）。
+    /// ⚠️ 已被 [`Self::attach_replace_lazy`] 取代（见 `attach_revert_text` 注）。
+    pub fn attach_redo_text(&mut self, rope: ropey::Rope) {
+        if let Some(p) = self.pending.as_mut() {
+            p.redo_text = Some(rope);
+        }
+    }
+
+    /// 大档「find 全部替换」**惰性撤销三件套**：把匹配表（旧坐标）+ 逐处原文匹配段 +
+    /// 替换串挂到当前未提交事务上（调用方须在 `push_edit` 后同一同步块内调用；均后台
+    /// 算好、KB 级，随事务提交/撤销携带）。**不持任何全文 Rope**——undo/redo 时后台
+    /// 由「当前活文本 + 三件套」重建目标全文 → 主线程 O(1) 整树换装
+    /// （`view/editing.rs::start_lazy_apply`），用户 126MB 档替换后内存回落 ≈ 活文本 +
+    /// 匹配表。`matches` 为**旧坐标**逐处命中，`orig` 与 `matches` 平行（大小写/正则
+    /// 下命中原段 ≠ 查词，逐段保存才可逐字节重建），`repl` = 替换串。
+    pub fn attach_replace_lazy(
+        &mut self,
+        matches: Vec<Range<usize>>,
+        orig: Vec<Box<str>>,
+        repl: Box<str>,
+    ) {
+        if let Some(p) = self.pending.as_mut() {
+            p.replace_matches = Some(matches);
+            p.replace_orig = Some(orig);
+            p.replace_repl = Some(repl);
+        }
+    }
+
+    /// 大档「find 全部替换」专用：把替换区间**几何元数据**挂到当前未提交事务上
+    /// （同附调用块）。编辑文本已瘦身，undo/redo 整树分支的 bounding box / 折叠同步
+    /// 由 [`ReplaceMeta`] 推导（见 `editor/src/view/editing.rs::undo/redo`）。
+    pub fn attach_replace_meta(&mut self, meta: ReplaceMeta) {
+        if let Some(p) = self.pending.as_mut() {
+            p.replace_meta = Some(meta);
+        }
     }
 
     /// 按意图尝试把 `next` 并入 `last`（纯几何判定）：可并入返回合并后的 `last`。
@@ -252,38 +404,43 @@ impl UndoManager {
             return;
         }
         let after = after.unwrap_or_else(|| {
-            let last = pending.edits.last().expect("非空");
-            let pos = last.start + last.new_text.len();
-            (pos, pos)
+            if let Some(m) = pending.replace_meta {
+                // 替换事务：Edit 已瘦身（new_text 空）→ 末尾由几何元数据推导（= 新坐标
+                // 区间终点），否则会回退成 `start`、redo 恢复选区错位。
+                (m.start + m.new_len, m.start + m.new_len)
+            } else {
+                let last = pending.edits.last().expect("非空");
+                let pos = last.start + last.new_text.len();
+                (pos, pos)
+            }
         });
         let tx = Transaction {
             intent: pending.intent,
             edits: pending.edits,
             before: pending.before,
             after,
+            // 大档替换惰性三件套 / 快照随事务携带（O(1) Arc 克隆）；普通事务恒 None。
+            revert_text: pending.revert_text,
+            redo_text: pending.redo_text,
+            replace_meta: pending.replace_meta,
+            replace_matches: pending.replace_matches,
+            replace_orig: pending.replace_orig,
+            replace_repl: pending.replace_repl,
         };
         self.undo_stack.push_back(tx);
         if self.undo_stack.len() > MAX_UNDO_TXS {
             // 丢最早：VecDeque 删头 O(1)（原 Vec::remove(0) 是 O(cap) 整段搬移）。
             self.undo_stack.pop_front();
         }
-        // 字节上限（累计每条 Edit 的 old+new 全量拷贝）：与事务数 cap 同口径，
-        // 超限从最旧逐出；单条超限大事务至少保留一条（防空栈失守）。
-        let mut total: usize = self
-            .undo_stack
-            .iter()
-            .flat_map(|t| t.edits.iter())
-            .map(|e| e.old_text.len() + e.new_text.len())
-            .sum();
+        // 字节上限（累计每条事务的 `retained_bytes`——普通编辑 = Edit 的 old+new 全量
+        // 拷贝；大档替换（惰性）= 瘦身 Edit(0) + 匹配表 + 逐段原文 + 替换串（KB/MB 级，
+        // **不含全文 Rope**）；若照旧只记 Edit 文本，瘦身后大替换记 0 字节 → cap 不再
+        // 驱逐、多条大替换累积）：与事务数 cap 同口径，超限从最旧逐出；单条超限大事务
+        // 至少保留一条。
+        let mut total: usize = self.undo_stack.iter().map(Transaction::retained_bytes).sum();
         while total > UNDO_BYTE_CAP && self.undo_stack.len() > 1 {
             if let Some(evicted) = self.undo_stack.pop_front() {
-                total = total.saturating_sub(
-                    evicted
-                        .edits
-                        .iter()
-                        .map(|e| e.old_text.len() + e.new_text.len())
-                        .sum(),
-                );
+                total = total.saturating_sub(evicted.retained_bytes());
             }
         }
         self.redo_stack.clear();
@@ -327,6 +484,21 @@ impl UndoManager {
         self.pending = None;
         self.cooperative = false;
         self.last_edit_at = None;
+    }
+
+    /// 测试/诊断用（只读探针，非生产路径）：undo 栈当前事务数。
+    pub fn test_undo_tx_count(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    /// 测试/诊断用（只读探针，非生产路径）：是否存在滞留 pending 事务。
+    pub fn test_undo_pending_exists(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    /// 测试/诊断用（只读探针，非生产路径）：克隆当前 undo 栈。
+    pub fn test_undo_stack_cloned(&self) -> Vec<Transaction> {
+        self.undo_stack.iter().cloned().collect()
     }
 }
 

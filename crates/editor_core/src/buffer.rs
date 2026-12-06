@@ -732,6 +732,51 @@ impl Buffer {
         self.replace_region(range, new_text)
     }
 
+    /// 整树换装共同内核（前向替换 / 撤销 Rope 回退共用）：O(1) 字段交换 + 版本推进 +
+    /// 清「纯尾追加」+ 行宽统计转抽样占位（真全量由后台 `compute_line_stats → apply_stats`
+    /// 补齐）。
+    fn swap_rope(&mut self, new_text: Rope) {
+        self.text = new_text;
+        self.version += 1;
+        self.tail_append = None; // 整树换装 = 非尾部追加变更（同 `replace_region` 语义）
+        // 行宽统计：新全文未做全量重扫 → 抽样占位（O(行数/256)）+ stats_pending，
+        // 真全量由后台 `compute_line_stats → apply_stats`（已编辑守卫）O(1) 校正。
+        let (mx, hist) = sample_line_stats(&self.text);
+        self.max_line_chars = mx;
+        self.line_width_histogram = hist;
+        self.stats_pending = true;
+    }
+
+    /// 大档「find 全部替换」撤销的 **O(1) 整树回退**：把全文直接换回事务保存的旧 Rope
+    /// 快照（[`crate::editor::undo::Transaction::revert_text`]），替代 `undo_edit` 对
+    /// 大替换重放 `replace_region` 的两次全档行扫（≈4.1s 主线程卡顿）。行宽统计转抽样
+    /// 占位由后台补齐，派生状态失效由视图 `undo` 处理。
+    pub fn restore_rope_snapshot(&mut self, original: Rope) {
+        self.swap_rope(original);
+    }
+
+    /// 大档「find 全部替换」后台化路径的**主线程提交**：把整树整体替换为后台线程
+    /// 建好的新 Rope（O(1) 字段交换，**绝不做** [`Self::replace_region`] 的应用期两次
+    /// 全档行扫——即「旧行宽全扫 + 新行宽全扫」的 O(全部行) 主线程重活，那是大档
+    /// replace-all 卡顿根因，见 `tests/find_replace_probe.rs`），行宽统计转**抽样占位**
+    /// （`stats_pending`）由既有 `compute_line_stats → apply_stats` 后台补齐（对齐大档
+    /// 打开同款通融语义），返回可逆 `Edit`。**Edit 已瘦身**：old/new 近全文（随文档线性
+    /// 2× 常驻）**不再随 Edit 保持**——整树 undo/redo 走
+    /// [`crate::editor::undo::Transaction`] 的 `revert_text`/`redo_text` Rope 快照（O(1)
+    /// Arc），重放几何由 [`crate::editor::undo::ReplaceMeta`] 推导；普通编辑（
+    /// [`Self::replace_region`]）的 Edit 文本语义不受影响。调用方（视图
+    /// `apply_edit_synced` 同款派生失效，见 `view/document.rs::finish_replace_all_background`）
+    /// 负责派生状态定向失效 + 安装撤销记录（含 `attach_revert_text`/`attach_redo_text`/
+    /// `attach_replace_meta`）。
+    pub fn replace_text_full(&mut self, new_text: Rope, start: usize) -> Edit {
+        self.swap_rope(new_text);
+        Edit {
+            start,
+            old_text: SharedString::new_static(""),
+            new_text: SharedString::new_static(""),
+        }
+    }
+
     /// 撤销：把 `inserted_range` 还原为 `old_text`。
     pub fn undo_edit(&mut self, edit: &Edit) {
         let ir = edit.inserted_range();

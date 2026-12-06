@@ -597,6 +597,10 @@ impl Highlighter {
         let version = buffer.version();
         // WY_TRACE breakdown：语法高亮窗口解析段（命中/扩展/编辑增量/整段重解析）。
         let _t_hl = crate::prof::begin();
+        // VUICK_DIAG 临时打点（真机取证用，默认零开销）：大档「全部替换」后首帧
+        // 高亮窗口请求的耗时与解析跨度（判别 142s 全档重解析回归 vs 有界重锚 ~280ms）。
+        let _diag_hl = std::env::var_os("VUICK_DIAG")
+            .map(|_| (std::time::Instant::now(), self.lines.len(), self.base));
 
         // 全部可变操作集中在 prepare（命中 / 扩展 / 编辑增量 / 整段重解析），
         // 结束后才借 `self.lines` 返回切片——避免「返回切片潜伏借用」与可变操作冲突。
@@ -606,6 +610,14 @@ impl Highlighter {
         let rel = lo - self.base;
         let need = hi - lo + 1;
         crate::prof::end("ed.hl_window", _t_hl);
+        if let Some((_t0, old_len, old_base)) = _diag_hl {
+            eprintln!(
+                "[HL-DIAG] lo={lo} hi={hi} cache_old=({old_base},+{old_len}) cache_now=(base={},+{}) 全档={line_count} 行 耗时={:.1}ms (W=1 逐行; W=0 有界重锚优先)",
+                self.base,
+                self.lines.len(),
+                _t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         &self.lines[rel..rel + need]
     }
 
@@ -724,7 +736,7 @@ impl Highlighter {
             // 上一行保存点 `min_row-1` 不存在，用全新 ParseState 会丢多行注释/字符串
             // 作用域，此时落 full_reparse（从 lo-lookback 重建，上下文完整，与原实现一致）。
             let reenter = min_row;
-            let ok = self.reparse_after_edit(buffer, reenter, hi, min_row, tail_new, delta);
+            let ok = self.reparse_after_edit(buffer, lo, reenter, hi, min_row, tail_new, delta);
             if ok && self.covered(lo, hi) {
                 self.gated_version = version;
                 self.dirty = None;
@@ -855,10 +867,15 @@ impl Highlighter {
     ///   （尾部，内容同位移旧行）。
     /// - 收敛是**充分**的：编辑跨已全重解析（`r+1 ≥ tail_new`）⇒ 其下全是内容未变的
     ///   尾部行；本行与旧缓存一致 ⇒ 同解析器 + 相同后续行 → 输出逐行确定，故下方不变。
-    /// - 不收敛则一直重解析到 `hi`（最坏 = 整窗，等价旧实现）。
+    /// - **两守卫（`mem::take` 之前，返回 false 时状态未动）**：增量需逐行跨越整段
+    ///   才能到窗口（编辑点远离 `lo`）或收敛判据不可达（最早可判定行越出 `hi` /
+    ///   `shift` 越出旧缓存）时**放弃增量**，返回 false 让上层落 D 有界重锚——否则
+    ///   一直重解析到 `hi`（整篇替换下 hi = 全档底，find 全部替换真机卡死根因）。
+    /// - `lo`：当前请求可视窗顶（仅守卫 1 距离判定用，与增量本身无关）。
     fn reparse_after_edit(
         &mut self,
         buffer: &Buffer,
+        lo: usize,
         reenter: usize,
         hi: usize,
         min_row: usize,
@@ -868,12 +885,37 @@ impl Highlighter {
         let Some(syntax) = self.syntax else {
             return false;
         };
+        // 守卫 1：编辑点（`reenter`）须离开口请求窗口（`lo`）足够近。整篇替换后
+        // edit 点仍在文档头、视口却被 `reveal_caret()` 跳到文档末尾 → 增量要逐行
+        // 跨越整段才能到窗口、且通常不可收敛（见守卫 2）——增量无意义，直接放弃。
+        // `reenter` 在 `lo` 之上/之下两侧都用绝对距离判（越出单帧同步预算即放弃）。
+        if (lo as i64 - reenter as i64).unsigned_abs() > EXTEND_SYNC_BUDGET_ROWS as u64 {
+            return false;
+        }
+        // 守卫 2：收敛判据不可达。最早可能触发收敛判定的行（`r+1 ≥ tail_new` 的最早
+        // `r`）若已越出请求窗底 `hi`（循环走完 `reenter..=hi` 也到不了判定 → 恒不收敛，
+        // 白逐行解析整段）；或该行经 `shift` 已越出旧缓存上界（`shift` 对 `r ≥ min_row`
+        // 单调不减 → 后行只更远 → 恒不收敛）。任中命中即 return false，避免逐行解析到
+        // `hi`（整篇替换下 hi = 全档底 = 142s 卡死，探针 507.8×）。
+        let old_base = self.base;
+        let old_len = self.lines.len();
+        let r_first = reenter.max(tail_new.saturating_sub(1));
+        if r_first > hi {
+            return false;
+        }
+        let shift_r_first = if r_first < min_row {
+            r_first as i64
+        } else {
+            r_first as i64 - delta
+        };
+        if shift_r_first >= old_base as i64 + old_len as i64 {
+            return false;
+        }
+
         let dark = self.dark;
         // 整体取出旧缓存（重建期间不能借用 self）。
         let old_lines = std::mem::take(&mut self.lines);
         let old_saves = std::mem::take(&mut self.saves);
-        let old_base = self.base;
-        let old_len = old_lines.len();
 
         // 恢复 `reenter` 前一行的解析状态（reenter == base → 全新状态）。
         let mut parser = if reenter == old_base {
@@ -1132,6 +1174,105 @@ mod tests {
             color_segments,
             "换装后顶部窗口颜色应与挂载期一致"
         );
+    }
+
+    /// P6 判别修复：大档「find 全部替换」后编辑点（`min_row`/`reenter`）仍在文档头、
+    /// 视口却被 `reveal_caret()` 跳到文档末尾 → `reparse_after_edit` 从首行逐行解析到
+    /// 文档底且**永不收敛**（最早可判定行 `shift(r_first)` 已越出旧缓存上界）→ find
+    /// 全部替换真机卡死根因（探针 `tests/find_replace_probe.rs::probe_replace_all_highlight_swap_anchor`：
+    /// 现行编辑增量 142069ms vs 有界重锚 280ms，507.8×）。
+    /// 修复：`reparse_after_edit` 加两守卫（编辑点远离请求窗口 / 收敛判据不可达）任中
+    /// 命中即 return false → 上层落 D 有界重锚（O(窗口+回看)，约 280ms）。
+    /// **判别式（K201）：撤掉守卫 = 红**——整篇替换后请求文档底部窗口，走了旧增量
+    /// 路径（`test_reparse_count` 不 +1 = 1）且缓存撑成近似全档（≈整档行数，越界）；
+    /// 带守卫走增量被否决 → D 整段重解析（计数 +1 = 2）、缓存有界（≤窗口+回看+余量）。
+    #[test]
+    fn replace_all_jump_to_end_bounded_reanchor_not_full_scan() {
+        // ~300 行 rust；前几行含跨行块注释/多行字符串（接近真实换装内容形态）。
+        let head = "\
+// 开头块注释
+/* 跨行块注释
+   line2 */
+static _S: &str = \"多行
+字符串\";
+";
+        let body = (0..293)
+            .map(|i| format!("fn f_{i}() {{ let t = \"x{i}\"; /* c{i} */ t }}\n"))
+            .collect::<String>();
+        let doc = format!("{head}{body}");
+        let mut buffer = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        // 点前顶部缓存（warm 预热 → 计数 1）。
+        let _ = hl.highlight_window(&buffer, 0, 100, 16).to_vec();
+        assert_eq!(hl.test_reparse_count(), 1, "顶部缓存应整窗重解析 1 次");
+        let old_cache_len = hl.test_cache_len();
+        // 模拟整篇替换：首匹配行起始偏移 → 末匹配行后行起始偏移，替换成**同换行数**
+        // 文本（净行增量 delta = 0、内容全档改变）——生产 find 全部替换（替换行数相同）。
+        let first_row = 2usize;
+        let last_row = buffer.line_count() - 2; // ≈ 296（末行幻影空行为 line_count-1）
+        let repl_lines = (first_row..=last_row)
+            .map(|i| format!("fn g_{i}() {{ let y = {i}; y * 3 }} // rr\n"))
+            .collect::<String>();
+        buffer.apply_edit(
+            buffer.line_start(first_row)..buffer.line_start(last_row + 1),
+            &repl_lines,
+        );
+        debug_assert_eq!(
+            repl_lines.matches('\n').count(),
+            buffer.line_count() - first_row - 1,
+            "替换应保持行数不变（delta=0）"
+        );
+        // 生产 dirty 口径（document.rs:869）：tail_new = min_row + insert_rows。
+        let insert_rows = 1 + repl_lines.matches('\n').count();
+        let tail_new = first_row.saturating_add(insert_rows);
+        hl.set_dirty(Some((first_row, tail_new, 0)));
+        // 请求文档底部窗口（视口跳到文档末尾）。lo 取「缓存底 −116 行」而非最边缘，
+        // 让旧顶部缓存在 `prepare_window` 容量自愈阈值之下（`lines.len() ≤ 2×needed`），
+        // 否则自愈先把 base 顶到 `min_row` 之上、B 分支不可达 → 测不到守卫（假绿）。
+        let lo = buffer.line_count() - 116;
+        let hi = buffer.line_count() - 1;
+        let _ = hl.highlight_window(&buffer, lo, hi, 16).to_vec();
+        // 判别：带守卫 → D 有界重锚（计数 +1）且缓存有界（绝不为 ≈全档）。
+        assert_eq!(
+            hl.test_reparse_count(),
+            2,
+            "整篇替换后跳底应落 D 整段重解析（计数 +1；撤守卫走增量则仍为 1 → 红）"
+        );
+        let bound = (hi - lo + 1).saturating_add(16).saturating_add(8);
+        assert!(
+            hl.test_cache_len() <= bound,
+            "跳底后缓存应有界（≤ 窗口+回看+余量 {bound}，实际 {}，旧缓存 {}，全档 {}）",
+            hl.test_cache_len(),
+            old_cache_len,
+            buffer.line_count()
+        );
+    }
+
+    /// P6 对照组（防过度修复回归正常小编辑）：同 hl 建缓存后普通单行编辑（编辑点在
+    /// 窗口内、收敛可达）→ 编辑增量仍走增量路径（`test_reparse_count` **不**因此 +1），
+    /// 两守卫不得误伤小编辑。若此处误触发说明守卫太宽，需精修边界。
+    #[test]
+    fn small_edit_still_uses_incremental_path() {
+        let doc = (0..300)
+            .map(|i| format!("fn f_{i}() {{ let t = \"x{i}\"; t }}\n"))
+            .collect::<String>();
+        let mut buffer = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        let _ = hl.highlight_window(&buffer, 0, 100, 16).to_vec();
+        assert_eq!(hl.test_reparse_count(), 1, "顶部缓存应整窗重解析 1 次");
+        // 单行编辑（第 5 行，同换行数 → delta=0），编辑点在窗口内、收敛可达。
+        let row = 5usize;
+        buffer.apply_edit(buffer.line_start(row)..buffer.line_start(row + 1), "fn changed() {}\n");
+        hl.set_dirty(Some((row, row + 1, 0)));
+        let runs = hl.highlight_window(&buffer, 0, 100, 16).to_vec();
+        assert_eq!(
+            hl.test_reparse_count(),
+            1,
+            "小编辑应仍走编辑增量（计数不 +1）——守卫不得误伤"
+        );
+        assert_eq!(runs.len(), 101, "窗口行数不变");
     }
 
     /// P5 回归：大 `.rs` 打开首帧不再整窗同步解析（"先空白→才加载"根因）。空缓存 +

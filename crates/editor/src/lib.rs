@@ -65,6 +65,8 @@ mod tests;
 pub use editor_core::{Buffer, Edit, Selection, EditIntent, Transaction, UndoManager};
 #[allow(unused_imports)]
 pub use view::{CodeEditor, EditorEvent};
+#[allow(unused_imports)]
+pub(crate) use view::{rebuild_redo_rope, rebuild_undo_rope};
 
 #[allow(unused_imports)]
 pub(crate) use view::merge_highlights;

@@ -22,6 +22,12 @@ use crate::editor::markdown::MarkdownDecor;
 use crate::editor::rope_ext::RopeExt;
 use crate::editor::undo::{EditIntent, UndoManager};
 use crate::editor::{Buffer, Selection};
+use super::find_goto::AsyncReplacePayload;
+
+/// 字节是否为折叠候选/括号配对的扫描触发字符（括号字符：行内含它们才登记后台重扫）。
+pub(super) fn is_bracket_byte(b: u8) -> bool {
+    matches!(b, b'{' | b'}' | b'(' | b')' | b'[' | b']')
+}
 
 impl CodeEditor {
     /// 创建编辑器（空文档）。
@@ -133,6 +139,11 @@ impl CodeEditor {
             find: crate::editor::find::FindOverlay::default(),
             find_async_inflight: false,
             find_replace_all_inflight: false,
+            lazy_replace_inflight: false,
+            #[cfg(test)]
+            replace_all_commit_ms: Cell::new(0.0),
+            #[cfg(test)]
+            undo_rope_revert_ms: Cell::new(0.0),
             _find_sub: None,
             find_match_bg: ui::theme::Theme::light().colors.editor_find_match_bg.into(),
             find_current_bg: ui::theme::Theme::light()
@@ -518,15 +529,19 @@ impl CodeEditor {
         }
         self.scan_dirty_edit = false;
         let rope = self.buffer.text();
-        // 与生产 `refresh_fold_brackets`（editing.rs refresh_fold_brackets 分支）同款守卫：
-        // 仅「无待编辑段或累计多段」且「行数 ≤ 扫描上限」时才一次 chunk 物化 + 索引访问器
-        // （消除逐行 `line_shared` 的 `slice_line` 下降税）；增量单段或超限回落逐行
-        // `line_shared`（维持「增量路径绝不物化」）。输出集合逐位不变（fold.rs 恒等测试护），
-        // 让同步落地测试覆盖与生产同构的两条分支。
+        // 与生产 `refresh_fold_brackets`（editing.rs refresh_fold_brackets 分支）共用同一
+        // 访问器 gate（`use_chunked_full_accessor`，P2 + FOLDRX 扩展）：整篇兜底或增量
+        // 受影响包络巨大（大档替换后 dirty 覆盖大部分文档）→ 一次 chunk 物化 + 索引
+        // 访问器（消除逐行 `line_shared` 的 `slice_line` 下降税）；小增量单段或超限回落
+        // 逐行 `line_shared`（维持「小增量段绝不物化」）。输出集合逐位不变（fold.rs 恒等
+        // 测试护），让同步落地测试覆盖与生产同构的两条分支。
         let (folds, brackets, bracket_chars, nfb, npb, nfsnaps, nbsnaps, was_incremental) =
-            if (self.scan_pending_edit.is_none() || self.scan_multi_edit)
-                && self.row_count <= SCAN_LIMIT
-            {
+            if crate::editor::fold::use_chunked_full_accessor(
+                self.row_count,
+                SCAN_LIMIT,
+                self.scan_pending_edit,
+                self.scan_multi_edit,
+            ) {
                 let lines = crate::editor::rope_ext::rope_line_texts(rope);
                 let line = crate::editor::rope_ext::line_texts_accessor(&lines);
                 crate::editor::fold::compute_fold_brackets(
@@ -820,6 +835,140 @@ impl CodeEditor {
         edit
     }
 
+    /// 大档「find 全部替换」后台化路径的**主线程核心交换**：把后台建好的新全文 Rope
+    /// **整树交换**（O(1) 字段交换，见 [`Buffer::replace_text_full`]）+ 派生状态**定向失效**
+    /// ——逐项对等 [`Self::apply_edit_synced`]（高亮增量 / 折叠同步 / 段表失效 / 括号
+    /// 扫描登记），但**不做** `replace_region` 的应用期两次全档行扫（后台已建好新文；
+    /// 行宽统计转抽样占位由 `ensure_stats_completed` 后台补齐，对齐大档打开通融语义）。
+    /// 返回可逆 `Edit`（撤销/重做文本已在后台备好，主线程零大拷贝）。调用方
+    /// （[`Self::finish_replace_all_background`]）负责撤销事务/选区/查找失效/通知尾部。
+    fn apply_replace_all_swap(&mut self, payload: AsyncReplacePayload) -> crate::editor::buffer::Edit {
+        let dbg = std::env::var_os("RPX_DEBUG").map(|_| std::time::Instant::now());
+        let prev_rows = self.row_count;
+        // 编辑前受影响行跨度（buffer 尚未交换，偏移仍锚旧文，供折叠同步/高亮增量登记）。
+        let line_a = self.buffer.line_of_offset(payload.start);
+        let line_b = self.buffer.line_of_offset(payload.start + payload.old_span.len());
+        if let Some(t) = dbg {
+            eprintln!("[RPX] line_of_offset {:?}ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
+        // 整树交换 + 版本推进 + 行宽统计抽样占位（O(1)，无全行扫）。
+        let edit = self.buffer.replace_text_full(payload.new_text, payload.start);
+        if let Some(t) = dbg {
+            eprintln!("[RPX] replace_text_full {:?}ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
+        self.row_count = self.buffer.line_count().max(1);
+        // 高亮增量登记（同 apply_edit_synced）：受影响行段 [line_a, line_a+insert_rows)。
+        // 行数/括号触发已由后台在构建 payload 时算好（主线程免 O(新文) 全扫）。
+        let insert_rows = payload.insert_rows;
+        let removed_rows = line_b.saturating_sub(line_a) + 1;
+        let delta = insert_rows as i64 - removed_rows as i64;
+        self.hl_dirty = Some((line_a, line_a.saturating_add(insert_rows), delta));
+        // 折叠同步（换行数已后台预知，走 `sync_edit_lines`：免 `sync_edit` 内部再扫新文）。
+        let visual_before = self.folds.visual_line_count();
+        self.folds.sync_edit_lines(line_a, line_b, insert_rows.saturating_sub(1), self.row_count);
+        // A1 WordWrap：行数/可视行数变化 → 段表回恒等占位（set_total + mark_edit，
+        // O(N) 轻量）；行内容变化 → 收敛前沿回缩。**不做** `wrap_sync_after_rows` 的
+        // `rebuild_estimate`（O(可视行 × line_text 预算)）——大档 replace-all 后把它
+        // 带上会重新引入 240k 行主线程重活；恒等占位由下一帧 build_rows/后台摊平修正。
+        if self.wrap
+            && (self.row_count != prev_rows || self.folds.visual_line_count() != visual_before)
+        {
+            self.wrap_index
+                .set_total(self.folds.visual_line_count().max(1));
+            self.wrap_index.mark_edit();
+        }
+        if self.wrap {
+            let vis_affected = self.folds.visual_row(line_a);
+            self.wrap_index.rewind_converge(vis_affected);
+        }
+        // 折叠候选 / 括号配对：行数变了或含括号字符 → 增量扫描登记（下一帧后台刷新）。
+        // `has_bracket` 后台预判（见 `build_replace_all_payload`），主线程免新文扫描。
+        if self.row_count != prev_rows || payload.has_bracket {
+            self.mark_scan_dirty_incremental(line_a, line_a.saturating_add(insert_rows), delta);
+        }
+        // 整树交换 = 新内容 → 行宽统计回抽样占位，允许新一轮后台补全（镜像整篇替换）。
+        self.stats_completion_attempted = false;
+        edit
+    }
+
+    /// 大档「find 全部替换」后台化的**主线程提交主链**（`find_goto::start_replace_all_background`
+    /// 后台产物经此毫秒级落地）：镜像 [`Self::insert_edit`]（`editing.rs`）的撤销事务 /
+    /// 选区 / 光标 / 查找失效 / 通知尾部 + [`Self::apply_replace_all_swap`] 的 O(1) 整树交换。
+    /// 测试探针 [`Self::replace_all_commit_ms`]：本函数全程主线程墙钟（判别式：撤 O(1)
+    /// 交换改回 `apply_edit_synced` 全行扫 → 大档升至 ~4.2s → 红）。
+    pub(super) fn finish_replace_all_background(
+        &mut self,
+        payload: AsyncReplacePayload,
+        cx: &mut Context<Self>,
+    ) {
+        let _dbg = std::env::var_os("RPX_DEBUG").map(|_| std::time::Instant::now());
+        #[cfg(test)]
+        let _t_commit = std::time::Instant::now();
+        // 撤销事务（单撤销单元，同 insert_edit(Atomic)）：before 选区 = 当前选区。
+        self.undo
+            .start_tx(EditIntent::Atomic, (self.selection.anchor, self.selection.head));
+        if let Some(t) = _dbg {
+            eprintln!("[RPX] start_tx {:.2}ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
+        // 整树交换 + 派生定向失效（O(1)，不做 replace_region 全行扫）。
+        // 替换区间几何元数据在 payload 被消费前取出（Edit 文本已瘦身，undo/redo 整树
+        // 分支的 bounding box / 折叠同步据此推导，见 `ReplaceMeta`）。
+        let replace_meta = crate::editor::undo::ReplaceMeta {
+            start: payload.start,
+            old_len: payload.old_span.len(),
+            new_len: payload.new_span.len(),
+        };
+        // 惰性撤销三件套在 payload 被消费前克隆取出（matches 旧坐标 + 逐段原文 + 替换串，
+        // KB 级）：随替换事务保存、替代旧「两棵全文 Rope 快照」——undo/redo 时后台由
+        // 活文本 + 三件套重建全文 → 主线程 O(1) 整树换装，用户 126MB 档替换后内存回落
+        // ≈ 活文本 + 匹配表（见 `undo::attach_replace_lazy` / `editing::start_lazy_apply`）。
+        let lazy_matches = payload.matches.clone();
+        let lazy_orig = payload.orig.clone();
+        let lazy_repl = payload.repl.clone();
+        let edit = self.apply_replace_all_swap(payload);
+        if let Some(t) = _dbg {
+            eprintln!("[RPX] swap+derived {:.2}ms", t.elapsed().as_secs_f64() * 1000.0);
+        }
+        // Edit 已瘦身：插入区/被替换区终点与本事务尾段几何改由替换区间元数据推导。
+        let head = replace_meta.start + replace_meta.new_len;
+        let old_end = replace_meta.start + replace_meta.old_len;
+        self.last_edit = Some((replace_meta.start, old_end, head));
+        self.undo.push_edit(edit);
+        // 惰性撤销三件套挂到本替换事务（不持全文 Rope；undo/redo 后台重建，见
+        // `editing.rs::start_lazy_apply` 的逆/正向重建义务）。
+        self.undo.attach_replace_lazy(lazy_matches, lazy_orig, lazy_repl);
+        self.undo.attach_replace_meta(replace_meta);
+        // 整批替换 = 原子动作：光标落新文本末尾（镜像 insert_edit(Atomic)）。
+        self.selection.place(head);
+        self.undo.set_cooperative(false);
+        // 内存修复（3×→2×，2026-12-06）：本替换事务**立即**入 undo 栈并触发字节逐出。
+        // 不显式 commit 时事务滞留 pending，靠下一次 start_tx 才 commit_pending 入栈；
+        // 而字节逐出 `while total>UNDO_BYTE_CAP && len>1`（undo.rs:378）对栈仅 1 条时
+        // 不触发 → 第 1 条事务（持原档+中间档）在 R2 完成↔下一次提交之间常驻栈上、pending
+        // 再持 R2 事务（中间+新）→ 原+中间+新 **3 棵**全文并存（用户实测 190→340→487MB）。
+        // 显式 commit 后：本次 finish 即入栈 + 逐出最旧一条，栈恒 1 条大事务、内存停 2×。
+        // after = 当前选区（head 已 place 到新文本末尾；与 commit_pending(None) 经
+        // replace_meta 推导 (start+new_len, start+new_len) 逐字节一致）；commit 后
+        // pending 腾空，undo()/redo() 照常 pop/push，撤销语义不变。
+        self.undo
+            .commit((self.selection.anchor, self.selection.head));
+        self.caret.kick();
+        self.reveal_caret();
+        if let Some(t) = _dbg {
+            eprintln!("[RPX] post-edit {:?}", t.elapsed().as_secs_f64() * 1000.0);
+        }
+        // 文本变更：查找匹配表按 buffer 版本失效重算（防抖同一条路径，见 find_edit_invalidate）。
+        self.find_edit_invalidate(cx);
+        if let Some(t) = _dbg {
+            eprintln!("[RPX] find_invalidate {:?}", t.elapsed().as_secs_f64() * 1000.0);
+        }
+        cx.emit(EditorEvent::Edited);
+        cx.notify();
+        #[cfg(test)]
+        self.replace_all_commit_ms
+            .set(_t_commit.elapsed().as_secs_f64() * 1000.0);
+    }
+
     /// 登记一次「折叠候选 / 括号配对后台增量刷新」的受影响行段：
     /// - 自上落地后仍只有**一个**未落地编辑段 → 记入 [`Self::scan_pending_edit`]；
     /// - 已有未落地段（本次是第二个或更多）→ 置 [`Self::scan_multi_edit`]（增量
@@ -839,5 +988,19 @@ impl CodeEditor {
         } else {
             self.scan_pending_edit = Some((line_a, min_stop, delta));
         }
+    }
+
+    /// 测试用：undo 栈当前事务数（探针断言「两次替换后栈恒 1 条」，映射
+    /// [`Self::finish_replace_all_background`] 末尾显式 `undo.commit` 的逐出效果）。
+    #[cfg(test)]
+    pub(crate) fn test_undo_tx_count(&self) -> usize {
+        self.undo.test_undo_tx_count()
+    }
+
+    /// 测试用：undo 是否存在滞留 pending 事务（探针断言「替换完成后 pending 已清空」；
+    /// 修复前两次替换后 pending 仍持第 2 对 Rope → 红）。
+    #[cfg(test)]
+    pub(crate) fn test_undo_pending_exists(&self) -> bool {
+        self.undo.test_undo_pending_exists()
     }
 }
