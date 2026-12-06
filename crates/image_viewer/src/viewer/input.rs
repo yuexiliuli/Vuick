@@ -182,6 +182,14 @@ impl super::ImageViewer {
             self.escalate_display_denom(cx);
             return;
         }
+        // 负缓存命中：该路径已知解码失败 → **直接呈现同一失败态**，不读头/不解码/不重试
+        // （TTL 内重导航不再整解重试，防重试风暴）。
+        if let Some(msg) = self.neg_cache_lookup(&path) {
+            self.state.set_error(msg);
+            cx.notify();
+            cx.refresh_windows();
+            return;
+        }
         // 未就绪：不改 `state.data`（显示保持上一张已安装图），也不在此 notify /
         // refresh——重绘只由落盘（install_current）或缓存命中（上文）触发。
         self.state.set_loading();

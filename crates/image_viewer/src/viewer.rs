@@ -56,7 +56,7 @@
 //! `notify()` + `refresh_windows()` 双保险（实体未注册 window invalidator 时仅 notify
 //! 是空操作），宿主 `EditorApp` 据此同步标签标题与状态栏。
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -64,7 +64,9 @@ use std::sync::Arc;
 use gpui::{App, Context, Hsla, RenderImage, ScrollHandle, Window};
 use kimg::{AnimationDecoder, Frame, ImageDecoder, RgbaImage};
 
-use config::image::{BYTE_CACHE_BYTES, CACHE_MAX_BYTES, CACHE_MAX_ITEMS};
+use config::image::{
+    BYTE_CACHE_BYTES, CACHE_MAX_BYTES, CACHE_MAX_ITEMS, NEG_CACHE_MAX_ITEMS, NEG_CACHE_TTL_SECS,
+};
 // 以下常量仅 `mod tests`（`use super::*`）以裸名直取；非测试构建不导入，避免未用告警。
 // （PREFETCH_FORWARD/PREFETCH_BACKWARD 测试里全限 `config::image::`，无需在此导入。）
 #[cfg(test)]
@@ -236,6 +238,104 @@ impl<K, V> Default for LruMap<K, V> {
     }
 }
 
+/// 失败解码负缓存条目。
+#[derive(Clone)]
+struct NegEntry {
+    /// 失败文案（重导航时直接呈现同一错误态）。
+    reason: String,
+    /// 过期时刻（`now + TTL`）；`now >= until` 视为过期并移除。
+    until: std::time::Instant,
+}
+
+/// 失败解码负缓存：key = 路径（与成功解码 LRU [`LruMap`] 键同构），**TTL 过期 + 条数上限
+/// 封顶**。对齐参照 StreamMark `ImageMemoryCache._failures`（ImageMemoryCache.cs:67,227-262）：
+/// 失败后 TTL 内不再重试、重导航直接呈现同一失败态，防「整解重试风暴」；成功解码
+/// （[`NegCache::remove`]）即失效。`now`（时钟）由调用方传入 → 生产墙钟 / 测试假时钟皆可。
+struct NegCache {
+    entries: HashMap<PathBuf, NegEntry>,
+    /// 单条目存活时长（[`config::image::NEG_CACHE_TTL_SECS`]）。
+    ttl: std::time::Duration,
+    /// 条数上限（对齐参照 `MaxRememberedSizes`=8192；超出且 key 新 → 整表清空的参照策略）。
+    max_items: usize,
+}
+
+impl NegCache {
+    fn new(max_items: usize, ttl: std::time::Duration) -> Self {
+        Self { entries: HashMap::new(), ttl, max_items }
+    }
+
+    /// 当前失败条目数（仅测试断言「条数封顶」用）。
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// 命中且未过期 → 返回失败文案；未中/已过期 → `None`（过期条目顺手移除，懒惰清理）。
+    fn lookup(&mut self, key: &Path, now: std::time::Instant) -> Option<String> {
+        let Some(e) = self.entries.get(key) else {
+            return None;
+        };
+        if now >= e.until {
+            self.entries.remove(key);
+            return None;
+        }
+        Some(e.reason.clone())
+    }
+
+    /// 是否含**未过期**失败条目（预取抑制用；只读不改动条目，过期条目待下次
+    /// [`NegCache::lookup`] 懒惰清理）。
+    fn contains_live(&self, key: &Path, now: std::time::Instant) -> bool {
+        self.entries.get(key).is_some_and(|e| now < e.until)
+    }
+
+    /// 记录失败条目，过期时刻 = `now + ttl`。条数达上限且 key 为**新** → 整表清空（参照
+    /// `ImageMemoryCache.RememberSize` 的「小表满即全清」封顶策略，ImageMemoryCache.cs:397-400；
+    /// 重导航会重试，条目不无限增长）。同 key 已有条目 → 覆盖（刷新 TTL）。
+    fn insert(&mut self, key: PathBuf, reason: String, now: std::time::Instant) {
+        if self.max_items > 0
+            && self.entries.len() >= self.max_items
+            && !self.entries.contains_key(&key)
+        {
+            self.entries.clear();
+        }
+        self.entries.insert(key, NegEntry { reason, until: now + self.ttl });
+    }
+
+    /// 移除某路径的失败记录（成功解码后调用：文件已可解后不再被负缓存滞留）。
+    fn remove(&mut self, key: &Path) {
+        self.entries.remove(key);
+    }
+}
+
+/// 负缓存时钟：「墙钟」或测试注入的可推进假时钟（模拟 TTL 过期，免等真实 5min）。
+/// 对齐参照 `ImageMemoryCache` 的 `TimeProvider` 注入（ImageMemoryCache.cs:79），禁新依赖、
+/// 用 `std::time::Instant` 表达。
+enum NegClock {
+    /// 生产：`std::time::Instant::now()`。
+    Wall,
+    /// 仅测试编译：可手动推进的当前时刻（[`Self::advance`]）。
+    #[cfg(test)]
+    Fake { at: std::cell::Cell<std::time::Instant> },
+}
+
+impl NegClock {
+    fn now(&self) -> std::time::Instant {
+        match self {
+            NegClock::Wall => std::time::Instant::now(),
+            #[cfg(test)]
+            NegClock::Fake { at } => at.get(),
+        }
+    }
+
+    /// 测试用：把假时钟推进 `d`（模拟时间流逝 → 触发负缓存 TTL 过期）。
+    #[cfg(test)]
+    fn advance(&self, d: std::time::Duration) {
+        if let NegClock::Fake { at } = self {
+            at.set(at.get() + d);
+        }
+    }
+}
+
 /// 图片查看器：自包含的图片浏览视图。
 pub struct ImageViewer {
     /// 当前显示的图片路径（标签标题 / 状态栏由此派生）。
@@ -319,6 +419,15 @@ pub struct ImageViewer {
     anim_gen: u64,
     /// 当前动图帧下标（0 = 首帧；配合 `self.state.data` 落盘当前帧切片）。
     anim_index: usize,
+    /// 失败解码负缓存（TTL + 条数上限；见 [`NegCache`]）。decode 失败后记入，重导航/预取
+    /// 直接呈现同一失败态、不再整解重试（防重试风暴）。成功解码即失效。
+    neg_cache: NegCache,
+    /// 负缓存时钟：生产 = 墙钟；测试注入可推进假时钟（模拟 TTL 过期，免等真实 5min）。
+    neg_clock: NegClock,
+    /// 测试探针：实际派发解码的总次数（仅 test 编译）。负缓存判别式用：「毒化失败 →
+    /// 重导航不重解」断言计数不增（撤掉负缓存 = 红，K173/K201）。
+    #[cfg(test)]
+    test_decode_requests: usize,
     /// 测试探针：`drop_image` 下线渲染图累计计数（仅 test 编译）。headless 无真实图集、
     /// `drop_image` 对零窗口为空操作、无法直接观测「GPU 释放本身」——以计数代理「效果断言」
     /// （K37），供 P1-29 回归断言「显示替换/翻页时旧渲染被 retire 下线」。
@@ -363,6 +472,13 @@ impl ImageViewer {
             anim_clip: None,
             anim_gen: 0,
             anim_index: 0,
+            neg_cache: NegCache::new(
+                NEG_CACHE_MAX_ITEMS,
+                std::time::Duration::from_secs(NEG_CACHE_TTL_SECS),
+            ),
+            neg_clock: NegClock::Wall,
+            #[cfg(test)]
+            test_decode_requests: 0,
             #[cfg(test)]
             test_render_drops: 0,
         };
@@ -2283,6 +2399,219 @@ mod tests {
         });
         assert!(b_on2, "空位放出后重型目标应放行派发");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 失败解码负缓存 —— 核心判别式（K173/K201「撤掉负缓存=红」）：毒化一次失败 → 单坏图
+    /// 文件夹下重导航命中负缓存，解码请求次数必须保持 1（无重试风暴）；且重导航直接呈现
+    /// **同一错误态**（同文案），而非空等重解。
+    #[gpui::test]
+    async fn neg_cache_fail_then_renav_no_respawn_within_ttl(cx: &mut TestAppContext) {
+        let dir = tmp_dir("negcache_basic");
+        // 毒化输入：扩展名合法（.png）、内容不可解码——走「解码失败」内层路径（而非缺文件
+        // 外层读盘错）；单文件文件夹 → 无预取噪声，全局解码计数即该文件的请求次数。
+        let bad = dir.join("bad.png");
+        std::fs::write(&bad, b"deliberately corrupt: not a real png at all, padding padding")
+            .unwrap();
+        let viewer: gpui::Entity<ImageViewer> =
+            cx.update(|app| app.new(|cx| ImageViewer::new(bad.clone(), cx)));
+        // 首次解码完成（失败 → 负缓存记录；用 wait_idle 等 in_flight 清空）
+        wait_idle(cx, &viewer);
+        let (decodes, err) = cx.update(|app| {
+            let v = viewer.read(app);
+            (v.test_decode_requests, v.state.error().map(str::to_string))
+        });
+        assert_eq!(decodes, 1, "首次打开坏图应恰好派发一次解码");
+        assert!(err.is_some(), "坏图首次打开应落入失败态");
+        // 重导航（翻走再翻回）：命中负缓存 → 直接呈现同一失败态、不重解
+        cx.update(|app| {
+            viewer.update(app, |v, cx| {
+                v.path = bad.clone();
+                v.request_display(cx);
+            })
+        });
+        let (decodes2, err2) = cx.update(|app| {
+            let v = viewer.read(app);
+            (v.test_decode_requests, v.state.error().map(str::to_string))
+        });
+        assert_eq!(
+            decodes2, 1,
+            "重导航命中负缓存：请求次数必须仍为 1（撤掉负缓存 = 红）"
+        );
+        assert_eq!(err, err2, "重导航应呈现同一失败态（同一错误文案）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 负缓存 TTL 过期 → 重试发生（请求次数 +1）。注入可推进假时钟（`NegClock`）模拟过期，
+    /// 免等真实 5min。判别式：TTL 内不重试（+0）、过 TTL 重试（+1）。
+    #[gpui::test]
+    async fn neg_cache_ttl_expiry_allows_retry(cx: &mut TestAppContext) {
+        let dir = tmp_dir("negcache_ttl");
+        let bad = dir.join("bad.png");
+        std::fs::write(&bad, b"corrupt payload for ttl test, definitely not png data").unwrap();
+        let viewer: gpui::Entity<ImageViewer> =
+            cx.update(|app| app.new(|cx| ImageViewer::new(bad.clone(), cx)));
+        // 注入可推进假时钟：同步立即执行，先于后台首次解码失败落定（负缓存过期时刻据此）
+        let t0 = std::time::Instant::now();
+        cx.update(|app| {
+            viewer.update(
+                app,
+                |v, _| v.neg_clock = NegClock::Fake { at: std::cell::Cell::new(t0) },
+            )
+        });
+        wait_idle(cx, &viewer);
+        let decodes = cx.update(|app| viewer.read(app).test_decode_requests);
+        assert_eq!(decodes, 1, "首次打开坏图应派发一次解码");
+        // TTL 内重导航：命中负缓存，不重试
+        cx.update(|app| {
+            viewer.update(app, |v, cx| {
+                v.path = bad.clone();
+                v.request_display(cx);
+            })
+        });
+        let decodes = cx.update(|app| viewer.read(app).test_decode_requests);
+        assert_eq!(decodes, 1, "TTL 内重导航不得重试");
+        // 模拟 TTL 过期 → 重试发生（请求次数 +1）
+        cx.update(|app| {
+            viewer.update(
+                app,
+                |v, _| v.neg_clock.advance(std::time::Duration::from_secs(NEG_CACHE_TTL_SECS)),
+            )
+        });
+        cx.update(|app| {
+            viewer.update(app, |v, cx| {
+                v.path = bad.clone();
+                v.request_display(cx);
+            })
+        });
+        let decodes = cx.update(|app| viewer.read(app).test_decode_requests);
+        assert_eq!(decodes, 2, "TTL 过期后重导航必须重试（请求 +1）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 负缓存条数必须封顶（不无限增长）：连续插入超过上限的失败条目 → `len` 被保持在
+    /// 上限内。封顶策略对齐参照 `ImageMemoryCache.RememberSize`（表满且 key 新 → 整表清空，
+    /// 最新条目不丢）。纯逻辑单测，无需 gpui。
+    #[test]
+    fn neg_cache_caps_entry_count() {
+        let mut c = NegCache::new(
+            NEG_CACHE_MAX_ITEMS,
+            std::time::Duration::from_secs(NEG_CACHE_TTL_SECS),
+        );
+        let now = std::time::Instant::now();
+        for i in 0..(NEG_CACHE_MAX_ITEMS + 64) {
+            c.insert(PathBuf::from(i.to_string()), format!("err-{i}"), now);
+        }
+        assert!(
+            c.len() <= NEG_CACHE_MAX_ITEMS,
+            "负缓存条数必须封顶（不无限增长）：len={}",
+            c.len()
+        );
+        // 封顶策略（参照「表满且 key 新 → 清空」）：最新失败条目必在表内（新失败不丢）
+        let last = (NEG_CACHE_MAX_ITEMS + 63).to_string();
+        let want = format!("err-{}", NEG_CACHE_MAX_ITEMS + 63);
+        assert_eq!(
+            c.lookup(Path::new(&last), now).as_deref(),
+            Some(want.as_str()),
+            "封顶清空后最新失败条目必须仍在（可被重导航读到）"
+        );
+    }
+
+    /// 保护性判别式：正常成功 → **不进负缓存**；且负缓存不影响成功解码 LRU 命中（翻回
+    /// 已缓存图走缓存瞬时上屏、不重解）。
+    #[gpui::test]
+    async fn neg_cache_success_not_inserted_and_lru_unaffected(cx: &mut TestAppContext) {
+        let dir = tmp_dir("negcache_success");
+        let a = dir.join("a.png");
+        let b = dir.join("b.png");
+        write_png(&a, 64, 64);
+        write_png(&b, 32, 32);
+        let viewer: gpui::Entity<ImageViewer> =
+            cx.update(|app| app.new(|cx| ImageViewer::new(a.clone(), cx)));
+        wait_until_ready(cx, &viewer);
+        wait_idle(cx, &viewer); // a 就绪 + 预取把 b 解进缓存
+        let (neg_len, decodes) = cx.update(|app| {
+            let v = viewer.read(app);
+            (v.neg_cache.len(), v.test_decode_requests)
+        });
+        assert_eq!(neg_len, 0, "正常成功解码不得进负缓存");
+        assert_eq!(decodes, 2, "打开 a(1) + 预取 b(1) 各派发一次");
+        // 翻去 b（预取已缓存 → 瞬时上屏）再翻回 a：a 命中成功 LRU，不重解、不产生负缓存
+        cx.update(|app| {
+            viewer.update(app, |v, cx| {
+                v.path = b.clone();
+                v.request_display(cx);
+            })
+        });
+        wait_until_ready(cx, &viewer);
+        cx.update(|app| {
+            viewer.update(app, |v, cx| {
+                v.path = a.clone();
+                v.request_display(cx);
+            })
+        });
+        let (decodes2, data_ok, neg2) = cx.update(|app| {
+            let v = viewer.read(app);
+            (v.test_decode_requests, v.state.data.is_some(), v.neg_cache.len())
+        });
+        assert_eq!(decodes2, 2, "翻回 a 应命中成功 LRU 缓存，不得重解");
+        assert!(data_ok, "翻回 a 应立即上屏");
+        assert_eq!(neg2, 0, "全程成功：负缓存必须保持为空");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 预取/目标抑制门判别式（K173/K201 直接断言）：`queue_decode`（预取与目标的唯一漏斗）
+    /// 对**负缓存命中**的路径不得重新派发解码；`request_display` 对负缓存命中路径直接呈现
+    /// 同一错误态。负缓存无此检查时，pump_prefetch 的反向窗口会对失败邻图无限重解（真实
+    /// 风暴：每完成回调再 pump → 再 spawn → 100% CPU）——本门即拦该链。红态 = 干净断言
+    /// （撤掉任一门 → 解码计数 +1）。b 放独立目录、不在扫描清单里 → 不产生预取/成功缓存
+    /// 噪声，且红态不落入反向窗口循环（特权确定性）。条目经 `NegCache::insert` 注入，
+    /// 与生产失败路径 `neg_cache_insert` 同 API（「真实解码失败正确落条目」已由
+    /// `fail_then_renav_no_respawn_within_ttl` 覆盖，本测试专注抑制门本身）。
+    #[gpui::test]
+    async fn neg_cache_prevents_prefetch_rescheduling_failed_neighbor(cx: &mut TestAppContext) {
+        let dir_a = tmp_dir("negcache_gate_a");
+        let dir_b = tmp_dir("negcache_gate_b");
+        let a = dir_a.join("a.png");
+        let b = dir_b.join("b.png");
+        write_png(&a, 64, 64);
+        std::fs::write(&b, b"corrupt path, not a png, padding").unwrap();
+        let viewer: gpui::Entity<ImageViewer> =
+            cx.update(|app| app.new(|cx| ImageViewer::new(a.clone(), cx)));
+        wait_until_ready(cx, &viewer);
+        wait_idle(cx, &viewer); // 目录只扫到 a → 只解 a，无预取噪声
+        let decodes0 = cx.update(|app| viewer.read(app).test_decode_requests);
+        assert_eq!(decodes0, 1, "打开 a 应恰好派发一次解码");
+        // 注入失败负缓存条目（生产同构：`neg_cache_insert` 同 API）
+        let t = cx.update(|app| viewer.read(app).neg_clock.now());
+        cx.update(|app| {
+            viewer.update(app, |v, _| v.neg_cache.insert(b.clone(), "模拟失败".to_string(), t))
+        });
+        // 预取请求负缓存命中 → 不派发、不进解码池（queue_decode 门）
+        cx.update(|app| viewer.update(app, |v, cx| v.queue_decode(b.clone(), false, cx)));
+        let (decodes2, b_on) = cx.update(|app| {
+            let v = viewer.read(app);
+            (v.test_decode_requests, v.in_flight.contains(&b))
+        });
+        assert_eq!(
+            decodes2, 1,
+            "预取请求负缓存命中 b 不得重新派发（撤掉 queue_decode 负缓存检查 = 红）"
+        );
+        assert!(!b_on, "负缓存命中：b 不得进入解码池");
+        // 目标入口（request_display）同样：翻到 b → 直接呈现同一错误态、不重解
+        cx.update(|app| {
+            viewer.update(app, |v, cx| {
+                v.path = b.clone();
+                v.request_display(cx);
+            })
+        });
+        let (decodes3, err) = cx.update(|app| {
+            let v = viewer.read(app);
+            (v.test_decode_requests, v.state.error().map(str::to_string))
+        });
+        assert_eq!(decodes3, 1, "目标请求负缓存命中 b 不得重新派发（request_display 短路）");
+        assert_eq!(err.as_deref(), Some("模拟失败"), "应直接呈现负缓存里同一错误态");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
     }
 
     /// 编码一张 N 帧测试 GIF（每帧统一 4×3 逻辑屏全画布；(0,0) 像素为 `color`、帧 delay 为

@@ -116,6 +116,12 @@ impl super::ImageViewer {
             }
             return;
         }
+        // 负缓存命中（未过期）：已失败 → 不重复调度——目标由 [`Self::request_display`] 短路
+        // 呈现错误态，此处兜底；**预取**经此静默跳过失败邻图，防「重导航重锚 → 预取反复
+        // 重解坏图」的重试风暴。
+        if self.neg_cache_contains_live(&path) {
+            return;
+        }
         if self.in_flight.len() >= self.max_decode() {
             if is_target {
                 self.pending_target = Some(path);
@@ -160,6 +166,11 @@ impl super::ImageViewer {
     /// 放弃（不占解码槽）；JPEG/PNG/GIF 不受此限。重型计数在**派发前**自增、完成后自减
     /// （配对 1:1，被闸拒绝的请求不计数）。
     fn spawn_decode(&mut self, path: PathBuf, is_prefetch: bool, cx: &mut Context<Self>) {
+        // 测试探针：实际派发解码计数（负缓存判别式用——「毒化→重导航不重解」断言不增）。
+        #[cfg(test)]
+        {
+            self.test_decode_requests += 1;
+        }
         let bytes = self.byte_cache_get(&path);
         let heavy = self.path_is_heavy(&path, bytes.as_ref().map(|b| &b[..]));
         // 先于 in_flight.insert：重型并发闸拒绝时不产生在途、不占槽位
@@ -209,6 +220,8 @@ impl super::ImageViewer {
                         );
                         match decoded {
                             Ok((frames, w, h, den)) => {
+                                // 成功解码：失效该路径的失败负缓存（文件已可解后不再被它卡住）
+                                this.neg_cache_remove(&decode_path);
                                 if let Some(entry) =
                                     Self::build_entry(decode_path.clone(), frames, w, h, den)
                                 {
@@ -217,12 +230,16 @@ impl super::ImageViewer {
                                         this.install_current(entry, &decode_path, cx);
                                     }
                                 } else if this.path == decode_path {
+                                    this.neg_cache_insert(&decode_path, "解码结果尺寸异常".to_string());
                                     this.state.set_error("解码结果尺寸异常");
                                     cx.notify();
                                     cx.refresh_windows();
                                 }
                             }
                             Err(e) => {
+                                // 失败（含预取失败）记入负缓存：TTL 内重导航/预取直接呈现同一
+                                // 失败态、不再整解重试（防重试风暴）
+                                this.neg_cache_insert(&decode_path, e.clone());
                                 if this.path == decode_path {
                                     this.state.set_error(e);
                                     cx.notify();
@@ -232,6 +249,8 @@ impl super::ImageViewer {
                         }
                     }
                     Err(e) => {
+                        // 外层失败（读盘失败等）：同样记入负缓存，防翻页反复重读重试
+                        this.neg_cache_insert(&decode_path, e.clone());
                         if this.path == decode_path {
                             this.state.set_error(e);
                             cx.notify();
@@ -562,6 +581,32 @@ impl super::ImageViewer {
         self.cache.contains(path)
     }
 
+    /// 负缓存查（命中且未过期 → 返回失败文案并懒惰清理过期项；未中 → `None`）。
+    /// 重导航入口（[`Self::request_display`]）用它：已知失败 → 直接呈现同一错误态、
+    /// 不读头/不解码/不重试（防重试风暴）。
+    pub(super) fn neg_cache_lookup(&mut self, path: &Path) -> Option<String> {
+        let now = self.neg_clock.now();
+        self.neg_cache.lookup(path, now)
+    }
+
+    /// 负缓存是否含未过期失败条目（预取抑制用：[`Self::queue_decode`] 对已失败路径静默跳过）。
+    pub(super) fn neg_cache_contains_live(&mut self, path: &Path) -> bool {
+        let now = self.neg_clock.now();
+        self.neg_cache.contains_live(path, now)
+    }
+
+    /// 记录失败解码到负缓存（TTL 内不再重试；**含预取失败**——邻图失败后导航过去即瞬时
+    /// 呈现同一错误态，而非重新整解）。
+    fn neg_cache_insert(&mut self, path: &Path, reason: String) {
+        let now = self.neg_clock.now();
+        self.neg_cache.insert(path.to_path_buf(), reason, now);
+    }
+
+    /// 成功解码后移除该路径失败记录（成功即失效：文件已可解后不再被负缓存滞留）。
+    fn neg_cache_remove(&mut self, path: &Path) {
+        self.neg_cache.remove(path);
+    }
+
     /// 写入缓存（已存在则移到队尾），超出张数/字节预算按 LRU 从队首淘汰。
     ///
     /// R4C（资源占用）：被逐出且**非当前显示**的条目，立即 `drop_image` 释放其 GPU 纹理
@@ -638,3 +683,4 @@ impl super::ImageViewer {
         let _ = self.byte_cache.put(path, entry);
     }
 }
+

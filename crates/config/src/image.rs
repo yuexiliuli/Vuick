@@ -39,6 +39,14 @@ pub const _CHECK: () = assert!(
 /// 解码结果缓存字节预算（RGBA 近似内存）：256MB ≈ 13 张展示档（20MB/张）= 前8+回4+当前
 /// 全窗口常驻 → 滚动全程冷命中；内存峰值 ~384MB（解码缓存 + 字节缓存，不算在飞解码）。
 pub const CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// 失败解码**负缓存** TTL（秒）：失败条目在此窗口内**不再重试解码**——重导航/预取直接
+/// 呈现同一失败态，防「整解重试风暴」。默认 5min，对齐参照 StreamMark `ImageMemoryCache`
+/// `NegativeCacheDuration`（默认 5 分钟，ImageMemoryCache.cs:78）。
+pub const NEG_CACHE_TTL_SECS: u64 = 300;
+/// 失败解码负缓存条数上限（对齐参照 `ImageMemoryCache.MaxRememberedSizes`=8192 封顶）：
+/// 表满且 key 新 → **整表清空**（参照的「小表满即全清」策略，ImageMemoryCache.cs:397-400），
+/// 重导航会重试，绝不无限增长。
+pub const NEG_CACHE_MAX_ITEMS: usize = 8192;
 /// 原始文件字节预取缓存预算（磁盘→RAM 预读；解码命中内存字节即不再等磁盘）。
 /// 128MB ≈ 22 张压缩字节（5.9MB/张）→ 重解码/回看不重读盘。
 pub const BYTE_CACHE_BYTES: usize = 128 * 1024 * 1024;
