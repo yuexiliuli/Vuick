@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use gpui::{Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Window, px};
 
-use super::{CodeEditor, EditorEvent};
+use super::{CodeEditor, EditorEvent, WordHlMode};
+use crate::editor::movement;
 
 /// 本批 Pattern 1：`CodeEditor` 以 `caret` 字段作为光标闪烁相位状态机宿主，
 /// 供 `editor_core::caret::spawn_blink_loop` 的循环体经 `Entity` 更新访问。
@@ -86,6 +87,53 @@ impl CodeEditor {
             }
         }
         let offset = self.offset_at_point(local, window);
+        // 多击选中（双击选词 / 三击选整行）：「offset 求出后」按 `click_count` 分派，
+        // 复用既有词/行边界（`movement::word_range_at` / `to_line_start`/`to_line_end`），
+        // 与 Ctrl+←→、整词 find 共用同一 `is_word_char` 分词定义。`dragging = true`
+        // 沿用单击路径 → `on_mouse_move` 走既有 `pending_drag`/`flush_pending_drag`，
+        // `set_head(offset)` 即从词尾/行尾按字符扩展——零新增拖选代码。
+        // 双击/三击以普通选中为准，不叠加 Shift 扩展语义（本批范围墙，明确注释）。
+        if event.click_count >= 2 {
+            // 三击+：整逻辑行（锚=行首、头=行尾字节，**不含换行符**）。三击序列
+            // 1,2,3 每击重入本函数，第 3 击以行选区覆盖第 2 击的词选区。
+            // 首选列记**行尾**（goal=end，与头一致）：否则记行首列 0，三击后按 ↑/↓
+            // 光标会跳到列 0（双击分支取词尾列=正确，见下）。头在行尾、目标列也须行尾，
+            // 上下移动不跳列。
+            let (anchor, head, goal) = if event.click_count >= 3 {
+                // 三击选行语义**不**触发同词高亮：清钉（本任务触发语义写死：>=3 → 清）。
+                self.word_hl = None;
+                let start = movement::to_line_start(&self.buffer, offset);
+                let end = movement::to_line_end(&self.buffer, offset);
+                (start, end, end)
+            } else {
+                // 双击：光标处「词」范围（锚=词首、头=词尾）；点空白/标点 → 空范围 =
+                // 保持单击光标落位。首选列取词尾（与单击同 `preferred_goal_for_offset`
+                // 调用姿势）。
+                let word = movement::word_range_at(self.buffer.text(), offset);
+                if word.is_empty() {
+                    // 双击词外点：清钉（同「点空白/标点 → 清除」触发语义）。
+                    self.word_hl = None;
+                    (offset, offset, offset)
+                } else {
+                    // 双击：词被选中 → 钉 Double（渲染时聚焦词被 #255f78 压掉淡蓝选区底；
+                    // 选区仍是真选区，可复制/撤销，只是底色被替换）。
+                    self.set_word_hl(WordHlMode::Double, word.clone());
+                    (word.start, word.end, word.end)
+                }
+            };
+            self.selection.anchor = anchor;
+            self.selection.set_head(head);
+            self.selection
+                .remember_column(self.preferred_goal_for_offset(window, goal) as usize);
+            self.dragging = true;
+            self.pending_drag = None;
+            self.caret.kick();
+            self.reveal_caret_vertical();
+            // 多击移动光标/选区（宿主刷新状态栏光标行列等派生数据）。
+            cx.emit(EditorEvent::SelectionChanged);
+            cx.notify();
+            return;
+        }
         if event.modifiers.shift {
             self.selection.set_head(offset);
             // A1 ISSUE#2：wrap 下点击/拖选的首选列记忆走**段相对**目标列（与上下移动
@@ -96,6 +144,14 @@ impl CodeEditor {
             self.selection.place(offset);
             self.selection
                 .remember_column(self.preferred_goal_for_offset(window, offset) as usize);
+        }
+        // 单击（plain/shift 均可，触发语义写死）：点处有词 → 钉 Single（聚焦该词）；
+        // 点空白/标点（`word_range_at` 空）→ 清钉。每次 mousedown **重算** pin。
+        let word = movement::word_range_at(self.buffer.text(), offset);
+        if word.is_empty() {
+            self.word_hl = None;
+        } else {
+            self.set_word_hl(WordHlMode::Single, word);
         }
         self.dragging = true;
         self.pending_drag = None;

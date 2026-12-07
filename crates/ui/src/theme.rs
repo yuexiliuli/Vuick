@@ -151,6 +151,15 @@ pub struct ColorScheme {
     /// 编辑器「查找」**当前命中**（导航所指）的字符底色（明 #FFB703 / 暗 #FFB703 同
     /// 一饱和橙黄，比非当前更醒目，与选区/折叠底都可辨）。
     pub editor_find_current_bg: Rgba,
+    /// 单击同词高亮：被单击「聚焦词」的底色（#253A42，暗系深青灰；亮/暗初始同值，
+    /// 亮主题可见性待用户定，见 word-highlight 线报告）。
+    pub editor_word_hl_click_bg: Rgba,
+    /// 单击同词高亮：全文**其它相同词**的底色（#182D36，比聚焦词更深一档、不喧宾）。
+    pub editor_word_hl_click_peer_bg: Rgba,
+    /// 双击同词高亮：被双击「聚焦词」的底色（#255F78，蓝系、渲染时**压掉**淡蓝选区底）。
+    pub editor_word_hl_dbl_bg: Rgba,
+    /// 双击同词高亮：全文**其它相同词**的底色（#1E4352，比聚焦词更深一档）。
+    pub editor_word_hl_dbl_peer_bg: Rgba,
     /// 缩进引导线（indentation guides）**非 active** 竖线色 = VSCode 默认灰（Light+
     /// #D3D3D3 / Dark+ #404040，2026-11-14「完全对齐 VSCode 默认主题」；替代旧
     /// `fg_muted.opacity(0.4)` 淡灰）。
@@ -253,6 +262,10 @@ impl ColorScheme {
             editor_active_line_bg: rgb(0xe6eff8),
             editor_find_match_bg: rgb(0xffe497),
             editor_find_current_bg: rgb(0xffb703),
+            editor_word_hl_click_bg: rgb(0x253a42),
+            editor_word_hl_click_peer_bg: rgb(0x182d36),
+            editor_word_hl_dbl_bg: rgb(0x255f78),
+            editor_word_hl_dbl_peer_bg: rgb(0x1e4352),
             // VSCode Light+ 默认缩进引导线（灰系；与 active 档 #939393 区分）。
             guide_inactive: rgb(0xd3d3d3),
             guide_active: rgb(0x939393),
@@ -327,6 +340,10 @@ impl ColorScheme {
             editor_active_line_bg: rgb(0x242525),
             editor_find_match_bg: rgb(0x4a3f16),
             editor_find_current_bg: rgb(0xffb703),
+            editor_word_hl_click_bg: rgb(0x253a42),
+            editor_word_hl_click_peer_bg: rgb(0x182d36),
+            editor_word_hl_dbl_bg: rgb(0x255f78),
+            editor_word_hl_dbl_peer_bg: rgb(0x1e4352),
             // VSCode Dark+ 默认缩进引导线（灰系；与 active 档 #707070 区分）。
             guide_inactive: rgb(0x404040),
             guide_active: rgb(0x707070),
@@ -699,6 +716,14 @@ pub enum ColorToken {
     EditorFindMatchBg,
     /// 编辑器查找当前命中底
     EditorFindCurrentBg,
+    /// 单击同词高亮·聚焦词底
+    EditorWordHlClickBg,
+    /// 单击同词高亮·其它相同词底
+    EditorWordHlClickPeerBg,
+    /// 双击同词高亮·聚焦词底
+    EditorWordHlDblBg,
+    /// 双击同词高亮·其它相同词底
+    EditorWordHlDblPeerBg,
     /// 缩进引导线非 active 竖线
     GuideInactive,
     /// 缩进引导线 active 竖线
@@ -839,6 +864,10 @@ impl ColorToken {
         EditorActiveLineBg => "colors.editor_active_line_bg",
         EditorFindMatchBg => "colors.editor_find_match_bg",
         EditorFindCurrentBg => "colors.editor_find_current_bg",
+        EditorWordHlClickBg => "colors.editor_word_hl_click_bg",
+        EditorWordHlClickPeerBg => "colors.editor_word_hl_click_peer_bg",
+        EditorWordHlDblBg => "colors.editor_word_hl_dbl_bg",
+        EditorWordHlDblPeerBg => "colors.editor_word_hl_dbl_peer_bg",
         GuideInactive => "colors.guide_inactive",
         GuideActive => "colors.guide_active",
         BracketGuidePalette => "colors.bracket_guide_palette",
@@ -978,6 +1007,10 @@ fn apply_color_token(cs: &mut ColorScheme, token: ColorToken, v: Rgba) {
         ColorToken::EditorActiveLineBg => cs.editor_active_line_bg = v,
         ColorToken::EditorFindMatchBg => cs.editor_find_match_bg = v,
         ColorToken::EditorFindCurrentBg => cs.editor_find_current_bg = v,
+        ColorToken::EditorWordHlClickBg => cs.editor_word_hl_click_bg = v,
+        ColorToken::EditorWordHlClickPeerBg => cs.editor_word_hl_click_peer_bg = v,
+        ColorToken::EditorWordHlDblBg => cs.editor_word_hl_dbl_bg = v,
+        ColorToken::EditorWordHlDblPeerBg => cs.editor_word_hl_dbl_peer_bg = v,
         ColorToken::GuideInactive => cs.guide_inactive = v,
         ColorToken::GuideActive => cs.guide_active = v,
         ColorToken::BracketGuidePalette => {}
@@ -1767,6 +1800,42 @@ mod tests {
     }
 
     #[gpui::test]
+    fn word_hl_tokens_pinned_both_themes(_cx: &mut TestAppContext) {
+        // 单击/双击同词高亮 4 token：亮暗同值（暗系深色，用户四色精确 hex）、不透明、
+        // 「聚焦 ≠ peer」保证被点词与全文相同词可辨、双击(蓝) ≠ 单击(青灰)。
+        let light = Theme::light().colors;
+        let dark = Theme::dark().colors;
+        for (mode, cs) in [("light", &light), ("dark", &dark)] {
+            assert_eq!(cs.editor_word_hl_click_bg, rgb(0x253a42), "{mode} 单击聚焦");
+            assert_eq!(
+                cs.editor_word_hl_click_peer_bg,
+                rgb(0x182d36),
+                "{mode} 单击 peer"
+            );
+            assert_eq!(cs.editor_word_hl_dbl_bg, rgb(0x255f78), "{mode} 双击聚焦");
+            assert_eq!(
+                cs.editor_word_hl_dbl_peer_bg,
+                rgb(0x1e4352),
+                "{mode} 双击 peer"
+            );
+            assert_eq!(cs.editor_word_hl_click_bg.a, 1.0, "{mode} 单击聚焦不透明");
+            assert_eq!(cs.editor_word_hl_dbl_bg.a, 1.0, "{mode} 双击聚焦不透明");
+        }
+        assert_ne!(
+            light.editor_word_hl_click_bg, light.editor_word_hl_click_peer_bg,
+            "单击：聚焦 ≠ peer"
+        );
+        assert_ne!(
+            light.editor_word_hl_dbl_bg, light.editor_word_hl_dbl_peer_bg,
+            "双击：聚焦 ≠ peer"
+        );
+        assert_ne!(
+            light.editor_word_hl_dbl_bg, light.editor_word_hl_click_bg,
+            "双击(蓝) ≠ 单击(青灰)"
+        );
+    }
+
+    #[gpui::test]
     fn doc_selection_bg_pinned_both_themes(_cx: &mut TestAppContext) {
         // 文档选区底色 token：半透蓝（markdown 预览 / WYSIWYG / PDF 阅读器共用）。
         // 亮暗值 = 收编前各消费方原值逐字节（暗 0x4d6bfe61 / 亮 0x4d6bfe42），零观感回归；
@@ -2086,7 +2155,10 @@ mod tests {
             ColorToken::Heading, ColorToken::PopoverBg, ColorToken::MermaidAccentPalette,
             ColorToken::MermaidBorder, ColorToken::EditorSelectionBg, ColorToken::EditorFoldBg,
             ColorToken::EditorActiveLineBg, ColorToken::EditorFindMatchBg,
-            ColorToken::EditorFindCurrentBg, ColorToken::GuideInactive, ColorToken::GuideActive,
+            ColorToken::EditorFindCurrentBg,
+            ColorToken::EditorWordHlClickBg, ColorToken::EditorWordHlClickPeerBg,
+            ColorToken::EditorWordHlDblBg, ColorToken::EditorWordHlDblPeerBg,
+            ColorToken::GuideInactive, ColorToken::GuideActive,
             ColorToken::BracketGuidePalette, ColorToken::DocSelectionBg,
             ColorToken::SrfDeep, ColorToken::SrfPrimary, ColorToken::SrfSecondary,
             ColorToken::SrfCard, ColorToken::SrfHover, ColorToken::SrfBorder,

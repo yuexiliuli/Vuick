@@ -1267,3 +1267,44 @@ fn a1_wrap_p4_large_doc_converge_no_stall(cx: &mut gpui::TestAppContext) {
         "P4/D8/ISSUE#5 探针：{N} 行 divergent 夹具 × {s_exact} 段/行 = total {total} 段，默认预算 {frames} 帧收敛，最坏单帧 {worst_ms:.2}ms"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 同词高亮 × WordWrap：行级 memo 命中态（改型 2026-12-07「可见逻辑行即时扫」，见
+// `WordHlPin::line_matches`）。wrap 把同一逻辑行切成 N 段 → 同一 `build_rows` 帧内该
+// 行被消费 N 次：第 1 段现扫写 memo、第 2..N 段命中（`row_word_layers` 只扫一次）。
+// 判别：撤 build_rows 开头的 memo 清空/命中（每段重扫）→ 增量 0 → 红。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn word_hl_wrap_line_memo_reuses_segment_scans(cx: &mut gpui::TestAppContext) {
+    use crate::editor::view::WordHlMode;
+    let long = grow_long_line(2000); // 空格分词长行（行首即 "foo foo …"），真折行
+    let (host, mut cx) = open(cx, &long);
+    focus(&host, &mut cx);
+    toggle_wrap_on(&host, &mut cx); // 渲染走 wrap 路径、段表解析
+    let segs = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert!(segs > 1, "长行须真折成多段，实得 {segs}");
+
+    // 直连钉行内整词「word」（行 0 首词 = "word" [0,4)）；O(1) 无扫描。
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    ed.update(cx, |e, _| e.test_set_word_hl(WordHlMode::Single, 0..4));
+
+    let before = cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_memo_hits());
+    // 一次 build_rows（测试通道）构建该行的全部 N 段 → N-1 次 memo 命中。
+    let _rows = word_hl_rows(&host, &mut cx, 0, segs - 1);
+    let after = cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_memo_hits());
+    let delta = after.wrapping_sub(before);
+    assert!(
+        delta >= segs.saturating_sub(1) as u64,
+        "wrap 同一逻辑行 N 段应命中 N-1 次（第 1 段扫、后段复用 memo），delta={delta} segs={segs}"
+    );
+    // 语义抽查：聚焦词（行 0 首 "word"）仍以聚焦色出现在第 0 段。
+    let focus_c: gpui::Hsla = gpui::rgb(0x253a42).into();
+    assert!(
+        _rows[0].1.iter().any(|(r, s)| *r == (0..4) && s.background_color == Some(focus_c)),
+        "wrap 第 0 段聚焦词应 #253a42: {:?}",
+        _rows[0].1
+    );
+}

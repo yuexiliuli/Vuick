@@ -239,6 +239,11 @@ impl CodeEditor {
         // 查找高亮两色（当前命中 / 其余匹配）。
         self.find_match_bg = colors.editor_find_match_bg.into();
         self.find_current_bg = colors.editor_find_current_bg.into();
+        // 单击/双击同词高亮四色（聚焦 / peer；随主题刷新，逐帧无条件写）。
+        self.word_hl_click_bg = colors.editor_word_hl_click_bg.into();
+        self.word_hl_click_peer_bg = colors.editor_word_hl_click_peer_bg.into();
+        self.word_hl_dbl_bg = colors.editor_word_hl_dbl_bg.into();
+        self.word_hl_dbl_peer_bg = colors.editor_word_hl_dbl_peer_bg.into();
 
         let digits = self.buffer.line_count().max(1).to_string().len();
         self.gutter_chars = digits.max(3);

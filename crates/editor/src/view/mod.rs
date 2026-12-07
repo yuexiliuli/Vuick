@@ -60,6 +60,7 @@ use std::{
     collections::{HashMap, VecDeque},
     ops::Range,
     rc::Rc,
+    sync::Arc,
 };
 
 use gpui::{
@@ -136,8 +137,9 @@ impl RowContent {
         hl_styles: &[(Range<usize>, HighlightStyle)],
     ) -> Self {
         let text = buffer.line_text(row);
-        // 无选区合并不使用 sel_bg（见 merge_highlights：仅选区覆盖段才上底色）。
-        let highlights = merge_highlights(hl_styles, None, Hsla::default());
+        // 无选区合并不使用 sel_bg（见 merge_highlights：仅选区覆盖段才上底色）；
+        // 静态内容层不含同词高亮（那是动态层，见 row_highlight_override）。
+        let highlights = merge_highlights(hl_styles, None, Hsla::default(), &[]);
         Self {
             text,
             hl_styles: hl_styles.to_vec(),
@@ -203,6 +205,38 @@ impl RowData {
             widths: None,
         }
     }
+}
+
+/// 单击/双击同词高亮的**模式**（决定聚焦色与 peer 色取哪一对主题 token）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum WordHlMode {
+    /// 单击：聚焦 `#253a42`、其它 `#182d36`。
+    Single,
+    /// 双击：聚焦 `#255f78`（**压掉**淡蓝选区底）、其它 `#1e4352`。
+    Double,
+}
+
+/// 同词高亮的**钉**：只在 `on_mouse_down` 重算（单击设 / 双击设 Double / 三击与点空白
+/// 清除；`on_mouse_move` 拖选与键盘移动**不改** pin —— 定格到下次点击）。
+///
+/// 改型（2026-12-07 用户性能裁定）：**无全文扫描**。`word` = 钉住词的文本快照（同词判定
+/// 依据，钉期间不随编辑变化）；渲染期对每个可见逻辑行现扫该词的整词 run（O(可见字节)/帧、
+/// 与文档规模无关）。`line_matches` = 行级即时扫的 **memo**：键 `(buffer.version, 逻辑行)`，
+/// **每帧 `build_rows` 开头清空**（内存封顶「一帧可见行」条）——目的在于 wrap 多段本帧内
+/// 复用同一逻辑行（第 1 段扫、第 2+ 段命中），不做跨帧缓存；pin 换词 = 新 pin 换全新 memo，
+/// 编辑 = version+1 键失配。操作 O(1)、无扫描。
+struct WordHlPin {
+    mode: WordHlMode,
+    /// 被点击/双击的「聚焦词」绝对字节范围（渲染时只对**可见**逻辑行内的命中做聚焦标记：
+    /// 聚焦行滚出视野时可见区只显 peer 色，滚回即恢复聚焦色——每帧现算，天然正确）。
+    focus: Range<usize>,
+    /// 钉住词的文本快照（= `focus` 对应文本；同词判定的「词」定义，CJK/下划线同
+    /// `movement::is_word_char`）。
+    word: Arc<str>,
+    /// 行级即时扫 memo：`(buffer.version, 逻辑行) → 该行该词的全部整词 run`（行内相对字节、
+    /// 升序、含 focus 命中）。每帧 `build_rows` 开头清空；编辑 version+1 失配、pin 换词
+    /// 换新 pin 即全新 memo。
+    line_matches: HashMap<(u64, usize), Rc<Vec<Range<usize>>>>,
 }
 
 /// 行级静态内容缓存：键 = `(buffer.version(), 逻辑行)`。
@@ -582,6 +616,14 @@ pub struct CodeEditor {
     fg: Hsla,
     gutter_fg: Hsla,
     sel_bg: Hsla,
+    /// 单击同词高亮：聚焦词底色（`colors.editor_word_hl_click_bg`，见 `refresh_metrics`）。
+    word_hl_click_bg: Hsla,
+    /// 单击同词高亮：其它相同词底色（`colors.editor_word_hl_click_peer_bg`）。
+    word_hl_click_peer_bg: Hsla,
+    /// 双击同词高亮：聚焦词底色（`colors.editor_word_hl_dbl_bg`）。
+    word_hl_dbl_bg: Hsla,
+    /// 双击同词高亮：其它相同词底色（`colors.editor_word_hl_dbl_peer_bg`）。
+    word_hl_dbl_peer_bg: Hsla,
     /// 已折叠行的整行底色（`colors.editor_fold_bg`、比选区淡，见 `refresh_metrics`）。
     fold_bg: Hsla,
     /// 光标所在行（持焦且 selection head 落行内）的整行高亮底色
@@ -618,6 +660,14 @@ pub struct CodeEditor {
     /// 不再逐事件重复 offset 换算 + set_head + emit + notify（对齐 scrollbar
     /// `pending_target`→prepaint 落地先例的视图层等价物）。
     pending_drag: Option<Point<Pixels>>,
+    /// 同词高亮钉（`None` = 未钉/已清除）。只在 `on_mouse_down` 重算；拖选/键盘移动
+    /// 不改（定格到下次点击）。渲染时 `row_word_layers` 对每个可见逻辑行**现扫**该词的
+    /// 整词 run 切成该行的 word 层（O(可见字节)/帧、与文档规模无关，无全文扫描）。
+    word_hl: Option<WordHlPin>,
+    /// （仅测试）行级即时扫 memo 的**命中**计数（`row_word_layers` 每命中一次 +1）：供
+    /// wrap 多段复用 / 滚动帧复用断言与探针测「memo 命中态」。
+    #[cfg(test)]
+    word_hl_memo_hits: Cell<u64>,
     /// （仅测试）`flush_pending_drag` 落地次数（每帧至多一次）。
     #[cfg(test)]
     drag_flush_calls: Cell<usize>,
@@ -792,6 +842,27 @@ pub struct CodeEditor {
     /// 跳转行输入框实体（`ui::InputState`，IME/编辑/焦点自理；首次打开懒创建）。
     goto_input: Option<gpui::Entity<ui::input::InputState>>,
 }
+
+// -------------------------------------------------------------------------
+// 单击/双击同词高亮（word highlight）：pin 状态 + 可见逻辑行即时扫（O(可见字节)/帧、
+// 无全文扫描。渲染期 `row_word_layers` 每行现扫该词整词 run，见 rows.rs）。
+// -------------------------------------------------------------------------
+
+impl CodeEditor {
+    /// 记录同词高亮钉（O(1) 设置，**无任何扫描**——可见逻辑行在渲染期逐行现扫）。
+    fn set_word_hl(&mut self, mode: WordHlMode, focus: Range<usize>) {
+        // 聚焦词文本快照：同词判定的「词」定义，钉期间不随编辑变化（focus 偏移仍是
+        // 渲染时的聚焦标记；编辑后 focus 可能漂移，属遗留风险，见简报）。
+        let focus_text: String = self.buffer.text().slice(focus.clone()).to_string();
+        self.word_hl = Some(WordHlPin {
+            mode,
+            focus,
+            word: Arc::from(focus_text.as_str()),
+            line_matches: HashMap::new(),
+        });
+    }
+}
+
 impl CodeEditor {
     /// 测试用度量：`(char_width, line_height, gutter_width)`（px 的 f32）。
     pub fn test_metrics(&self) -> (f32, f32, f32) {
@@ -1491,5 +1562,50 @@ impl CodeEditor {
             window,
         )
         .map(|w| (w.bytes, w.offset_px))
+    }
+
+    /// 测试用：直接注入同词高亮钉（`word` 文本按 `focus` 区间从 buffer 现切——与生产
+    /// `on_mouse_down` 的 `set_word_hl` 同口径，绕开鼠标/渲染路径，供交互语义直测）。
+    #[cfg(test)]
+    pub(crate) fn test_set_word_hl(&mut self, mode: WordHlMode, focus: Range<usize>) {
+        self.set_word_hl(mode, focus);
+    }
+
+    /// 测试用：`row` 行（逻辑行）内该词的**全部整词 run**（行内相对字节）——直接暴露
+    /// 可见逻辑行即时扫的核心（与渲染 `row_word_layers` 同一个现扫函数），供探针测
+    /// 「单行扫毫秒级 + 行级 memo 命中态」而不必经整窗 build_rows。
+    #[cfg(test)]
+    pub(crate) fn test_word_hl_line_runs(&mut self, row: usize) -> Vec<Range<usize>> {
+        let Some(wh) = self.word_hl.as_ref() else {
+            return Vec::new();
+        };
+        let key = (self.buffer.version(), row);
+        if let Some(m) = wh.line_matches.get(&key) {
+            return m.as_ref().clone();
+        }
+        let line_text = self.buffer.line_text(row);
+        let runs = rows::scan_line_word_runs(line_text.as_ref(), wh.word.as_ref());
+        // 只读探针不计 memo：不写回（避免污染渲染计数；需要命中态走渲染通道的
+        // `test_word_hl_memo_hits`）。
+        runs
+    }
+
+    /// 测试用：行级即时扫 memo 的**命中**计数（`row_word_layers` 每命中一次 +1），供
+    /// 探针断言「同 pin 内滚动帧命中行复用、重扫只在换版本/换 pin 后」。
+    #[cfg(test)]
+    pub(crate) fn test_word_hl_memo_hits(&self) -> u64 {
+        self.word_hl_memo_hits.get()
+    }
+
+    /// 测试用：当前 pin 的聚焦词范围（供「换 pin / 清 pin」断言聚焦目标变化）。
+    #[cfg(test)]
+    pub(crate) fn test_word_hl_focus(&self) -> Option<Range<usize>> {
+        self.word_hl.as_ref().map(|w| w.focus.clone())
+    }
+
+    /// 测试用：当前钉的模式（断言单击=Single / 双击=Double 语义接线）。`None` = 未钉。
+    #[cfg(test)]
+    pub(crate) fn test_word_hl_mode(&self) -> Option<WordHlMode> {
+        self.word_hl.as_ref().map(|w| w.mode)
     }
 }

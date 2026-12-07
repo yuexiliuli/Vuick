@@ -2330,9 +2330,11 @@ pub(crate) fn merge_highlights(
     runs: &[(Range<usize>, HighlightStyle)],
     sel: Option<Range<usize>>,
     sel_bg: Hsla,
+    word_layers: &[(Range<usize>, Hsla)],
 ) -> Vec<(Range<usize>, HighlightStyle)> {
-    // 收集所有切分边界：样式段边界 ∪ 选区边界。
-    let mut bounds: Vec<usize> = Vec::with_capacity(runs.len() * 2 + 3);
+    // 收集所有切分边界：样式段边界 ∪ 选区边界 ∪ word 层边界。
+    let mut bounds: Vec<usize> =
+        Vec::with_capacity(runs.len() * 2 + sel.as_ref().map_or(0, |_| 2) + word_layers.len() * 2 + 3);
     for (r, _) in runs {
         let s = r.start.min(r.end);
         let e = r.end.max(r.start);
@@ -2348,14 +2350,24 @@ pub(crate) fn merge_highlights(
         bounds.push(s.start);
         bounds.push(s.end);
     }
+    for (r, _) in word_layers {
+        let s = r.start.min(r.end);
+        let e = r.end.max(r.start);
+        if e > s {
+            bounds.push(s);
+            bounds.push(e);
+        }
+    }
     bounds.sort_unstable();
     bounds.dedup();
 
     let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    // 双指针归并：`bounds` 与 `runs` 均升序（runs 互不重叠且升序），`ri` 随 `a` 单调
-    // 前进——每段只需跳到「首个 end > a」的 run（整段 O(n+m)），不再每切分单元从头部
-    // 重扫（旧实现最坏 O(段²)，每个可见行每帧重复）。切分边界/合并规则保持不变。
+    // 双指针归并：`bounds`、`runs`、`word_layers` 均升序（后两者互不重叠），`ri`/`wi`
+    // 随 `a` 单调前进——每段只需跳到「首个 end > a」的 run/层，整段线性 O(边界总数)。
+    // 行级窗口裁剪由调用方（`row_word_layers` 逐可见逻辑行现扫后按段窗口切）在传参前
+    // 完成，这里不再重复。
     let mut ri = 0usize;
+    let mut wi = 0usize;
     for (i, a) in bounds.iter().copied().enumerate() {
         let Some(&b) = bounds.get(i + 1) else { break };
         if b <= a {
@@ -2363,6 +2375,9 @@ pub(crate) fn merge_highlights(
         }
         while ri < runs.len() && runs[ri].0.end <= a {
             ri += 1;
+        }
+        while wi < word_layers.len() && word_layers[wi].0.end <= a {
+            wi += 1;
         }
         let mut style = HighlightStyle::default();
         // 跳过 `end <= a` 后，`runs[ri]` 即首个可能覆盖 [a, b) 的段：`start < b` 则覆盖
@@ -2374,6 +2389,15 @@ pub(crate) fn merge_highlights(
         }
         if sel.as_ref().is_some_and(|s| a >= s.start && b <= s.end) {
             style.background_color = Some(sel_bg);
+        }
+        // word 层：与选区同理但**后置**——覆盖本单元则底色改为 word 色（word 优先于选区，
+        // 双击聚焦词 `#255f78` 正是这样压掉淡蓝选区底）。word 层互不重叠 → 首个 end > a
+        // 者即唯一可能覆盖本单元的层。
+        if let Some((wl, bg)) = word_layers.get(wi)
+            && wl.start < b
+            && wl.end > a
+        {
+            style.background_color = Some(*bg);
         }
         if style != HighlightStyle::default() {
             out.push((a..b, style));

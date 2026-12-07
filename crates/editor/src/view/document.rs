@@ -83,6 +83,22 @@ impl CodeEditor {
             fg: ui::theme::Theme::light().colors.fg.into(),
             gutter_fg: ui::theme::Theme::light().colors.fg_muted.into(),
             sel_bg: ui::theme::Theme::light().colors.editor_selection_bg.into(),
+            word_hl_click_bg: ui::theme::Theme::light()
+                .colors
+                .editor_word_hl_click_bg
+                .into(),
+            word_hl_click_peer_bg: ui::theme::Theme::light()
+                .colors
+                .editor_word_hl_click_peer_bg
+                .into(),
+            word_hl_dbl_bg: ui::theme::Theme::light()
+                .colors
+                .editor_word_hl_dbl_bg
+                .into(),
+            word_hl_dbl_peer_bg: ui::theme::Theme::light()
+                .colors
+                .editor_word_hl_dbl_peer_bg
+                .into(),
             fold_bg: ui::theme::Theme::light().colors.editor_fold_bg.into(),
             active_line_bg: ui::theme::Theme::light()
                 .colors
@@ -100,6 +116,9 @@ impl CodeEditor {
             focus_registered: false,
             element_bounds: Bounds::default(),
             pending_drag: None,
+            word_hl: None,
+            #[cfg(test)]
+            word_hl_memo_hits: Cell::new(0),
             #[cfg(test)]
             drag_flush_calls: Cell::new(0),
             hscroll_tail_gap: 0.0,
@@ -363,6 +382,9 @@ impl CodeEditor {
         self.cancel_mouse_drag();
         self.hscroll_cols = 0;
         self.marked_range = None;
+        // 整篇替换 = 文档被换掉：同词高亮钉携带的绝对字节偏移/全文 ranges 全部失效，清钉
+        // （其缓存键含 `buffer.version()`，重扫也无意义——钉的 focus/word 属旧文档）。
+        self.word_hl = None;
         self.clear_ime_compose();
         self.last_edit = None;
         // 整篇替换：高亮增量登记 + 高亮缓存一并作废（下一帧整段重解析；

@@ -1147,3 +1147,575 @@ fn probe_a7a_replace_all_126mb_scan_wallclock() {
     }
 }
 
+
+// ===========================================================================
+// [WHP] 同词高亮 / 双击选词 · 大档（`target/大文档测试.rs` 6,418,166 B / 156,764 行
+//   / 6.4MB）性能测量探针（2026-12-07，**改型后**）。纯测量：不改生产代码。
+//   全部 #[ignore]；复用既有 open/focus/simulate_multi_click/Host/test_word_hl_*。
+//
+// 运行：cargo test -p editor whp_ -- --ignored --nocapture --test-threads=1
+//
+// 测量通道与归因口径（改型后 = 可见逻辑行即时扫，**无全文扫描**）：
+//   - 真实「单击→高亮帧」墙钟：simulate_multi_click + refresh+park，**并验证** pin
+//     的聚焦文本 == 目标词（headless 窗口很矮，越界行点击会被 clamp → 验证拒收，
+//     识别 CLICK_MISS 后回落直连测：on_mouse_down 也只是 set_word_hl+notify）。
+//   - 直连测：test_set_word_hl(真实词区间) = O(1) 无扫描；首帧渲染 = 逐可见逻辑行现扫。
+//   - 行级扫成本：test_word_hl_line_runs(row) 直接暴露「单逻辑行该词整词 run」现扫核；
+//     memo 命中态：test_word_hl_memo_hits()（row_word_layers 每命中一次 +1）。
+//   - 词频（本档 = 96 块重复合成档，每 distinct token 每块 1 次；极值见报告）：
+//     cx=75,456 / app=23,520 / let=19,200 / update=14,496 / _=11,616 / window=9,216 /
+//     gpui=8,640 / fn=2,976 / use=768 / 单元测试=96 / hard_tabs=96（**无个位数词**，
+//     低频对照用 96 档）。
+// ===========================================================================
+const WHP_FIXTURE: &str = "../../target/大文档测试.rs";
+
+fn whp_read_fixture() -> Option<String> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(WHP_FIXTURE);
+    std::fs::read_to_string(&path).ok()
+}
+
+fn whp_tri<F: FnMut() -> f64>(mut f: F) -> [f64; 3] {
+    let mut v = [f(), f(), f()];
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    v
+}
+
+fn whp_open_rust<'a>(
+    cx: &'a mut TestAppContext,
+    text: &str,
+) -> (Entity<Host>, &'a mut VisualTestContext) {
+    let (host, cx) = open(cx, text);
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.set_language(Some("rust")));
+    });
+    settle(cx);
+    (host, cx)
+}
+
+/// 绝对字节区间：text 中第一个「is_word_char 完整 run == word」的 [start, end)。
+/// 逐 char 步进（UTF-8 安全、CJK 词字符一致），与 `scan_line_word_runs` 同口径。
+fn whp_first_word_abs(text: &str, word: &str) -> Option<std::ops::Range<usize>> {
+    use crate::editor::movement::is_word_char;
+    let wb = word.as_bytes();
+    let mut run_start: Option<usize> = None;
+    let mut byte = 0usize;
+    for ch in text.chars() {
+        let w = ch.len_utf8();
+        if is_word_char(ch) {
+            if run_start.is_none() {
+                run_start = Some(byte);
+            }
+        } else if let Some(rs) = run_start.take() {
+            if byte - rs == wb.len() && text.as_bytes()[rs..byte] == *wb {
+                return Some(rs..byte);
+            }
+        }
+        byte += w;
+    }
+    if let Some(rs) = run_start.take() {
+        if byte - rs == wb.len() && text.as_bytes()[rs..byte] == *wb {
+            return Some(rs..byte);
+        }
+    }
+    None
+}
+
+/// 绝对字节偏移 → (逻辑行, 行内字节列)（byte 扫描 \n；CRLF 的 \r 计入行内，与 rope 一致）。
+fn whp_offset_to_pos(text: &str, abs: usize) -> (usize, usize) {
+    let mut row = 0usize;
+    let mut line_start = 0usize;
+    for (i, b) in text.bytes().enumerate() {
+        if i == abs {
+            return (row, abs - line_start);
+        }
+        if b == b'\n' {
+            row += 1;
+            line_start = i + 1;
+        }
+    }
+    (row, abs - line_start)
+}
+
+/// 当前 pin 聚焦词文本（验证点击确实钉到预期词；None = 无 pin）。
+fn whp_pin_text(
+    host: &Entity<Host>,
+    cx: &mut VisualTestContext,
+    text: &str,
+) -> Option<(std::ops::Range<usize>, String)> {
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.read(cx);
+        ed.test_word_hl_focus()
+            .map(|r| (r.clone(), text[r].to_string()))
+    })
+}
+
+/// 当前 pin 的行级即时扫 memo 命中计数（改型后「滚到同 pin 内复用行」可量化）。
+fn whp_memo_hits(host: &Entity<Host>, cx: &mut VisualTestContext) -> u64 {
+    cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_memo_hits())
+}
+
+/// 直连钉（O(1)、无扫描）：`test_set_word_hl(真实词区间)`。
+fn whp_direct_pin(host: &Entity<Host>, cx: &mut VisualTestContext, text: &str, word: &str) {
+    let range = whp_first_word_abs(text, word).expect("词应在文本中");
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |e, _| {
+            e.test_set_word_hl(crate::editor::view::WordHlMode::Single, range)
+        });
+    });
+}
+
+/// 直连扫单行：`test_word_hl_line_runs(row)`（= 渲染 `row_word_layers` 同一现扫核，
+/// 只读不写 memo），返回（该行整词 run 数, 墙钟 ms）。多行取总墙钟再平均。
+fn whp_line_scan(
+    host: &Entity<Host>,
+    cx: &mut VisualTestContext,
+    rows: &[usize],
+) -> (usize, f64) {
+    let (n, wall) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |e, _| {
+            let t0 = std::time::Instant::now();
+            let mut n = 0usize;
+            for &r in rows {
+                n += e.test_word_hl_line_runs(r).len();
+            }
+            (n, ms(t0.elapsed()))
+        })
+    });
+    (n, wall)
+}
+
+/// 真实单击/双击（count=1/2）→「点击→下一帧」墙钟；pin 验证不通过 → None（CLICK_MISS）。
+/// 先 scroll_to_line(目标行)+refresh（headless 若生效则目标行进视口顶；不生效则仍点
+/// 当前首行，靠 pin 验证识别）。y 用 content 坐标：offset_at_point 会加回 scroll_top_px。
+fn whp_click_word_verify(
+    host: &Entity<Host>,
+    cx: &mut VisualTestContext,
+    text: &str,
+    word: &str,
+    count: usize,
+) -> Option<f64> {
+    let range = whp_first_word_abs(text, word)?;
+    let (r, bc) = whp_offset_to_pos(text, range.start);
+    let top_before = cx.update(|_, cx| host.read(cx).ed.read(cx).viewport_top_line());
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.scroll_to_line(r));
+    });
+    let _ = cx.refresh();
+    cx.run_until_parked();
+    let top_after = cx.update(|_, cx| host.read(cx).ed.read(cx).viewport_top_line());
+    let (_, lh, gutter) = cx.update(|_, cx| host.read(cx).ed.read(cx).test_metrics());
+    // 目标行：scroll 生效（top_after≈r）→ 点视口顶即可；否则仍 r（仅当 r 在可视区内）。
+    let mid_bc = bc + word.len() / 2;
+    let x = cx.update(|window, cx| {
+        gpui::px(gutter + host.read(cx).ed.read(cx).test_char_boundary_x(window, r, mid_bc))
+    });
+    let y = gpui::px(lh * ((r as f32) - (top_after as f32) + 0.5));
+    let t0 = std::time::Instant::now();
+    simulate_multi_click(&mut *cx, gpui::point(x, y), count);
+    let _ = cx.refresh();
+    cx.run_until_parked();
+    let dt = ms(t0.elapsed());
+    let pin = whp_pin_text(host, cx, text);
+    let ok = matches!(&pin, Some((_, s)) if s == word);
+    eprintln!(
+        "[WHP-V] click {word:?} count={count} at(r={r},bc={mid_bc}) top {top_before}->{top_after} y={:.1}px 落帧={dt:.1}ms pin={pin:?} {}",
+        y,
+        if ok { "OK" } else { "CLICK_MISS" }
+    );
+    if ok {
+        Some(dt)
+    } else {
+        None
+    }
+}
+
+/// 直连「打开后首个高亮帧」：钉（O(1)）+ notify → 真实渲染帧被计时。
+/// 天然内联掐表（钉与渲染同 ed.update 外另起表）——改型后首帧 =「逐可见逻辑行现扫」，
+/// 与旧版「全文扫描 ~140-170ms」对照（见 WHP-⑦）。
+fn whp_first_hl_frame(
+    host: &Entity<Host>,
+    cx: &mut VisualTestContext,
+    text: &str,
+    word: &str,
+) -> f64 {
+    whp_direct_pin(host, cx, text, word);
+    // 钉后渲染需先把 row 缓存/高亮踢到本帧——直接复用 whp_render_frame（notify 驱动）。
+    whp_render_frame(host, cx)
+}
+
+/// 单帧渲染（先 notify 确保真实 re-render 被计时）：返回刷新帧墙钟 ms。
+fn whp_render_frame(host: &Entity<Host>, cx: &mut VisualTestContext) -> f64 {
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |_, cx2| cx2.notify());
+    });
+    let t0 = std::time::Instant::now();
+    let _ = cx.refresh();
+    cx.run_until_parked();
+    ms(t0.elapsed())
+}
+
+/// 滚动帧墙钟（scroll_to_line + notify + refresh + park），返回 (avg, max)。
+fn whp_scroll_frames(
+    host: &Entity<Host>,
+    cx: &mut VisualTestContext,
+    start_line: usize,
+    step: usize,
+    frames: usize,
+) -> (f64, f64) {
+    let mut cur = start_line;
+    let mut total = 0.0;
+    let mut maxf = 0.0;
+    for _ in 0..frames {
+        cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |ed, cx2| {
+                ed.scroll_to_line(cur);
+                cx2.notify();
+            });
+        });
+        let t0 = std::time::Instant::now();
+        let _ = cx.refresh();
+        cx.run_until_parked();
+        let d = ms(t0.elapsed());
+        total += d;
+        if d > maxf {
+            maxf = d;
+        }
+        cur += step;
+    }
+    (total / frames as f64, maxf)
+}
+
+// ---------------------------------------------------------------------------
+// WHP-① 开档首帧：3 轮中位 open + set_text + set_language + 首帧（notify 驱动的真实
+//   渲染帧）。阈值：首帧可交互 >3s 记「卡」。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+#[ignore]
+fn whp_probe_open_64mb(cx: &mut TestAppContext) {
+    let Some(text) = whp_read_fixture() else {
+        eprintln!("[WHP①] SKIP: 读 {WHP_FIXTURE} 失败（缺 6.4MB 夹具）");
+        return;
+    };
+    eprintln!("[WHP①] bytes={} ulines={}", text.len(), text.split('\n').count());
+    cx.update(crate::test_support::bind_local_keymaps);
+
+    let mut wins = [0f64; 3];
+    let mut sets = [0f64; 3];
+    let mut firsts = [0f64; 3];
+    let mut rope_rows = 0usize;
+    for i in 0..3 {
+        let t0 = std::time::Instant::now();
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let ed = cx.new(|cx| CodeEditor::new(cx));
+            Host { ed }
+        });
+        wins[i] = ms(t0.elapsed());
+        let t = std::time::Instant::now();
+        cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |ed, _| ed.set_text(&text));
+        });
+        sets[i] = ms(t.elapsed());
+        rope_rows = cx.update(|_, cx| {
+            host.read(cx)
+                .ed
+                .read(cx)
+                .buffer_text()
+                .len_lines(ropey::LineType::LF)
+        });
+        cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |ed, _| ed.set_language(Some("rust")));
+        });
+        // 真实首帧：notify → 强制 re-render 被计时（而非 0ms 空帧）。
+        let t = std::time::Instant::now();
+        cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |_, cx2| cx2.notify());
+        });
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        cx.run_until_parked();
+        firsts[i] = ms(t.elapsed());
+    }
+    wins.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    sets.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    firsts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let total = wins[1] + sets[1] + firsts[1];
+    eprintln!(
+        "[WHP①] rope_rows={rope_rows} open 中位={:.1}ms / set_text 中位={:.1}ms / 首帧 中位={:.1}ms / 合计中位={:.1}ms  判定: {}",
+        wins[1], sets[1], firsts[1], total,
+        if total > 3000.0 { "卡(>3s)" } else { "OK" }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// WHP-② 滚动吞吐（无钉基线）：滚轮(+6/帧) 与大步(+48/帧) 各 3 轮 x12 帧；avg/max
+//   中位。>16ms/帧持续记「不流畅」。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+#[ignore]
+fn whp_probe_scroll_baseline_64mb(cx: &mut TestAppContext) {
+    let Some(text) = whp_read_fixture() else {
+        eprintln!("[WHP②] SKIP: 缺夹具");
+        return;
+    };
+    let (host, cx) = whp_open_rust(cx, &text);
+    focus(&host, cx);
+    for step in [6usize, 48] {
+        let mut avgs = [0f64; 3];
+        let mut maxs = [0f64; 3];
+        for i in 0..3 {
+            let (avg, mx) = whp_scroll_frames(&host, cx, 10, step, 12);
+            avgs[i] = avg;
+            maxs[i] = mx;
+        }
+        avgs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        maxs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "[WHP②] baseline 无钉 step={step}/帧 avg中位={:.3}ms max中位={:.3}ms 判定: {}",
+            avgs[1],
+            maxs[1],
+            if avgs[1] > 16.0 {
+                "不流畅(avg>16ms)"
+            } else {
+                "OK"
+            }
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WHP-③ 双击选词延时：真实双击（count=2）→ 落帧墙钟 + 选区/pin 验证；可验证的击
+//   词作中位。>50ms 可感知 / >80ms 卡。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+#[ignore]
+fn whp_probe_dblclick_64mb(cx: &mut TestAppContext) {
+    let Some(text) = whp_read_fixture() else {
+        eprintln!("[WHP③] SKIP: 缺夹具");
+        return;
+    };
+    let (host, cx) = whp_open_rust(cx, &text);
+    focus(&host, cx);
+    let mut walls: Vec<f64> = Vec::new();
+    for w in ["单元测试", "cx", "gpui"] {
+        focus(&host, cx);
+        if let Some(dt) = whp_click_word_verify(&host, cx, &text, w, 2) {
+            walls.push(dt);
+        }
+    }
+    walls.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    if walls.is_empty() {
+        eprintln!("[WHP③] 全部 CLICK_MISS，无验证双击数据");
+        return;
+    }
+    let med = walls[walls.len() / 2];
+    eprintln!(
+        "[WHP③] 双击落帧 中位={:.1}ms rounds={} 判定: {}",
+        med,
+        walls.len(),
+        if med > 80.0 {
+            "卡(>80ms)"
+        } else if med > 50.0 {
+            "可感知延迟(>50ms)"
+        } else {
+            "OK"
+        }
+    );
+}
+
+// ---------------------------------------------------------------------------
+// WHP-④ 单击触发同词高亮（本轮最大风险）：高频 vs 低频 + 归因三段
+//   （直连扫描 = on_mouse_down→首帧渲染的全文扫描同一函数；真实单击已验证作补充）。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+#[ignore]
+fn whp_probe_singleclick_hl_64mb(cx: &mut TestAppContext) {
+    let Some(text) = whp_read_fixture() else {
+        eprintln!("[WHP④] SKIP: 缺夹具");
+        return;
+    };
+    let (host, cx) = whp_open_rust(cx, &text);
+    focus(&host, cx);
+
+    // —— 真实性验证单击（end-to-end「单击→高亮帧」）——
+    let mut real: Vec<f64> = Vec::new();
+    for w in ["单元测试", "gpui", "cx"] {
+        focus(&host, cx);
+        if let Some(dt) = whp_click_word_verify(&host, cx, &text, w, 1) {
+            real.push(dt);
+        }
+    }
+    real.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    if !real.is_empty() {
+        eprintln!(
+            "[WHP④] 真实单击→高亮帧 中位={:.1}ms rounds={}（已验 pin==词；改型前全文扫描≈140-170ms）",
+            real[real.len() / 2],
+            real.len()
+        );
+    } else {
+        eprintln!("[WHP④] 真实单击全部 CLICK_MISS（headless 窗口矮），改直连钉+首帧测（on_mouse_down 同款 set_word_hl）");
+    }
+
+    // —— 直连钉（O(1)）→ 首高亮帧（逐可见逻辑行现扫）—— 高频 vs 低频各 3 轮中位。
+    eprintln!("[WHP④] 直连钉 + 首高亮帧（= on_mouse_down → 首帧渲染，无全文扫描）：");
+    for w in ["cx", "app", "update", "hard_tabs"] {
+        let frames = whp_tri(|| whp_first_hl_frame(&host, cx, &text, w));
+        eprintln!(
+            "[WHP④] pin {w:?} 首高亮帧 中位={:.3}ms 全量={:.3}/{:.3}/{:.3}（改型前 cx 全文扫描≈140-170ms）",
+            frames[1], frames[0], frames[1], frames[2]
+        );
+    }
+
+    // —— 行级现扫成本：钉 cx 后扫 N 个**不同**可见逻辑行（test_word_hl_line_runs 只读不写
+    //    memo → 纯扫），报「行均」——单行 ≈41B，微秒级。
+    whp_direct_pin(&host, cx, &text, "cx");
+    let rows: Vec<usize> = (0..1000).collect();
+    let (total_n, wall) = whp_line_scan(&host, cx, &rows);
+    eprintln!(
+        "[WHP④] 行级现扫 1000 异行(cx) 总={:.3}ms / 行均={:.6}ms runs={total_n}（≈41B/行）",
+        wall,
+        wall / 1000.0
+    );
+}
+
+// ---------------------------------------------------------------------------
+// WHP-⑤ 高亮下滚动（钉 cx）：滚轮/大步各 3 轮 x12 帧，与 ② 基线（无钉）对比逐帧
+//   增量。逐帧增量 ≈0 = 钉不引入滚动回归（可见行现扫亚毫秒；memo 仅 wrap 段内复用，
+//   本档短行 0 wrap 命中属常态，见 [WHP 口径]）。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+#[ignore]
+fn whp_probe_scroll_pinned_64mb(cx: &mut TestAppContext) {
+    let Some(text) = whp_read_fixture() else {
+        eprintln!("[WHP⑤] SKIP: 缺夹具");
+        return;
+    };
+    let (host, cx) = whp_open_rust(cx, &text);
+    focus(&host, cx);
+    // 钉 cx（O(1)），先渲一帧（填本帧 memo）再起算 memo 基线。
+    whp_direct_pin(&host, cx, &text, "cx");
+    let _ = whp_render_frame(&host, cx);
+    let memo0 = whp_memo_hits(&host, cx);
+    eprintln!("[WHP⑤] 钉 cx，memo 基线命中={memo0}");
+    for step in [6usize, 48] {
+        let mut avgs = [0f64; 3];
+        let mut maxs = [0f64; 3];
+        for i in 0..3 {
+            let (avg, mx) = whp_scroll_frames(&host, cx, 10, step, 12);
+            avgs[i] = avg;
+            maxs[i] = mx;
+        }
+        avgs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        maxs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "[WHP⑤] 钉cx step={step}/帧 avg中位={:.3}ms max中位={:.3}ms（对照②无钉 AVG/MAX；逐帧增量=本值-②值，应≈0）",
+            avgs[1], maxs[1]
+        );
+    }
+    let memo1 = whp_memo_hits(&host, cx);
+    eprintln!(
+        "[WHP⑤] 滚动后 memo 累计命中={memo1}（增量={}；本档短行 0 wrap 段 → 每行每帧消费 1 次不命中属常态）",
+        memo1.wrapping_sub(memo0)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// WHP-⑥ 逐词重钉 + 行级 memo 生命周期验证（改型后 = 无全文扫描）：
+//   a) 逐词重钉（set_word_hl）= O(1) 纯设值，自身墙钟应 ≈0（无扫描）。
+//   b) 重钉后「首高亮帧」逐词稳定（每帧只扫可见逻辑行，与词频无关）。
+//   c) 同 pin 内重复渲染：memo 每帧 build_rows 开头清空 → 第 2/3 帧与第 1 帧同量级
+//      （都逐行现扫；本档短行 0 wrap 段 → memo 不命中属常态，命中态由 wrap 线测试证）。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+#[ignore]
+fn whp_probe_pin_accumulate_64mb(cx: &mut TestAppContext) {
+    let Some(text) = whp_read_fixture() else {
+        eprintln!("[WHP⑥] SKIP: 缺夹具");
+        return;
+    };
+    let (host, cx) = whp_open_rust(cx, &text);
+    focus(&host, cx);
+
+    // 预读：无 pin 态（排除预置）。
+    let pre_pin = whp_pin_text(&host, cx, &text).is_none();
+    eprintln!("[WHP⑥] pre-pin none={pre_pin}（无 pin 应 true）");
+
+    // a) 重钉自身（O(1) 无扫描）3 轮中位。
+    let mut pin_ms = [0f64; 3];
+    for i in 0..3 {
+        let t0 = std::time::Instant::now();
+        whp_direct_pin(&host, cx, &text, "cx");
+        pin_ms[i] = ms(t0.elapsed());
+    }
+    pin_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    eprintln!(
+        "[WHP⑥] 重钉 cx（O(1) 无扫描）3 轮中位={:.4}ms（改型前每次重钉=全文扫描 ~140-170ms 级）",
+        pin_ms[1]
+    );
+
+    // b) 重钉后首高亮帧逐词（词频无关：可见行扫描成本恒定）。
+    for (i, w) in ["cx", "app", "update", "hard_tabs"].iter().enumerate() {
+        let f = whp_first_hl_frame(&host, cx, &text, w);
+        eprintln!("[WHP⑥] re-pin#{i} {w:?} 首高亮帧={f:.3}ms（与词频无关：每帧只扫可见行）");
+    }
+
+    // c) 同 pin 内重复渲染：第 1/2/3 帧同量级。
+    whp_direct_pin(&host, cx, &text, "cx");
+    let frames = whp_tri(|| whp_render_frame(&host, cx));
+    eprintln!(
+        "[WHP⑥] 同 pin(cx) 重复渲染帧 中位={:.3}ms 全量={:.3}/{:.3}/{:.3}（memo 每帧清空 → 逐帧同量级，本档无 wrap 段不命中）",
+        frames[1], frames[0], frames[1], frames[2]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// WHP-⑦ 首次高亮帧归因（改型后）：fresh open → 直连钉（O(1)）→第 1 帧高亮墙钟 =
+//   「逐可见逻辑行现扫」（还含整窗物化/高亮等既有帧成本，恰可对照旧版全文扫描
+//   ~140-170ms 是**额外叠加**）。再测：不钉帧基线 + 钉后帧，二者应同量级 →
+//   钉不引入文档规模相关的成本（156k 行也无感）。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+#[ignore]
+fn whp_probe_first_scan_64mb(cx: &mut TestAppContext) {
+    let Some(text) = whp_read_fixture() else {
+        eprintln!("[WHP⑦] SKIP: 缺夹具");
+        return;
+    };
+    let (host, cx) = whp_open_rust(cx, &text);
+    focus(&host, cx);
+
+    // 0) 未钉时渲染帧基线（同窗：既有整窗物化/高亮成本）。
+    let base = whp_tri(|| whp_render_frame(&host, cx));
+    eprintln!(
+        "[WHP⑦] 不钉渲染帧 中位={:.3}ms（整窗基线）",
+        base[1]
+    );
+
+    // 1) 直连钉 cx → 第 1 帧高亮（首次逐可见逻辑行现扫）→ 第 2/3 帧（memo 每帧清空，同量级）。
+    whp_direct_pin(&host, cx, &text, "cx");
+    let hl1 = whp_tri(|| whp_render_frame(&host, cx));
+    eprintln!(
+        "[WHP⑦] 钉 cx 渲染帧 中位={:.3}ms 全量={:.3}/{:.3}/{:.3}  ← 改型前「单击触发全文扫描 ≈140-170ms」整段消失；与不钉差≈基线+可见行现扫(亚毫秒)",
+        hl1[1], hl1[0], hl1[1], hl1[2]
+    );
+
+    // 2) 换词 app：首帧同样量级（词频无关）。
+    whp_direct_pin(&host, cx, &text, "app");
+    let hl2 = whp_tri(|| whp_render_frame(&host, cx));
+    eprintln!(
+        "[WHP⑦] 钉 app 渲染帧 中位={:.3}ms（首帧，词频无关）",
+        hl2[1]
+    );
+}
+
+

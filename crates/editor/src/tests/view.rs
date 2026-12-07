@@ -52,6 +52,33 @@ fn window_handle(cx: &mut VisualTestContext) -> gpui::AnyWindowHandle {
     cx.windows().first().copied().expect("有窗口")
 }
 
+/// 模拟带 `click_count` 的鼠标按下（双击=2 / 三击=3），复用既有事件派发通道。
+/// gpui 平台双击检测会递增 `click_count`（1→2→3…），测试直接构造该字段。
+/// 按下后**不自动抬起**（保持 `dragging`，供「双击后按住拖动」类用例复用）。
+fn simulate_multi_click_down(
+    cx: &mut VisualTestContext,
+    p: gpui::Point<gpui::Pixels>,
+    click_count: usize,
+) {
+    cx.simulate_event(gpui::MouseDownEvent {
+        position: p,
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count,
+        first_mouse: false,
+    });
+}
+
+/// 双击/三击 = 按下 + 抬起（纯选词/选行用例；抬起后 `dragging` 复位）。
+fn simulate_multi_click(
+    cx: &mut VisualTestContext,
+    p: gpui::Point<gpui::Pixels>,
+    click_count: usize,
+) {
+    simulate_multi_click_down(cx, p, click_count);
+    cx.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
+}
+
 #[gpui::test]
 fn markdown_editor_renders_wysiwyg_styles(cx: &mut TestAppContext) {
     use std::ops::Range;
@@ -2534,6 +2561,215 @@ fn mouse_click_lands_on_cjk_char_boundaries(cx: &mut TestAppContext) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 多击选中（双击选词 / 三击选整行；与 Ctrl+←→ 同一 `is_word_char` 词字符定义）
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+fn double_click_selects_ascii_word(cx: &mut TestAppContext) {
+    // 双击 ASCII 标识符（含下划线）中任意字符位 → 整词被选中（锚=词首、头=词尾精确）。
+    let text = "let foo_bar = 42;";
+    // 词 `foo_bar` = 文本中从 `find` 起 7 字节；边界由实算推导（K143）。
+    let word_start = text.find("foo_bar").unwrap();
+    let word_end = word_start + "foo_bar".len();
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let y = px(lh * 0.5);
+    // 双击点在词中部（词首 + 2 字节，'o' 与 '_' 之间）。
+    let mid = word_start + 2;
+    let x = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, mid))
+    });
+    simulate_multi_click(&mut *cx, point(x, y), 2);
+    settle(cx);
+    let sel = editor_selection(&host, cx);
+    assert_eq!(sel.anchor(), word_start, "锚=词首");
+    assert_eq!(sel.head(), word_end, "头=词尾");
+    assert_eq!(sel.range(), word_start..word_end, "整词 [4,11)");
+}
+
+#[gpui::test]
+fn double_click_selects_cjk_run(cx: &mut TestAppContext) {
+    // 双击中文连串内任意字 → 整串选中（CJK 全角字 `is_alphanumeric()==true` →
+    // `is_word_char` 词字符，与 Ctrl+←→ 同语义）。
+    let text = "这是中文连串"; // 6 个全角字 × 3 字节 = 18 字节
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let y = px(lh * 0.5);
+    // 双击第 3 字后边界（行内字节 9 = 「文」前）→ 整串 [0,18)。
+    let x = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, 9))
+    });
+    simulate_multi_click(&mut *cx, point(x, y), 2);
+    settle(cx);
+    let sel = editor_selection(&host, cx);
+    assert_eq!(sel.range(), 0..text.len(), "应为整串 [0,18)");
+}
+
+#[gpui::test]
+fn double_click_on_non_word_point_selects_nothing(cx: &mut TestAppContext) {
+    // 双击「词外」点（非词字符处、且该点前一字符也非词）→ 不产生词选区（折叠在单击
+    // 落位）。**紧贴词后的标点/空白会选前词**（word_end_boundary 用例）；本测试只用
+    // prev 非词的间隙场景：逗号后空格 / 分号后空格。
+    let text = "abc, def; 中文，测试";
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let y = px(lh * 0.5);
+    // 空格字节偏移由 `find`/`rfind` 实算：off 4 = 逗号后空格（prev=','）、off 9 =
+    // 分号后空格（prev=';'）——两点的前一字符均非词 → 空范围。
+    let offs = [text.find(' ').unwrap(), text.rfind(' ').unwrap()];
+    for off in offs {
+        let x = cx.update(|window, cx| {
+            px(gutter + ed.read(cx).test_char_boundary_x(window, 0, off))
+        });
+        simulate_multi_click(&mut *cx, point(x, y), 2);
+        settle(cx);
+        let sel = editor_selection(&host, cx);
+        assert!(sel.is_collapsed(), "off={off} 应折叠（不选词）: {sel:?}");
+        assert_eq!(sel.head(), off, "off={off} 光标应落在双击位");
+    }
+}
+
+#[gpui::test]
+fn double_click_word_end_boundary_selects_preceding_word(cx: &mut TestAppContext) {
+    // 词尾边界双击（对齐 VS Code）：双击词末字右半格 → offset 折算到词尾（offset 处为
+    // 空白/换行/EOF、前一字符是词字符）→ 选中前一个词。逐例（期望由实算推导，K143）：
+    //  - off 4（行 0 词「word」后空格）→ [0,4)
+    //  - off 9（行 0 词「here」后换行）→ [5,9)
+    //  - off 14（行 1 词「last」后文档结尾）→ [10,14)
+    let text = "word here\nlast";
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let y0 = px(lh * 0.5); // 行 0
+    let y1 = px(lh * 1.5); // 行 1
+    let cases = [(0, 4usize, 0usize..4usize), (0, 9usize, 5usize..9usize)];
+    for (row, off, expect) in cases {
+        let x = cx.update(|window, cx| {
+            px(gutter + ed.read(cx).test_char_boundary_x(window, row, off))
+        });
+        let y = if row == 0 { y0 } else { y1 };
+        simulate_multi_click(&mut *cx, point(x, y), 2);
+        settle(cx);
+        let sel = editor_selection(&host, cx);
+        assert_eq!(sel.range(), expect, "row={row} off={off} 应选前一个词");
+    }
+    // 文档结尾：行 1「last」=[10,14)，双击 offset 14（=文档末尾边界）→ [10,14)。
+    let x = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 1, 14))
+    });
+    simulate_multi_click(&mut *cx, point(x, y1), 2);
+    settle(cx);
+    let sel = editor_selection(&host, cx);
+    assert_eq!(sel.range(), 10..14, "文档结尾边界 → 前词「last」[10,14)");
+}
+
+#[gpui::test]
+fn double_click_word_then_drag_extends_char(cx: &mut TestAppContext) {
+    // 双击选词后按住拖动 → 选区头从词尾**逐字符**扩展（复用既有拖选 set_head，
+    // 非词步：拖到「ghi」中部应停在中间字符而非整词右界）。
+    let text = "abc def ghi";
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let y = px(lh * 0.5);
+    // 双击「def」中部（字节 5）→ 选区 [4,7)。
+    let x1 = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, 5))
+    });
+    simulate_multi_click_down(&mut *cx, point(x1, y), 2);
+    settle(cx);
+    assert_eq!(editor_selection(&host, cx).range(), 4..7, "双击 = 词 [4,7)");
+    // 按住拖动到「ghi」中部（字节 9 = 'h' 后）→ 头逐字符到 9。
+    let x2 = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, 9))
+    });
+    let mods = Modifiers::default();
+    cx.simulate_mouse_move(point(x2, y), MouseButton::Left, mods);
+    settle(cx); // render 开头 flush_pending_drag → set_head
+    let sel = editor_selection(&host, cx);
+    assert_eq!(sel.anchor(), 4, "锚保持不变=词首");
+    assert_eq!(sel.head(), 9, "头应逐字符到 9（若词步会跳 11）");
+    assert_eq!(sel.range(), 4..9);
+    cx.simulate_mouse_up(point(x2, y), MouseButton::Left, mods);
+}
+
+#[gpui::test]
+fn triple_click_selects_whole_line_no_newline(cx: &mut TestAppContext) {
+    // 三击 = click_count 1→2→3 每击重入：第 2 击选词、第 3 击以整逻辑行覆盖
+    // （锚=行首、头=行尾字节，**不含行尾换行符**）。
+    let text = "abc def\n中文行 here\nxyz\n";
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let y = px(lh * 1.5); // 第 2 行（中文行）
+    // 三击点在第 2 行「here」中部（行内字节 12 = 'r' 处）。
+    let x = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 1, 12))
+    });
+    // 击 1：单击落位（折叠）。
+    simulate_multi_click(&mut *cx, point(x, y), 1);
+    settle(cx);
+    assert!(editor_selection(&host, cx).is_collapsed(), "单击应折叠");
+    // 击 2：双击选词（「here」=[18,22)）。
+    simulate_multi_click(&mut *cx, point(x, y), 2);
+    settle(cx);
+    let line_start = "abc def\n".len(); // 8
+    let line_end = line_start + "中文行 here".len(); // 22
+    let s2 = editor_selection(&host, cx);
+    assert_eq!(s2.range(), 18..line_end, "第 2 击=词 [18,22)");
+    // 击 3：三击 → 整逻辑行 [8,22)，覆盖词选区，且不含行 2 的换行符。
+    simulate_multi_click(&mut *cx, point(x, y), 3);
+    settle(cx);
+    let sel = editor_selection(&host, cx);
+    assert_eq!(sel.anchor(), line_start, "锚=行首");
+    assert_eq!(sel.head(), line_end, "头=行尾（不含换行符）");
+    assert_eq!(sel.range(), line_start..line_end);
+    assert_eq!(sel.len_bytes(), "中文行 here".len(), "选区长=行内容（不含 \\n）");
+    // 三击后首选列记**行尾**（头在行尾，按 ↑/↓ 不跳列 0）：行「中文行 here」= 8 字符。
+    assert_eq!(sel.preferred_column, Some(8), "三击首选列=行尾列（修正 2）");
+}
+
+#[gpui::test]
+fn triple_click_line_then_drag_extends_char(cx: &mut TestAppContext) {
+    // 三击整行后按住拖动 → 头从行尾按字符扩展（跨行到目标字节）。
+    let text = "abc def\nuvw xyz\nqwerty";
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let y0 = px(lh * 0.5); // 行 0
+    let y1 = px(lh * 1.5); // 行 1
+    // 三击行 0（点「d」= 字节 4）→ 选区 [0,7)。
+    let x = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, 4))
+    });
+    simulate_multi_click_down(&mut *cx, point(x, y0), 3);
+    settle(cx);
+    assert_eq!(editor_selection(&host, cx).range(), 0..7, "三击=行 [0,7)");
+    // 按住拖动到行 1「xyz」中部（行内字节 5 = 'y' 前，绝对 13）→ 头逐字符到 13。
+    let x2 = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 1, 5))
+    });
+    let mods = Modifiers::default();
+    cx.simulate_mouse_move(point(x2, y1), MouseButton::Left, mods);
+    settle(cx);
+    let sel = editor_selection(&host, cx);
+    assert_eq!(sel.anchor(), 0, "锚=行首");
+    assert_eq!(sel.head(), 13, "头=行 1 字符边界（逐字符扩展）");
+    assert_eq!(sel.range(), 0..13);
+    cx.simulate_mouse_up(point(x2, y1), MouseButton::Left, mods);
+}
+
 #[gpui::test]
 fn mouse_drag_selects_across_rows_rust_vs_plain(cx: &mut TestAppContext) {
     // 复现调查：大文档测试.rs 无法鼠标选择、而 .txt/.md 正常。
@@ -2574,6 +2810,330 @@ fn mouse_drag_selects_across_rows_rust_vs_plain(cx: &mut TestAppContext) {
             "lang={lang:?} 选区终点应在第 3 行第 4 字符后"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// 单击/双击同词高亮（word highlight，2026-12-07）：单击词 → 该词与可见区其它相同词
+// 一起高亮并定格；双击词 → 聚焦词 #255f78 取代淡蓝选区底；点空白/标点/三击 → 清除。
+// 按用户性能裁定改型：**只对当前可见逻辑行逐行即时扫**（O(可见字节)/帧、与文档规模
+// 无关，无全文扫描、无 200k 行门限；详见 `row_word_layers`）。
+// ---------------------------------------------------------------------------
+
+/// 同词高亮测试：经真实 `build_rows` 路径拍行窗口（文本 + 渲染消费的合并后样式段），
+/// 返回 `(行文本, [(字节区间, 样式)...])` —— 选区/同词层都在 `highlight_override`。
+fn word_hl_rows(
+    host: &Entity<Host>,
+    cx: &mut VisualTestContext,
+    lo: usize,
+    hi: usize,
+) -> Vec<(String, Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>)> {
+    cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, lo, hi))
+    })
+}
+
+#[gpui::test]
+fn word_hl_single_click_paints_focus_and_peers(cx: &mut TestAppContext) {
+    // 文内重复词（ASCII 标识符 + 中文连串混排特征）：单击行 0 第二个「foo」中部（字节
+    // 9）→ 聚焦词 [8,11) 底色 #253a42、全文其它「foo」（行 0 [0,3) / 行 1 [4,7)）底色
+    // #182d36、非该词（bar/qux）无底。精确 hex 直接由用户四色表推导（K143）。
+    let text = "foo bar foo\nbaz foo qux";
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let y = px(lh * 0.5);
+    let x = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, 9))
+    });
+    simulate_multi_click(&mut *cx, point(x, y), 1);
+    settle(cx);
+    let rows = word_hl_rows(&host, cx, 0, 1);
+    let focus_c: gpui::Hsla = gpui::rgb(0x253a42).into();
+    let peer_c: gpui::Hsla = gpui::rgb(0x182d36).into();
+    let r0 = &rows[0].1;
+    assert!(
+        r0.iter().any(|(r, s)| r.start == 8 && r.end == 11 && s.background_color == Some(focus_c)),
+        "聚焦词 [8,11) 应带 #253a42 底: {r0:?}"
+    );
+    assert!(
+        r0.iter().any(|(r, s)| r.start == 0 && r.end == 3 && s.background_color == Some(peer_c)),
+        "同行同词 [0,3) 应带 peer #182d36: {r0:?}"
+    );
+    assert!(
+        !r0.iter().any(|(r, _)| r.start == 4 && r.end == 7),
+        "非该词（bar）不应产生任何段: {r0:?}"
+    );
+    let r1 = &rows[1].1;
+    assert!(
+        r1.iter().any(|(r, s)| r.start == 4 && r.end == 7 && s.background_color == Some(peer_c)),
+        "行 1 同词 [4,7) 应带 peer 色: {r1:?}"
+    );
+    assert!(
+        !r1.iter().any(|(r, _)| r.start == 0 && r.end == 3),
+        "行 1 非该词（baz）不应有任何段: {r1:?}"
+    );
+}
+
+#[gpui::test]
+fn word_hl_double_click_replaces_selection_bg(cx: &mut TestAppContext) {
+    // 双击词 → 聚焦词底色 = #255f78（**取代**淡蓝选区底）、其它相同词 = #1e4352。
+    let text = "foo foo";
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let y = px(lh * 0.5);
+    let x = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, 1))
+    });
+    simulate_multi_click(&mut *cx, point(x, y), 2);
+    settle(cx);
+    let rows = word_hl_rows(&host, cx, 0, 0);
+    let focus_c: gpui::Hsla = gpui::rgb(0x255f78).into();
+    let peer_c: gpui::Hsla = gpui::rgb(0x1e4352).into();
+    let r0 = &rows[0].1;
+    assert!(
+        r0.iter().any(|(r, s)| r.start == 0 && r.end == 3 && s.background_color == Some(focus_c)),
+        "双击聚焦词应 #255f78（取代选区底）: {r0:?}"
+    );
+    assert!(
+        r0.iter().any(|(r, s)| r.start == 4 && r.end == 7 && s.background_color == Some(peer_c)),
+        "双击同词 peer 应 #1e4352: {r0:?}"
+    );
+    // 判别：聚焦词底色是 word 色而非主题选区底色（选区色 = 半透明蓝译 Hsla）。
+    let sel_bg: gpui::Hsla = cx.update(|_, cx| host.read(cx).ed.read(cx).test_sel_and_fold_bg().0);
+    assert!(
+        !r0.iter().any(|(r, s)| r.start == 0 && r.end == 3 && s.background_color == Some(sel_bg)),
+        "聚焦词底色应是 word 色而非选区色（取代语义）: {r0:?}"
+    );
+    // 选区仍是真选区（可复制/撤销的既有语义不被波及）。
+    let sel = editor_selection(&host, cx);
+    assert_eq!(sel.range(), 0..3, "双击选区仍是 [0,3)");
+}
+
+#[gpui::test]
+fn word_hl_pinned_until_next_click(cx: &mut TestAppContext) {
+    // 单击词 A → 高亮钉；单击**孤立空白**（前后皆非词字符）→ 清；单击词 B → 换钉。
+    // 「foo  bar foo\nbaz qux」：foo[0,3) / 空格3 / 空格4（孤立，offset 4 →
+    // word_range_at 空）/ bar[5,8) / foo[9,12)；行 1 qux[17,20)；总长 20。
+    let text = "foo  bar foo\nbaz qux";
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let y0 = px(lh * 0.5);
+    let y1 = px(lh * 1.5);
+    // ① 单击「bar」（字节 5..8）→ 钉 focus=bar。
+    let x_bar = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, 6))
+    });
+    simulate_multi_click(&mut *cx, point(x_bar, y0), 1);
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_focus()),
+        Some(5..8),
+        "单击词应钉 bar [5,8)"
+    );
+    // ② 单击孤立空白（字节 4，前后均非词字符）→ 清钉，且渲染无任何 word 色。
+    let x_blank = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, 4))
+    });
+    simulate_multi_click(&mut *cx, point(x_blank, y0), 1);
+    settle(cx);
+    assert!(
+        cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_focus()).is_none(),
+        "点孤立空白应清除钉"
+    );
+    let focus_c: gpui::Hsla = gpui::rgb(0x253a42).into();
+    let rows_blank = word_hl_rows(&host, cx, 0, 0);
+    assert!(
+        !rows_blank[0].1
+            .iter()
+            .any(|(_, s)| s.background_color == Some(focus_c)),
+        "点空白后不应再有 word 色: {:?}",
+        rows_blank[0].1
+    );
+    // ③ 单击行 1「qux」（绝对 17..20）→ 换 pin + 渲染换词。
+    let x_qux = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 1, 5))
+    });
+    simulate_multi_click(&mut *cx, point(x_qux, y1), 1);
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_focus()),
+        Some(17..20),
+        "单击 qux 应换钉 [17,20)"
+    );
+    let rows_qux = word_hl_rows(&host, cx, 1, 1);
+    assert!(
+        rows_qux[0]
+            .1
+            .iter()
+            .any(|(r, s)| r.start == 4 && r.end == 7 && s.background_color == Some(focus_c)),
+        "换 pin 后 qux 渲染为聚焦色: {:?}",
+        rows_qux[0].1
+    );
+}
+
+#[gpui::test]
+fn word_hl_triple_click_clears(cx: &mut TestAppContext) {
+    // 击次序列 1→2→3 后无同词高亮（三击选行语义不触发同词高亮；选区底色照常）。
+    let text = "foo bar";
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let y = px(lh * 0.5);
+    let x = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, 1))
+    });
+    for cc in 1..=3 {
+        simulate_multi_click(&mut *cx, point(x, y), cc);
+        settle(cx);
+    }
+    let wl = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.read(cx);
+        (ed.test_word_hl_focus(), ed.test_word_hl_mode())
+    });
+    assert_eq!(wl, (None, None), "三击后应清钉（无 focus/无 mode）");
+    // 渲染层：不得再有任何 word 色（单击/双击/peer 四色都不该出现）。
+    let rows = word_hl_rows(&host, cx, 0, 0);
+    let singles = [
+        gpui::rgb(0x253a42).into(),
+        gpui::rgb(0x182d36).into(),
+        gpui::rgb(0x255f78).into(),
+        gpui::rgb(0x1e4352).into(),
+    ];
+    assert!(
+        !rows[0]
+            .1
+            .iter()
+            .any(|(_, s)| singles.contains(&s.background_color.unwrap_or(gpui::hsla(0., 0., 0., 0.)))),
+        "三击后不应有任何 word 色: {:?}",
+        rows[0].1
+    );
+}
+
+#[gpui::test]
+fn word_hl_visible_region_only(cx: &mut TestAppContext) {
+    // 同词出现在**顶端可见行** + **底部远处行**；单击顶部词后高亮只来自「可见逻辑行
+    // 逐行即时扫」（渲染期 row_word_layers 现扫，无全文扫描/无 200k 行门限）：
+    //   ① 顶窗口快照 = 顶部该词（聚焦色）+ 可见区其它同词（peer 色）；
+    //   ② 再滚动到底 → 底部远处该词以 peer 色出现（可见即亮，且总行数 > 200k 也亮）。
+    // 行数 200_004 > 原 WORD_HL_MAX_LINES(200k)：对旧全文实现 `word_hl_ranges` 超限返回
+    // None、全窗无色 → 本断言对旧实现对红；新可见区实现无门限 → 全绿。
+    use crate::editor::view::WordHlMode;
+    let filler_rows = 200_000usize; // + 首 3 行 + 尾 1 行 = 200_004 行
+    let mut lines: Vec<String> = Vec::with_capacity(filler_rows + 4);
+    lines.push("foo alpha".into()); // row 0：聚焦词 foo [0,3)
+    lines.push("filler".into());    // row 1
+    lines.push("beta foo".into());  // row 2：可见区 peer foo
+    for _ in 0..filler_rows {
+        lines.push("filler".into());
+    }
+    lines.push("omega foo".into()); // 末行：底部远处 peer foo
+    let text = lines.join("\n");
+
+    // 字节偏移由「join(\n)」尺寸推导（K143：先算再落值）：row i 的 line_start = Σ_{j<i}(len_j+1)。
+    let row_start = |i: usize| -> usize { lines[..i].iter().map(|s| s.len() + 1).sum() };
+    let top_foo = row_start(0)..row_start(0) + 3; // [0,3)
+    let bottom_foo_row = lines.len() - 1;
+    let bottom_foo = row_start(bottom_foo_row) + 6..row_start(bottom_foo_row) + 9; // "omega foo" 内
+
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    // 直连钉顶部 foo（绕鼠标；on_mouse_down 走同款 set_word_hl）。
+    ed.update(cx, |e, _| e.test_set_word_hl(WordHlMode::Single, top_foo.clone()));
+    let _ = cx.refresh();
+    cx.run_until_parked();
+
+    let focus_c: gpui::Hsla = gpui::rgb(0x253a42).into();
+    let peer_c: gpui::Hsla = gpui::rgb(0x182d36).into();
+    assert_eq!(
+        cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_focus()),
+        Some(top_foo),
+        "直连钉应记录聚焦范围"
+    );
+
+    // ① 顶窗口（行 0..2）→ 聚焦色 + 可见 peer。
+    let rows = word_hl_rows(&host, cx, 0, 2);
+    assert!(
+        rows[0].1
+            .iter()
+            .any(|(r, s)| *r == (0..3) && s.background_color == Some(focus_c)),
+        "顶部聚焦词应 #253a42: {:?}",
+        rows[0].1
+    );
+    assert!(
+        rows[2].1
+            .iter()
+            .any(|(r, s)| *r == (5..8) && s.background_color == Some(peer_c)),
+        "可见区其它同词应 peer #182d36: {:?}",
+        rows[2].1
+    );
+
+    // ② 滚动到底 → 底部远处词可见 → peer 色出现（可见即亮；无 200k 门限）。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.scroll_to_line(bottom_foo_row));
+    });
+    let _ = cx.refresh();
+    cx.run_until_parked();
+    let rows_bottom = word_hl_rows(&host, cx, bottom_foo_row, bottom_foo_row);
+    assert_eq!(
+        rows_bottom[0].0, "omega foo",
+        "底窗快照应物化末行文本"
+    );
+    assert!(
+        rows_bottom[0].1.iter().any(|(r, s)| {
+            *r == (bottom_foo.start - row_start(bottom_foo_row)
+                ..bottom_foo.end - row_start(bottom_foo_row))
+                && s.background_color == Some(peer_c)
+        }),
+        "滚动到底后底部远处词应 peer（非聚焦、可见即亮）: {:?}",
+        rows_bottom[0].1
+    );
+}
+
+#[gpui::test]
+fn word_hl_uses_word_boundary_for_cjk_and_underscore(cx: &mut TestAppContext) {
+    // 词边界复用：CJK 连串（全角字 is_word_char）与下划线标识符整体成词——与
+    // `movement::word_range_at` 完全一致（同词扫描逐字节复用 is_word_char）。
+    // 「中文 foo_bar 中文」：中文[0,6) / foo_bar[7,14) / 中文[15,21)。
+    let text = "中文 foo_bar 中文";
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let y = px(lh * 0.5);
+    // 单击第一个「中文」内部（字节 3 = 第二个全角字首）→ 聚焦整串 [0,6)。
+    let x = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, 3))
+    });
+    simulate_multi_click(&mut *cx, point(x, y), 1);
+    settle(cx);
+    let wl = cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_focus());
+    assert_eq!(wl, Some(0..6), "CJK 连串应整串成词 [0,6)");
+    let rows = word_hl_rows(&host, cx, 0, 0);
+    let focus_c: gpui::Hsla = gpui::rgb(0x253a42).into();
+    let peer_c: gpui::Hsla = gpui::rgb(0x182d36).into();
+    let r0 = &rows[0].1;
+    assert!(
+        r0.iter().any(|(r, s)| r.start == 0 && r.end == 6 && s.background_color == Some(focus_c)),
+        "CJK 聚焦词应整串着色: {r0:?}"
+    );
+    assert!(
+        r0.iter().any(|(r, s)| r.start == 15 && r.end == 21 && s.background_color == Some(peer_c)),
+        "行尾同串 CJK 应 peer 色: {r0:?}"
+    );
+    // 下划线标识符 foo_bar 是一个词：不得出现任何单元格（非该词）。
+    assert!(
+        !r0.iter().any(|(r, _)| r.start == 7 && r.end == 14),
+        "下划线标识符 foo_bar 非该词，不应被高亮: {r0:?}"
+    );
 }
 
 /// 回归（拖选生命周期终点之一，场景 c）：**拖到元素/窗口外松开**时元素级

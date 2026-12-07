@@ -11,7 +11,43 @@ use std::{borrow::Cow, ops::Range, rc::Rc};
 
 use gpui::{HighlightStyle, Hsla, SharedString, Window, px};
 
-use super::{CodeEditor, HL_FILL_BUDGET_ROWS, HL_LOOKBACK_LINES, HlFill, RowContent, RowData};
+use super::{
+    CodeEditor, HL_FILL_BUDGET_ROWS, HL_LOOKBACK_LINES, HlFill, RowContent, RowData, WordHlMode,
+};
+
+/// 可见逻辑行即时扫：对**一行文本**找出其中与 `word` 逐字节相同（等长 + 逐字节相等）的
+/// 全部**整词 run**（升序、非重叠，行内相对字节）。词界复用 `movement::is_word_char` 词
+/// 判定：run = 连续 is_word_char 字符段，段长 == word 长且逐字节相等才算匹配（不 substring
+/// 匹配，防「concat」被「cat」误高亮）——与旧全文扫描的内层判定逐字一致，只是作用域缩到
+/// 单行。逐运行 **O(行字节)**；CJK 连串/下划线整体成词与 `movement::word_range_at` 一致。
+pub(crate) fn scan_line_word_runs(line_text: &str, word: &str) -> Vec<Range<usize>> {
+    use crate::editor::movement::is_word_char;
+    let word_bytes = word.len();
+    let mut out: Vec<Range<usize>> = Vec::new();
+    let mut run_start: Option<usize> = None;
+    let mut byte = 0usize;
+    for ch in line_text.chars() {
+        let w = ch.len_utf8();
+        if is_word_char(ch) {
+            if run_start.is_none() {
+                run_start = Some(byte);
+            }
+        } else if let Some(rs) = run_start.take() {
+            let run_end = byte;
+            if run_end - rs == word_bytes && &line_text[rs..run_end] == word {
+                out.push(rs..run_end);
+            }
+        }
+        byte += w;
+    }
+    if let Some(rs) = run_start.take() {
+        let run_end = byte;
+        if run_end - rs == word_bytes && &line_text[rs..run_end] == word {
+            out.push(rs..run_end);
+        }
+    }
+    out
+}
 
 impl CodeEditor {
     /// 测试：对指定逻辑行走真实的 `build_rows` 取数路径，返回该行**最终样式段**
@@ -254,21 +290,91 @@ impl CodeEditor {
         }
     }
 
-    /// 选区合并层（动态，不入缓存）：选区坍缩返回 `None`（直接用缓存的无选区合并
-    /// 结果，滚动帧零分配零合并）；选区活动返回本帧动态合并——`merge_highlights`
-    /// 输入用缓存的 raw runs，主题底色 `sel_bg` 用当前值。选区/IME 组合变化绝不被
-    /// 旧缓存吞掉：选中底色永远按 **当前** 选区现算（见 `merge_highlights` 的非重叠
-    /// 语义，选区与语法段被合并成连续段，run 总量不超订）。
+    /// 同词高亮（word highlight）的**行内层**：对**当前可见逻辑行**（`row`）现扫该词的
+    /// 整词 run，再切成落在本行 `[rel_start, rel_end)` 窗口（0 = 行首；wrap 的段窗口）内的
+    /// 片段，聚焦 range（== pin 的 focus）用「聚焦色」、其余相同词用「peer 色」。
+    ///
+    /// 改型（2026-12-07 用户性能裁定）：**无全文扫描**。数据来源 = 「本行即时扫」，不再是
+    /// 「全文缓存 ranges → 行切片」——每帧 O(可见逻辑行字节总和)、与文档规模无关。按**逻辑
+    /// 行**扫而非 wrap 视觉段：折行若把词劈成两半，段内扫描会把这个词错判（丢匹配）；整行
+    /// 先扫、再按段窗口切，跨段词不丢。行级 memo `WordHlPin::line_matches` 键
+    /// `(buffer.version, row)`，**每帧 `build_rows` 开头清空**：同一逻辑行本帧多个 wrap 段
+    /// 只扫一次（第 2+ 段命中）；pin 换词 = 新 pin 新 memo，编辑 = version+1 失配。
+    /// 无 pin → 空数组（None 快返，零开销，无每帧多余行查询）。
+    pub(crate) fn row_word_layers(
+        &mut self,
+        row: usize,
+        line_start: usize,
+        line_end: usize,
+        rel_start: usize,
+        rel_end: usize,
+    ) -> Vec<(Range<usize>, Hsla)> {
+        let line_len = line_end.saturating_sub(line_start);
+        let rel_start = rel_start.min(line_len);
+        let rel_end = rel_end.min(line_len);
+        if rel_end <= rel_start {
+            return Vec::new();
+        }
+        let Some(wh) = self.word_hl.as_mut() else {
+            return Vec::new();
+        };
+        // 行级即时扫 memo：本行该词的整词 run（行内相对字节）。命中 = 同 (version, row)
+        // 本帧已被扫过（wrap 多段 / 滚动帧复用）→ 浅复用；未命中 = 现扫一次并写回。
+        let version = self.buffer.version();
+        let key = (version, row);
+        let matches: Rc<Vec<Range<usize>>> = match wh.line_matches.get(&key) {
+            Some(m) => {
+                #[cfg(test)]
+                self.word_hl_memo_hits.set(self.word_hl_memo_hits.get() + 1);
+                m.clone()
+            }
+            None => {
+                let line_text = self.buffer.line_text(row);
+                let runs = Rc::new(scan_line_word_runs(line_text.as_ref(), wh.word.as_ref()));
+                wh.line_matches.insert(key, runs.clone());
+                runs
+            }
+        };
+        if matches.is_empty() {
+            return Vec::new();
+        }
+        let focus_rel = (wh.focus.start >= line_start && wh.focus.end <= line_end)
+            .then(|| (wh.focus.start - line_start)..(wh.focus.end - line_start));
+        let (fc, pc) = match wh.mode {
+            WordHlMode::Single => (self.word_hl_click_bg, self.word_hl_click_peer_bg),
+            WordHlMode::Double => (self.word_hl_dbl_bg, self.word_hl_dbl_peer_bg),
+        };
+        let mut layers: Vec<(Range<usize>, Hsla)> = Vec::new();
+        for r in matches.iter() {
+            // 段/行窗口裁剪（行内相对 → 窗口相对）。
+            let s = r.start.max(rel_start);
+            let e = r.end.min(rel_end);
+            if e <= s {
+                continue;
+            }
+            let color = if Some(r) == focus_rel.as_ref() { fc } else { pc };
+            layers.push((s - rel_start..e - rel_start, color));
+        }
+        layers
+    }
+
+    /// 选区合并层（动态，不入缓存）：选区坍缩且**本行无同词层**返回 `None`（直接用缓存
+    /// 的无选区合并结果，滚动帧零分配零合并）；选区活动 / 有同词层返回本帧动态合并——
+    /// `merge_highlights` 输入用缓存的 raw runs，主题底色 `sel_bg` 用当前值。选区/IME
+    /// 组合变化绝不被旧缓存吞掉。**同词层盖过选区底**（双击聚焦词 `#255f78` 压掉淡蓝
+    /// 选区底的机制，见 `merge_highlights` 的 word 层后置覆盖）。
     fn row_highlight_override(
-        &self,
+        &mut self,
         row: usize,
         content: &RowContent,
     ) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
-        if self.selection.is_collapsed() {
-            return None;
-        }
         let line_start = self.buffer.line_start(row);
         let line_end = self.buffer.line_end(row);
+        let line_len = line_end.saturating_sub(line_start);
+        let word_layers = self.row_word_layers(row, line_start, line_end, 0, line_len);
+        if self.selection.is_collapsed() && word_layers.is_empty() {
+            return None;
+        }
         let sel = self.selection.range();
         let lo = sel.start.max(line_start);
         let hi = sel.end.min(line_end);
@@ -277,22 +383,30 @@ impl CodeEditor {
         } else {
             None
         };
-        Some(merge_highlights(&content.hl_styles, sel_range, self.sel_bg))
+        Some(merge_highlights(
+            &content.hl_styles,
+            sel_range,
+            self.sel_bg,
+            &word_layers,
+        ))
     }
 
     /// A1 WordWrap：选区的**段内**合并层（动态，不入缓存；wrap=false 走上面的整行版）。
     /// 语义同 [`Self::row_highlight_override`]，只是把选区与段 `[seg.start, seg.end)`
-    /// （行内字节区间）求交后再平移段内——跨段选区在每段各染其与选区的交集。
+    /// （行内字节区间）求交后再平移段内——跨段选区在每段各染其与选区的交集；同词层同理
+    /// 按段窗口切（`row_word_layers` 平移段内）。
     fn row_highlight_override_in_seg(
-        &self,
+        &mut self,
         logical: usize,
         seg: &Range<usize>,
         content: &RowContent,
     ) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
-        if self.selection.is_collapsed() {
+        let line_start = self.buffer.line_start(logical);
+        let line_end = self.buffer.line_end(logical);
+        let word_layers = self.row_word_layers(logical, line_start, line_end, seg.start, seg.end);
+        if self.selection.is_collapsed() && word_layers.is_empty() {
             return None;
         }
-        let line_start = self.buffer.line_start(logical);
         let sel = self.selection.range();
         // 选区 → 行内字节，与 `[seg.start, seg.end)` 求交（夹在段界内）。
         let lo = sel
@@ -310,7 +424,12 @@ impl CodeEditor {
         } else {
             None
         };
-        Some(merge_highlights(&content.hl_styles, sel_range, self.sel_bg))
+        Some(merge_highlights(
+            &content.hl_styles,
+            sel_range,
+            self.sel_bg,
+            &word_layers,
+        ))
     }
 
     /// 行数据：渲染窗口内（`[lo, hi]`，wrap=false = 视觉行 / wrap=true = **段**）每行
@@ -327,6 +446,12 @@ impl CodeEditor {
     ) -> Vec<RowData> {
         if self.row_count == 0 {
             return Vec::new();
+        }
+        // 同词高亮行级 memo 每帧开头清空：内存封顶「一帧可见行」条；wrap 多段在本帧内
+        // 复用同一逻辑行的现扫结果（第 1 段扫、第 2+ 段命中），跨帧滚动各行仍逐行现扫
+        // ——仍在 O(可见字节)/帧 预算内（见 `WordHlPin::line_matches` 注释）。
+        if let Some(wh) = &mut self.word_hl {
+            wh.line_matches.clear();
         }
         if self.wrap {
             self.build_rows_wrapped(window, lo, hi, vis_top, show_caret, focused)
@@ -447,7 +572,7 @@ impl CodeEditor {
                 };
                 let seg_hl_styles = render::shift_highlights(&styles, seg.start, seg.len());
                 let seg_highlights =
-                    render::merge_highlights(&seg_hl_styles, None, Hsla::default());
+                    render::merge_highlights(&seg_hl_styles, None, Hsla::default(), &[]);
                 let seg_content = Rc::new(RowContent {
                     text: seg_text,
                     hl_styles: seg_hl_styles,
