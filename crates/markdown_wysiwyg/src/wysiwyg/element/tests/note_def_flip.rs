@@ -92,9 +92,9 @@ fn clear_notdef_keeps_fallback_verified(cx: &mut gpui::TestAppContext) {
     assert!(!fv(vcx), "clear_stale_verdicts（换代）应作废 verified");
 }
 
-/// 回归（真实渲染路径）：书尾注释章 [!90] 定义行——点击（兜底选区清帧）与 measure 宽度
-/// 换代（800↔806，真机点击必现）之后，该行的折行指纹必须与稳态**完全一致**（不出现
-/// 「句号跨行」翻转），且 `fallback`/notdef 判决在宽度换代下不被作废。
+/// 回归（真实渲染路径）：书尾注释章 [!90] 定义行——点击（选区移动不再清帧、帧缓存保持
+/// 就绪）与 measure 宽度换代（800↔806，真机点击必现）之后，该行的折行指纹必须与稳态
+/// **完全一致**（不出现「句号跨行」翻转），且 `fallback`/notdef 判决在宽度换代下不被作废。
 #[gpui::test]
 fn note_def_click_width_churn_keeps_wrap_stable(cx: &mut gpui::TestAppContext) {
     cx.update(crate::test_support::bind_local_keymaps);
@@ -166,15 +166,20 @@ fn note_def_click_width_churn_keeps_wrap_stable(cx: &mut gpui::TestAppContext) {
         after_cycle.0, steady_fp,
         "[!90] 行在 800↔806 宽度换代后折行必须回到稳态（不得句号跨行翻转）"
     );
-    // 模拟点击（兜底选区清帧）：把光标放到 [!90] 段正文 → 重建后仍与稳态一致。
+    // 模拟点击：先注入稳态帧（等效生产中已就绪的帧缓存），把光标放到 [!90] 段正文后
+    // 帧缓存必须**保持就绪**——选区移动只移光标/选区、不依赖重建（帧不含 caret/选区，
+    // 否则只读宿主状态栏页码读数闪一帧）；重建后折行仍与稳态一致。
     let click_off = vcx.update(|_, cx| {
         let e = ed.read(cx);
         e.line_start(nl) + e.line_text(nl).find("等人").unwrap_or(4)
     });
+    ed.update(vcx, |e, _| {
+        *e.rd.borrow_mut().frame.borrow_mut() = Some(std::rc::Rc::new(steady));
+    });
     ed.update(vcx, |e, _| e.begin_selection_at(click_off));
     assert!(
-        vcx.update(|_, cx| ed.read(cx).rd.borrow().frame.borrow().is_none()),
-        "点击正文应清帧（触发重建）"
+        vcx.update(|_, cx| ed.read(cx).rd.borrow().frame.borrow().is_some()),
+        "点击正文不得清帧（选区移动不依赖重建；否则只读宿主状态栏页码读数闪一帧）"
     );
     let post_click = vcx.update(|window, cx| {
         let f = super::build_frame(ed.read(cx), window, w806, (0., 999_999.));

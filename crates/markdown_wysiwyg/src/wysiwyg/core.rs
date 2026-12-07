@@ -845,7 +845,11 @@ impl WyEditor {
         // 点击落光标 → 静止期常亮（对齐 editor `on_mouse_down` 的 kick）。
         self.caret_phase.kick();
         self.dragging = true;
-        *self.rd.borrow_mut().frame.borrow_mut() = None;
+        // 帧缓存不含 caret/选区（见 element/mod.rs 光标几何每帧现算注释）——仅移光标/选区
+        // 不置空 frame，避免只读宿主（EPUB）点击正文把帧清掉 → 状态栏页码读数闪一帧。
+        // ⚠️ 例外：**行内公式 `$…$` 的 shape 实为 caret 依赖**（engine/shape.rs:229-252
+        // splice_math_text：caret 严格落入公式内则不 splice、回显可编辑源码）——reveal-on-
+        // caret 由 `set_caret`/`moved()` 清零 frame 驱动，**勿删 `set_caret` 的 frame=None**。
     }
 
     /// 拖拽中延伸选区（活动端跟随鼠标）。
@@ -860,7 +864,7 @@ impl WyEditor {
         if self.sel_anchor.is_none() {
             self.sel_anchor = Some(off);
         }
-        *self.rd.borrow_mut().frame.borrow_mut() = None;
+        // 拖选亦只移光标/选区（帧缓存不含二者）→ 不置空 frame（同 begin_selection_at）。
     }
 
     /// 鼠标松开结束拖选。
@@ -872,7 +876,7 @@ impl WyEditor {
         }
         // 拖选结束 → 静止期常亮。
         self.caret_phase.kick();
-        *self.rd.borrow_mut().frame.borrow_mut() = None;
+        // 松开只收拢选区（帧缓存不含选区）→ 不置空 frame（同 begin_selection_at）。
     }
 
     /// 全选。
@@ -880,7 +884,7 @@ impl WyEditor {
         self.sel_anchor = Some(0);
         self.caret = self.len();
         self.caret_phase.kick();
-        *self.rd.borrow_mut().frame.borrow_mut() = None;
+        // 全选亦只改选区（帧缓存不含选区）→ 不置空 frame（同 begin_selection_at）。
     }
 
     /* ---------- 光标闪烁（对齐编辑器 `CodeEditor` / ui 输入框同一模式） ---------- */

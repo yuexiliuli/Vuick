@@ -498,7 +498,6 @@ impl WyEditor {
         let off = element::source_offset_at(self, f, ev.position);
         drop(marker);
         self.extend_selection_to(off);
-        *self.rd.borrow_mut().frame.borrow_mut() = None;
         cx.notify();
     }
     /// 更新图片悬浮态（命中图片盒 → `hover_image`；命中行内图显示盒 → `hover_inline_image`）。

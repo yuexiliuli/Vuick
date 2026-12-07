@@ -572,3 +572,178 @@ fn wy_far_note_jump_repin_converges_not_takeover(cx: &mut TestAppContext) {
         "收敛后宿主偏移应仍停在目标：{final_off:.2} vs {off_write:.2}"
     );
 }
+
+/// BUG-1 复现（2026-12-07，状态栏「第 N / M 页」随点击闪一下）：EPUB 只读宿主的**普通正文**
+/// 左键点击 → `on_mouse_down` 落到通用 `begin_selection_at`（mouse.rs:456 → core.rs:848）、
+/// `on_mouse_up` 落到 `end_selection`（mouse.rs:626 → core.rs:875），两处都把 `frame`
+/// 置 `None`；而状态栏页码读数 `viewport_page_bounds`（core.rs:230）在 `frame` 为
+/// `None` 时直接返回 `None`（core.rs:237 `?`）——宿主侧 `epub_page_bounds`（mdwy.rs:112）
+/// 读到 `None` = 状态栏「第 N / M 页」整段消失一帧。修复契约：点击只移光标/选区，
+/// 不得让页码读数消失（帧缓存不含 caret/选区，改 caret 无需整帧重建，见
+/// element/mod.rs:535-536；`caret_geometry` 每帧按 caret 现算）。
+#[gpui::test]
+fn epub_click_status_page_no_flash_keeps_page_bounds(cx: &mut TestAppContext) {
+    cx.update(crate::test_support::bind_local_keymaps);
+    let (host, vcx) = cx.add_window_view(|window, cx| {
+        let ed = cx.new(|cx| {
+            WyEditor::new(window, cx)
+                .with_text("第一章\n\n正文段落甲乙丙丁戊己庚辛壬癸，供点击命中。\n")
+        });
+        WyHost { ed }
+    });
+    let vcx: &mut VisualTestContext = vcx;
+    let ed = host.read_with(vcx, |h, _| h.ed.clone());
+    ed.update(vcx, |e, _| {
+        e.set_editable(false);
+        e.set_epub(true);
+    });
+    let width = vcx.update(|window, _| f32::from(window.viewport_size().width).max(1.));
+    let view_h = vcx.update(|window, _| {
+        f32::from(window.viewport_size().height).max(16.)
+    });
+    let frame = vcx.update(|window, cx| {
+        let f = build_frame(ed.read(cx), window, px(width), (0., 999_999.));
+        std::rc::Rc::new(f)
+    });
+    // 点击正文段落（src_line 2 普通文本行；避开链接/任务框/折叠箭头/注记等交互命中分支，
+    // 确保 `on_mouse_down` 落到通用 `begin_selection_at` 路径）。
+    let para = frame
+        .rows
+        .iter()
+        .find(|r| r.src_line == 2)
+        .expect("应有正文段落行");
+    let click = point(
+        px(f32::from(frame.padding) + f32::from(para.x_off) + 6.),
+        px(f32::from(para.top) + f32::from(para.lh) / 2.),
+    );
+    let down = MouseDownEvent {
+        button: MouseButton::Left,
+        position: click,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    let up = MouseUpEvent {
+        button: MouseButton::Left,
+        position: click,
+        modifiers: Modifiers::default(),
+        click_count: 1,
+    };
+    // `build_frame` 只返回帧、不写回 `rd.frame`（生产由 element measure/prepaint 写回，
+    // 测试按既有姿势显式注入）。注入 + 前后读页码放在**同一 update** 内：⚠️ headless 的
+    // read_with / 后续 draw 的 measure 会把被点击置空的帧重新建回来，掩盖瞬时 None；而
+    // 生产里状态栏 render 发生在 measure 之前，看到的正是「点击后、重建前」的帧态——
+    // 同一 update 内的读数等价于状态栏下一帧 render 所见。
+    // 保真说明：本断言假设「生产状态栏 render 先于 wy element measure」（宿主相关，headless
+    // 无法验证次序）——测试是「frame None → 读数 None」这一忠实契约的代理，非探针。
+    let (pre, after) = vcx.update(|window, cx| {
+        ed.update(cx, |e, cx| {
+            *e.rd.borrow_mut().frame.borrow_mut() = Some(frame.clone());
+            let pre = e.viewport_page_bounds(view_h);
+            e.on_mouse_down(&down, window, cx);
+            e.on_mouse_up(&up, cx);
+            let after = e.viewport_page_bounds(view_h);
+            (pre, after)
+        })
+    });
+    let pre = pre.expect("EPUB 帧就绪后应出页码读数");
+    assert!(
+        pre.0 >= 1 && pre.0 <= pre.1,
+        "前置页码应合法：{}/{}",
+        pre.0,
+        pre.1
+    );
+    // 判别式：点击后（状态栏下一帧 render 所见）页码读数必须保持就绪——不得被
+    // `begin_selection_at`/`end_selection` 的 frame 置空吃成 `None`（状态栏正是此时
+    // 整段消失一帧 = 闪烁）。当前代码两处 handler 各把 frame 置 None → 此处 `None` → 红。
+    let after = after.expect(
+        "点击只读 EPUB 正文后页码读数应保持就绪（bug：on_mouse_down/up 把 frame 置 None）",
+    );
+    assert!(
+        after.0 >= 1 && after.0 <= after.1,
+        "点击后页码仍合法：{}/{}",
+        after.0,
+        after.1
+    );
+}
+
+/// 判别扩展（评审 ISSUE 1）：只读宿主**拖选**（`extend_selection_to`，on_mouse_move →
+/// mouse.rs:500）与**全选**（`select_all`，mod.rs:737 Ctrl+A）同为「仅移光标/选区」路径，
+/// 与点击一样不得清帧——若未来有人回填这两处的 `frame=None`，状态栏页码读数会同样闪
+/// 一帧，必须红测抓到。口径与
+/// `epub_click_status_page_no_flash_keeps_page_bounds` 一致（同一 update 内读，避开
+/// headless measure 把帧重建回来的掩盖；次序保真假设见其上「保真说明」注释）。
+#[gpui::test]
+fn epub_drag_select_and_select_all_keep_page_bounds(cx: &mut TestAppContext) {
+    cx.update(crate::test_support::bind_local_keymaps);
+    let (host, vcx) = cx.add_window_view(|window, cx| {
+        let ed = cx.new(|cx| {
+            WyEditor::new(window, cx)
+                .with_text("第一章\n\n正文段落甲乙丙丁戊己庚辛壬癸，供拖选与全选。\n")
+        });
+        WyHost { ed }
+    });
+    let vcx: &mut VisualTestContext = vcx;
+    let ed = host.read_with(vcx, |h, _| h.ed.clone());
+    ed.update(vcx, |e, _| {
+        e.set_editable(false);
+        e.set_epub(true);
+    });
+    let width = vcx.update(|window, _| f32::from(window.viewport_size().width).max(1.));
+    let view_h = vcx.update(|window, _| {
+        f32::from(window.viewport_size().height).max(16.)
+    });
+    let frame = vcx.update(|window, cx| {
+        let f = build_frame(ed.read(cx), window, px(width), (0., 999_999.));
+        std::rc::Rc::new(f)
+    });
+    let para = frame
+        .rows
+        .iter()
+        .find(|r| r.src_line == 2)
+        .expect("应有正文段落行");
+    let y = f32::from(para.top) + f32::from(para.lh) / 2.;
+    let base_x = f32::from(frame.padding) + f32::from(para.x_off) + 6.;
+    let down = MouseDownEvent {
+        button: MouseButton::Left,
+        position: point(px(base_x), px(y)),
+        modifiers: Modifiers::default(),
+        click_count: 1,
+        first_mouse: false,
+    };
+    // 拖一段：按下后向右移动（左键物理按住）→ `on_mouse_move` 走 `dragging=true` 分支落
+    // `extend_selection_to`（同 mouse.rs:500）。
+    let drag = MouseMoveEvent {
+        position: point(px(base_x + 40.), px(y)),
+        pressed_button: Some(MouseButton::Left),
+        modifiers: Modifiers::default(),
+    };
+    // 注入 + 拖选/全选 + 读数放同一 update（同点击测试口径，防 measure 掩蔽）。
+    let (pre, after_drag, after_all) = vcx.update(|window, cx| {
+        ed.update(cx, |e, cx| {
+            *e.rd.borrow_mut().frame.borrow_mut() = Some(frame.clone());
+            let pre = e.viewport_page_bounds(view_h);
+            e.on_mouse_down(&down, window, cx);
+            e.on_mouse_move(&drag, cx);
+            let after_drag = e.viewport_page_bounds(view_h);
+            e.select_all();
+            let after_all = e.viewport_page_bounds(view_h);
+            (pre, after_drag, after_all)
+        })
+    });
+    let pre = pre.expect("EPUB 帧就绪后应出页码读数");
+    let after_drag = after_drag.expect(
+        "拖选只移光标/选区，页码读数应保持就绪（判别：回填 extend_selection_to 清帧 → 此处红）",
+    );
+    let after_all = after_all.expect(
+        "全选只移选区，页码读数应保持就绪（判别：回填 select_all 清帧 → 此处红）",
+    );
+    for (name, p) in [("前置", pre), ("拖选后", after_drag), ("全选后", after_all)] {
+        assert!(
+            p.0 >= 1 && p.0 <= p.1,
+            "{name}页码仍合法：{}/{}",
+            p.0,
+            p.1
+        );
+    }
+}
