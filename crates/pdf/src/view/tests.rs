@@ -278,13 +278,13 @@ fn zoom_transition_keeps_old_cover_as_base_not_placeholder() {
     );
 }
 
-/// D3 簇 2：`page_base_chain`（continuous/switch **单源**，K153）的合同测试——合成 `Slot`
-/// 直测纯函数，锁「zoom_base 马赛克接管」的**连续 body 侧**语义（K201 判别式：**撤掉接管判定**
-/// → 场景 A `base=Some(stale)` → 红）。注意 `base=None` 只表达连续侧铺马赛克；**switch
-/// 覆盖层不随此 None 降级**（overlay 不透明遮罩无双影 → 落到 mid/thumb 宁糊不白），见
-/// `switch_mosaic_takeover_explicit_degrade_matches_chain` 页 0 —— 两路在此处**刻意分叉**。
+/// D3 簇 2 单源合同测试（2026-12-07 Option-1 重写）：`page_base_chain`（continuous/switch **单源**，
+/// K153）的选择**恒与带机制无关**——zoom_base（退役后恒空）即便装上也不影响 `base` 选择与
+/// `cover_now`。`base` 恒为单张不透明整页底（cover_now → cover_stale → prefetch → mid → thumb，
+/// `mosaic_takeover` 字段已整体移除）。判别式：恢复旧「马赛克恒叠参与 chain 决策」→ 装上带后
+/// base 选择/cover_now 变化 → 红。
 #[test]
-fn paged_base_chain_single_source_zoom_base_contract() {
+fn paged_base_chain_single_source_ignores_band_contract() {
     let dim = (100.0, 141.0);
     let card_w = 840.0;
     let sf = 1.0;
@@ -292,8 +292,18 @@ fn paged_base_chain_single_source_zoom_base_contract() {
     let mk = |ch: u8| -> std::sync::Arc<gpui::RenderImage> {
         render_image_from_bgra(vec![ch, ch, ch, 255], 1, 1).expect("构造 1×1 测试位图")
     };
-    // 场景 A：armed 高倍过渡 — zoom_base 在位（上一档真密度瓦片马赛克）、当前密度 cover 缺失。
-    let mut slot = Slot::default();
+    let mk_chain = || {
+        let mut slot = Slot::default();
+        slot.prefetch_cover = Some(mk(0x33));
+        slot.mid = Some(mk(0x44));
+        slot.thumb = Some(mk(0x55));
+        slot
+    };
+    // 场景 A：armed 过渡，当前密度 cover 缺失，单张链有 prefetch/mid/thumb。先不装带取选择，
+    // 再给同一槽装上 zoom_base（满页带）取选择 → **逐值不变**（base 同 Arc、cover_now 不变）。
+    let mut slot = mk_chain();
+    let sel0 = super::render::page_base_chain(&slot, scale, card_w, dim, sf);
+    assert!(!sel0.cover_now && sel0.base.is_some(), "无当前 cover → cover_now=false、链有底");
     slot.zoom_base = vec![TileSlot {
         image: mk(0x11),
         x0: 0,
@@ -302,135 +312,253 @@ fn paged_base_chain_single_source_zoom_base_contract() {
         h: 1,
     }];
     slot.zoom_base_scale = scale * 0.89;
-    slot.prefetch_cover = Some(mk(0x33));
-    slot.mid = Some(mk(0x44));
-    slot.thumb = Some(mk(0x55));
-    let sel = super::render::page_base_chain(&slot, scale, card_w, dim, sf);
-    assert!(sel.zoom_base_active, "zoom_base 非空 → 马赛克接管标志置位");
-    assert!(
-        sel.base.is_none(),
-        "zoom_base 接管且无当前密度 cover → 单张 base 必须 None（连续侧改铺马赛克；撤接管 = 红）"
+    let sel1 = super::render::page_base_chain(&slot, scale, card_w, dim, sf);
+    assert_eq!(
+        sel1.cover_now, sel0.cover_now,
+        "装上 zoom_base 不得影响 cover_now（Option-1：带恒空无参与）"
     );
-    assert!(!sel.cover_now, "无当前密度 cover → cover_now=false");
+    assert!(
+        match (sel0.base.as_ref(), sel1.base.as_ref()) {
+            (Some(a), Some(b)) => std::sync::Arc::ptr_eq(a, b),
+            _ => false,
+        },
+        "装上 zoom_base 后 base 选择应逐值不变（同一 Arc；恢复马赛克参与决策 = 红）"
+    );
 
-    // 场景 B：zoom_base 在位但当前密度 cover 也在 → cover 更锐，base = 该 cover（同 Arc）。
+    // 场景 B：当前密度 cover 在位 → base = 该 cover、cover_now=true（最锐优先）。
+    let mut s = Slot::default();
     let cur_cover = mk(0x22);
-    slot.cover = Some(cur_cover.clone());
-    slot.cover_scale = scale;
-    let sel = super::render::page_base_chain(&slot, scale, card_w, dim, sf);
+    s.cover = Some(cur_cover.clone());
+    s.cover_scale = scale;
+    s.prev_cover = Some(mk(0x30));
+    let sel = super::render::page_base_chain(&s, scale, card_w, dim, sf);
     assert!(sel.cover_now, "当前密度 cover 在位 → cover_now=true");
-    assert!(sel.zoom_base_active, "zoom_base 仍在 → 标志保持");
     assert!(
         sel.base
             .as_ref()
             .is_some_and(|b| std::sync::Arc::ptr_eq(b, &cur_cover)),
-        "当前密度 cover 应优先于马赛克（最锐），base=该 cover Arc"
+        "当前密度 cover 应最优先"
     );
 
-    // 场景 C：无 zoom_base、无 cover → 普通单张链逐值不变（mid 优先 thumb）。
+    // 场景 C：无 cover/prev，mid 优先 thumb。
+    let mut s = Slot::default();
     let mid = mk(0x44);
-    let mut slot = Slot::default();
-    slot.mid = Some(mid.clone());
-    slot.thumb = Some(mk(0x55));
-    let sel = super::render::page_base_chain(&slot, scale, card_w, dim, sf);
-    assert!(!sel.zoom_base_active && !sel.cover_now);
+    s.mid = Some(mid.clone());
+    s.thumb = Some(mk(0x55));
+    let sel = super::render::page_base_chain(&s, scale, card_w, dim, sf);
+    assert!(!sel.cover_now);
     assert!(
         sel.base
             .as_ref()
             .is_some_and(|b| std::sync::Arc::ptr_eq(b, &mid)),
-        "无 zoom_base 时选择链逐值不变：mid 优先 thumb"
+        "无 zoom_base/cover 时选择链逐值不变：mid 优先 thumb"
     );
 }
 
-/// D3 簇 2 对拍红测（2026-12-02 修复后语义）：合成「armed 缩放 + zoom_base 在位」槽位——
-/// continuous 侧（[`page_base_chain`] 单源）判「马赛克接管 → base=None」（连续 body 铺无缝
-/// 马赛克，语义不变）；`switch_body_base`（overlay 覆盖层 = **不透明遮罩**，只画单张整页图、
-/// 不可画多片马赛克，盖住 body 无双影）**不随 chain 降级 None**，落到低于 cover 的首个在档图
-/// （中清 → 缩略 → 纸白）——恢复「宁糊不白」（用户缩放过残留 zoom_base 再切模式，overlay 页
-/// 不得纸白，HEAD 旧链 `Some(mid)` 语义）。**红测判别：撤 switch_body_base 的 zoom_base 兜底
-/// （mid/thumb）** → 马赛克场景 switch 返回 None ≠ 期望 `Some(mid)` → 红。非马赛克场景两路
-/// 仍须选同一 Arc（单源核心断言逐值不变）。
+/// **判别式 b（K201，真实渲染路径「armed 弧不落整页纸色」，2026-12-07 Option-1 重写）**：
+/// 合成「armed 缩放」槽位，armed 弧每帧可见页 base 链为**不透明整页图**——当前密度 cover 在槽
+/// （armed 期 S5 回收 `zoom_armed` 早退 → 不回收）+ prev_cover 桥（`relocate_stale_zoomed_covers`
+/// 迁入）恒在。断言：①每帧 `page_base_chain(...).base.is_some()`；②`loading_placeholder_hits`
+/// 零增长（渲染层无「加载纸色占位」帧 = 灭闪）。**判别**：还原「armed 无底帧」路径（把该页
+/// 底图源 cover/prev_cover 全部清空模拟旧「S5 回收后链空」，见函数尾部对拍）→ chain.base=None
+/// + hits 增长 → 本断言红。
 #[gpui::test]
-async fn switch_mosaic_takeover_explicit_degrade_matches_chain(cx: &mut TestAppContext) {
-    let (holder, cx) = open_paged_host_pages(cx, vec![(793.0, 1123.0); 3]);
-    // 页 0：armed 缩放 + zoom_base 在位（当前密度 cover 缺失，只余 prefetch/mid/thumb）。
+async fn zoom_base_nonempty_no_single_never_falls_to_loading_paper(cx: &mut TestAppContext) {
+    let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 780.0)]);
+    // 取当前渲染密度（host contain-fit 后的实际 scale），armed 弧用该密度 cover 供底。
+    let (card_w, dim, sf, scale) = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let card_w = v.page_card_display_w(0);
+        let dim = v.dims[0];
+        let sf = v.scale_factor;
+        let scale = render_scale(card_w, sf, dim.0);
+        eprintln!("[zoomout_b] card_w={card_w:.2} scale={scale:.3}");
+        (card_w, dim, sf, scale)
+    });
+    assert!(scale > 0.5, "前置：页须落可见 render_scale 合法区（scale={scale:.3}）");
+    // 注入当前密度 cover + prev_cover 桥（armed 弧整页不透明底）。
+    let base_cover =
+        render_image_from_bgra(vec![0x30, 0x30, 0x30, 255], 1, 1).expect("构造 1×1 测试位图");
     cx.update(|_w, cx| {
         let ent = holder.borrow().as_ref().unwrap().clone();
-        let mk = |ch: u8| -> std::sync::Arc<gpui::RenderImage> {
-            render_image_from_bgra(vec![ch, ch, ch, 255], 1, 1).expect("构造 1×1 测试位图")
-        };
-        let mid0 = mk(0x44);
-        ent.update(cx, |v, _cx| {
+        ent.update(cx, |v, _| {
+            let s0 = &mut v.slots[0];
+            s0.cover = Some(base_cover.clone());
+            s0.cover_scale = scale;
+            s0.prev_cover = Some(base_cover.clone());
+            s0.prefetch_cover = None;
+            s0.mid = None;
+            s0.thumb = None;
+        });
+    });
+    let hits0 = cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .obs
+            .loading_placeholder_hits
+            .get()
+    });
+    // armed 弧推进：每帧 base 链非空 + 渲染层零占位命中。
+    let mut all_base = true;
+    for _ in 0..8 {
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                v.zoom_armed = true;
+                v.zoom_idle_frames = 0;
+            });
+        });
+        for _ in 0..2 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        all_base &= cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            super::render::page_base_chain(&v.slots[0], scale, card_w, dim, sf)
+                .base
+                .is_some()
+        });
+    }
+    let hits1 = cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .obs
+            .loading_placeholder_hits
+            .get()
+    });
+    assert!(
+        all_base,
+        "armed 弧每帧 base 链应为不透明整页图（cover@cur/prev_cover 桥恒在；还原无底帧路径 = 红）"
+    );
+    assert_eq!(
+        hits1, hits0,
+        "armed 弧渲染层不得落加载纸色占位（loading_placeholder_hits {hits0}→{hits1} 零增长）"
+    );
+    // 对拍（证判别非平凡）：把底图源全清空（模拟旧「S5 回收后链空」的闪帧根因组合）→
+    // chain.base=None（armed 期由 S5 早退 + relocate 迁桥保证不出现）。
+    let any_hit = cx.update(|_w, cx| {
+        let ent = holder.borrow().as_ref().unwrap().clone();
+        ent.update(cx, |v, _| {
             let s0 = &mut v.slots[0];
             s0.cover = None;
             s0.cover_scale = 0.0;
             s0.prev_cover = None;
-            s0.prefetch_cover = Some(mk(0x33));
-            s0.mid = Some(mid0.clone());
-            s0.thumb = Some(mk(0x55));
-            s0.zoom_base = vec![TileSlot {
-                image: mk(0x11),
-                x0: 0,
-                y0: 0,
-                w: 1,
-                h: 1,
-            }];
-            s0.zoom_base_scale = 0.89;
         });
-        let read = ent.read(cx);
-        let card_w = read.page_card_display_w(0);
-        let dim = read.dims[0];
-        let sf = read.scale_factor;
-        let scale = render_scale(card_w, sf, dim.0);
-        let sel = super::render::page_base_chain(&read.slots[0], scale, card_w, dim, sf);
-        let via_switch = read.switch_body_base_for_test(0);
-        assert!(
-            sel.zoom_base_active && sel.base.is_none(),
-            "前置：continuous 侧该场景应为马赛克接管（chain.base=None，连续 body 铺马赛克）"
-        );
-        let via_switch = via_switch
-            .expect("overlay 宁糊不白：zoom_base 接管页 overlay 不得纸白（落到低于 cover 的首个在档图）");
-        assert!(
-            std::sync::Arc::ptr_eq(&via_switch, &mid0),
-            "zoom_base 接管时 switch 应落到中清（mid，低于 cover 首个在档图）而非 None（撤兜底 = 红）：{via_switch:?}"
-        );
+        let v = ent.read(cx);
+        let none_base = super::render::page_base_chain(&v.slots[0], scale, card_w, dim, sf)
+            .base
+            .is_none();
+        none_base
     });
-    // 页 1：非马赛克、当前密度 cover 在位 → 两路选同一 Arc（switch == chain.base）。
-    cx.update(|_w, cx| {
-        let ent = holder.borrow().as_ref().unwrap().clone();
-        let mk = |ch: u8| -> std::sync::Arc<gpui::RenderImage> {
-            render_image_from_bgra(vec![ch, ch, ch, 255], 1, 1).expect("构造 1×1 测试位图")
-        };
-        ent.update(cx, |v, _cx| {
-            let card_w = v.page_card_display_w(1);
-            let dim = v.dims[1];
-            let sf = v.scale_factor;
-            let scale = render_scale(card_w, sf, dim.0);
-            let cur = mk(0x22);
-            let s1 = &mut v.slots[1];
-            s1.cover = Some(cur.clone());
-            s1.cover_scale = scale;
-            let sel = super::render::page_base_chain(s1, scale, card_w, dim, sf);
-            let via_switch = v.switch_body_base_for_test(1);
-            assert!(sel.cover_now, "前置：当前密度 cover 应在位");
-            assert!(
-                sel.base
-                    .as_ref()
-                    .is_some_and(|b| std::sync::Arc::ptr_eq(b, &cur)),
-                "前置：chain 应选当前 cover"
-            );
-            match (via_switch.as_ref(), sel.base.as_ref()) {
-                (Some(a), Some(b)) => assert!(
-                    std::sync::Arc::ptr_eq(a, b),
-                    "非马赛克场景 switch 与 continuous 应选同一底图 Arc"
-                ),
-                _ => panic!(
-                    "非马赛克场景两路都应有单张底图：switch={via_switch:?} chain={:?}",
-                    sel.base
-                ),
-            }
-        });
-    });
+    assert!(any_hit, "对拍：链全空 → base=None（旧闪帧根因；armed S5 早退 + 迁桥保证恒不出现）");
+}
+
+/// **zoomout_flash 系列（2026-12-07 Option-1 重写）**：缩小（scale 下降）时收窄「旧 cover 已被
+/// S5 回收（cover_scale=0）→ relocate 无物可迁 → 单张链空」是旧 D4 覆盖门 + 带机制下的闪帧
+/// 根因组合。**Option-1（稳定整页图过渡）**下 armed 期 S5 回收 `zoom_armed` 早退
+/// （evict.rs）+ `relocate_stale_zoomed_covers` 把旧 cover 迁入 prev_cover 桥 → 缩小弧每档
+/// base 链（cover/prev_cover/stale cover）**恒为非空不透明整页图**，绝不落 `base=None` 整页纸色。
+/// 本测试锁「缩小闪帧」槽位（高倍 → 低档）的纯函数级保证。判别式：恢复旧「S5 回收不在 armed
+/// 早退（cover 被离线）→ 链空」→ 本断言 base=None → 红。
+/// 几何：dim=(200,780)、card_w=840(==PAGE_WIDTH)、sf=3 → render_scale≈4.5>cap（高倍 S5/回收族）；
+/// 低档 = 0.72×（≈3.24，明显低于 cap 且非 cover-served）。
+#[test]
+fn zoomout_flash_harvest_broadens_visible_band_to_paper() {
+    let dim = (200.0f32, 780.0f32);
+    let card_w = 840.0f32; // == PAGE_WIDTH → zoom=1，cap = MAX_RENDER_SCALE×3 = 4.5
+    let sf = 3.0f32;
+    let high = render_scale(card_w, sf, dim.0);
+    assert!(
+        high > config::pdf::COVER_SCALE_CAP,
+        "前置：本例须落高倍（scale={high:.2} > cap=4.0）——高倍稳态 S5 回收场景族"
+    );
+    let mk = |ch: u8| -> std::sync::Arc<gpui::RenderImage> {
+        render_image_from_bgra(vec![ch, ch, ch, 255], 1, 1).expect("构造 1×1 测试位图")
+    };
+    let low = high * 0.72; // ≈3.24，明显低于 cap 且非 cover-served
+    assert!(
+        !super::render::cover_serves_current_density(high, low),
+        "前置：旧档密度不得服务低档（否则 cover_now 误判、判别失力）"
+    );
+    // 缩小闪帧槽：cover = 高倍旧档在位（armed 期 S5 早退 → 不回收），单张链其余全空 →
+    // 走 cover_stale 作底（不透明整页图），cover_now=false。
+    let mut slot = Slot::default();
+    let stale_cover = mk(0x20);
+    slot.cover = Some(stale_cover.clone());
+    slot.cover_scale = high; // 高倍旧档（cap 截断，不服务低档）
+    slot.prev_cover = None;
+    slot.prefetch_cover = None;
+    slot.mid = None;
+    slot.thumb = None;
+    let sel = super::render::page_base_chain(&slot, low, card_w, dim, sf);
+    assert!(!sel.cover_now, "旧档 cover 不得服务低档 → cover_now=false");
+    assert!(
+        sel.base
+            .as_ref()
+            .is_some_and(|b| std::sync::Arc::ptr_eq(b, &stale_cover)),
+        "缩小闪帧：旧档 cover 在槽（armed S5 早退未回收）→ base=该整页图（不透明；还原 S5 不早退/链空 = 红）"
+    );
+    // prev_cover 桥在 → 底更锐（桥优先于 stale cover）。
+    let mut s2 = Slot::default();
+    let bridge = mk(0x30);
+    s2.cover = Some(stale_cover.clone());
+    s2.cover_scale = high;
+    s2.prev_cover = Some(bridge.clone());
+    let sel2 = super::render::page_base_chain(&s2, low, card_w, dim, sf);
+    assert!(
+        sel2.base
+            .as_ref()
+            .is_some_and(|b| std::sync::Arc::ptr_eq(b, &bridge)),
+        "prev_cover 桥在 → base=桥（比 stale cover 优先；撤 relocate/S4 桥 = 红）"
+    );
+}
+
+/// **zoomout_flash 判别②（2026-12-07 Option-1 重写）**：同一缩小闪帧槽位，「不落纸色」的门 =
+/// base 链有**不透明整页图**（prev_cover 桥 / stale cover 任一）。桥决定**底的质量**：有桥 →
+/// base=Some(prev_cover)（前一档真密度，比 stale 锐）；无桥 → base=stale cover；两者皆无 →
+/// base=None（整页纸色——armed 期由 S5 早退 + relocate 迁桥保证不出现）。判别：恢复旧「S5
+/// 回收在 armed 期不早退（cover 被离线）→ 无桥槽链空」→ 本断言红。
+#[test]
+fn zoomout_flash_prev_cover_bridge_is_the_no_paper_gate() {
+    let dim = (200.0f32, 780.0f32);
+    let card_w = 840.0f32;
+    let sf = 3.0f32;
+    let high = render_scale(card_w, sf, dim.0);
+    let low = high * 0.72;
+    let mk = |ch: u8| -> std::sync::Arc<gpui::RenderImage> {
+        render_image_from_bgra(vec![ch, ch, ch, 255], 1, 1).expect("构造 1×1 测试位图")
+    };
+    // 无桥槽：仅 stale 旧档 cover 在槽（S5 早退保留，未回收、未迁桥）。
+    let stale = mk(0x20);
+    let mut no_bridge = Slot::default();
+    no_bridge.cover = Some(stale.clone());
+    no_bridge.cover_scale = high;
+    let sel_empty = super::render::page_base_chain(&no_bridge, low, card_w, dim, sf);
+    assert!(!sel_empty.cover_now, "旧档不服务低档 → cover_now=false");
+    assert!(
+        sel_empty
+            .base
+            .as_ref()
+            .is_some_and(|b| std::sync::Arc::ptr_eq(b, &stale)),
+        "无桥缩小帧 → base=stale 整页图（不透明，不落纸色）"
+    );
+    // 有桥槽：同槽但 prev_cover 在位（relocate 迁入的旧 cover）→ 底更锐（prev_cover）。
+    let mut with_bridge = no_bridge;
+    let prev = render_image_from_bgra(vec![0x30, 0x30, 0x30, 255], 1, 1).expect("构造 1×1 测试位图");
+    with_bridge.prev_cover = Some(prev.clone());
+    let sel_bridge = super::render::page_base_chain(&with_bridge, low, card_w, dim, sf);
+    assert!(
+        sel_bridge
+            .base
+            .as_ref()
+            .is_some_and(|b| std::sync::Arc::ptr_eq(b, &prev)),
+        "有桥缩小帧 → base=prev_cover（比 stale 更锐；撤 relocate/S4 桥 = 红）"
+    );
 }
 
 /// 待保存模型（P1）纯逻辑状态机（最小 viewer，无 worker / 无 pdfium）：加注释 →
@@ -2475,6 +2603,62 @@ async fn evict_zoom_base_group_complete_uses_schedule_disp_h(cx: &mut TestAppCon
         cleared,
         "按 schedule 窗口铺满瓦片且 disp_h 同源时，evict 组齐应清 zoom_base（撤修复=红）：\
              sched_disp_h={disp_h_sched} range={range_sched:?}"
+    );
+}
+
+/// **D4/T4 封面服务清基判别（K201）**：低/中倍 cover-served 页（**无瓦片**）armed 期残留的
+/// `zoom_base` 恒无「新瓦片组齐」可等（`clear_zoom_bases_when_group_complete` 原只认组齐 →
+/// 旧马赛克**永久泄漏**，T4 场景，原测试靠手动清基兜底）——现场改按「当前密度封面已在位」
+/// （[`crate::pdf::layout::cover_serves_scale`]，与渲染门同判据）直接清：封面本身是不透明整页底
+/// （宁糊不露画布）。测试造「无瓦片 + 当前密度 cover 在 + zoom_base 残留」槽 → 应被清。
+/// **判别式：撤掉 evict 的 cover-served 分支 → 无瓦片页 zoom_base 残留未被清 → 红。**
+#[gpui::test]
+async fn evict_zoom_base_cleared_when_cover_served(cx: &mut TestAppContext) {
+    let (holder, cx) = open_paged_host_pages(cx, vec![(793.0, 1123.0); 2]);
+    let make_img = || render_image_from_bgra(vec![0u8; 4 * 4 * 4], 4, 4).expect("测试位图");
+    // 页 0：低倍 cover-served（无瓦片）+ 残留 zoom_base（缩出高倍途经带、cover 已回位，T4 场景）。
+    cx.update(|_w, cx| {
+        let ent = holder.borrow().as_ref().unwrap().clone();
+        ent.update(cx, |v, _| {
+            let card_w = v.page_card_display_w(0);
+            let dim = v.dims[0];
+            let scale = render_scale(card_w, v.scale_factor, dim.0); // 当前显式密度
+            let s0 = &mut v.slots[0];
+            s0.tile_scale = scale;
+            s0.tiles.clear();
+            s0.cover = Some(make_img()); // 当前密度封面在位（cover-served、无瓦片）
+            s0.cover_scale = scale;
+            s0.zoom_base = vec![TileSlot {
+                image: make_img(),
+                x0: 0,
+                y0: 0,
+                w: 4,
+                h: 4,
+            }];
+            s0.zoom_base_scale = 2.0;
+        });
+    });
+    let cleared = cx.update(|window, cx| {
+        let ent = holder.borrow().as_ref().unwrap().clone();
+        ent.update(cx, |v, _| {
+            let viewport_h = f32::from(v.scroll.bounds().size.height);
+            let scroll_y = f32::from(-v.scroll.offset().y);
+            v.clear_zoom_bases_when_group_complete(
+                0,
+                1,
+                scroll_y,
+                viewport_h,
+                v.page_width(),
+                v.scale_factor,
+                window,
+            );
+        });
+        ent.read(cx).slots[0].zoom_base.is_empty()
+            && ent.read(cx).slots[0].zoom_base_scale.abs() <= 1e-4
+    });
+    assert!(
+        cleared,
+        "D4/T4：低倍 cover-served 页残留 zoom_base 应按当前密度封面清基（撤 cover-served 分支 = 红）"
     );
 }
 
@@ -15779,3 +15963,1103 @@ fn drain_slot_images_collects_all_textures_in_order() {
     assert!(slot.tiles.is_empty(), "tiles 应 drain 清空");
     assert_eq!(slot.zoom_base_scale, 0.0, "zoom_base_scale 应随 zoom_base 一并复位");
 }
+
+// =====================================================================
+// crossing_seam_* — 高倍（render_scale > COVER_SCALE_CAP=4.0）瓦片/马赛克「交叉直线」
+// 几何取证（镜像 gpui `snap_bounds` 的取整数学，headless 可判）。2026-12-07 修复后断言
+// 锁**统一瓦片设备网格**：相邻内部瓦片有效设备缩放比**恒相等**（判别 a）＋ 接缝内容相位
+// **有界 ≤0.5 设备 px（亚像素）**＋ 目标端重叠 ≥1 无洞（减 0.5 一物/可辨细线；撤网格 = 红）。
+//
+// 事实链（条条 source 级实证）：
+//  ① worker 瓦片缓冲清纸白非黑——pdfium-render `PdfRenderConfig::default()` 即
+//     `do_clear_bitmap_before_rendering: true, clear_color: PdfColor::WHITE`
+//     （render_config.rs:94-95），`render_tile`（pdf_core parser/render.rs:361-367）
+//     只 `set_fixed_size` + `set_origin`，不覆写清色 → “bleed 区黑边”理论不成立；
+//  ② 瓦片几何含出血：`tile_rect`（pdf_core layout/single.rs:513-543）令内部相邻瓦片
+//     源端重叠 2×TILE_BLEED=4 bitmap px，`TileSlot.x0/y0/w/h` 直接采用该矩形
+//     （tiles/collect.rs:79-85）→ “目标端”也含重叠；
+//  ③ gpui 对每张瓦片 quad 独立设备取整（window.rs:5112 `snap_bounds`、取整单调、
+//     重叠领先）→ **几何洞恒不可产生**（`crossing_seam_bleed_overlap_plus_snap_stays_covered`）；
+//  ④ 但「覆盖 ≠ 无缝」：旧码每张瓦片 quad 独立 snap → 各片“有效设备缩放比（snap 后宽 ÷
+//     源宽）”不同（诊断实测 max≈0.0009 devpx/源px）→ 接缝两侧内容以不同相位重采样 →
+//     交叉线。**2026-12-07 修复**（render/mod.rs `tile_device_rect`）：同一页卡所有瓦片共享
+//     一套设备网格（统一步长 → 已对齐整数设备边界，gpui snap 幂等）→ 相邻内部瓦片有效设备
+//     缩放比恒相等；**2026-12-07 评审加固**：宽度取 `devw=max(round(step·(T+2b)/T), step+1)`
+//     → 内容相位 `|T·scale_eff − step| ≤ ½·T/(T+2b) < 0.5` 设备 px（**有界，非归零**；最坏
+//     对齐 sf=3@450%、sf=1@500% 旧形式可达 ≈1.0 物理 px 可成线），见
+//     `crossing_seam_high_zoom_snap_creates_phase_discontinuity`。
+// =====================================================================
+
+/// 镜像 gpui `util::round_half_toward_zero`（0.5 置中向零取整，与生产
+/// [`super::render::round_half_toward_zero`] 逐位一致——测试镜像只用于复刻**旧码**逐片 snap 对拍）。
+fn crossing_seam_round_half_toward_zero(v: f32) -> f32 {
+    (v.abs() - 0.5).ceil().copysign(v)
+}
+
+/// 镜像 gpui `snap_bounds` 单缘取整：逻辑 px → 设备 px 置中取整 → 回逻辑 px
+/// （window.rs:3308 `snap_bounds` / util.rs:140 `round_to_device_pixel`）——复刻**旧码**
+/// （每张瓦片 quad 独立 snap）的 dest 推导，供对拍「旧逐片相位跳变 ≠ 0、新统一网格 = 0」。
+fn crossing_seam_snap_edge(logical: f32, sf: f32) -> f32 {
+    let sf = sf.max(0.01);
+    crossing_seam_round_half_toward_zero(logical * sf) / sf
+}
+
+/// 旧码 dest：按瓦片几何（`tile_rect` 含出血）与显示缩放 `sx/sy` 算逻辑矩形，再对四条缘
+/// 独立 snap 到设备网格（复刻旧 `zoom_base_element`/常态瓦片放置 + gpui paint_image snap）。
+fn crossing_seam_tile_dest_snapped(
+    col: u32,
+    row: u32,
+    bmp: (u32, u32),
+    sx: f32,
+    sy: f32,
+    sf: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let (x0, y0, w, h) = crate::pdf::layout::tile_rect(
+        col,
+        row,
+        config::pdf::TILE_SIZE,
+        config::pdf::TILE_BLEED,
+        bmp,
+    )?;
+    let left = x0 as f32 * sx;
+    let top = y0 as f32 * sy;
+    Some((
+        crossing_seam_snap_edge(left, sf),
+        crossing_seam_snap_edge(top, sf),
+        crossing_seam_snap_edge(left + w as f32 * sx, sf),
+        crossing_seam_snap_edge(top + h as f32 * sy, sf),
+    ))
+}
+
+/// **新码（生产）统一网格 dest**：直调 [`super::render::tile_device_rect`]（与常态瓦片 /
+/// `zoom_base_element` 同一套网格函数）——单源锁定生产网格数学，防测试镜像与实现分叉（K153）。
+fn crossing_seam_tile_dest_grid(
+    col: u32,
+    row: u32,
+    bmp: (u32, u32),
+    display_w: f32,
+    disp_h: f32,
+    sf: f32,
+) -> Option<(f32, f32, f32, f32)> {
+    let (x0, y0, w, h) = crate::pdf::layout::tile_rect(
+        col,
+        row,
+        config::pdf::TILE_SIZE,
+        config::pdf::TILE_BLEED,
+        bmp,
+    )?;
+    Some(super::render::tile_device_rect(
+        x0,
+        y0,
+        w,
+        h,
+        bmp,
+        display_w,
+        disp_h,
+        sf,
+        config::pdf::TILE_SIZE,
+    ))
+}
+
+/// **判别 1（禁区证伪：交叉线不是“目标端不重叠→分数 scale 露缝”的几何洞）**：
+/// 高倍（> cap）档位下，源端出血重叠恒在（内部接缝 4 bitmap px），且经**统一设备网格**
+/// 推导后，相邻瓦片 dest 仍**恒重叠、无几何洞**（同一套整数网格 + 统一步长，重叠恒 ≥1
+/// 设备 px）。判据：若把 TILE_BLEED 改 0（破坏源端重叠）→ 判据 1 红。
+#[test]
+fn crossing_seam_bleed_overlap_plus_snap_stays_covered() {
+    let dim = (595.27f32, 841.89f32);
+    assert_eq!(
+        config::pdf::TILE_BLEED, 2,
+        "出血常量应保持 2（源端 4px 重叠的前提）"
+    );
+    // sf 遍历整数 DPI（1.0 / 1.25 / 2.0）；card_w 取 400% / 450% 显示宽（高倍档）。
+    for sf in [1.0f32, 1.25, 2.0] {
+        for card_w in [840.0 * 4.0, 840.0 * 4.5] {
+            let s = 4.0f32; // 马赛克源密度（上一档 tile_scale，> cap 才触发收割）
+            let bmp = page_bitmap_size(dim, s);
+            let card_h = display_height(dim, card_w);
+            let (rows, cols) =
+                crate::pdf::layout::tile_grid(bmp, config::pdf::TILE_SIZE);
+            // 列向：源端重叠（页宽不裁剪内部边界时恒 4px，末列邻界 ≥3px）+ 统一网格全部接缝无洞。
+            for c in 0..cols.saturating_sub(1) {
+                let a = crate::pdf::layout::tile_rect(
+                    c,
+                    0,
+                    config::pdf::TILE_SIZE,
+                    config::pdf::TILE_BLEED,
+                    bmp,
+                )
+                .expect("列在页内");
+                let b = crate::pdf::layout::tile_rect(
+                    c + 1,
+                    0,
+                    config::pdf::TILE_SIZE,
+                    config::pdf::TILE_BLEED,
+                    bmp,
+                )
+                .expect("列在页内");
+                let src_overlap = (a.0 + a.2) as i64 - b.0 as i64;
+                if (c + 1) * config::pdf::TILE_SIZE + 2 <= bmp.0 {
+                    assert_eq!(
+                        src_overlap,
+                        4,
+                        "sf={sf} card_w={card_w} 内部相邻列（col{c} 与后继列）源端应重叠 2×TILE_BLEED=4px"
+                    );
+                }
+                assert!(
+                    src_overlap >= 1,
+                    "sf={sf} 列源端不得负重叠（末列边界至少 ≥1px）：col{c} 与后继列 {src_overlap}"
+                );
+                let da = crossing_seam_tile_dest_grid(c, 0, bmp, card_w, card_h, sf).expect("da");
+                let db =
+                    crossing_seam_tile_dest_grid(c + 1, 0, bmp, card_w, card_h, sf).expect("db");
+                assert!(
+                    da.2 >= db.0 - 1e-3,
+                    "sf={sf} 统一网格相邻列不得出现几何洞（right_a={:.3} < left_b={:.3}）——交叉线不是缺口洞",
+                    da.2, db.0
+                );
+            }
+            // 行向：同口径无洞。
+            for r in 0..rows.saturating_sub(1) {
+                let da = crossing_seam_tile_dest_grid(0, r, bmp, card_w, card_h, sf).expect("da");
+                let db =
+                    crossing_seam_tile_dest_grid(0, r + 1, bmp, card_w, card_h, sf).expect("db");
+                assert!(
+                    da.3 >= db.1 - 1e-3,
+                    "sf={sf} 统一网格相邻行不得出现几何洞（bottom_a={:.3} < top_b={:.3}）",
+                    da.3, db.1
+                );
+            }
+        }
+    }
+}
+
+/// **判别 a + 内容相位有界（2026-12-07 评审加固，根因：覆盖 ≠ 无缝）**：高倍马赛克（旧密度
+/// 上采样，分数 `sx_old/sy_old`）下，**旧码**每张瓦片 quad **独立** snap → 相邻内部瓦片各自
+/// “有效设备缩放比（snap 后宽 ÷ 源宽）”逐片不同 → 接缝两侧内容以不同相位重采样 → 交叉线
+/// （锁场景须非平凡：旧逐片方向有效缩放差扫描 max > 1e-5）。
+/// **修复（生产 `tile_device_rect`，统一网格 + 相位有界宽度）**，对**整个分数档扫描**
+/// （sf∈{1,1.25,2,3} × zoom∈{400,450,500,600,700}%，覆盖用户 >400% 报告带）断言：
+/// - ① 相邻内部瓦片有效设备缩放比**恒相等**（判别 a，差 ≤1e-5）；
+/// - ② 内容相位 `|T·scale_eff − step| ≤ 0.5` 设备 px（`scale_eff = devw/(T+2·bleed)`，
+///   `step = round(T·sx·sf)`；评审实测 sf=3.0@450%、sf=1.0@500% 旧形式 ≈0.94–1.0 设备 px =
+///   一物理 px 可成细线 → 新形式必须真亚像素 ≤0.5）；
+/// - ③ 目标端重叠 `= devw − step ≥ 1` 设备 px（无洞）。
+/// **判别式**：临时把 `tile_device_rect` 内部整格宽度还原成 `round((x0+w)·gx)−round(x0·gx)`
+/// （旧逐片）→ ②在最坏对齐（sf=3.0@450%）红；改回 → 绿。本测试经生产
+/// `crossing_seam_tile_dest_grid`（直调 `tile_device_rect`）**单源**锁生产网格数学（K153）。
+/// 内部整格判定：源宽 = `TILE_SIZE + 2·TILE_BLEED`（边缘夹页残片不参与相位判别）。
+#[test]
+fn crossing_seam_high_zoom_snap_creates_phase_discontinuity() {
+    let dim = (595.27f32, 841.89f32);
+    let s_old = 4.0f32; // 马赛克 = 上一档密度（> cap 才触发收割采样）
+    let bmp_old = page_bitmap_size(dim, s_old);
+    let x = TILE_SIZE + 2 * config::pdf::TILE_BLEED; // 内部整格源宽（T+2·bleed）
+    let t = TILE_SIZE as f32; // T（源像素/格）
+    let mut max_old_variance = 0.0f32; // 旧逐片 snap：全扫描内部整格有效缩放差上界
+    let mut max_grid_variance = 0.0f32; // 新统一网格：内部整格有效缩放差上界（判别 a）
+    let mut max_phase = 0.0f32; // 新网格内容相位 |T·scale_eff − step| 上界（判别 ②）
+    let mut min_overlap = f32::MAX; // 新网格目标端重叠 devw − step 下界（判别 ③ 无洞）
+    let mut max_phase_old = 0.0f32; // 旧逐片形式内容相位上界（判别：旧形式必须 >0.5，撤新式=红）
+    // 分数显示倍率扫描：sf 整数 DPI + >400% 各档（含评审最坏 3.0@450%、1.0@500%）。
+    for sf in [1.0f32, 1.25, 2.0, 3.0] {
+        for zoom in [400u32, 450, 500, 600, 700] {
+            let card_w = 840.0 * (zoom as f32 / 100.0);
+            let card_h = display_height(dim, card_w);
+            let sx_old = card_w / bmp_old.0.max(1) as f32;
+            let sy_old = card_h / bmp_old.1.max(1) as f32;
+            assert!(
+                sx_old > 1.0 && sy_old > 1.0,
+                "马赛克应为放大显示（旧密度上采样）：sf={sf} zoom={zoom}% sx_old={sx_old:.4}"
+            );
+            // 生产网格的统一步长（与 `tile_device_rect` 内部同数学）。
+            let step = crossing_seam_round_half_toward_zero(t * sx_old * sf);
+            let (_, cols) = crate::pdf::layout::tile_grid(bmp_old, config::pdf::TILE_SIZE);
+            let mut old_scales: Vec<f32> = Vec::new();
+            let mut grid_scales: Vec<f32> = Vec::new();
+            let mut grid_phases: Vec<f32> = Vec::new();
+            let mut grid_overlaps: Vec<f32> = Vec::new();
+            let mut old_phases: Vec<f32> = Vec::new();
+            for c in 0..cols {
+                let ra = crate::pdf::layout::tile_rect(
+                    c,
+                    0,
+                    config::pdf::TILE_SIZE,
+                    config::pdf::TILE_BLEED,
+                    bmp_old,
+                )
+                .expect("列在页内");
+                if ra.2 != x {
+                    continue; // 只收内部整格（边缘夹页残片不参与相位判别）
+                }
+                let ga = crossing_seam_tile_dest_grid(c, 0, bmp_old, card_w, card_h, sf)
+                    .expect("ga");
+                let devw = (ga.2 - ga.0) * sf; // 设备 px
+                grid_scales.push(devw / x as f32);
+                grid_phases.push(((t * devw / x as f32) - step).abs());
+                grid_overlaps.push(devw - step);
+                let da = crossing_seam_tile_dest_snapped(c, 0, bmp_old, sx_old, sy_old, sf)
+                    .expect("da");
+                let devw_old = (da.2 - da.0) * sf; // 旧逐片形式设备 px
+                old_scales.push(devw_old / x as f32);
+                old_phases.push(((t * devw_old / x as f32) - step).abs());
+            }
+            if grid_scales.len() >= 2 {
+                for w in grid_scales.windows(2) {
+                    max_grid_variance = max_grid_variance.max((w[0] - w[1]).abs());
+                }
+            }
+            if old_scales.len() >= 2 {
+                for w in old_scales.windows(2) {
+                    max_old_variance = max_old_variance.max((w[0] - w[1]).abs());
+                }
+            }
+            for &p in &grid_phases {
+                max_phase = max_phase.max(p);
+            }
+            for &g in &grid_overlaps {
+                min_overlap = min_overlap.min(g);
+            }
+            for &p in &old_phases {
+                max_phase_old = max_phase_old.max(p);
+            }
+        }
+    }
+    eprintln!(
+        "[crossing_seam] sf×zoom(>400%) 分数档扫描：bmp_old={bmp_old:?} \
+         旧逐片 snap 有效缩放差上界={max_old_variance:.6}  新网格有效缩放差上界={max_grid_variance:.8}\n\
+         [crossing_seam]   内容相位最大={max_phase:.5} 设备px（界 ≤{:.4}）  目标端重叠最小={min_overlap:.3} 设备px \
+         旧逐片形式相位最大={max_phase_old:.5}（判别：须 >0.5）",
+        (0.5 * t / (t + 2.0 * config::pdf::TILE_BLEED as f32))
+    );
+    assert!(
+        max_old_variance > 1e-5,
+        "旧码逐片独立 snap 在分数档扫描中必须存在有效缩放差（判别场景须非平凡，非舍入巧合）：\
+         {max_old_variance:.6}"
+    );
+    assert!(
+        max_grid_variance <= 1e-5,
+        "判别 a：全部分数档下统一瓦片设备网格的「内部整格」有效设备缩放比必须恒相等\
+         （撤网格/改回逐片独立 snap = 红）：{max_grid_variance:.8}"
+    );
+    assert!(
+        max_phase <= 0.5 + 1e-3,
+        "判别 ②：接缝内容相位 |T·scale_eff − step| 必须 ≤0.5 设备 px（亚像素、不成细线；\
+         宽度还原成逐片 round((x0+w)·gx)−round(x0·gx) = 红）：{max_phase:.5}"
+    );
+    assert!(
+        min_overlap >= 1.0 - 1e-3,
+        "判别 ③：目标端重叠 = devw − step 必须 ≥1 设备 px（无洞）：{min_overlap:.3}"
+    );
+    assert!(
+        max_phase_old > 0.5,
+        "旧逐片形式在最坏对齐（sf=3.0@450% / sf=1.0@500%）必须相位 >0.5（锁判别非平凡、\
+         新宽度式子确在起作用）：{max_phase_old:.5}"
+    );
+}
+
+/// **zoomout_resid_ 判别（2026-12-07 Option-1 重写）**：用户「从 >400% 缩小每滚一格整页变白」。
+/// 旧 D4 覆盖门 + 带机制下「S5 回收 cover → 无桥 → 单张链空 → 整页纸色」是闪帧根因。**Option-1
+/// （稳定整页图过渡）**下 armed 期 S5 回收 `zoom_armed` 早退（evict.rs）+ `relocate_stale_zoomed_covers`
+/// 把旧 cover 迁入 prev_cover 桥 → **缩小弧每档 base 链恒为不透明整页图**（prev_cover 桥 / stale
+/// cover），绝不落 `base=None` 纸色。锁缩小弧每档的纯函数保证：
+/// - **判别 A（无纸帧）**：弧上每档 `page_base_chain(...).base.is_some()`（不透明整页底）；
+/// - **判别 B（桥随档走）**：每档 prev_cover 在槽（relocate 逐档迁）→ base=该档桥（比 stale 锐）。
+/// 判别式：恢复「armed S5 不早退 + 不迁桥（链空）」→ 弧上某档 base=None → 红。
+#[test]
+fn zoomout_resid_band_broadening_exposes_paper_and_arc_stays_paper() {
+    let dim = (200.0f32, 780.0f32);
+    let sf = 3.0f32;
+    let mk = |ch: u8| -> std::sync::Arc<gpui::RenderImage> {
+        render_image_from_bgra(vec![ch, ch, ch, 255], 1, 1).expect("构造 1×1 测试位图")
+    };
+    let ladder: [f32; 8] = [1400.0, 1300.0, 1200.0, 1100.0, 1030.0, 960.0, 900.0, 850.0];
+    let high_scale = crate::pdf::layout::render_scale(ladder[0], sf, dim.0);
+    assert!(
+        high_scale > config::pdf::COVER_DENSITY_EPS_ZOOM,
+        "前置：高倍旧档须 > eps（>400% 区）：s={high_scale:.3}"
+    );
+    for (i, &cw) in ladder.iter().enumerate() {
+        let sl = crate::pdf::layout::render_scale(cw, sf, dim.0);
+        let serves = super::render::cover_serves_current_density(high_scale, sl);
+        // 每档槽：cover = 高倍档在位（armed S5 早退 → 不回收、不迁）+ prev_cover = 前档迁移桥。
+        let mut slot = Slot::default();
+        let stale = mk(0x21);
+        slot.cover = Some(stale.clone());
+        slot.cover_scale = high_scale;
+        if i > 0 {
+            let bridge = mk(0x30);
+            slot.prev_cover = Some(bridge.clone());
+        }
+        let sel = super::render::page_base_chain(&slot, sl, cw, dim, sf);
+        assert!(
+            sel.base.is_some(),
+            "判别 A：弧上第 {i} 档 base 链必须为不透明整页图（无纸帧；还原 S5 不早退/链空 = 红）cw={cw:.0} s={sl:.3}"
+        );
+        if i == 0 {
+            // 首档 cover 与当前密度相同 → cover_now 合法为 true（同密度不透明整页底仍满足 O1）。
+            assert!(serves && sel.cover_now, "首档 cover 服务当前档 → cover_now=true");
+        } else {
+            assert!(!serves, "前置：高倍旧档 cover 不得服务下档（否则 cover_now 误判）：cw={cw:.0} s={sl:.3}");
+            assert!(!sel.cover_now, "下档旧档 cover 不服务 → cover_now=false");
+        }
+    }
+    // 对拍（证「无底帧」判别非平凡 + 桥的必要性）：无 stale cover、无 prev_cover（链全空）的
+    // 同档槽 → base 必 None（= 旧闪帧根因组合，armed 期由 S5 早退 + relocate 桥保证不出现）。
+    let mut empty_slot = Slot::default();
+    empty_slot.cover = None;
+    empty_slot.cover_scale = 0.0;
+    let last_cw = ladder[ladder.len() - 1];
+    let low = crate::pdf::layout::render_scale(last_cw, sf, dim.0);
+    let sel_none = super::render::page_base_chain(&empty_slot, low, last_cw, dim, sf);
+    assert!(
+        sel_none.base.is_none(),
+        "对拍：链全空 → base=None（纸色根帧；armed S5 早退 + 迁桥保证恒不出现）"
+    );
+}
+
+/// **zoomstable_*（2026-12-07 Option-1 判别新增，缩放显示路径退役带机制）**：
+/// (a) **带替换计数零**：缩放 armed 弧推进（逐档注入更高密度「worker 完成」的瓦片）下
+/// `zoom_base` 恒空、`zoom_base_scale` 恒 0——显示路径不再 harvest 画带（`harvest_zoom_base`
+/// 已删）。判别式：恢复「armed 画带」（把生产 harness 引回 harvest）→ 本断言红。
+#[gpui::test]
+async fn zoomstable_band_swaps_zero_during_armed_sweep(cx: &mut TestAppContext) {
+    let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 780.0)]);
+    let (dim, scale0) = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let card_w = v.page_card_display_w(0);
+        let dim = v.dims[0];
+        let scale0 = render_scale(card_w, v.scale_factor, dim.0);
+        (dim, scale0)
+    });
+    let mk = |ch: u8| -> std::sync::Arc<gpui::RenderImage> {
+        render_image_from_bgra(vec![ch, ch, ch, 255], 1, 1).expect("构造 1×1 测试位图")
+    };
+    // 递增密度弧（模拟 worker 逐档完成 → 旧 harvest 架构下每档必重灌带 → 替换计数 > 0）。
+    for k in 1..=4u32 {
+        let d = scale0 * (1.0 + 0.2 * k as f32);
+        cx.update(|_w, cx| {
+            let ent = holder.borrow().as_ref().unwrap().clone();
+            ent.update(cx, |v, _| {
+                let s0 = &mut v.slots[0];
+                s0.tile_scale = d;
+                s0.tiles.clear();
+                let bmp = page_bitmap_size(dim, d);
+                let (rows, cols) = crate::pdf::layout::tile_grid(bmp, TILE_SIZE);
+                let mid_r = (rows / 2).min(rows.saturating_sub(1));
+                for c in 0..cols.min(4) {
+                    s0.tiles.insert(
+                        (mid_r as u32, c as u32),
+                        crate::pdf::layout::TileSlot {
+                            image: mk(0x11 + k as u8),
+                            x0: c as u32 * TILE_SIZE,
+                            y0: mid_r as u32 * TILE_SIZE,
+                            w: TILE_SIZE.min(bmp.0.saturating_sub(c as u32 * TILE_SIZE)),
+                            h: TILE_SIZE.min(bmp.1.saturating_sub(mid_r as u32 * TILE_SIZE)),
+                        },
+                    );
+                }
+                v.zoom_armed = true;
+                v.zoom_idle_frames = 0;
+            });
+        });
+        for _ in 0..2 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        let (band_empty, band_scale) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            (v.slots[0].zoom_base.is_empty(), v.slots[0].zoom_base_scale)
+        });
+        assert!(
+            band_empty && band_scale.abs() <= 1e-4,
+            "带替换计数应恒 0（armed 档 {k} 注入 d={d:.3} 后 zoom_base 恒空/零档；恢复画带 = 红）"
+        );
+    }
+    // settle 收口后带仍恒空（无残留）。
+    cx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            v.zoom_armed = false;
+            v.settle_tile_burst = true;
+        });
+    });
+    for _ in 0..3 {
+        let _ = cx.refresh();
+        cx.run_until_parked();
+    }
+    let (band_empty, band_scale) = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        (v.slots[0].zoom_base.is_empty(), v.slots[0].zoom_base_scale)
+    });
+    assert!(band_empty && band_scale.abs() <= 1e-4, "settle 后 zoom_base 仍恒空（无残留带）");
+}
+
+/// **zoomstable_(b)**：armed 弧每帧每可见页 base 链为**不透明整页图**（cover@cur/prev_cover 桥
+/// 恒在——armed 期 S5 回收早退 + relocate 迁桥）+ overlay（switch 单源）同链 + 渲染层
+/// `loading_placeholder_hits` 零增长（无「整页纸色」帧）。判别式：还原「无底帧」路径
+/// （armed 期不保 cover/prev_cover → 链空）→ 本断言红。
+#[gpui::test]
+async fn zoomstable_visible_base_whole_page_every_armed_frame(cx: &mut TestAppContext) {
+    let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 780.0), (210.0, 800.0)]);
+    let per_page: Vec<(usize, f32)> = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        (0..v.dims.len())
+            .map(|p| {
+                let cw = v.page_card_display_w(p);
+                let dim = v.dims[p];
+                let scale = render_scale(cw, v.scale_factor, dim.0);
+                (p, scale)
+            })
+            .collect()
+    });
+    let mk = |ch: u8| -> std::sync::Arc<gpui::RenderImage> {
+        render_image_from_bgra(vec![ch, ch, ch, 255], 1, 1).expect("构造 1×1 测试位图")
+    };
+    cx.update(|_w, cx| {
+        let ent = holder.borrow().as_ref().unwrap().clone();
+        ent.update(cx, |v, _| {
+            for &(p, scale) in &per_page {
+                let s = &mut v.slots[p];
+                let img = mk(0x30);
+                s.cover = Some(img.clone());
+                s.cover_scale = scale;
+                s.prev_cover = Some(img.clone());
+            }
+        });
+    });
+    let hits0 = cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .obs
+            .loading_placeholder_hits
+            .get()
+    });
+    let mut all_ok = true;
+    for _ in 0..8 {
+        cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                v.zoom_armed = true;
+                v.zoom_idle_frames = 0;
+            });
+        });
+        for _ in 0..2 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        let (ok, overlay_ok) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let pw = v.page_width();
+            let sy = f32::from(-v.scroll.offset().y);
+            let vh = f32::from(v.scroll.bounds().size.height);
+            let (s0, e0) = keep_window(&v.dims, &v.page_tops, pw, sy, vh);
+            let sf = v.scale_factor;
+            let mut ok = true;
+            let mut overlay_ok = true;
+            for p in s0..=e0 {
+                if p >= v.dims.len() {
+                    break;
+                }
+                let cw = v.page_card_display_w(p);
+                let dim = v.dims[p];
+                let scale = render_scale(cw, sf, dim.0);
+                ok &= super::render::page_base_chain(&v.slots[p], scale, cw, dim, sf)
+                    .base
+                    .is_some();
+                overlay_ok &= v.switch_body_base_for_test(p).is_some();
+            }
+            (ok, overlay_ok)
+        });
+        all_ok &= ok && overlay_ok;
+    }
+    let hits1 = cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .obs
+            .loading_placeholder_hits
+            .get()
+    });
+    assert!(
+        all_ok,
+        "armed 弧每帧每可见页 base 链/overlay 恒为不透明整页图（还原无底帧路径 = 红）"
+    );
+    assert_eq!(
+        hits1, hits0,
+        "armed 弧渲染层不得落加载纸色占位（loading_placeholder_hits {hits0}→{hits1} 零增长）"
+    );
+}
+
+/// **zoomstable_(c)**：settle 原子换无白隙帧——旧档不透明底（prev_cover，非当前密度）+ 当前
+/// 密度瓦片**整组**在槽（`group_complete`）→ render 走「组齐原子换」（`render_tiles` 翻真、
+/// 底图在下方），`loading_placeholder_hits` 贯穿 settle **零增长**（无「底图消失→瓦片未齐」
+/// 白隙帧）。判别式：撤掉底图（链空 → 占位命中增长）或撤掉整组（部分瓦片 → 不挂瓦片树）→ 红。
+#[gpui::test]
+async fn zoomstable_settle_swap_no_white_frame(cx: &mut TestAppContext) {
+    let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 780.0)]);
+    let (scale, bmp) = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let card_w = v.page_card_display_w(0);
+        let dim = v.dims[0];
+        let scale = render_scale(card_w, v.scale_factor, dim.0);
+        let bmp = page_bitmap_size(dim, scale);
+        (scale, bmp)
+    });
+    let mk = |ch: u8| -> std::sync::Arc<gpui::RenderImage> {
+        render_image_from_bgra(vec![ch, ch, ch, 255], 1, 1).expect("构造 1×1 测试位图")
+    };
+    let (rows, cols) = crate::pdf::layout::tile_grid(bmp, TILE_SIZE);
+    assert!(rows > 0 && cols > 0, "前置：网格非空（rows={rows} cols={cols}）");
+    // 注入：当前密度 cover 缺席（走「组齐原子换」而非 cover-now 豁免）+ 旧档 prev_cover 底 +
+    // 当前密度瓦片**整组**（全 row×col，overs「可见+margin」→ `group_complete` 必真）。
+    cx.update(|_w, cx| {
+        let ent = holder.borrow().as_ref().unwrap().clone();
+        ent.update(cx, |v, _| {
+            let s0 = &mut v.slots[0];
+            s0.cover = None;
+            s0.cover_scale = 0.0;
+            s0.prev_cover = Some(mk(0x30));
+            s0.prefetch_cover = None;
+            s0.mid = None;
+            s0.thumb = None;
+            s0.tile_scale = scale;
+            s0.tiles.clear();
+            for r in 0..rows {
+                for c in 0..cols {
+                    s0.tiles.insert(
+                        (r as u32, c as u32),
+                        crate::pdf::layout::TileSlot {
+                            image: mk(0x11),
+                            x0: c as u32 * TILE_SIZE,
+                            y0: r as u32 * TILE_SIZE,
+                            w: TILE_SIZE.min(bmp.0.saturating_sub(c as u32 * TILE_SIZE)),
+                            h: TILE_SIZE.min(bmp.1.saturating_sub(r as u32 * TILE_SIZE)),
+                        },
+                    );
+                }
+            }
+        });
+    });
+    let hits0 = cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .obs
+            .loading_placeholder_hits
+            .get()
+    });
+    let mut tiles_drawn = 0usize;
+    for _ in 0..4 {
+        let _ = cx.refresh();
+        cx.run_until_parked();
+        let td = cx.update(|_w, cx| {
+            holder
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .read(cx)
+                .obs
+                .last_frame_tiles_drawn
+                .get()
+        });
+        tiles_drawn = tiles_drawn.max(td);
+    }
+    let hits1 = cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .obs
+            .loading_placeholder_hits
+            .get()
+    });
+    assert!(
+        tiles_drawn > 0,
+        "settle 组齐应原子换（render_tiles 翻真、瓦片实际挂树）：tiles_drawn={tiles_drawn}"
+    );
+    assert_eq!(
+        hits1, hits0,
+        "settle 原子换贯穿无白隙帧（旧底在下方，loading_placeholder_hits {hits0}→{hits1} 零增长）"
+    );
+}
+
+/// **zoomgt4_*（2026-12-07 判别新增：>5.2 S5 退休带恒有整页 4.0 封面垫底）**。
+/// 根因：S5 `retire_high_scale_covers` 把 cap 截断的 4.0 cover **drop 成 None** + 低清
+/// pref/mid/thumb 已被回收 → 该页 base 链恒空 → 进 armed（schedule_tiles drain 旧瓦片后
+/// tiles 空）落纸色占位（「>400% 放大/缩小都闪」，每档重演）。修法（evict.rs S5 阶段二）：
+/// 退休不再 drop，转存有界 `prev_cover` 桥——`page_base_chain` 把 prev_cover 作 `cover_stale`
+/// 第一候选自动取作 base（4.0 整页图不透明），armed/滚动新行恒有底；settle→S5 又转桥，闭环。
+///
+/// 公共预滚：把 `page` 置「>5.2 退休带」稳态（cap cover + 当前密度瓦片整组）并直调生产
+/// S5 退休 → cover 转存 prev_cover 桥。返回 `(cur, cscale, cover_img)`。
+fn zoomgt4_preroll_s5(
+    holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>,
+    cx: &mut VisualTestContext,
+    page: usize,
+) -> (f32, f32, std::sync::Arc<gpui::RenderImage>) {
+    let mk = |ch: u8| -> std::sync::Arc<gpui::RenderImage> {
+        render_image_from_bgra(vec![ch, ch, ch, 255], 1, 1).expect("构造 1×1 测试位图")
+    };
+    let (card_w, sf, cur, cscale, rows, cols) = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let card_w = v.page_card_display_w(page);
+        let dim = v.dims[page];
+        let sf = v.scale_factor;
+        let cur = render_scale(card_w, sf, dim.0);
+        let cscale = crate::pdf::layout::cover_scale(dim, card_w, sf);
+        let bmp = page_bitmap_size(dim, cur);
+        let (rows, cols) = crate::pdf::layout::tile_grid(bmp, TILE_SIZE);
+        (card_w, sf, cur, cscale, rows, cols)
+    });
+    assert!(
+        cur > 5.2,
+        "前置：页须落>5.2 S5 退休带（page={page} cur={cur:.2} card_w={card_w:.1} sf={sf}）"
+    );
+    assert!(
+        cscale < cur - 1e-4 && cur > cscale * config::pdf::COVER_RETIRE_MIN_RATIO,
+        "前置：cover 须被 cap 截断（cscale={cscale:.2} < cur={cur:.2}）"
+    );
+    let cover_img = mk(0x20);
+    cx.update(|_w, cx| {
+        let ent = holder.borrow().as_ref().unwrap().clone();
+        ent.update(cx, |v, _| {
+            let s = &mut v.slots[page];
+            s.cover = Some(cover_img.clone());
+            s.cover_scale = cscale;
+            s.prev_cover = None;
+            s.tile_scale = cur;
+            s.tiles.clear();
+            for r in 0..rows {
+                for c in 0..cols {
+                    s.tiles.insert(
+                        (r as u32, c as u32),
+                        TileSlot {
+                            image: mk(0x11),
+                            x0: c as u32 * TILE_SIZE,
+                            y0: r as u32 * TILE_SIZE,
+                            w: TILE_SIZE,
+                            h: TILE_SIZE,
+                        },
+                    );
+                }
+            }
+            v.zoom_armed = false;
+        });
+    });
+    cx.update(|window, cx| {
+        let ent = holder.borrow().as_ref().unwrap().clone();
+        ent.update(cx, |v, _| {
+            let sy = f32::from(-v.scroll.offset().y).max(0.0);
+            let vh = f32::from(v.scroll.bounds().size.height);
+            v.retire_high_scale_covers(page, page, sy, vh, v.page_width(), v.scale_factor, window);
+        });
+    });
+    (cur, cscale, cover_img)
+}
+
+/// 判别（核）：>5.2 S5 退休不再 drop cover，转存有界 `prev_cover` 桥。
+/// **红验**：撤本 2 行（改回 `drops.push(old)`）→ prev=None → `page_base_chain.base=None`
+/// → 红（armed 落纸色）。
+#[gpui::test]
+async fn zoomgt4_s5_retires_cover_to_prev_cover_bridge(cx: &mut TestAppContext) {
+    let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 780.0)]);
+    cx.update(|w, _w| w.set_scale_factor(4.0));
+    for _ in 0..3 {
+        let _ = cx.refresh();
+        cx.run_until_parked();
+    }
+    let (cur, _cscale, cover_img) = zoomgt4_preroll_s5(&holder, cx, 0);
+    let (cover_none, prev_some, same_arc) = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let s = &v.slots[0];
+        (
+            s.cover.is_none(),
+            s.prev_cover.as_ref().is_some(),
+            s.prev_cover
+                .as_ref()
+                .is_some_and(|p| std::sync::Arc::ptr_eq(p, &cover_img)),
+        )
+    });
+    eprintln!(
+        "[zoomgt4-s5] cur={cur:.2} cover_none={cover_none} prev_some={prev_some} same_arc={same_arc}"
+    );
+    assert!(cover_none, "S5 应把 cover 离槽（cover=None、cover_scale=0 标记保留）");
+    assert!(prev_some, "S5 应把旧 cover 转存 prev_cover 桥（撤本 2 行改回 drop → prev=None → base=None → 红）");
+    assert!(same_arc, "prev_cover 应为同一 cover Arc（无缝接管，无重聚合）");
+}
+
+/// 判别：真实 Ctrl+滚轮 进入 armed 后，armed 弧每帧 `page_base_chain(...).base.is_some()`
+/// （S5 转存的 4.0 prev_cover 桥供底）+ `loading_placeholder_hits` 零增长（无整页纸色帧）。
+/// 判别式：还原 S5 drop（桥缺失 → armed 首帧 chain.base=None）→ 红。
+#[gpui::test]
+async fn zoomgt4_armed_arc_base_nonempty_hits_zero(cx: &mut TestAppContext) {
+    let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 780.0)]);
+    cx.update(|w, _w| w.set_scale_factor(4.0));
+    for _ in 0..3 {
+        let _ = cx.refresh();
+        cx.run_until_parked();
+    }
+    let (_cur, _cscale, _cover_img) = zoomgt4_preroll_s5(&holder, cx, 0);
+    let (card_w, dim, scale) = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let card_w = v.page_card_display_w(0);
+        let dim = v.dims[0];
+        let scale = render_scale(card_w, v.scale_factor, dim.0);
+        (card_w, dim, scale)
+    });
+    let hits0 = cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .obs
+            .loading_placeholder_hits
+            .get()
+    });
+    let wheel = || gpui::ScrollWheelEvent {
+        position: gpui::point(px(500.), px(350.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(120.))),
+        modifiers: gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut all_ok = true;
+    let mut armed_seen = false;
+    for _ in 0..6 {
+        cx.simulate_event(wheel());
+        for _ in 0..2 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        let (armed, ok) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let ok =
+                super::render::page_base_chain(&v.slots[0], scale, card_w, dim, v.scale_factor)
+                    .base
+                    .is_some();
+            (v.zoom_armed, ok)
+        });
+        armed_seen |= armed;
+        all_ok &= ok;
+    }
+    let hits1 = cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .obs
+            .loading_placeholder_hits
+            .get()
+    });
+    assert!(armed_seen, "前置：应有 armed 帧被真实 Ctrl+滚轮驱动");
+    assert!(all_ok, "armed 弧每帧 base 链应非空（S5 转存 prev_cover 桥供底；还原 drop = 红）");
+    assert_eq!(
+        hits1, hits0,
+        "armed 弧渲染层不得落加载纸色占位（loading_placeholder_hits {hits0}→{hits1} 零增长）"
+    );
+}
+
+/// 判别（缩小弧对称）：13.8→12 高倍 armed 缩小弧（真实 Ctrl+滚轮向下）每帧 base 非空 +
+/// hits 零增长——缩小方向 S5 转桥同保底。
+#[gpui::test]
+async fn zoomgt4_zoomout_from_high_settle_no_paper(cx: &mut TestAppContext) {
+    let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 780.0)]);
+    cx.update(|w, _w| w.set_scale_factor(4.0));
+    for _ in 0..3 {
+        let _ = cx.refresh();
+        cx.run_until_parked();
+    }
+    let (_cur, _cscale, _cover_img) = zoomgt4_preroll_s5(&holder, cx, 0);
+    let (dim, scale0, z0) = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let card_w = v.page_card_display_w(0);
+        let dim = v.dims[0];
+        let scale0 = render_scale(card_w, v.scale_factor, dim.0);
+        (dim, scale0, v.zoom)
+    });
+    assert!(scale0 > 5.2, "前置：初始档须>5.2（scale0={scale0:.2}）");
+    let hits0 = cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .obs
+            .loading_placeholder_hits
+            .get()
+    });
+    let wheel_out = || gpui::ScrollWheelEvent {
+        position: gpui::point(px(500.), px(350.)),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(-240.))),
+        modifiers: gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut all_ok = true;
+    let mut zoom_moved = false;
+    for _ in 0..12 {
+        cx.simulate_event(wheel_out());
+        for _ in 0..2 {
+            let _ = cx.refresh();
+            cx.run_until_parked();
+        }
+        let (z, ok) = cx.update(|_w, cx| {
+            let v = holder.borrow().as_ref().unwrap().read(cx);
+            // 用**当前**卡片显示宽（缩放已变）计算密度与 base 链，勿用缩放前存档值；
+            // render_scale 在本页宽下被 1.5·sf=6.0 clamp 饱和，缩放下移以 `v.zoom` 观测。
+            let cw_now = v.page_card_display_w(0);
+            let scale_now = render_scale(cw_now, v.scale_factor, dim.0);
+            let ok = super::render::page_base_chain(&v.slots[0], scale_now, cw_now, dim, v.scale_factor)
+                .base
+                .is_some();
+            (v.zoom, ok)
+        });
+        zoom_moved |= z < z0 - 0.01;
+        all_ok &= ok;
+        if zoom_moved {
+            break;
+        }
+    }
+    let hits1 = cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .obs
+            .loading_placeholder_hits
+            .get()
+    });
+    assert!(zoom_moved, "前置：应发生实际缩小（v.zoom 下移，z0={z0:.3}）");
+    assert!(all_ok, "缩小 armed 弧每帧 base 链应非空（S5 转桥供底；还原 drop = 红）");
+    assert_eq!(
+        hits1, hits0,
+        "缩小弧渲染层不得落加载纸色占位（loading_placeholder_hits {hits0}→{hits1} 零增长）"
+    );
+}
+
+/// 判别：>5.2 rest 程序化滚动后**新行入视口**页 base = prev_cover（4.0 整页图）、
+/// `loading_placeholder_hits` 零增长（滚动新行不再闪白）。判别式：还原 S5 drop → 新页无桥
+/// → base=None → 红。
+#[gpui::test]
+async fn zoomgt4_high_zoom_scroll_new_rows_base_ok(cx: &mut TestAppContext) {
+    // 短页让视口内同时可见第 0/1 页、滚动揭示第 2/3 页（均 >5.2 rest）。
+    let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 160.0); 4]);
+    cx.update(|w, _w| w.set_scale_factor(4.0));
+    for _ in 0..3 {
+        let _ = cx.refresh();
+        cx.run_until_parked();
+    }
+    for p in 0..4 {
+        let _ = zoomgt4_preroll_s5(&holder, cx, p);
+    }
+    let hits0 = cx.update(|_w, cx| {
+        holder
+            .borrow()
+            .as_ref()
+            .unwrap()
+            .read(cx)
+            .obs
+            .loading_placeholder_hits
+            .get()
+    });
+    // 程序化滚动：落到第 2 页区域（新行入视口）。
+    cx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            let target = v.page_tops[2] + 10.0;
+            v.scroll.set_offset(gpui::point(px(0.), px(-target)));
+        });
+    });
+    for _ in 0..4 {
+        let _ = cx.refresh();
+        cx.run_until_parked();
+    }
+    let (all_base, hits1) = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let pw = v.page_width();
+        let sy = f32::from(-v.scroll.offset().y);
+        let vh = f32::from(v.scroll.bounds().size.height);
+        let (s0, e0) = keep_window(&v.dims, &v.page_tops, pw, sy, vh);
+        let sf = v.scale_factor;
+        let mut ok = true;
+        for p in s0..=e0 {
+            if p >= v.dims.len() {
+                break;
+            }
+            let cw = v.page_card_display_w(p);
+            let dim = v.dims[p];
+            let scale = render_scale(cw, sf, dim.0);
+            ok &= super::render::page_base_chain(&v.slots[p], scale, cw, dim, sf)
+                .base
+                .is_some();
+        }
+        (
+            ok,
+            v.obs.loading_placeholder_hits.get(),
+        )
+    });
+    assert!(all_base, ">5.2 rest 滚动新行入视口页 base 链应非空（S5 转桥供底；还原 drop = 红）");
+    assert_eq!(
+        hits1, hits0,
+        "滚动新行渲染层不得落加载纸色占位（loading_placeholder_hits {hits0}→{hits1} 零增长）"
+    );
+}
+
+/// 判别：>5.2 rest 持 prev_cover 桥的页数有界（≤ covers 窗 ≤2）+ `est_total`（含 prev_cover
+/// 字节）< 160MB——S5 转桥不禁增驻留（有界 1 张/页、且仅可见窗驻留）。
+#[gpui::test]
+async fn zoomgt4_held_cover_memory_bounded(cx: &mut TestAppContext) {
+    // 短页双可见（200 宽 @sf=4 → render_scale=clamp(1.5·1·4)=6.0>5.2；160 高 → display_h≈672，
+    // 视口 700 内页 0/1 双可见）。
+    let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 160.0); 4]);
+    cx.update(|w, _w| w.set_scale_factor(4.0));
+    for _ in 0..3 {
+        let _ = cx.refresh();
+        cx.run_until_parked();
+    }
+    let _ = zoomgt4_preroll_s5(&holder, cx, 0);
+    let _ = zoomgt4_preroll_s5(&holder, cx, 1);
+    // 静态 rest（非 armed、无新调度）→ evict 不扩张 prev。
+    let (prev_count, est_total_mb) = cx.update(|_w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let mut prev_count = 0usize;
+        let mut prev_bytes = 0u64;
+        for (p, s) in v.slots.iter().enumerate() {
+            if s.prev_cover.is_some() {
+                prev_count += 1;
+                // 独立于测试图实际尺寸：按 4.0 cap 位图估算真实 GPU 驻留。
+                let bmp = page_bitmap_size(v.dims[p], config::pdf::COVER_SCALE_CAP);
+                prev_bytes += (bmp.0 as u64) * (bmp.1 as u64) * 4;
+            }
+        }
+        let est_total = v.tile_bytes + prev_bytes;
+        (prev_count, est_total as f64 / (1024.0 * 1024.0))
+    });
+    eprintln!(
+        "[zoomgt4-mem] prev_count={prev_count} est_total(含 prev)={est_total_mb:.1}MB"
+    );
+    assert!(prev_count <= 2, ">5.2 rest prev_cover 张数应有界（≤ covers 窗 ≤2）：{prev_count}");
+    assert!(
+        est_total_mb < 160.0,
+        ">5.2 rest est_total(含 prev_cover 字节) 应 <160MB：{est_total_mb:.1}MB"
+    );
+}
+
+/// **perfmeter（P2 探针口径判别）**：>5.2 rest 合成 slot 含 prev_cover/prefetch_cover **真实大图**
+/// 时，`estimate_memory_waterline`/`log_memory_waterline` 的 `prev_bytes`/`prefetch_bytes`/`total`
+/// **确实按 `Arc<RenderImage>` 实际位图像素字节计入**（非 dim×scale 重推——prev 可持非 cap
+/// 密度 stale cover、pref 可持 0.5 preview，实际尺寸才是 GPU 驻留真值）。判别式：撤掉
+/// prev/prefetch 计入（或误用理论密度重推错尺寸）→ `prev_bytes`/`prefetch_bytes` 归零或对不上
+/// 注入位图实际字节 → est_total 变小 → 红。与生产日志同源（K199 口径单源，禁测试侧再自实现）。
+#[gpui::test]
+async fn perfmeter_waterline_counts_prev_prefetch_bytes(cx: &mut TestAppContext) {
+    // 短页双可见（与 zoomgt4_mem 同几何前提：sf=4 → cur>5.2 S5 退休带前提）。测试无真 PDF
+    // 依赖（合成 viewer，open_paged_host_pages 只喂 dims），无夹具门。
+    let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 160.0); 4]);
+    cx.update(|w, _w| w.set_scale_factor(4.0));
+    for _ in 0..3 {
+        let _ = cx.refresh();
+        cx.run_until_parked();
+    }
+    // 注入真实像素位图：prev 持 512×640（cap 4.0 整页量级）、pref 持 256×300（0.5 preview 量级），
+    // 尺寸与理论密度不符，逼口径走「实际尺寸」而非「dim×scale 重推」。
+    let (pw, ph) = (512u32, 640u32);
+    let (fsw, fsh) = (256u32, 300u32);
+    let prev_b = (pw as u64) * (ph as u64) * 4;
+    let pref_b = (fsw as u64) * (fsh as u64) * 4;
+    let prev_img =
+        render_image_from_bgra(vec![0x30u8; (pw * ph * 4) as usize], pw, ph).expect("prev 测试位图");
+    let pref_img = render_image_from_bgra(vec![0x40u8; (fsw * fsh * 4) as usize], fsw, fsh)
+        .expect("prefetch 测试位图");
+    cx.update(|_w, cx| {
+        let ent = holder.borrow().as_ref().unwrap().clone();
+        ent.update(cx, |v, _| {
+            v.slots[0].prev_cover = Some(prev_img);
+            v.slots[0].prefetch_cover = Some(pref_img);
+            v.slots[0].prefetch_cover_scale = 0.5;
+        });
+    });
+    let wl = cx.update(|w, cx| {
+        let v = holder.borrow().as_ref().unwrap().read(cx);
+        v.estimate_memory_waterline(w.scale_factor())
+    });
+    eprintln!(
+        "[perfmeter] prev_count={} prev_bytes={}B({:.2}MB) pref_count={} pref_bytes={}B({:.2}MB) total={}B({:.2}MB)",
+        wl.prev_count,
+        wl.prev_bytes,
+        wl.prev_bytes as f64 / 1048576.0,
+        wl.prefetch_count,
+        wl.prefetch_bytes,
+        wl.prefetch_bytes as f64 / 1048576.0,
+        wl.total,
+        wl.total as f64 / 1048576.0,
+    );
+    assert_eq!(wl.prev_count, 1, "注入的 prev_cover 应被水位计数");
+    assert_eq!(wl.prefetch_count, 1, "注入的 prefetch_cover 应被水位计数");
+    assert_eq!(
+        wl.prev_bytes, prev_b,
+        "prev 必须按实际位图 512×640×4 字节计入（非 dim×scale 重推，撤 prev 计入 → 变小 → 红）"
+    );
+    assert_eq!(
+        wl.prefetch_bytes, pref_b,
+        "prefetch 必须按实际位图 256×300×4 字节计入（同理）"
+    );
+    // est_total 必须 = 各构成求和：撤掉 prev/prefetch 计入（total 不含它们）→ 求和不等 → 红。
+    let parts = wl.tile_bytes
+        + wl.cover_bytes
+        + wl.prev_bytes
+        + wl.prefetch_bytes
+        + wl.mid_bytes
+        + wl.thumb_bytes;
+    assert_eq!(wl.total, parts, "est_total 应为各构成之和（prev+prefetch 已并入 total）");
+    assert!(
+        wl.total >= prev_b + pref_b,
+        "est_total 至少含 prev+prefetch 实际像素字节（{} >= {}）",
+        wl.total,
+        prev_b + pref_b
+    );
+}
+
+/// 判别：>5.2 settle 后 30 帧 cover 保持 None（S5 标记 cover_scale=0 防环守卫生效）、
+/// `cover_re_renders` 零增长（无「回收→重派→再回收」死环重渲）。
+#[gpui::test]
+async fn zoomgt4_settle_no_cover_re_dispatch_loop(cx: &mut TestAppContext) {
+    let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 780.0)]);
+    cx.update(|w, _w| w.set_scale_factor(4.0));
+    for _ in 0..3 {
+        let _ = cx.refresh();
+        cx.run_until_parked();
+    }
+    let (_cur, _cscale, _cover_img) = zoomgt4_preroll_s5(&holder, cx, 0);
+    let rr0 = cx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().read(cx).obs.cover_re_renders
+    });
+    let mut cover_none_all = true;
+    for _ in 0..30 {
+        let _ = cx.refresh();
+        cx.run_until_parked();
+        cover_none_all &= cx.update(|_w, cx| {
+            holder.borrow().as_ref().unwrap().read(cx).slots[0].cover.is_none()
+        });
+    }
+    let rr1 = cx.update(|_w, cx| {
+        holder.borrow().as_ref().unwrap().read(cx).obs.cover_re_renders
+    });
+    assert!(cover_none_all, "settle 后 30 帧 cover 应保持 None（S5 标记防环守卫）");
+    assert_eq!(rr1, rr0, "settle 后不得有 re-dispatch 重渲（cover_re_renders {rr0}→{rr1} 零增长）");
+}
+
+

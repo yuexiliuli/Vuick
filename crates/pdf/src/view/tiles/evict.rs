@@ -153,9 +153,8 @@ impl PdfViewer {
                     drops.push(old);
                 }
             }
-            // D2 高倍过渡活基：窗外页随封面窗**一次性回收**（zoom_base 仅在 armed 高倍过渡期
-            // 驻留、settle 组齐由 `clear_zoom_bases_when_group_complete` 即弃；滚出封面窗说明
-            // 手势窗口已离开该页 → 连同旧密度马赛克一并释放，防长期持旧档底图/泄漏）。
+            // 残留清扫（2026-12-07 退役带机制后，zoom_base 恒空零开销；D2 高倍过渡活基曾在此
+            // 随封面窗一次性回收，防长期持旧档底图/泄漏——保留清旧路径遗留）。
             if !slot.zoom_base.is_empty() {
                 slot.zoom_base.drain(..).for_each(|ts| drops.push(ts.image));
                 slot.zoom_base_scale = 0.0;
@@ -313,11 +312,19 @@ impl PdfViewer {
                 if !crate::pdf::layout::tile_range_all_in_slot(&s.tiles, r0, c0, r1, c1) {
                     continue;
                 }
-                // 阶段二（可回收才取 &mut）：离线 cover，置 cover_scale=0（render 侧判等失败、
-                // 兼作「S5 已回收」标记，schedule_covers 跳过重派封面防回收-重派死环）。
+                // 阶段二（可回收才取 &mut）：离线 cover **转存 prev_cover 桥**（有界 1 张/页，
+                // 旧桥逐出保持有界），置 cover_scale=0（render 侧判等失败、兼作「S5 已回收」
+                // 标记，schedule_covers 跳过重派封面防回收-重派死环）。
+                // **2026-12-07（>5.2 退休带闪白根治）**：S5 原先直接 drop cover → 该页 base 链
+                // 恒空 → 进 armed（schedule_tiles drain 旧瓦片后 tiles 空 + cover=None + 无桥）
+                // 落纸色占位（「>400% 放大/缩小都闪」，每档重演）。转存 prev_cover 后
+                // `page_base_chain` 把它作 `cover_stale` 第一候选取 base（4.0 整页图不透明），
+                // armed 全程有底、settle→S5 又转桥 → 闭环永不真空。
                 let slot = &mut self.slots[page];
                 if let Some(old) = slot.cover.take() {
-                    drops.push(old);
+                    if let Some(prev) = slot.prev_cover.replace(old) {
+                        drops.push(prev);
+                    }
                     slot.cover_scale = 0.0;
                 }
             }
@@ -365,66 +372,17 @@ impl PdfViewer {
         dropped
     }
 
-    /// **D2 高倍缩放过渡活基收割**（Folio 对齐核心，2026-11-30）：`zoom_armed` 首帧对
-    /// **高倍可见页**（当前 `render_scale` 严格超出 [`config::pdf::COVER_SCALE_CAP`]——封盖只
-    /// 在 cap 处截断、瓦片真密度严格更高才有收割价值）把 `slot.tiles` **整组挪用**为
-    /// `zoom_base`（Arc 移动、零新分配），记 `zoom_base_scale = tile_scale`（被挪瓦片的上一档
-    /// 真密度）。调用时序在 `relocate_stale_zoomed_covers` 之后、`evict_tiles` 之前：收割后
-    /// `slot.tiles` 为空 → settle 新全密瓦片干净重灌无混密；同帧 `evict_tiles` 不会再误逐这些
-    /// 旧瓦片（它们已是屏显底、不该被预算逐出）。**幂等**：armed 每帧调用安全（首帧挪空后
-    /// `zoom_base_scale>0` 直接跳过）。
+    /// **残留清扫（K24 dormancy，2026-12-07 Option-1 退役带机制后保留）**：高倍过渡活基
+    /// （`zoom_base`）的恒久驻留窗口收口。2026-12-07 用户决策 Option-1 后缩放显示路径整体
+    /// 退役 zoom_base 带机制（`harvest_zoom_base` 已删，armed 期不再向带灌瓦片）→ `zoom_base`
+    /// 恒空；本函数保留为**残留清扫**：清旧路径遗留的历史 zoom_base（band 恒空零开销、清掉
+    /// 曾由旧 build 升级前的染带，防泄漏）。判定逐值沿用旧 settle 清基 + D4 封面服务清基。
     ///
-    /// **字节双计防护（设计提醒）**：被挪瓦片从 `slot.tile_bytes`/`self.tile_bytes` **迁出**
-    /// （扣账）——zoom_base 是瞬态过渡驻留、settle 组齐即弃，再计入预算压力只会让预算误判
-    /// 「超额」逐出远页其它正当瓦片（假预算压力）；扣账后它们不再参与逐出竞争（内存由
-    /// `zoom_base` 槽独立持有，settle 清基时自然释放）。低倍（render_scale ≤ COVER_SCALE_CAP）/
-    /// 首屏不收割 → zoom_base 恒空、零开销（armed 不触发时该页行为与 D2 前逐字节一致）。
-    pub(crate) fn harvest_zoom_base(
-        &mut self,
-        start: usize,
-        end: usize,
-        scale_factor: f32,
-        _page_width: f32,
-    ) {
-        let n = self.dims.len();
-        if n == 0 || start > end {
-            return;
-        }
-        let end = end.min(n - 1);
-        let mut released_bytes = 0u64;
-        for page in start..=end {
-            // 高倍闸：当前 render_scale 严格超过 COVER_SCALE_CAP 才收割——cap 截断区以下
-            // cover = 瓦片同密度、prev_cover 拉伸即够锐，不必动瓦片（保低倍行为不变）。
-            let dim = self.dims[page];
-            let scale = render_scale(self.page_card_display_w(page), scale_factor, dim.0);
-            if scale <= config::pdf::COVER_SCALE_CAP {
-                continue;
-            }
-            let slot = &mut self.slots[page];
-            if slot.zoom_base_scale.abs() > 1e-4 {
-                continue; // 已在 armed 期收割过（tiles 已挪空）→ 幂等跳过
-            }
-            if slot.tiles.is_empty() {
-                continue;
-            }
-            slot.zoom_base = slot.tiles.drain().map(|(_, ts)| ts).collect();
-            slot.zoom_base_scale = slot.tile_scale;
-            released_bytes = released_bytes.saturating_add(slot.tile_bytes);
-            slot.tile_bytes = 0;
-        }
-        if released_bytes > 0 {
-            self.tile_bytes = self.tile_bytes.saturating_sub(released_bytes);
-        }
-    }
-
-    /// **D2 settle 收口清基**：高倍过渡活基（`zoom_base`）的恒久驻留窗口结束——当某页的
-    /// **新全密瓦片**（`tile_scale ≈ 当前 render_scale`，settle 后 `schedule_tiles` 重派的新档）
-    /// 对可见带**整组就绪**（与 render/continuous.rs `group_complete` 同源同式：
-    /// `page_visible_rect` + `visible_tile_range_axis` + `tile_range_all_in_slot`）时，屏显已由
-    /// 新全密瓦片原子接管 → 清该页 zoom_base（Arc 入 `pending_drops` 显式下线 + 归零
-    /// `zoom_base_scale`），屏显切到新全密、不再显示旧密度马赛克。**armed 期不触发**（无新瓦片、
-    /// tile_scale 仍是旧档 → 组齐判定天然失败）；低倍页 zoom_base 恒空直接跳过。默认每日帧
-    /// 调用（非静态门控帧，配 `ensure_window` 的 `harvest_zoom_base` 之后调用）。
+    /// **D4 封面服务清基（T4 泄漏根治，2026-12-07）**：低/中倍 cover-served 页（无新瓦片）在
+    /// armed 期残留的 zoom_base 恒无「新瓦片组齐」可等 → 旧马赛克**永久泄漏**（真机页上旧密度
+    /// 马赛克残留、`zoom_low_scale_zoom_base_empty_prev_cover_present` 原靠手动清基兜底）。此处
+    /// 另按「当前密度封面已在位」（[`cover_serves_scale`]，与渲染门同判据）直接清——封面本身是
+    /// **不透明整页底**（宁糊不露画布），清掉马赛克后屏显 = 封面，无缝且不再泄漏。
     pub(crate) fn clear_zoom_bases_when_group_complete(
         &mut self,
         start: usize,
@@ -458,6 +416,16 @@ impl PdfViewer {
             else {
                 continue;
             };
+            // D4 封面服务清基：当前密度封面在位（低/中倍 cover-served）→ 直接清（不透明整页
+            // 底接管，无「新瓦片组齐」可等也不再泄漏；T4）。判据与渲染门同源，撤之 = 泄漏回归。
+            if crate::pdf::layout::cover_serves_scale(slot.cover_scale, scale) {
+                let slot = &mut self.slots[page];
+                for ts in slot.zoom_base.drain(..) {
+                    drops.push(ts.image);
+                }
+                slot.zoom_base_scale = 0.0;
+                continue;
+            }
             // 新全密瓦片必须在槽且密度匹配（settle 后 schedule_tiles 重派）——armed 期无新
             // 瓦片、tile_scale 仍是旧档 → 不清（屏显仍由 zoom_base 供底）。
             if (slot.tile_scale - scale).abs() > 1e-4 || slot.tiles.is_empty() {

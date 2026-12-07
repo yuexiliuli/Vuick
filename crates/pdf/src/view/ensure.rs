@@ -632,7 +632,7 @@ impl PdfViewer {
     ///    高速带（VeryFast）→ 纯平移不派新栅格（含占位，渲染队列不加活），新进页由 F4
     ///    预取走廊兜底。之后统一做瓦片字节预算淘汰。
     ///    内含（保序，与旧内联逐字节一致）：L1.2 落点直达使命结束清零 → S3 缩放防抖收口
-    ///    （zoom_armed 推进 reloc/drop_stale/harvest + debounce 到期收口）→ 批S1 快速带
+    ///    （zoom_armed 推进 reloc/drop_stale + debounce 到期收口）→ 批S1 快速带
     ///    边界世代步进（`was_fast` 为上游保存的上一帧快速态）→ 三速 match 派发。
     fn dispatch_three_speed(
         &mut self,
@@ -667,12 +667,6 @@ impl PdfViewer {
             // Z2 收口前置：释放缩放中间档的在途预算（cover/tile/preview 旧档条目直接移除），
             // 让预算立刻让给「当前 cscale」的新满密派发。
             self.drop_stale_scale_pending(page_width, scale_factor);
-            // D2 高倍过渡活基收割（Folio 对齐核心）：armed 首帧把高倍可见页的**上一档真密度
-            // 瓦片**挪进 `zoom_base` 作屏显底（马赛克，比 cap 4.0 糊封面拉伸更锐 → 消除「先糊
-            // →整组原子换」的「先糊」段）。在 `evict_tiles` **之前**调用：挪空后同帧 evict 不再
-            // 误逐它们（它们是屏显底、非可逐出缓存）。幂等：首帧挪空后 `zoom_base_scale>0` 直接
-            // 跳过；低倍/首屏不收割 → zoom_base 恒空、零开销。
-            self.harvest_zoom_base(start, end, scale_factor, page_width);
             self.zoom_idle_frames += 1;
             if self.zoom_idle_frames >= config::pdf::ZOOM_DEBOUNCE_FRAMES {
                 self.zoom_armed = false;
@@ -814,9 +808,8 @@ impl PdfViewer {
             scale_factor,
             window,
         );
-        // D2 settle 收口清基：新全密瓦片对可见带**整组到位** → 清该页 `zoom_base`（Arc 入
-        // pending_drops 下线），屏显原子切到新全密（马赛克不再显示）。armed 期无新瓦片 → 天然
-        // 不清（屏显仍由 zoom_base 供底）；低倍页恒空直接跳过。
+        // 残留清扫（2026-12-07 退役带机制后，zoom_base 恒空零开销）：清旧路径遗留的历史
+        // zoom_base（settle 组齐清基 + D4 封面服务清基保留作 dormancy，见 evict.rs）。
         self.clear_zoom_bases_when_group_complete(
             start,
             end,

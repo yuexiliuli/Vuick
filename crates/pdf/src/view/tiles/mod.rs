@@ -47,6 +47,39 @@ mod prefetch;
 mod schedule;
 mod thumbs;
 
+/// `RenderImage` 实际驻留位图像素字节（与瓦片 [`TileSlot::bytes`] 同风格：R8 luma 1BPP、
+/// 其余 RGBA 4BPP）。按 `Arc<RenderImage>` 的**实际宽高 × bpp** 计——prev_cover 可持
+/// 非 cap 密度的 stale cover、prefetch_cover 可持 0.5 密度 preview，只读记录在册的
+/// `prefetch_cover_scale`/理论密度重推会失真，位图真实尺寸才是 GPU 驻留真值（K199 口径单源）。
+#[inline]
+pub(crate) fn render_image_held_bytes(img: &std::sync::Arc<gpui::RenderImage>) -> u64 {
+    let bpp = if img.is_luma(0) { 1u64 } else { 4u64 };
+    let sz = img.size(0);
+    (sz.width.0 as u64) * (sz.height.0 as u64) * bpp
+}
+
+/// 渲染驻留内存水位的**结构化构成**（`log_memory_waterline` 打印与测试判别共用这一份口径，
+/// 禁测试侧再自实现一份、防两路漂移）。
+///
+/// 计入：瓦片字节（`tile_bytes`）、封面（整页位图，按当前密度估算字节——与既有打印一致）、
+/// **`prev_cover` 桥 + `prefetch_cover` 走廊（[`render_image_held_bytes`] 实际像素字节，
+/// P2 口径补齐：>5.2 rest 下 S5 转桥的整页封面此前从日志不可见）**、中清/缩略计数近似。
+#[derive(Clone, Copy, Default)]
+pub(crate) struct MemoryWaterline {
+    pub tile_bytes: u64,
+    pub cover_count: usize,
+    pub cover_bytes: u64,
+    pub prev_count: usize,
+    pub prev_bytes: u64,
+    pub prefetch_count: usize,
+    pub prefetch_bytes: u64,
+    pub mid_count: usize,
+    pub mid_bytes: u64,
+    pub thumb_count: usize,
+    pub thumb_bytes: u64,
+    pub total: u64,
+}
+
 impl PdfViewer {
     // ---- 瓦片在途自刷新泵 ----
 
@@ -155,36 +188,67 @@ impl PdfViewer {
         false
     }
 
-    /// 渲染驻留内存水位（计时日志，`VUICK_PDF_TIMING=1` 时每 ~30 帧打一行）：
-    /// 瓦片字节 + 封面（整页位图，按当前密度估算字节）+ 中清/缩略计数，便于实时看
-    /// “内存到底是谁占的”（瓦片 vs 封面 vs 中清 vs pdfium 内部未计入部分）。
-    pub(crate) fn log_memory_waterline(&self, scale_factor: f32) {
+    /// `RenderImage` 实际驻留位图像素字节（见模块级 [`render_image_held_bytes`]，P2 探针口径
+    /// 单源：日志与测试共用）。
+    pub(crate) fn estimate_memory_waterline(&self, scale_factor: f32) -> MemoryWaterline {
         let pw = self.page_width();
-        let mids = self.slots.iter().filter(|s| s.mid.is_some()).count();
-        let thumbs = self.slots.iter().filter(|s| s.thumb.is_some()).count();
-        let mut covers = 0usize;
-        let mut cover_bytes = 0u64;
+        let mut w = MemoryWaterline {
+            tile_bytes: self.tile_bytes,
+            ..Default::default()
+        };
         for (p, s) in self.slots.iter().enumerate() {
             if s.cover.is_some() {
-                covers += 1;
+                w.cover_count += 1;
                 let cscale = cover_scale(self.dims[p], pw, scale_factor);
-                let (w, h) = page_bitmap_size(self.dims[p], cscale);
-                cover_bytes += (w as u64) * (h as u64) * 4;
+                let (w_px, h_px) = page_bitmap_size(self.dims[p], cscale);
+                w.cover_bytes += (w_px as u64) * (h_px as u64) * 4;
+            }
+            if let Some(img) = &s.prev_cover {
+                w.prev_count += 1;
+                w.prev_bytes += render_image_held_bytes(img);
+            }
+            if let Some(img) = &s.prefetch_cover {
+                w.prefetch_count += 1;
+                w.prefetch_bytes += render_image_held_bytes(img);
+            }
+            if s.mid.is_some() {
+                w.mid_count += 1;
+            }
+            if s.thumb.is_some() {
+                w.thumb_count += 1;
             }
         }
         // 中清 ~2MB、缩略 ~0.37MB 为近似（不逐页精确，仅用于水位构成）
-        let mid_bytes = mids as u64 * 2 * 1024 * 1024;
-        let thumb_bytes = thumbs as u64 * 385 * 1024;
-        let total = self.tile_bytes + cover_bytes + mid_bytes + thumb_bytes;
+        w.mid_bytes = w.mid_count as u64 * 2 * 1024 * 1024;
+        w.thumb_bytes = w.thumb_count as u64 * 385 * 1024;
+        w.total = w.tile_bytes
+            + w.cover_bytes
+            + w.prev_bytes
+            + w.prefetch_bytes
+            + w.mid_bytes
+            + w.thumb_bytes;
+        w
+    }
+
+    /// 渲染驻留内存水位（计时日志，`VUICK_PDF_TIMING=1` 时每 ~30 帧打一行）：
+    /// 瓦片字节 + 封面（整页位图，按当前密度估算字节）+ **prev_cover 桥 + prefetch_cover 走廊
+    /// （按实际位图像素字节，P2 口径补齐）** + 中清/缩略计数，便于实时看“内存到底是谁占的”
+    /// （瓦片 vs 封面 vs 桥 vs 走廊 vs pdfium 内部未计入部分）。
+    pub(crate) fn log_memory_waterline(&self, scale_factor: f32) {
+        let w = self.estimate_memory_waterline(scale_factor);
         eprintln!(
-            "[{:.1}ms] [VIEW-MEM] tiles={:.1}MB covers={}({:.1}MB) mids={} thumbs={} est_total={:.1}MB",
+            "[{:.1}ms] [VIEW-MEM] tiles={:.1}MB covers={}({:.1}MB) prev={}({:.1}MB) pref={}({:.1}MB) mids={} thumbs={} est_total={:.1}MB",
             crate::pdf::timing_ms(),
-            self.tile_bytes as f64 / 1048576.0,
-            covers,
-            cover_bytes as f64 / 1048576.0,
-            mids,
-            thumbs,
-            total as f64 / 1048576.0,
+            w.tile_bytes as f64 / 1048576.0,
+            w.cover_count,
+            w.cover_bytes as f64 / 1048576.0,
+            w.prev_count,
+            w.prev_bytes as f64 / 1048576.0,
+            w.prefetch_count,
+            w.prefetch_bytes as f64 / 1048576.0,
+            w.mid_count,
+            w.thumb_count,
+            w.total as f64 / 1048576.0,
         );
     }
 

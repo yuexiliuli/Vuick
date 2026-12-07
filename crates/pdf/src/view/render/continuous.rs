@@ -100,12 +100,11 @@ impl PdfViewer {
             // 改按卡宽（分页 = cell 宽 × zoom）渲染，消除分页按连续 page_width 过采样
             // ~2.3×（线性）/ ~5×（像素面积，本窗口）。
             let disp_h = card_h;
-            // 瓦片按显示密度 1:1 渲染；这里算出位图→CSS 的分轴缩放，放置瓦片与
-            // 文本高亮（`pt_to_local` 同源）逐像素对齐。分页卡按自身宽高（`card_w/h`）
-            // 缩放——连续时 card_w==page_width、card_h==disp_h，行为不变。
+            // 瓦片按显示密度 1:1 渲染；统一设备网格由 `tile_device_rect` 内部按卡宽/卡高推导
+            // （位图→CSS 缩放与文本高亮 `pt_to_local` 同源、逐像素对齐的口径不变）。分页卡按
+            // 自身宽高（`card_w/h`）缩放——连续时 card_w==page_width、card_h==disp_h，行为不变。
             let scale = render_scale(card_w, scale_factor, dim.0);
             let bmp = page_bitmap_size(dim, scale);
-            let (sx, sy) = bitmap_display_scales(bmp, card_w, card_h);
             // 叠加层换算上下文（包1 1e）：本页一次算好（复用上方 `bmp`/`scale`），簇内
             // 全部选区/检索/注释/图片 quad 经 `OverlayGeom::local` 复用——替代每 quad
             // `pt_to_local` 各自重推 `page_bitmap_size`/`display_height`。**`disp_h` 用
@@ -116,43 +115,48 @@ impl PdfViewer {
             // 收集该页在**当前密度**下已就绪的瓦片（Arc 克隆 + 卡片局部定位）。
             let slot = &self.slots[i];
             let tile_ok = (slot.tile_scale - scale).abs() <= 1e-4;
+            // 可见矩形（卡局部显示 px）——下方「整组就位」原子换判定用（D4 覆盖判定与
+            // 2026-12-07 马赛克/带机制已整体退役，见 `page_base_chain` 注）。
+            let visible_rect = self.page_visible_rect(i, scroll_y, viewport_h, page_width, wrap_w);
             // 底图选择提前（D3 簇 2 单源 `page_base_chain`，本帧「同帧不混叠」门控的输入之一）：
-            // 当前密度封面 →（zoom_base 马赛克接管）→ 旧密度封面拉伸兜底（prev_cover /
-            // 低档在位封面）→ 空闲预取走廊封面 → 中清 → 缩略图。缩放期不闪白（宁可瞬时模糊
-            // 也要有底图）；全空（首开/极速拖动）才落「加载中」占位。
-            // **D2 高倍过渡活基**：armed 首帧把上一档真密度瓦片挪进 `zoom_base`（见
-            // `harvest_zoom_base`），过渡期屏显底 = 该**无缝马赛克**（密度 = 上一档 render_scale，
-            // 可持续到渲染上限）——比 cap 4.0 的 cover_stale 更锐 → 消除「先糊→整组原子换」的
-            // 「先糊」段。zoom_base 是多片马赛克、非单张位图，须单独铺（`zoom_base_element`），
-            // 故 zoom_base 活跃且无当前密度 cover 时 `base=None`（马赛克接管，优先级高于
-            // cover_stale/prefetch/mid/thumb；其各档都 ≤4.0 密度）——判定在 `page_base_chain`
-            // 单源内，与 switch_body_base 同源（K153）。
+            // 当前密度封面 → 旧密度封面拉伸兜底（prev_cover / 低档在位封面）→ 空闲预取走廊
+            // 封面 → 中清 → 缩略图。缩放期不闪白（宁可瞬时模糊也要有底图）；全空（首开/极速
+            // 拖动 / 真正初始加载）才落「加载中」占位。
+            // **2026-12-07 Option-1（稳定整页图过渡）**：缩放显示路径整体退役 zoom_base 带
+            // 机制，armed 期即显示本单张链整页图（随缩放拉伸、绝不逐帧换源/绝不画瓦片带）——
+            // S5 回收 `zoom_armed` 早退 + `relocate_stale_zoomed_covers` 桥保证 armed 全弧链
+            // 非空；判定在 `page_base_chain` 单源内，与 switch_body_base 同源（K153）。
             let pbs = super::page_base_chain(slot, scale, card_w, dim, scale_factor);
             let base = pbs.base;
-            let zoom_base_active = pbs.zoom_base_active;
-            // 「有底」判定含 zoom_base 马赛克（宁糊不混门控输入 / 「加载中」占位判断）——
-            // zoom_base 在供时该页视为「已有旧底」（即便无单张底图），部分新瓦片不得混上屏。
-            let has_base = base.is_some() || zoom_base_active;
+            // 「有底」判定 = 单张底图在位（Option-1：band 恒空、无其它底来源）——作为
+            // 「宁糊不混」门控输入与「加载中」占位判断；缺底（真正初始加载）才落加载占位。
+            let has_base = base.is_some();
             let mut tiles: Vec<(f32, f32, f32, f32, Arc<RenderImage>)> = Vec::new();
             let mut group_complete = false;
             if tile_ok && !slot.tiles.is_empty() {
                 tiles.reserve(slot.tiles.len());
                 for ts in slot.tiles.values() {
-                    tiles.push((
-                        ts.x0 as f32 * sx,
-                        ts.y0 as f32 * sy,
-                        ts.w as f32 * sx,
-                        ts.h as f32 * sy,
-                        ts.image.clone(),
-                    ));
+                    // 统一瓦片设备网格（交叉线根治）：同一页卡内所有瓦片共用同一设备网格
+                    // → 相邻片有效缩放比恒等（K201 判别 a）。
+                    let (lx, ly, rx, ry) = super::tile_device_rect(
+                        ts.x0,
+                        ts.y0,
+                        ts.w,
+                        ts.h,
+                        bmp,
+                        card_w,
+                        card_h,
+                        scale_factor,
+                        TILE_SIZE,
+                    );
+                    tiles.push((lx, ly, rx - lx, ry - ly, ts.image.clone()));
                 }
                 // 新密度瓦片「整组就位」判定（R2 原子换）：与瓦片调度同源几何
                 // （`page_visible_rect` + `visible_tile_range`，含 TILE_MARGIN：调度侧只派
                 // 可见矩形 + margin 的格子 → 组 = 该集合，不是整页 rows×cols——高倍/大页的
                 // 页高远超视口，整页组永远不会到齐，会永久停在糊底）。与
                 // `retire_high_scale_covers` 的「可见区铺满」对账同一套数学。
-                group_complete = self
-                    .page_visible_rect(i, scroll_y, viewport_h, page_width, wrap_w)
+                group_complete = visible_rect
                     .and_then(|rect| {
                         crate::pdf::layout::visible_tile_range_axis(
                             bmp,
@@ -265,6 +269,8 @@ impl PdfViewer {
             // 瓦片分支受上方 `render_tiles` 门控：旧底 + 部分瓦片 → 走「底图铺满」分支，
             // 本帧不含任何瓦片元素（宁糊不混）。
             let inner: gpui::AnyElement = if render_tiles {
+                // 新密度瓦片层：不透明底（base 单张链 → 无底页直接铺瓦片，R3 流式语义）→ 瓦片
+                // （逐片**统一设备网格**定位，交叉线根治）。
                 let mut c = div().size_full().relative();
                 if let Some(base) = base {
                     c = c.child(
@@ -290,26 +296,19 @@ impl PdfViewer {
                     );
                 }
                 c.into_any_element()
-            } else if has_base {
-                // 瓦片尚未就绪：占位底图铺满（快速拖动/首帧过渡）——单张底图（封面/桥/预览/
-                // 中清/缩略）或 **D2 高倍过渡活基**（`zoom_base` 无缝马赛克，见
-                // `zoom_base_element`；只有 zoom_base 活跃且无单张底图时走马赛克分支）。
+            } else if let Some(base) = base {
+                // 瓦片尚未就绪（快速拖动/首帧过渡/缩放 armed 期）：**单张不透明整页底图**
+                // （cover → prev_cover/cover_stale → prefetch → mid → thumb 链，随缩放拉伸）
+                // 铺满——宁糊不闪白、不露画布（Option-1：不画瓦片带、不逐帧换源）。
                 div()
                     .size_full()
                     .relative()
-                    .child(if let Some(base) = base {
+                    .child(
                         img(ImageSource::Render(base))
                             .w(px(card_w_snap))
                             .h(px(card_h_snap))
-                            .recolor(gpu_params)
-                            .into_any_element()
-                    } else {
-                        // has_base && base=None ⇒ zoom_base 活跃且非空（见上方 base 计算），
-                        // 一定可取到马赛克元素。
-                        self.zoom_base_element(i, card_w, disp_h, gpu_params)
-                            .expect("has_base 且无单张底图 ⇒ zoom_base 非空")
-                            .into_any_element()
-                    })
+                            .recolor(gpu_params),
+                    )
                     .into_any_element()
             } else {
                 // F4 观测：此处是「第 N 页 加载中…」唯一来源（底图链 cover→prev_cover→
@@ -337,46 +336,6 @@ impl PdfViewer {
             cards.push(card.into_any_element());
         }
         cards
-    }
-
-    /// **D2 高倍缩放过渡活基马赛克元素**：把 `slot.zoom_base`（上一档真密度已渲染瓦片）按
-    /// `zoom_base_scale` 位图密度分轴缩放、**逐片绝对定位拼接成无缝马赛克**——每片起始 =
-    /// `TileSlot::x0/y0`（页位图绝对坐标 = col/row×TILE_SIZE，同一密度），相邻 tile 接缝
-    /// 对齐（禁 bleed），作该页 base 图层（比被 [`config::pdf::COVER_SCALE_CAP`] 截断的 4.0
-    /// 糊封面拉伸更锐）。zoom_base 空 → `None`。放置/缩放与常态瓦片同源数学（同一
-    /// `bitmap_display_scales` 姿势，`card_w/card_h` 用未量化真值——P3 密度几何口径）。
-    fn zoom_base_element(
-        &self,
-        page: usize,
-        card_w: f32,
-        card_h: f32,
-        gpu_params: Option<gpui::ImageRecolor>,
-    ) -> Option<gpui::AnyElement> {
-        let slot = &self.slots[page];
-        if slot.zoom_base.is_empty() {
-            return None;
-        }
-        let dim = self.dims[page];
-        let scale_old = slot.zoom_base_scale.max(1e-4);
-        let bmp_old = page_bitmap_size(dim, scale_old);
-        let (sx_old, sy_old) = bitmap_display_scales(bmp_old, card_w, card_h);
-        let mut c = div().size_full().relative();
-        for ts in &slot.zoom_base {
-            c = c.child(
-                div()
-                    .absolute()
-                    .left(px(ts.x0 as f32 * sx_old))
-                    .top(px(ts.y0 as f32 * sy_old))
-                    .w(px(ts.w as f32 * sx_old))
-                    .h(px(ts.h as f32 * sy_old))
-                    .child(
-                        img(ImageSource::Render(ts.image.clone()))
-                            .size_full()
-                            .recolor(gpu_params),
-                    ),
-            );
-        }
-        Some(c.into_any_element())
     }
 
     /// 已加载正文：**页列 DOM 虚拟化**——scroll 容器里放一个「全文档总高」的定位容器，

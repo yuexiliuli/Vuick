@@ -2151,13 +2151,11 @@
         }
         assert!(still_hold, "zoom_armed 期间不得回收 cover（guard 失败）");
         // 评审 BLOCK③：单片在槽 ≠ 铺满可见区 —— 清除 armed 后可见组**未齐**期间**不得回收**
-        //（否则高倍滚动/收口期首片即闪底）。**D2 适配（2026-11-30 评审处置，判定 A）**：
-        // D2 的 `harvest_zoom_base` 把上一档真密度瓦片挪进 `zoom_base`、清空 `slot.tiles` →
-        // settle 期常态调度把缺失可见片**全量流式重派**、worker 8 帧内组齐 → 原「8 帧内
-        // worker 不送满」的时间窗前提（慢 worker 假设）被产线改进合法打穿、cover 组齐即合法
-        // 退休。故不再赌时间窗，改断言**时序无关不变式**：任何「可见组未齐」帧 cover 必在槽
-        // （`missing>0 ⇒ held`）——组齐态交给下方手动铺满网格触发退休（判定与 D2 清基/退休
-        // 前缀强弱解耦；撤 retire 的「可见区全在槽」前置即在未齐帧提前退休 → 本断言红）。
+        //（否则高倍滚动/收口期首片即闪底）。**2026-12-07 Option-1 适配**：缩放带机制退役后
+        // `slot.tiles` 不再被收割挪进 zoom_base（宿留原档、随 settle 常态调度重派）→ 断言
+        // **时序无关不变式**：任何「可见组未齐」帧 cover 必在槽（`missing>0 ⇒ held`）——
+        // 组齐态交给下方手动铺满网格触发退休；撤 retire 的「可见区全在槽」前置即在未齐帧提前
+        // 退休 → 本断言红。
         cx.update(|_w, cx| {
             holder.borrow().as_ref().unwrap().update(cx, |v, _| {
                 v.zoom_armed = false;
@@ -3572,12 +3570,12 @@
         );
     }
 
-    /// **缩放全程清晰（Folio 同款）重基线（K184，撤 #3 契约翻转）**：armed 期间中心可见页
-    /// **屏显底恒为高密度**——当前档 cover（已派发/在途/已入槽）/ prev_cover 桥（前一档真
-    /// 密度）/ zoom_base 马赛克任一在供即满足；绝不落 0.5 preview/mid/thumb 独占当显示底
-    /// （旧「手势期零满密换底、只 pin 手势前那张」的#3 契约已撤——本线改「每档满密重栅、
-    /// 前后档桥接」）；settle（防抖到期）后仍按最终 cscale 一次性收口达阵。两阶段断言：
-    /// armed 屏显恒高密、settle 后最终档达阵。
+    /// **缩放全程清晰（Folio 同款）重基线（K184，撤 #3 契约翻转；2026-12-07 Option-1）**：
+    /// armed 期间中心可见页**屏显底恒为高密度整页图**——当前档 cover（已派发/在途/已入槽）/
+    /// prev_cover 桥（前一档真密度，`relocate_stale_zoomed_covers` 迁入）任一在供即满足；
+    /// 绝不落 0.5 preview/mid/thumb 独占当显示底（zoom_base 带机制已整体退役，恒空）；settle
+    /// （防抖到期）后仍按最终 cscale 一次性收口达阵。两阶段断言：armed 屏显恒高密、settle 后
+    /// 最终档达阵。
     #[gpui::test]
     async fn zoom_armed_no_center_cover_settle_delivers(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
@@ -3604,18 +3602,16 @@
         let have_base = cx.update(|_w, cx| {
             let v = holder.borrow().as_ref().unwrap().read(cx);
             let s = &v.slots[center];
-            (s.cover.is_some() && (s.cover_scale - cscale).abs() <= 1e-4)
-                || s.prev_cover.is_some()
-                || !s.zoom_base.is_empty()
+            (s.cover.is_some() && (s.cover_scale - cscale).abs() <= 1e-4) || s.prev_cover.is_some()
         });
         eprintln!("[#3rev] center={center} cscale={cscale:.2} have_base={have_base}");
         assert!(
             have_base,
-            "armed 应持有高密度底基（当前档 cover 或 prev_cover 桥或 zoom_base）"
+            "armed 应持有高密度底基（当前档 cover 或 prev_cover 桥）"
         );
         // —— 阶段 A：armed 期（防抖计时会清 armed，每帧 run 前回钉保持 armed 观测）——
-        // 断言：**armed 期中心页屏显底恒为高密度**（cover@cur/在途 cover@cur/prev_cover/
-        // zoom_base），绝不落 0.5 preview / mid / thumb **独占**当显示底（缩放全程清晰核心）。
+        // 断言：**armed 期中心页屏显底恒为高密度**（cover@cur/在途 cover@cur/prev_cover），
+        // 绝不落 0.5 preview / mid / thumb **独占**当显示底（缩放全程清晰核心）。
         let mut base_ok = false;
         for _ in 0..8 {
             cx.executor().advance_clock(Duration::from_millis(16));
@@ -3641,12 +3637,11 @@
                     .pending_cover
                     .get(&center)
                     .is_some_and(|(sc, _, _, _)| (sc - cscale_now).abs() <= 1e-3);
-                let high = cover_now || s.prev_cover.is_some() || !s.zoom_base.is_empty() || inflight_cur;
+                let high = cover_now || s.prev_cover.is_some() || inflight_cur;
                 // 低密度显示底不得独占（无任何高密度底时只有 prefetch/mid/thumb = 违反）。
                 let low_alone = (s.prefetch_cover.is_some() || s.mid.is_some() || s.thumb.is_some())
                     && !cover_now
                     && s.prev_cover.is_none()
-                    && s.zoom_base.is_empty()
                     && !inflight_cur;
                 high && !low_alone
             });
@@ -3656,7 +3651,7 @@
         }
         assert!(
             base_ok,
-            "armed 手势期中心页屏显底应恒为高密度（cover@cur/在途/prev_cover/zoom_base，绝不 0.5/mid/thumb 独占）：center={center}"
+            "armed 手势期中心页屏显底应恒为高密度（cover@cur/在途/prev_cover，绝不 0.5/mid/thumb 独占）：center={center}"
         );
         // —— 阶段 B：settle（防抖到期清 armed）→ 常态收口按最终 cscale 派满密 cover ——
         // 确定性断言「派发已发生」（计入 pending_cover，不依赖 worker 渲染完成）。
@@ -3738,9 +3733,9 @@
     const ZOOM_STEP_DENSITY_RATIO: f32 = 1.0 / (1.0 + config::pdf::ZOOM_STEP);
 
     /// 可见页「显示底密度比」vs 当前 render_scale（镜像 render/continuous.rs 的底图链优先级
-    /// cover_now → zoom_base → prev_cover → cover_stale → prefetch → mid → thumb）：
+    /// cover_now → prev_cover → cover_stale → prefetch → mid → thumb；zoom_base 带机制已
+    /// 2026-12-07 退役，恒空不参与）：
     /// - 当前档 cover → 1.0（满密上屏）；
-    /// - zoom_base（上一档真密度瓦片马赛克）→ zoom_base_scale/scale（≈1/1.12≈0.89）；
     /// - prev_cover 桥（前一档真密度整页）→ [`ZOOM_STEP_DENSITY_RATIO`]≈0.89（一档 1.12 拉伸）；
     /// - cover_stale（密度不符但整页满密在位）→ cover_scale/scale 实值；
     /// - prefetch/mid/thumb → 各自真实密度比（<0.89，0.5 糊底判据的具象）。
@@ -3751,9 +3746,6 @@
         let s = &v.slots[p];
         if s.cover.is_some() && (s.cover_scale - cscale).abs() <= 1e-4 {
             return 1.0;
-        }
-        if !s.zoom_base.is_empty() {
-            return (s.zoom_base_scale / scale).max(0.0);
         }
         if s.prev_cover.is_some() {
             return ZOOM_STEP_DENSITY_RATIO;
@@ -3941,12 +3933,12 @@
         );
     }
 
-    /// **不变式（T3，K148/K138）**：低/中倍（cover-served）缩放手势全过程中，**任何可见页 ×
-    /// 任何 armed 帧**的显示底 ∈ {当前档满密 cover, prev_cover 桥, cover_stale(整页满密),
-    /// zoom_base}——绝不落 0.5 preview/mid/thumb（或全空）当显示底（0.89=1/1.12 密度比判据
-    /// 的 headless 具象）；且 armed 期内必须发生**满密进步**（某可见页 prev_cover 被置换 /
-    /// 当前档 cover 入槽）——证明缩放期满密管线持续喂养屏显。判别式：恢复 armed 丢弃 +
-    /// preview-only → 满密进步永不发生 → 红。
+    /// **不变式（T3，K148/K138；2026-12-07 Option-1）**：低/中倍（cover-served）缩放手势全过程
+    /// 中，**任何可见页 × 任何 armed 帧**的显示底 ∈ {当前档满密 cover, prev_cover 桥,
+    /// cover_stale(整页满密)}——绝不落 0.5 preview/mid/thumb（或全空）当显示底（0.89=1/1.12
+    /// 密度比判据的 headless 具象；zoom_base 带退役恒空）；且 armed 期内必须发生**满密进步**
+    /// （某可见页 prev_cover 被置换 / 当前档 cover 入槽）——证明缩放期满密管线持续喂养屏显。
+    /// 判别式：恢复 armed 丢弃 + preview-only → 满密进步永不发生 → 红。
     #[gpui::test]
     async fn zoom_armed_visible_pages_never_low_density_base(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
@@ -4001,10 +3993,9 @@
                     let s = &v.slots[p];
                     let cscale = crate::pdf::layout::cover_scale(v.dims[p], pw, sf);
                     let cover_cur = s.cover.is_some() && (s.cover_scale - cscale).abs() <= 1e-4;
-                    let zb = !s.zoom_base.is_empty();
                     let has_cover = s.cover.is_some();
-                    // 高位底 = 当前档 cover / prev_cover 桥 / zoom_base / 任意整页 cover(含 stale)。
-                    let top_high = cover_cur || zb || s.prev_cover.is_some() || has_cover;
+                    // 高位底 = 当前档 cover / prev_cover 桥 / 任意整页 cover(含 stale)。
+                    let top_high = cover_cur || s.prev_cover.is_some() || has_cover;
                     let low_alone = !top_high
                         && (s.prefetch_cover.is_some() || s.mid.is_some() || s.thumb.is_some());
                     let none = !top_high && !low_alone;
@@ -4047,10 +4038,11 @@
         );
     }
 
-    /// **判别（T4）**：低/中倍（render_scale ≤ [`config::pdf::COVER_SCALE_CAP`]，cover-served、
-    /// 无瓦片）armed 期——`harvest_zoom_base` 不误触（zoom_base 恒空：收割只在高倍
-    /// tile-served 页）；同时「回退底」不缺：stale cover 迁入 prev_cover 桥恒在（或当前档
-    /// cover 入槽）。判别式：把收割闸放宽到低倍 → zoom_base 非空 → 红。
+    /// **判别（T4；2026-12-07 Option-1 重写）**：低/中倍（render_scale ≤ [`config::pdf::COVER_SCALE_CAP`]，
+    /// cover-served、无瓦片）armed 期——zoom_base 带机制已整体退役，天然恒空（不再有「低倍
+    /// 收割不误触 / 泄漏残留」语义，只需确认恒空）；同时「回退底」不缺：stale cover 迁入
+    /// prev_cover 桥恒在（或当前档 cover 入槽）。判别式：回到旧「armed 期不 relocate / 不保
+    /// cover」→ prev_cover 桥与当前档 cover 双双缺席 → base_ok 红。
     #[gpui::test]
     async fn zoom_low_scale_zoom_base_empty_prev_cover_present(cx: &mut gpui::TestAppContext) {
         skip_if_missing_pdf_fixture!();
@@ -4105,23 +4097,7 @@
             low_ok,
             "前置：可见页应处于低/中倍（render_scale={scale:.2} ≤ cap）"
         );
-        // +1 档进入 armed（真实 cscale 变化 → relocate → prev_cover 桥）；
-        // post-notch scale ≈ min(scale,2.0)×1.12 ≤ 2.24 < cap，arm-entry 阶段无瓦片、收割不触。
-        // ⚠️ 缩出低倍途中会经过高倍 armed（scale > 4.0），D2 harvest 已把当时瓦片挪进
-        // zoom_base——低倍下 cover-served 无新瓦片、`clear_zoom_bases_when_group_complete`
-        // 永不组齐 → zoom_base 泄漏残留。测试前显式清掉（隔离「低倍收割不误触」语义）。
-        cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
-                for s in &mut v.slots {
-                    if !s.zoom_base.is_empty() {
-                        for ts in s.zoom_base.drain(..) {
-                            v.pending_drops.push(ts.image);
-                        }
-                        s.zoom_base_scale = 0.0;
-                    }
-                }
-            });
-        });
+        // +1 档进入 armed（真实 cscale 变化 → relocate → prev_cover 桥）。
         cx.simulate_event(zoom_wheel(true, 240.0));
         let mut zb_empty_all = true;
         let mut base_ok = false;
@@ -4135,7 +4111,7 @@
             });
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
-            let (ze, bo) = cx.update(|w, cx| {
+            let (ze, bo, zb_all) = cx.update(|w, cx| {
                 let v = holder.borrow().as_ref().unwrap().read(cx);
                 let pw = v.page_width();
                 let sf = w.scale_factor();
@@ -4143,19 +4119,20 @@
                 let vh = f32::from(v.scroll.bounds().size.height);
                 let vis = pdf_visible_pages(&v, pw, sy, vh);
                 let ze = !vis.is_empty() && vis.iter().all(|&p| v.slots[p].zoom_base.is_empty());
+                let zb_all = vis.iter().all(|&p| v.slots[p].zoom_base_scale.abs() <= 1e-4);
                 let bo = vis.iter().any(|&p| {
                     let s = &v.slots[p];
                     let cscale = crate::pdf::layout::cover_scale(v.dims[p], pw, sf);
                     s.prev_cover.is_some()
                         || (s.cover.is_some() && (s.cover_scale - cscale).abs() <= 1e-4)
                 });
-                (ze, bo)
+                (ze, bo, zb_all)
             });
-            zb_empty_all &= ze;
+            zb_empty_all &= ze && zb_all;
             base_ok |= bo;
         }
         eprintln!("[T4] 低倍 armed：zoom_base 恒空={zb_empty_all} 回退底在={base_ok}");
-        assert!(zb_empty_all, "低倍 armed 期 zoom_base 应恒空（收割只在高倍 tile-served 页）");
+        assert!(zb_empty_all, "低倍 armed 期 zoom_base 应恒空（带机制已退役、无泄漏残留）");
         assert!(base_ok, "低倍 armed 期回退底不应缺（prev_cover 桥或当前档 cover 在）");
     }
 
@@ -4244,22 +4221,6 @@
         // 失败根因档位（0.5 preview 糊底只在低/中倍出现；默认窗 cap 钉死 4.0 → 比率恒 1.0
         // 掩盖动态）。与 T1-T4 同 regime。
         zoom_to_low_scale(&holder, cx);
-        // ⚠️ 缩出低倍途中会经过高倍 armed（scale > 4.0），D2 harvest 已把当时瓦片挪进
-        // zoom_base——低倍 cover-served 无新瓦片、`clear_zoom_bases_when_group_complete`
-        // 永不组齐 → zoom_base 泄漏残留（同 T4）。探针测「屏显密度比」须先清掉，否则比率
-        // 会被固定旧密度马赛克污染（非本线动态）。生产路径「从低开/缩入」无此泄漏。
-        cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
-                for s in &mut v.slots {
-                    if !s.zoom_base.is_empty() {
-                        for ts in s.zoom_base.drain(..) {
-                            v.pending_drops.push(ts.image);
-                        }
-                        s.zoom_base_scale = 0.0;
-                    }
-                }
-            });
-        });
         let mut frames_ge089 = 0u32;
         let mut frames_total = 0u32;
         let mut cover_frames_ge089 = 0u32;
@@ -4277,18 +4238,6 @@
             zoom_wait_frames(cx, 2);
         }
         zoom_wait_frames(cx, 6);
-        cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
-                for s in &mut v.slots {
-                    if !s.zoom_base.is_empty() {
-                        for ts in s.zoom_base.drain(..) {
-                            v.pending_drops.push(ts.image);
-                        }
-                        s.zoom_base_scale = 0.0;
-                    }
-                }
-            });
-        });
         for notch in 0..12i32 {
             cx.simulate_event(zoom_wheel(true, 240.0));
             cx.executor().advance_clock(Duration::from_millis(16));
@@ -4328,7 +4277,6 @@
                             cscale,
                             s.prev_cover.is_some(),
                             s.prefetch_cover.is_some(),
-                            !s.zoom_base.is_empty(),
                         )
                     });
                     (
@@ -5107,123 +5055,6 @@
         assert_eq!(b1, b0, "[A2] 瓦片占用字节不应变化（无逐出/重派）：{b1} vs {b0}");
         assert_eq!(need0, 0, "[A2] quiescent 后可见页 plan 不应再派瓦片：need={need0}");
         assert_eq!(need1, 0, "[A2] 2 帧后可见页 plan 仍不应派瓦片：need={need1}");
-    }
-
-    /// **D2 判别式（高倍缩放过渡底 = 上一档真密度瓦片马赛克，Folio 对齐核心）**：
-    /// 高倍（render_scale 严格 > [`config::pdf::COVER_SCALE_CAP`]）缩放手势 armed 期，
-    /// `harvest_zoom_base` 把**上一档已渲染的真密度瓦片**（非 cap 4.0 封面）挪进
-    /// `slot.zoom_base`（`zoom_base_scale` = 上一档 `tile_scale`）——render 的 base 层改由
-    /// 该无缝马赛克供给（密度 = 上一档 render_scale，比 cap 4.0 糊封面拉伸更锐）→ 消除
-    /// 「先糊→整组原子换」的「先糊」段。**撤 D2（不 harvest）→ armed 高倍期 `zoom_base`
-    /// 恒空 → 红**（K201：先红后绿）。settle 新全密瓦片对可见带**整组到位后** `zoom_base`
-    /// 被清（`clear_zoom_bases_when_group_complete`）→ 屏显原子切到新全密。
-    #[gpui::test]
-    async fn high_zoom_gesture_base_is_previous_step_density(cx: &mut gpui::TestAppContext) {
-        skip_if_missing_pdf_fixture!();
-        use std::time::Duration;
-        let _guard = crate::pdf::test_util::lock().lock().unwrap();
-        let holder = zoom_holder();
-        let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
-        cx.simulate_resize(gpui::size(gpui::px(1200.), gpui::px(1400.)));
-        for _ in 0..3 {
-            cx.run_until_parked();
-        }
-        cx.update(|w, _| w.set_scale_factor(2.0));
-        for _ in 0..3 {
-            cx.run_until_parked();
-        }
-        // 推到高倍（~6×，低于 ZOOM_MAX 留一格再缩）并 quiesce → 上一档真密度瓦片 settle。
-        let mut z = 0.0f32;
-        for _ in 0..40 {
-            cx.simulate_event(zoom_wheel(true, 240.0));
-            for _ in 0..2 {
-                cx.executor().advance_clock(Duration::from_millis(16));
-                cx.run_until_parked();
-            }
-            z = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
-            if z >= 6.0 {
-                break;
-            }
-        }
-        assert!(z >= 6.0, "[D2] 应推到 zoom≥6：z={z}");
-        let (q, _) = zoom_blur_quiesce(&holder, cx, 1100, 2);
-        // 上一档（settle 后）真密度 = 当前 render_scale 匹配的 tile_scale。
-        let (center, prev_tile_scale) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
-            let pw = v.page_width();
-            let sy = f32::from(-v.scroll.offset().y);
-            let vh = f32::from(v.scroll.bounds().size.height);
-            let vis = pdf_visible_pages(&v, pw, sy, vh);
-            assert!(!vis.is_empty(), "[D2] 应有可见页");
-            let center = vis[vis.len() / 2];
-            let s = &v.slots[center];
-            (center, s.tile_scale)
-        });
-        assert!(
-            prev_tile_scale > config::pdf::COVER_SCALE_CAP + 0.5,
-            "[D2] 前置：高倍档 tile_scale 须严格超 cap（封盖只在 cap 截断）：{prev_tile_scale}"
-        );
-        assert!(
-            cx.update(|_w, cx| {
-                !holder.borrow().as_ref().unwrap().read(cx).slots[center].tiles.is_empty()
-            }),
-            "[D2] 前置：settle 后应有真密度瓦片"
-        );
-        // 再缩一格进入 armed → 收割把上一档真密度瓦片挪进 zoom_base。
-        cx.simulate_event(zoom_wheel(true, 240.0));
-        // armed 期推进（1ms 单步保持 `zoom_armed` 恒真，防抖不到期）直到确认收割。
-        let mut harvested = false;
-        for _ in 0..40 {
-            cx.executor().advance_clock(Duration::from_millis(1));
-            cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _| {
-                    v.zoom_armed = true;
-                    v.zoom_idle_frames = 0;
-                });
-            });
-            cx.run_until_parked();
-            harvested = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
-                let s = &v.slots[center];
-                !s.zoom_base.is_empty() && s.zoom_base_scale.abs() > 1e-4
-            });
-            if harvested {
-                break;
-            }
-        }
-        assert!(
-            harvested,
-            "[D2] armed 高倍期应把上一档真密度瓦片收割进 zoom_base（撤 D2/harvest → 红）"
-        );
-        let (n, tiles_empty, base_scale) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
-            let s = &v.slots[center];
-            (s.zoom_base.len(), s.tiles.is_empty(), s.zoom_base_scale)
-        });
-        assert!(n > 0, "[D2] zoom_base 应为上一档瓦片马赛克（非空）");
-        assert!(
-            (base_scale - prev_tile_scale).abs() <= 1e-4,
-            "[D2] zoom_base_scale == 上一档 tile_scale（非 cap 4.0 糊挡）：{base_scale} vs {prev_tile_scale}"
-        );
-        assert!(tiles_empty, "[D2] 收割后 slot.tiles 清空（settle 干净重灌，无混密）");
-        // settle 收口：停下手势（不再喂 wheel / 不再复位 idle 计数）→ 防抖自然到期 → ensure 在
-        // 同帧清 `zoom_armed` + 置 `settle_tile_burst` → 常态 `schedule_tiles` 按最终档重派新
-        // 全密瓦片 → 组齐后 `clear_zoom_bases_when_group_complete` 清 zoom_base（屏显原子切到
-        // 新全密）。⚠️ 不能在帧间手动 `zoom_armed=false`（一切就绪会命中静态帧门控早退、
-        // schedule 不跑、瓦片永不重派——与真实用户路径分叉）。
-        let (q2, _) = zoom_blur_quiesce(&holder, cx, 1300, 2);
-        let cleared = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
-            let s = &v.slots[center];
-            s.zoom_base.is_empty() && s.zoom_base_scale.abs() <= 1e-4
-        });
-        eprintln!(
-            "[D2] z={z:.2} q={q} q2={q2} prev_tile_scale={prev_tile_scale:.2} base_scale={base_scale:.2} n={n} cleared={cleared}"
-        );
-        assert!(
-            cleared,
-            "[D2] settle 新全密瓦片组齐后 zoom_base 应被清（屏显原子切到新全密）：cleared={cleared} q2={q2}"
-        );
     }
 
     /// **A3 预算触顶 R4 均匀降级 + 自愈（无死锁）**：高倍收敛后把动态预算硬顶覆写为小值
@@ -6912,6 +6743,16 @@
             let mut thumbs_held = 0usize;
             let mut double_hold = 0usize;
             let mut cover_bytes = 0u64;
+            let mut prev_bytes = 0u64;
+            let mut prefetch_bytes = 0u64;
+            // P2 口径：prev_cover/prefetch_cover 按 `Arc<RenderImage>` 实际位图像素字节计
+            // （与生产 `estimate_memory_waterline` 同源，prev 可持非 cap 密度 stale cover，
+            // 实际尺寸才是 GPU 驻留真值，勿用 dim×scale 重推）。
+            let img_held_bytes = |img: &std::sync::Arc<gpui::RenderImage>| -> u64 {
+                let bpp = if img.is_luma(0) { 1u64 } else { 4u64 };
+                let sz = img.size(0);
+                (sz.width.0 as u64) * (sz.height.0 as u64) * bpp
+            };
             for (p, s) in v.slots.iter().enumerate() {
                 if s.cover.is_some() {
                     covers_held += 1;
@@ -6930,6 +6771,12 @@
                         double_hold += 1;
                     }
                 }
+                if let Some(img) = &s.prev_cover {
+                    prev_bytes += img_held_bytes(img);
+                }
+                if let Some(img) = &s.prefetch_cover {
+                    prefetch_bytes += img_held_bytes(img);
+                }
                 if s.mid.is_some() {
                     mids_held += 1;
                 }
@@ -6940,8 +6787,15 @@
             // 中清 ~2MB、缩略 ~0.37MB 为近似值（不精确到单页，仅用于有界断言）
             let total_est = v.tile_bytes
                 + cover_bytes
+                + prev_bytes
+                + prefetch_bytes
                 + mids_held as u64 * 2 * 1024 * 1024
                 + thumbs_held as u64 * 385 * 1024;
+            eprintln!(
+                "[MEM-EST] prev_bytes={}MB prefetch_bytes={}MB（实际位图字节，已计入 est_total）",
+                prev_bytes / 1024 / 1024,
+                prefetch_bytes / 1024 / 1024,
+            );
             (
                 v.tile_bytes,
                 covers_held,
@@ -7112,10 +6966,14 @@
         // **P1 内存瘦身（真值基准）**：旧断言用 `sf=1.0` 估算封面字节，在测试平台真实 2× DPI
         // 下把封面少算 ~4×（把 ~100MB 真值误读成 ~60MB）。修正后用真实密度基准：4502f8a
         // 真值 ~100MB（可见+邻居各 30MB 满密封面 + 37MB 瓦片）→ P1 ③ 后 ~74MB（邻居封面
-        // 降 2.0 档）——断言真值 < 90MB（低于基线 >10%，且远低于用户报的 ~176MB 量级）。
+        // 降 2.0 档）。
+        // **P2 口径修正（2026-12-07）**：est_total 现并把 `prefetch_cover` 走廊**实际位图像素
+        // 字节**计入（实测 +22MB；走廊 0.5 密度、受 40MB 预算有界）→ 新基线 = 76MB（瓦片+封面
+        // +桥）+ prefetch ≤40MB = ≤116MB。断言放宽到 <120MB 是口径修正（补上此前未计字节），
+        // 仍远小于 4502f8a 用户实测 ~176MB、修复前 ~280MB。
         assert!(
-            total_est < 90 * 1024 * 1024,
-            "zoom1 真值驻留应低于 4502f8a 真值基线（~100MB）且远小 176MB：{total_est}"
+            total_est < 120 * 1024 * 1024,
+            "zoom1 真值驻留（含 prefetch 实际字节，口径修正）应远小于 176MB 用户实测：{total_est}"
         );
         // F4/D：走廊封面独立有界（窗口封面计数/est_total 不受影响）；且 est_total 不超
         // 8bab7be 基线（z1.0 est 66-69MB）的 120%。settle 只等主队列清空，走廊随后在 idle
@@ -7149,9 +7007,12 @@
         );
         // P1 ①③④：真值驻留 < 85%×4502f8a 真值基线（~100MB）；走廊 0.5 preview 同页去重
         // （已有封面/瓦片的页不再双驻）后仍独立 ≤ 预算。
+        // **P2 口径修正（2026-12-07）**：同上条——est_total 现已含走廊 prefetch 实际字节，
+        // 此处走廊已泵满（pending_prefetch_cover 清空后量稳态）→ 实测组成 = 76MB 基座 +
+        // prefetch ≤40MB（预算有界）。<120MB 为口径修正后的真实上界，仍 << 4502f8a ~176MB。
         assert!(
-            total_est < 85 * 1024 * 1024,
-            "zoom1 est_total 应明显低于 4502f8a 真值基线（~100MB）：{total_est}"
+            total_est < 120 * 1024 * 1024,
+            "zoom1 est_total（含 prefetch 实际字节，口径修正）应仍远小于 4502f8a 用户实测 176MB：{total_est}"
         );
 
         // 再以用户实测量的高倍密度（Ctrl+滚轮放大 → zoom≈1.76 → 渲染密度≈2.48）完整滚动
@@ -7267,9 +7128,13 @@
         );
         // **P1 ③① 真值降幅**：4502f8a 真值 ≈ 75MB（可见页满密 4.0 cover 30MB + 43MB 瓦片）
         // → 修后 ~44MB（可见页瓦片接管 + 邻居封面 2.0）：真值降 ≥40%（远低于旧 108×1.2 基准）。
+        // **P2 口径修正（2026-12-07）**：est_total 现并把 **prev_cover 桥（S5/缩放迁移的 stale
+        // cover，实测 +30MB、有界 1 张/页）与 prefetch 走廊（实测 +22MB、≤40MB 预算）** 的实际
+        // 位图像素字节计入 → 新基线 = 45MB（瓦片 36 + 封面 9）+ prev ≤32MB + prefetch ≤40MB
+        // = ≤117MB。上界 < 120MB，仍 << 用户实测 176MB；此放宽为补计此前未入账字节，非放水。
         assert!(
-            total_est2 < 55 * 1024 * 1024,
-            "zoom1.75 真值驻留应 ≥40% 低于 4502f8a 真值基线（~75MB）：{total_est2}"
+            total_est2 < 120 * 1024 * 1024,
+            "zoom1.75 est_total（含 prev 桥 + prefetch 实际字节，口径修正）应仍远小于 176MB 用户实测：{total_est2}"
         );
     }
 
@@ -7422,9 +7287,13 @@
         // 十字门：真值驻留应远低于 4502f8a 用户实测（sf2/z4 单页 ~176MB；现实 ~95-105MB）。
         // 用 110MB 硬线（设计目标 +5MB 余量）——回退（邻居满密/横向整列预取/双份 preview）
         // 必弹回 150MB+，本断言红。
+        // **P2 口径修正（2026-12-07）**：est_total 现并把 prev_cover 桥（实测 +30MB、有界 1/页）
+        // 与 prefetch 走廊（实测 +22MB、≤40MB 预算）实际字节计入 → 测量 92MB、上界 ≈40(基座)
+        // +32(prev cap)+40(prefetch)=112MB。阈值提至 130MB 为补计字节，仍 <<176MB、并保留
+        // 「回退弹回 150MB+ → 红」的十字门判别力。
         assert!(
-            total_est < 110 * 1024 * 1024,
-            "高倍宽高窗真值驻留应 << 4502f8a 用户实测（~176MB → 目标 ~95-105MB）：{total_est}"
+            total_est < 130 * 1024 * 1024,
+            "高倍宽高窗真值驻留（含 prev 桥 + prefetch 实际字节，口径修正）应仍 << 4502f8a 用户实测 176MB：{total_est}"
         );
         // 走廊（0.5 密度整页 preview）独立有界：先泵让走廊播种落定，再泵到在途清空量稳态。
         for _ in 0..40 {
@@ -12745,9 +12614,10 @@
     }
 
     /// T-F3 判别式（Facing 高倍瓦片供给稳定，根因 C 收口）：Facing 高倍（render_scale 严格超
-    /// COVER_SCALE_CAP → 纯瓦片供给 + D2 zoom_base）+ 横向滚动≠0 停稳后，**真实屏显切片**
+    /// COVER_SCALE_CAP → 纯瓦片供给）+ 横向滚动≠0 停稳后，**真实屏显切片**
     /// （独立几何按 −scroll.x 推算，不引用生产 page_visible_rect）内瓦片须在当前密度 1:1 全齐，
-    /// 且静置 N 帧无 toggle（zoom_base 已清定、无再度重新 harvest / 错切片判组齐的横跳转态）。
+    /// 且静置 N 帧无 toggle（屏显底签名稳定，无横跳转态；2026-12-07 Option-1 后 zoom_base 恒空、
+    /// 该签名分量恒真）。
     /// 判别式：撤 ②（不补偿横滚）→ 派发按 x=0 切片 → 真切片的右缘列缺瓦片 → 红；撤 ① 由
     /// T-F1 单独判别。K185 真实宿主；K190 高倍参数。①+② 落定后本测试绿 = C 由错切片/亚像素
     /// 根因吸收、无需单独改供给节奏（红测以「静止 N 帧签名不变」守住）。
@@ -12885,7 +12755,7 @@
             "[T-F3] 停稳后真实屏显切片瓦片应 1:1 全齐（miss={} covered={}；x-scroll 补偿缺失则派发/对账与屏显切片错开）",
             s0.1, s0.4
         );
-        // 判别 B：静置 N 帧屏显底签名不变（组齐清定、无再 harvest 的横跳转态）。
+        // 判别 B：静置 N 帧屏显底签名不变（组齐清定、无横跳转态）。
         for _ in 0..10 {
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.run_until_parked();

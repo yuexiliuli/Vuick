@@ -722,39 +722,18 @@ impl PdfViewer {
     /// **单源 `page_base_chain`**——含 `slot_cover` 密度判定（D1 渲染门同源）与 F4 走廊预取
     /// 过滤，与 continuous.rs `build_visible_page_cards` 共用一个纯函数，防 K153 两路分叉）。
     /// ①当前密度封面 → ②旧密度封面拉伸兜底（prev_cover 或 stale cover）→ ③空闲预取走廊封面
-    /// → ④中清 → ⑤缩略。**宁糊不白**：任何档有图即返回；仅全空才 `None`（纸白兜底）。
-    /// **zoom_base 马赛克接管（2026-12-02 修复，D3 簇 2）**：`page_base_chain` 对**连续 body**
-    /// 的 armed 过渡期返回 `base = None ∧ zoom_base_active`（把上一档真密度瓦片挪进
-    /// `slot.zoom_base` 铺**无缝马赛克**当屏显底，比 cap 4.0 糊封面拉伸更锐）——那是连续侧
-    /// `has_base`/`zoom_base` 的马赛克语义（continuous.rs 独立处理，不受本函数影响）。**overlay
-    /// 覆盖层 = 不透明遮罩**（盖住 body，不存在 D3 担心的「body 马赛克双影」），且只能画单张整页
-    /// 图 → 此处**不随 chain 降级 None**，落到低于 cover 的首个在档图（中清 → 缩略 → 纸白），
-    /// 恢复「宁糊不白」——用户缩放过残留 zoom_base 再 Facing↔Continuous，overlay 页不再被降成
-    /// 纸白闪（HEAD 旧链不看 zoom_base、返回 `Some(mid)`）。对拍红测
-    /// `switch_mosaic_takeover_explicit_degrade_matches_chain`。
+    /// → ④中清 → ⑤缩略；仅全空才 None → 纸白兜底。
+    /// **2026-12-07 Option-1**：缩放显示路径整体退役 zoom_base 带机制，`page_base_chain` 不再
+    /// 返回马赛克叠层标志——overlay 覆盖层 = 不透明遮罩（盖住 body，无双影），**单源**取
+    /// `page_base_chain.base`（宁糊不白——任何档有图即返回；仅全空才 None → 纸白兜底）。
+    /// body 马赛克叠加已废除，overlay 与 body 恒同一 Arc 单源（单源核心断言不变）。
     fn switch_body_base(&self, page: usize) -> Option<Arc<RenderImage>> {
         let slot = self.slots.get(page)?;
         let dim = *self.dims.get(page)?;
         let card_w = self.page_card_display_w(page);
         let sf = self.scale_factor;
         let scale = render_scale(card_w, sf, dim.0);
-        let pbs = super::render::page_base_chain(slot, scale, card_w, dim, sf);
-        if let Some(base) = pbs.base {
-            // 非接管 / cover 在位：与 continuous body 同一 Arc（单源核心断言）。
-            return Some(base);
-        }
-        if pbs.zoom_base_active {
-            // zoom_base 马赛克接管（chain.base = None）→ overlay 落到低于 cover 的首个在档图
-            // （中清 → 缩略；宁糊不白。覆盖层不透明盖住 body 无双影、连续侧马赛克不受影响）。
-            return super::render::page_base_image(
-                None,
-                None,
-                None,
-                slot.mid.as_ref(),
-                slot.thumb.as_ref(),
-            );
-        }
-        None
+        super::render::page_base_chain(slot, scale, card_w, dim, sf).base
     }
 
     /// **测试访问器**（只读）：阅读模式可见带闭区间——让 `view::tests` 断言「新带页被
@@ -777,8 +756,8 @@ impl PdfViewer {
     }
 
     /// **测试访问器**（只读）：页在阅读视图的 body 活底图（`switch_body_base` 私有、测试不可
-    /// 直调）——D3 簇 2 对拍红测 assert「zoom_base 接管 → switch 显式降级档 / 非接管 → 与
-    /// `page_base_chain` 同 Arc」用（与上面两个访问器同姿势）。
+    /// 直调）——D3 簇 2 对拍红测 assert「switch 与 `page_base_chain` 同 Arc」用。
+    /// 2026-12-07 Option-1 退役带机制后仅剩对拍单源使用；如需未来对拍可复用本访问器。
     #[cfg(test)]
     pub(super) fn switch_body_base_for_test(&self, page: usize) -> Option<Arc<RenderImage>> {
         self.switch_body_base(page)

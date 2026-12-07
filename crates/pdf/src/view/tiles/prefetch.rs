@@ -194,10 +194,7 @@ impl PdfViewer {
             if self.zoom_armed
                 && (s.cover.is_some()
                     || s.prev_cover.is_some()
-                    || s.prefetch_cover.is_some()
-                    // **D2 高倍过渡活基**：`zoom_base` 在供的页已有真密度底，新 preview 到
-                    // 只会被链挡住/徒增逐档换密 churn（与 dispatch 侧守卫对称）。
-                    || !s.zoom_base.is_empty())
+                    || s.prefetch_cover.is_some())
             {
                 continue;
             }
@@ -373,7 +370,7 @@ impl PdfViewer {
     /// 按当前 cscale 派 ≤ [`config::pdf::PRE_FETCH_COVER_INFLIGHT`] 枚 0.5 密度 RenderPreview
     /// （复用走廊 `request_render_preview`：不入 raw 缓存、不参与重着色刷新、受 40MB 走廊
     /// 预算 evict 兜底），**每帧至多 2 枚、绝不派满密 cover/tile**。其内部「有底不派」守卫
-    /// （cover/prev_cover/prefetch_cover/zoom_base 任一在供即跳过）天然把它限制为「仅全无底
+    /// （cover/prev_cover/prefetch_cover 任一在供即跳过）天然把它限制为「仅全无底
     /// 冷页」的垫底兜底（空页不落「加载中」），与 collect 侧 armed「有底不换」守卫对称。
     ///
     /// 与跳变 preview（`dispatch_jump_preview_base`）的区别：**按当前密度去重**——缩放后
@@ -435,9 +432,6 @@ impl PdfViewer {
             if slot.cover.is_some()
                 || slot.prev_cover.is_some()
                 || slot.prefetch_cover.is_some()
-                // **D2 高倍过渡活基**：`zoom_base`（上一档真密度瓦片马赛克）在供的页已是该档
-                // 最锐底图（比 0.5 预览高 2× 密度），不派新档 preview（防逐档换密 churn）。
-                || !slot.zoom_base.is_empty()
             {
                 continue;
             }

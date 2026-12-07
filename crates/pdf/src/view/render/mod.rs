@@ -66,6 +66,96 @@ pub(crate) fn cover_serves_current_density(slot_cover_scale: f32, scale: f32) ->
     crate::pdf::layout::cover_serves_scale(slot_cover_scale, scale)
 }
 
+/// 0.5 置中**向零**取整（镜像 gpui `round_to_device_pixel`/`round_half_toward_zero`，
+/// vendor `util.rs:140/130`——`pub(crate)` 不可跨 crate 引用）。交叉线修复的网格边界
+/// 必须与 gpui `snap_bounds`（window.rs:3308-3318）**逐位同数学**，缺 `copysign`/向零舍
+/// 都会在 X.5 处差 1 设备 px、破「snap 幂等」前提。
+#[inline]
+pub(crate) fn round_half_toward_zero(v: f32) -> f32 {
+    (v.abs() - 0.5).ceil().copysign(v)
+}
+
+/// **统一瓦片设备网格（2026-12-07 交叉线根治，保留锐度；2026-12-07 评审加固相位有界）**：
+/// 把某页某瓦片（源位图 `(x0,y0,w,h)`，含出血、夹页后——与 [`crate::pdf::layout::tile_rect`]
+/// 输出同源）的目标显示矩形推导成**同一页卡内所有瓦片共享一套设备网格**上的**已对齐整数设备
+/// 边界**，返回逻辑 px `(left, top, right, bottom)`（放置后 gpui 逐片 `snap_bounds` **幂等**）。
+///
+/// 机制：以页卡内容原点（卡局部 0，容器已由 P3 `snap_to_device_rect` 打到设备网格）为参考，
+/// 每 `tile_size` 源像素固定「`round_half_toward_zero(tile_size·sx·sf)` 设备 px」的统一步长
+/// （整数），全带共用该步长 → 左边界链式统一（`left_{c+1} − left_c = step` 恰为整数）。
+///
+/// 由此（内部整格 = 源宽恰为 `tile_size + 2·bleed`、两侧出血完整不夹页）：
+/// - **相邻内部瓦片有效设备缩放比恒相等**：设备宽统一取
+///   `devw = max(round(step·(T+2·bleed)/T), step + 1)` → 每片 `dev宽/src宽`
+///   （= `devw/(T+2·bleed)`）恒等（判别 a）；
+/// - **接缝内容相位有界 ≤0.5 设备 px（亚像素，非「归零」）**：宽度第一个式子把
+///   `T·(devw/(T+2·bleed))` 钉到 `step ± ½·T/(T+2·bleed)` → 内容相位
+///   `|T·scale_eff − step| ≤ ½·T/(T+2·bleed) < 0.5`；
+/// - **目标端恒重叠无洞**：相邻内部片 `left` 步进恰 `step` → 重叠 = `devw − step`；
+///   对 `step ≥ 65`（本仓关心区间）`round(step·(T+2·bleed)/T) − step = round(step·2·bleed/T)
+///   ≥ 1` → 第一式子即保重叠 ≥1；极端低倍（`step < 65`，整页尚且亚像素不可辨）由
+///   `max(..., step + 1)` 保底重叠 ≥1。
+///   ⚠️ 评审原案 `max(round(step·(T+2·bleed)/T), step + 2·round(bleed·g))` 的第二个式子
+///   在 sf=1@500%（step=903）等 worst case 会盖过相位式子（`step+2R=911 > 910`）→ 相位回
+///   ≈0.94 设备 px 破 ≤0.5 界；且其声明的「step<64 后者保 ≥1px」实际 `2·round(bleed·g)=0`。
+///   **本实现改保底为 `step + 1`**（K122 偏差显式声明）：相位界不破 + 重叠恒 ≥1。
+/// - **首/末边缘瓦片（源宽 < 整格，页边界夹页）沿用现逻辑**（`right=round((x0+w)·g)`，
+///   夹到页内不越界）：与相邻内部片的临界相位**非 ≤0.5 硬断言覆盖**——实测最坏 ≈0.99
+///   设备 px（sf=1.25@510% col0↔col1，处页宽 ~21% 处），**有界（≤1 设备 px）、pre-existing
+///   （非本网格修复引入）、仅边缘列**。显式标注为**边界豁免项**（非内部接缝；若真机 >400%
+///   高倍仍见 ~1px 细线且定位在边缘列，真机复验点即此处）。
+///
+/// 返回逻辑 px 供绝对定位；`logical·sf` 恰为上述整数设备边界（除 ULP 抖动），gpui snap
+/// 原样落回 → 幂等。常态瓦片放置使用本函数。
+pub(crate) fn tile_device_rect(
+    x0: u32,
+    y0: u32,
+    w: u32,
+    h: u32,
+    bmp: (u32, u32),
+    display_w: f32,
+    disp_h: f32,
+    scale_factor: f32,
+    tile_size: u32,
+) -> (f32, f32, f32, f32) {
+    let sf = scale_factor.max(0.01);
+    let tile_size = tile_size.max(1) as f32;
+    let bleed = config::pdf::TILE_BLEED as f32;
+    let (sx, sy) = crate::pdf::layout::bitmap_display_scales(bmp, display_w, disp_h);
+    // 统一设备步长（整数设备 px / 每 tile_size 源像素）。
+    let step_x = round_half_toward_zero(tile_size * sx * sf).max(1.0);
+    let step_y = round_half_toward_zero(tile_size * sy * sf).max(1.0);
+    let gx = step_x / tile_size;
+    let gy = step_y / tile_size;
+    // 左/T 边界：链式统一（内部或边缘都在同一网格上，相邻差恰为 step）。
+    let left = round_half_toward_zero(x0 as f32 * gx);
+    let top = round_half_toward_zero(y0 as f32 * gy);
+    // 内部整格宽度（相位有界）+ 首/末边缘夹页现逻辑。
+    let full_w = tile_size + 2.0 * bleed;
+    let full_h = tile_size + 2.0 * bleed;
+    // 相位有界统一设备宽：devw = max(round(step·(T+2b)/T), step + 1)。
+    //   - 第一式子：|T·(devw/(T+2b)) − step| ≤ ½·T/(T+2b) < 0.5（内容相位有界）；
+    //   - 第二式子 step+1：极端低倍（step<~65、整页亚像素不可辨）保底重叠 ≥1（无洞）——
+    //     其余区间第一式子本身即给出重叠 round(step·2b/T) ≥ 1，floor 不参与。
+    //   （复盘：评审原案 floor 用 step+2·round(bleed·g) 会在 sf=1@500% 等盖过相位式子破界，
+    //     且低倍时 2·round(bleed·g)=0 不保底——改 step+1。）
+    let devw = |step: f32, full: f32| -> f32 {
+        let phase_w = round_half_toward_zero(step * full / tile_size);
+        phase_w.max(step + 1.0)
+    };
+    let right = if (w as f32 - full_w).abs() <= 0.01 {
+        left + devw(step_x, full_w)
+    } else {
+        round_half_toward_zero((x0 as f32 + w as f32) * gx)
+    };
+    let bottom = if (h as f32 - full_h).abs() <= 0.01 {
+        top + devw(step_y, full_h)
+    } else {
+        round_half_toward_zero((y0 as f32 + h as f32) * gy)
+    };
+    (left / sf, top / sf, right / sf, bottom / sf)
+}
+
 /// 页卡底图选择（缩放期/方向翻位防闪的纯逻辑，见 [`PdfViewer::build_visible_page_cards`]）：
 /// 返回本帧应铺满整页的位图，优先级 **当前密度封面（锐利）→ 过渡底图
 /// （[`Slot::prev_cover`]：旧密度封面缩放过渡 CSS 拉伸兜底，或 F2 方向翻位退位封面桥）
@@ -88,31 +178,30 @@ pub(crate) fn page_base_image(
         .cloned()
 }
 
-/// [`page_base_chain`] 的选择结果（continuous 与 switch 单源共享，K153）：三态——
-/// - `base = Some`：单张整页底图（连续与切换覆盖层都直接显示同一 Arc）；
-/// - `base = None ∧ zoom_base_active`：`slot.zoom_base` 马赛克接管——**连续 body** 侧铺无缝
-///   马赛克；切换覆盖层结构只画单张整页图、不可画多片马赛克 → switch **不随本 base 降级
-///   None**，落到低于 cover 的首个在档图（中清 → 缩略，宁糊不白；overlay 是不透明遮罩、盖住
-///   body 无双影），见 `view/switch.rs::switch_body_base`；
-/// - `base = None ∧ ¬zoom_base_active`：全空（显示占位）。
+/// [`page_base_chain`] 的选择结果（continuous 与 switch 单源共享，K153）：`base` = 单张
+/// 整页底图（cover_now → cover_stale → prefetch → mid → thumb；全空 = None），`cover_now` =
+/// 当前密度封面是否在位。2026-12-07 决策（Option-1 稳定整页图过渡）：缩放显示路径整体退役
+/// zoom_base 带机制，armed 期即显示既有 base 单张链（随缩放拉伸），`page_base_chain` 不再
+/// 感知 `slot.zoom_base`、不再返回马赛克叠层标志。
+/// - `base = Some`：普通单张底（连续/切换都直接显示同一 Arc）；
+/// - `base = None`：单张链全空（真正初始加载，无 cover/prev/mid/thumb）→ 调用方显示不透明
+///   纸色占位 `placeholder_paper_bg`——合法初始态（缩放中不出现：armed 期 S5 回收早退 +
+///   `relocate_stale_zoomed_covers` 桥保证 cover/prev_cover 在槽）。
 pub(crate) struct PageBaseSel {
-    /// 单张整页底图（cover_now → [zoom_base 马赛克不用] → cover_stale → prefetch → mid →
-    /// thumb；马赛克接管时 = None）。
+    /// 单张整页底图（cover_now → cover_stale → prefetch → mid → thumb；全空 = None）。
     pub base: Option<Arc<RenderImage>>,
-    /// 当前密度封面是否在位（`tiles_layer_allowed` 的 cover_now 门 / 马赛克接管判定用）。
+    /// 当前密度封面是否在位（`tiles_layer_allowed` 的 cover_now 门）。
     pub cover_now: bool,
-    /// `slot.zoom_base` 是否非空（D2 高倍过渡活基；连续侧据此改铺马赛克）。
-    pub zoom_base_active: bool,
 }
 
 /// 页卡底图选择**全链**（D3 簇 2 单源）：把 continuous.rs `build_visible_page_cards` 的
-/// `slot_cover → prev_cover/cover_stale → prefetch_cover → mid → thumb` 选择与 **D2
-/// zoom_base 马赛克接管**判定收敛到一处——continuous 与 switch_body_base 都调用本函数，
-/// 防两路各自实现分叉（K153）。zoom_base 语义（既有 continuous 行为逐值保留）：
-/// zoom_base 非空**且当前密度 cover 缺失**时 `base = None`（马赛克接管，优先级高于
-/// cover_stale/prefetch/mid/thumb）；否则 `base` = 普通单张链。switch 对「接管」态
-/// **不再随 chain 降级 None**——落到低于 cover 的首个在档图（宁糊不白：overlay 不透明遮罩
-/// 无双影；见 `view/switch.rs::switch_body_base`）。
+/// `slot_cover → prev_cover/cover_stale → prefetch_cover → mid → thumb` 选择收敛到一处——
+/// continuous 与 switch_body_base 都调用本函数，防两路各自实现分叉（K153）。
+/// **2026-12-07 用户决策 Option-1（稳定整页图过渡）**：缩放显示路径**整体退役 zoom_base 带
+/// 机制**，`page_base_chain` 只返回单张整页底（不再感知 `slot.zoom_base`、不再有马赛克恒叠
+/// 判定）——armed 期可见页显示 base 链整页图拉伸、settle 由 `clear_zoom_bases_when_group_complete`
+/// 残留清扫旧路径遗留（band 恒空零开销）。带机制自带缺陷族（逐批 drain 重灌脉冲/缩小 grows
+/// 每帧重画/密度跳变位移/cap-EPS 振荡/马赛克恒叠盖锐封面）随之整体退役。
 pub(crate) fn page_base_chain(
     slot: &Slot,
     scale: f32,
@@ -140,29 +229,17 @@ pub(crate) fn page_base_chain(
     });
     let cover_stale = slot.prev_cover.as_ref().or(slot_cover_stale.as_ref());
     let cover_now = slot_cover.is_some();
-    let zoom_base_active = !slot.zoom_base.is_empty();
-    // 底图选择提前（本帧「同帧不混叠」门控的输入之一）：当前密度封面 → 旧密度封面拉伸兜底
-    // （prev_cover 平移过渡桥 / P1 ③ 低档在位封面）→ 空闲预取走廊封面 → 中清 → 缩略图。
-    // **zoom_base 接管**：armed 首帧把上一档真密度瓦片挪进 `zoom_base`（见 `harvest_zoom_base`），
-    // 过渡期屏显底 = 该**无缝马赛克**（密度 = 上一档 render_scale）——比 cap 4.0 的 cover_stale
-    // 更锐；此时不再让 page_base_image 选择 cover_stale/prefetch/mid/thumb（其各档 ≤4.0 密度），
-    // 故 `base = None`（连续侧改铺马赛克）。
-    let base = if zoom_base_active && slot_cover.is_none() {
-        None
-    } else {
-        page_base_image(
-            slot_cover.as_ref(),
-            cover_stale,
-            slot_prefetch.as_ref(),
-            slot.mid.as_ref(),
-            slot.thumb.as_ref(),
-        )
-    };
-    PageBaseSel {
-        base,
-        cover_now,
-        zoom_base_active,
-    }
+    // 底图选择：当前密度封面 → 旧密度封面拉伸兜底（prev_cover 平移过渡桥 / P1 ③ 低档在位
+    // 封面）→ 空闲预取走廊封面 → 中清 → 缩略图。全空 → None（初始加载纸色占位；Option-1 下
+    // armed 期由 S5 回收早退 + relocate 桥保证链非空 → 缩放过渡帧无整页空窗）。
+    let base = page_base_image(
+        slot_cover.as_ref(),
+        cover_stale,
+        slot_prefetch.as_ref(),
+        slot.mid.as_ref(),
+        slot.thumb.as_ref(),
+    );
+    PageBaseSel { base, cover_now }
 }
 
 /// 未就绪页占位底色 = **重着色后纸色**（2026-12-01 用户反馈 1）：与就绪内容**零亮度跳变**
