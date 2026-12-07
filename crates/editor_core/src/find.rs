@@ -298,6 +298,14 @@ impl FindOverlay {
 
     /// 落地一批**大档后台全扫**产物（`[`FindScanResult`]`）：匹配表 + 精确总数 + 桶画像。
     /// `total`/`buckets` 由状态 → 精确 status / 概览标尺密度画像消费。
+    ///
+    /// **匹配表整体替换**：传入的 `matches` 列表**整体替换**当前匹配表（复用 `land` 语义），
+    /// 故本入口同时承担两类落地——
+    /// - **完整落地**（导航放开全部 N）：阶段 B 收集剩余全部匹配后，把「A 前 cap 命中 +
+    ///   B 收集」的**全量列表**整体传入 → `matches.len()` = N、`step` 回绕上限自动 = N，
+    ///   F3/Enter 可遍历到第 N 处（对齐 VS Code）；
+    /// - **优雅降级**（count-only）：全量收集超 [`config::limits::FIND_FULL_COLLECT_MAX_MATCHES`]
+    ///   护栏时只传阶段 A 前 cap（200）个 → 保持「前 200 导航 + 精确 total/桶」，不撑爆内存。
     pub fn land_detailed(
         &mut self,
         buffer_version: u64,
@@ -1606,6 +1614,7 @@ fn scan_rope_literal(
     fold: Option<(u8, u8)>,
     whole_word: bool,
     cap: usize,
+    collect_limit: usize,
     start_byte: usize,
     start_row: usize,
     stop_abs: usize,
@@ -1706,7 +1715,13 @@ fn scan_rope_literal(
             let tb = (r.saturating_mul(bucket_count) / div).min(bucket_count - 1);
             buckets[tb] += 1;
             total += 1;
-            let collecting = collect_matches && cap_line_end_abs.is_none() && matches.len() < cap;
+            // 收集：未触顶时收前 `cap` 内；**触顶（cap_line_end_abs 已设）后继续收该
+            // 触顶行内全部**（`s < cap_line_end`）、上界 `collect_limit`（全量收集 =
+            // 护栏，防单行巨量命中撑破）——保证「触顶行被整行计入 total」的同时其命中
+            // 也可被全量收集（阶段 B 从触顶行之后续扫，不再缺触顶行尾部）。
+            let collecting = collect_matches
+                && matches.len() < collect_limit
+                && (cap_line_end_abs.is_none() || s < cap_line_end_abs.unwrap_or(len));
             if collecting {
                 matches.push(s..e);
             }
@@ -1776,8 +1791,9 @@ fn scan_rope_literal(
                 let tb = (r.saturating_mul(bucket_count) / div).min(bucket_count - 1);
                 buckets[tb] += 1;
                 total += 1;
-                let collecting =
-                    collect_matches && cap_line_end_abs.is_none() && matches.len() < cap;
+                let collecting = collect_matches
+                    && matches.len() < collect_limit
+                    && (cap_line_end_abs.is_none() || s < cap_line_end_abs.unwrap_or(len));
                 if collecting {
                     matches.push(s..e);
                 }
@@ -1819,6 +1835,7 @@ fn scan_rope_regex(
     matcher: &LineMatcher,
     whole_word: bool,
     cap: usize,
+    collect_limit: usize,
     start_byte: usize,
     start_row: usize,
     stop_abs: usize,
@@ -1865,7 +1882,9 @@ fn scan_rope_regex(
                 let tb = ($r.saturating_mul(bucket_count) / div).min(bucket_count - 1);
                 buckets[tb] += 1;
                 total += 1;
-                if collect_matches && cap_line_end_abs.is_none() && matches.len() < cap {
+                // 收集：正则逐整行处理 → 触顶行（cap_line_end_abs 设于整行处理之后）的
+                // 全部命中都在本行内被收（上界 `collect_limit` = 全量护栏），无行内尾部缺口。
+                if collect_matches && matches.len() < collect_limit {
                     matches.push(s..e);
                 }
             }
@@ -1980,6 +1999,45 @@ pub fn scan_contiguous_rope(
     collect_matches: bool,
     stop_at_cap: bool,
 ) -> ContiguousScanResult {
+    // 默认：收集上界 = cap（向后兼容既有语义）；全量收集调用方（find_goto 阶段 A/B）
+    // 显式传更大的护栏/余量预算，见 [`FIND_FULL_COLLECT_MAX_MATCHES`]。
+    scan_contiguous_rope_collect(
+        rope,
+        query,
+        options,
+        cap,
+        cap,
+        start_byte,
+        start_row,
+        end_byte,
+        doc_lines,
+        bucket_count,
+        no_special_fold,
+        collect_matches,
+        stop_at_cap,
+    )
+}
+
+/// [`scan_contiguous_rope`] 带 **独立收集上界** `collect_limit` 的版本：`cap` 只作
+/// `stop_at_cap` 的**触顶阈值**（landing「i/200+」的判定），`collect_limit` 是本次扫描
+/// **实际收集**的上界（全量收集 = 护栏 [`FIND_FULL_COLLECT_MAX_MATCHES`]；触顶后仍收
+/// 触顶行内全部、直到 `collect_limit`——杜绝「触顶行被整行计数但其尾部未入 matches」）。
+#[allow(clippy::too_many_arguments)]
+pub fn scan_contiguous_rope_collect(
+    rope: &Rope,
+    query: &str,
+    options: FindOptions,
+    cap: usize,
+    collect_limit: usize,
+    start_byte: usize,
+    start_row: usize,
+    end_byte: usize,
+    doc_lines: usize,
+    bucket_count: usize,
+    no_special_fold: bool,
+    collect_matches: bool,
+    stop_at_cap: bool,
+) -> ContiguousScanResult {
     let bucket_count = bucket_count.max(1);
     let len = rope.len();
     let empty_default = || ContiguousScanResult {
@@ -2025,6 +2083,7 @@ pub fn scan_contiguous_rope(
             None,
             options.whole_word,
             cap,
+            collect_limit,
             start_byte,
             start_row,
             stop_abs,
@@ -2045,6 +2104,7 @@ pub fn scan_contiguous_rope(
             Some((*lo, *hi)),
             options.whole_word,
             cap,
+            collect_limit,
             start_byte,
             start_row,
             stop_abs,
@@ -2058,6 +2118,7 @@ pub fn scan_contiguous_rope(
             &matcher,
             options.whole_word,
             cap,
+            collect_limit,
             start_byte,
             start_row,
             stop_abs,

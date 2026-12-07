@@ -318,7 +318,8 @@ fn find_no_match_enter_noop(cx: &mut TestAppContext) {
     let _ = input;
 }
 
-/// 匹配上限截断：>FIND_MATCH_CAP 匹配 → 只收集上限个数、状态截断版「i/N+」、导航限内回绕。
+/// 匹配上限截断：>FIND_MATCH_CAP 匹配 → 同步首落截断「i/N+」过渡态，随后后台**全量收集**
+/// 升级为「i/精确N」+ **全量导航**（matches.len()=N，F3/Enter 可越过 200 遍历到第 N 处）。
 #[gpui::test]
 fn find_cap_truncates_and_status(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, &"x ".repeat(6000));
@@ -326,21 +327,60 @@ fn find_cap_truncates_and_status(cx: &mut TestAppContext) {
     focus(&host, cx);
     let input = open_find(&host, cx);
     type_query(&host, cx, "x", &input);
-    let (n, cur) = cx.update(|_, cx| {
-        let e = ed.read(cx);
-        (e.test_find_state().2, e.test_find_current_range())
-    });
-    assert_eq!(n, crate::editor::find::FIND_MATCH_CAP, "达上限停止收集");
-    assert_eq!(cur, Some(0..1), "首 N 个匹配快显且首个为当前");
+    // type_query 内 settle 已泵满后台续扫：全量收集 + 精确 total 升级（「6000+」→「6000」）。
+    let n = cx.update(|_, cx| ed.read(cx).test_find_state().2);
+    assert_eq!(n, 6000, "后台全量收集后 matches.len()=精确 N（6000 处，非 200 截断）");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_current_range()),
+        Some(0..1),
+        "首个匹配为当前"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_total()),
+        Some(6000),
+        "后台续扫应升级精确 total=6000（'x' 全档出现 6000 次）"
+    );
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_find_status()),
-        format!("1/{}+", crate::editor::find::FIND_MATCH_CAP)
+        "1/6000",
+        "后台续扫后 status 显示精确 total（200+ 被取代）"
     );
-    // 导航在 0..FIND_MATCH_CAP 内回绕（从 0 向前到上限末）。
+    // 全量导航放开全部 N：连续 F3 越过 cap 200 到第 301 处（idx 300，'x'@600..601：
+    // "x "×300 = 600B，第 301 个 'x' 起点 600）——判别式：撤全量收集 → 在 200 内回绕、
+    // 落点非 600..601 → 红。
+    for _ in 0..300 {
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+    }
+    let (idx, cur) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().3, e.test_find_current_range())
+    });
+    assert_eq!(idx, Some(300), "导航越过 200 到第 301 处（idx 300）");
+    assert_eq!(cur, Some(600..601), "第 301 个命中落点 'x'@600（越 200 不截断）");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        "301/6000",
+        "越 200 后 status 仍精确 i/N（i=301）"
+    );
+    // 回退 300 步回 idx 0（反向导航同样越过 200 正常）→ 再向前一步回绕到 N-1（第
+    // 6000 处）：idx 5999、落点 'x'@11998..11999、status「6000/6000」。
+    for _ in 0..300 {
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_prev(ecx)));
+    }
+    let idx = cx.update(|_, cx| ed.read(cx).test_find_state().3);
+    assert_eq!(idx, Some(0), "反向导航 300 步回 idx 0");
     cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_prev(ecx)));
-    let last_off = (crate::editor::find::FIND_MATCH_CAP - 1) * 2;
-    let cur = cx.update(|_, cx| ed.read(cx).test_find_current_range());
-    assert_eq!(cur, Some(last_off..last_off + 1), "开头回绕到上限末");
+    let (idx, cur) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().3, e.test_find_current_range())
+    });
+    assert_eq!(idx, Some(5999), "回绕到 N-1（第 6000 处）");
+    assert_eq!(cur, Some(11998..11999), "末命中落点 'x'@11998");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        "6000/6000",
+        "回绕后 status 末位 i=N"
+    );
 }
 
 /// 文本变更失效重算：编辑后匹配表按 (buffer 版本, 查询词) 失效，导航重扫出新结果。
@@ -416,32 +456,62 @@ fn find_bar_does_not_break_scrolling(cx: &mut TestAppContext) {
     let _ = input;
 }
 
-/// 大文档（约 130k 行）匹配收集：到上限截断、状态截断版「i/N+」、不崩。
-/// 默认 `#[ignore]`（真机墙钟探针——收集墙钟在 debug 下随机器抖动，K3 只比相对值）；
-/// 常规套件用中小夹具覆盖同一逻辑（`find_cap_truncates_and_status`）。
+/// 大文档（约 130k 行）匹配收集：同步首落截断 → 后台续扫**全量收集 + 精确 total**
+/// （2026-12-07：「i/200+」只是过渡态，同步首落后由既有后台续扫补精确数 + 全量导航）、
+/// 不崩。默认 `#[ignore]`（真机墙钟探针——收集墙钟在 debug 下随机器抖动，K3 只比相对值）；
+/// 常规套件用中小夹具覆盖同一逻辑（`find_cap_truncates_and_status` +
+/// `find_mid_doc_sync_capped_background_upgrades_precise`）。
 #[gpui::test]
-#[ignore = "大文档真机墙钟探针，手动运行：只验证不崩 + 上限截断"]
+#[ignore = "大文档真机墙钟探针，手动运行：只验证不崩 + 同步首落截断→后台续扫全量+精确"]
 fn find_large_doc_ignored_cap(cx: &mut TestAppContext) {
     let lines: Vec<String> = (0..130_000)
         .map(|i| format!("log line {i} needle-{i}"))
         .collect();
-    let (host, cx) = open(cx, &lines.join("\n"));
-    let ed = ed_of(&host, cx);
+    let text = lines.join("\n");
+    drop(lines);
+    let (host, cx) = open(cx, &text);
     focus(&host, cx);
+    let ed = ed_of(&host, cx);
     let input = open_find(&host, cx);
     type_query(&host, cx, "needle", &input);
-    let (n, status) = cx.update(|_, cx| {
-        let e = ed.read(cx);
-        (e.test_find_state().2, e.test_find_status())
-    });
+    // 130k 行 ≤ 200k → 同步首落「i/200+」；type_query 内 settle 已泵满后台续扫 → 精确
+    // total + 全量收集（每行一处 needle，全量 matches.len()=130000，非 200 截断）。
+    let n = cx.update(|_, cx| ed.read(cx).test_find_state().2);
     assert_eq!(
         n,
-        crate::editor::find::FIND_MATCH_CAP,
-        "大文档命中应被上限截断"
+        130_000,
+        "大文档全量收集：matches.len()=精确 N=130000（非 200 截断）"
+    );
+    // 130k 行 ≤ 200k → 同步首落「i/200+」；type_query 内 settle 已泵满后台续扫 → 精确 total。
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_total()),
+        Some(130_000),
+        "后台续扫应升级精确 total=130000（每行一处 needle）"
     );
     assert_eq!(
-        status,
-        format!("1/{}+", crate::editor::find::FIND_MATCH_CAP)
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        "1/130000",
+        "后台续扫后 status 显示精确 total（200+ 被取代）"
+    );
+    // 全量导航越过 200：连续 F3 到 idx 300（第 301 处命中）→ 落点命中文本 = needle。
+    for _ in 0..300 {
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+    }
+    let (idx, cur) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().3, e.test_find_current_range())
+    });
+    assert_eq!(idx, Some(300), "全量导航越过 200 到第 301 处（idx 300）");
+    let cur = cur.expect("越 200 后仍应定位到当前命中");
+    assert_eq!(
+        &text[cur],
+        "needle",
+        "落点命中文本 = needle（真命中，非截断回绕）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        "301/130000",
+        "越 200 后 status 仍精确 i/N"
     );
     let _ = input;
 }
@@ -2169,11 +2239,6 @@ fn find_big_doc_density_ruler_covers_full_doc(cx: &mut TestAppContext) {
 
     let (_, vis, n, _, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
     assert!(vis && q == "test");
-    assert_eq!(
-        n,
-        crate::editor::find::FIND_MATCH_CAP,
-        "高频词命中超上限 → cap 截断"
-    );
 
     // 桶画像存在 + status 精确（全扫给精确 N，非 "200+"）。
     let (buckets, lines_n) = cx.update(|_, cx| ed.read(cx).test_find_buckets());
@@ -2184,6 +2249,11 @@ fn find_big_doc_density_ruler_covers_full_doc(cx: &mut TestAppContext) {
         .update(|_, cx| ed.read(cx).test_find_total())
         .expect("大档后台全扫应给精确总数");
     assert!(total > crate::editor::find::FIND_MATCH_CAP);
+    assert_eq!(
+        n,
+        total,
+        "B 全量收集：matches.len()=精确 total（导航放开全部 N，非 200 截断）"
+    );
     let status = cx.update(|_, cx| ed.read(cx).test_find_status());
     assert_eq!(
         status,
@@ -2312,7 +2382,7 @@ fn find_big_doc_phase_a_fast_then_b_upgrades(cx: &mut TestAppContext) {
         "A 尚未精确 total"
     );
 
-    // 泵满 → 阶段 B 升级：status「i/精确N」、桶就绪、精确 total。
+    // 泵满 → 阶段 B 升级：status「i/精确N」、桶就绪、精确 total、**全量收集**。
     cx.run_until_parked();
     let total = cx
         .update(|_, cx| ed.read(cx).test_find_total())
@@ -2325,6 +2395,28 @@ fn find_big_doc_phase_a_fast_then_b_upgrades(cx: &mut TestAppContext) {
     let (buckets, lines_n) = cx.update(|_, cx| ed.read(cx).test_find_buckets());
     assert_eq!(lines_n, rows);
     assert!(buckets.iter().any(|&h| h > 0), "B 产全档桶画像");
+    // B 全量收集：matches.len()=精确 total（导航放开全部 N，非 200 截断）。
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_state().2),
+        total,
+        "B 全量收集后 matches.len()=精确 total"
+    );
+    // 全量导航越过 200：连续 F3 到 idx 300（第 301 处命中）→ 落点命中文本 = test。
+    for _ in 0..300 {
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+    }
+    let (idx, cur) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().3, e.test_find_current_range())
+    });
+    assert_eq!(idx, Some(300), "全量导航越过 200 到第 301 处（idx 300）");
+    let cur = cur.expect("越 200 后仍应定位到当前命中");
+    assert_eq!(&text[cur], "test", "落点命中文本 = test（真命中，非截断回绕）");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        format!("301/{total}"),
+        "越 200 后 status 仍精确 i/N"
+    );
     let _ = input;
     drop(text);
 }
@@ -2426,4 +2518,298 @@ fn find_big_doc_phase_b_inflight_new_query_discards_old_b(cx: &mut TestAppContex
     assert_eq!(hl, vec![rows - 2], "命中行 = 追加 test2 的行");
     let _ = input;
     drop(text);
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-07 delta：中档 ≤200k 行同步路径命中超 cap → 复用既有后台续扫升级精确 total/桶
+// （「200+」永远是过渡态）。判别式 = 撤「同步分支 capped → start_find_background」→
+// 泵满后仍停在「i/200+」→ 红。
+// ---------------------------------------------------------------------------
+
+/// 中档文档（≤200k 行、原走**同步**路径）命中超 cap：同步先落地「1/200+」过渡态，随后
+/// 复用既有后台续扫（`start_find_background`）升级「1/精确N」+ 桶标尺——用户实际 156k
+/// 行档的缩样（5k 行 × 每 10 行一处 test ≈ 500 命中）。同步首落不闪「扫描中…」。
+#[gpui::test]
+fn find_mid_doc_sync_capped_background_upgrades_precise(cx: &mut TestAppContext) {
+    let rows = 5_000usize;
+    let text = big_doc_text(rows, 10); // ~500 命中 > cap(200)；行数 ≤ 200k → 同步路径
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("test", window, scx));
+    });
+    settle(cx);
+    // 同步首落 + 起后台续扫（探针固定驱动；此刻未 pump → 后台阶段 A/B 尚未落地）。
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+
+    // 同步首落「i/200+」过渡态：cap 截断 200 命中、无精确 total（不得闪「扫描中…」）。
+    let (_, vis, n, _, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert!(vis && q == "test");
+    assert_eq!(n, crate::editor::find::FIND_MATCH_CAP, "同步 cap 截断收集 200 命中");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        format!("1/{}+", crate::editor::find::FIND_MATCH_CAP),
+        "同步首落显示「i/200+」过渡态（不闪「扫描中…」）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_total()),
+        None,
+        "同步首落尚未精确 total"
+    );
+
+    // 泵后台续扫 → 阶段 B 升级：「1/精确N」+ 全档桶画像 + **全量收集**。
+    cx.run_until_parked();
+    let total = cx
+        .update(|_, cx| ed.read(cx).test_find_total())
+        .expect("后台续扫应升级精确 total");
+    assert_eq!(total, rows / 10, "精确 total = 全档真实命中数");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        format!("1/{total}"),
+        "后台续扫后 status 显示精确 total（200+ 被取代）"
+    );
+    let (buckets, lines_n) = cx.update(|_, cx| ed.read(cx).test_find_buckets());
+    assert_eq!(lines_n, rows, "桶画像覆盖全档行数");
+    assert!(buckets.iter().any(|&h| h > 0), "后台续扫产全档桶画像");
+    // B 全量收集：matches.len()=精确 total（导航放开全部 N，非 200 截断；判别式：
+    // 撤全量收集（count-only）→ 此处 n 仍为 200 → 红）。
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_state().2),
+        total,
+        "B 全量收集后 matches.len()=精确 total"
+    );
+    // 全量导航越过 200：连续 F3 到 idx 300（第 301 处命中）→ 落点命中文本 = test。
+    for _ in 0..300 {
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+    }
+    let (idx, cur) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().3, e.test_find_current_range())
+    });
+    assert_eq!(idx, Some(300), "全量导航越过 200 到第 301 处（idx 300）");
+    let cur = cur.expect("越 200 后仍应定位到当前命中");
+    assert_eq!(&text[cur], "test", "落点命中文本 = test（真命中，非截断回绕）");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        format!("301/{total}"),
+        "越 200 后 status 仍精确 i/N"
+    );
+    let _ = input;
+    drop(text);
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-07 delta 2：后台续扫从「只计 total/桶」升级为「**收集剩余全部匹配** + 全量
+// 落地 + 导航放开全部 N」（对齐 VS Code）。全量收集有 `FIND_FULL_COLLECT_MAX_MATCHES`
+// 护栏，超限优雅降级为「前 200 导航 + 精确 total/桶」（本测试）。
+// 判别式 = 撤全量收集（count-only）→ 导航越 200 处红（见 `find_mid_doc_...` /
+// `find_cap_truncates_and_status`）；撤降级分支（恒全量收集）→ matches 超护栏红。
+// ---------------------------------------------------------------------------
+
+/// 全量收集护栏（`FIND_FULL_COLLECT_MAX_MATCHES`）：病态高频词命中 > 护栏 → **优雅
+/// 降级**——保持「前 200 导航 + 精确 total/桶」（count-only，matches 不撑破内存），
+/// 不收集全量；整档标尺（桶画像）仍覆盖全档。
+/// 判别红：撤降级分支（恒全量收集）→ 60 万命中全进 matches（内存无界）→ 红。
+#[gpui::test]
+fn find_full_collect_guard_degrades_preserves_front_and_count(cx: &mut TestAppContext) {
+    // 1000 行 × 每行 600 个 "test" = 600,000 命中 > 护栏 500,000；行数 ≤ 200k → 同步路径。
+    let rows = 1_000usize;
+    let hits_per_row = 600usize;
+    let text = vec!["test".repeat(hits_per_row); rows].join("\n");
+    let total_hits = rows * hits_per_row; // 600_000
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "test", &input); // settle 泵满后台全量收集 → 超护栏降级
+
+    let n = cx.update(|_, cx| ed.read(cx).test_find_state().2);
+    assert_eq!(
+        n,
+        crate::editor::find::FIND_MATCH_CAP,
+        "降级：matches 保持前 200 导航（超护栏不收集全量）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_total()),
+        Some(total_hits),
+        "降级仍给精确 total=600000（count-only）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        "1/600000",
+        "降级 status 显示精确 total（非 200+）"
+    );
+    // 降级导航仍在前 200 内回绕（0 向前 → idx 199；不得放开到 599999）。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_prev(ecx)));
+    let idx = cx.update(|_, cx| ed.read(cx).test_find_state().3);
+    assert_eq!(
+        idx,
+        Some(crate::editor::find::FIND_MATCH_CAP - 1),
+        "降级导航限前 200 回绕"
+    );
+    // 降级仍产整档桶画像（标尺覆盖全档）。
+    let (buckets, lines_n) = cx.update(|_, cx| ed.read(cx).test_find_buckets());
+    assert_eq!(lines_n, rows, "降级仍覆盖全档行数");
+    assert!(buckets.iter().any(|&h| h > 0), "降级仍产全档桶画像");
+    let _ = input;
+    drop(text);
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-07 delta 3（评审 NIT/ISSUE-LOW 修正 1+2）：落地前的内容选择 take 裁决。
+// 修正 1（A 落地）：触顶行本身命中 >200 时 `part.matches` 已按收集上界收满触顶行尾部
+// （可达护栏 500k），A 只落前 cap 200（status「i/200+」与 step 上限一致；全量保留在
+// part 供 B 全量/降级落地）。判别红 = 撤 A 的 `take(cap)` → A 落地 matches.len()=250 > cap。
+// ---------------------------------------------------------------------------
+
+/// P5 判别式·A 落地限前 cap：行 0 = 250 个 "test"（触顶行本身命中 >200），阶段 A 早停
+/// 落地「i/200+」时必须只收前 200（触顶行尾部不得泄进执行匹配表——否则 status「i/200+」
+/// 与 step 回绕上限 matches.len()=250 不一致）；全量 `part.matches`（含触顶行尾部）仍由
+/// 阶段 B 完整收集 + 精确 total 升级（>= 250 + 稀疏行命中）。
+#[gpui::test]
+fn find_big_doc_phase_a_takes_cap_when_top_line_over_cap(cx: &mut TestAppContext) {
+    let rows = 400_000usize; // > 200k → 直接走大档后台（A 先落地、B 续扫数百 tick 才完成）
+    let every = 7usize;
+    let top_hits = 250usize; // 行 0：250 个 "test"，单行命中 > cap(200)
+    let mut text = format!("{}\n", "test ".repeat(top_hits));
+    let rest_hits = (rows + every - 1) / every;
+    text.push_str(&big_doc_text(rows, every));
+    let total_hits = top_hits + rest_hits;
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("test", window, scx));
+    });
+    settle(cx); // 查询词进状态
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx)); // 起两阶段
+    });
+
+    // 阶段 A 毫秒早停落地「i/200+」→ 此刻 matches.len() 必须 = cap 200（触顶行走尾部
+    // 尾收不得泄进 A 的落地匹配表）。判别红：撤 A `take(cap)` → 此处 n=250 > cap。
+    let cap_plus = format!("1/{}+", crate::editor::find::FIND_MATCH_CAP);
+    let a_seen = tick_until_status(cx, &ed, &cap_plus, 3000);
+    assert!(a_seen, "阶段 A 应先进落地「i/200+」（常见词毫秒早停）");
+    let (_, vis, n, _, _) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert!(vis, "A 落地即可见");
+    assert_eq!(
+        n,
+        crate::editor::find::FIND_MATCH_CAP,
+        "A 落地只收前 cap 200（触顶行 250 命中尾部不得泄进 matches）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        cap_plus,
+        "A 状态「i/200+」与 step 上限（前 200）一致"
+    );
+
+    // 泵满 → 阶段 B 从 `part` 全量收集（含触顶行尾部）+ 精确 total 升级。
+    cx.run_until_parked();
+    let total = cx
+        .update(|_, cx| ed.read(cx).test_find_total())
+        .expect("B 应升级精确 total");
+    assert_eq!(total, total_hits, "精确 total = 行 0 250 + 稀疏行命中");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_state().2),
+        total,
+        "B 全量收集后 matches.len()=精确 total（含触顶行尾部，A 未丢全量）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        format!("1/{total}"),
+        "B 升级精确 total"
+    );
+    // 全量导航越过 200 到第 301 处 → 落点命中文本 = test。
+    for _ in 0..300 {
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+    }
+    let (idx, cur) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().3, e.test_find_current_range())
+    });
+    assert_eq!(idx, Some(300), "全量导航越过 200 到第 301 处（idx 300）");
+    let cur = cur.expect("越 200 后仍应定位到当前命中");
+    assert_eq!(&text[cur], "test", "落点命中文本 = test（真命中，非截断回绕）");
+    let _ = input;
+    drop(text);
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-07 delta 3（修正 2）：稀有词分支 + 末行无尾换行 + 单行命中 >cap（≤ 护栏）
+// 的场景——`at_cap` 不在阶段 1 置位（cap 首个越过发生在无 `\n` 尾行、走正则逐行尾
+// 处理、整行计数后不判 cap）→ 落入稀有词分支（非两阶段 B）：一次性全量 `land_detailed`
+// （matches.len()=N + 精确 total/桶 + 全量导航）。
+// 判别红 = 若 `at_cap` 误置 → 走两阶段 B（A 落「i/200+」再分块续扫），不落入本分支
+// （可见态/观感差异）。真正 > 护栏（500k）的稀有词尾行降级「前 200 + count-only」由
+// 代码审查 + 注释标注（见 find_goto 稀有词分支裁决；不必造 60 万命中单行夹具）。
+// ---------------------------------------------------------------------------
+
+/// 修正 2·稀有词分支可及性 + 全量落地：正则 + 末行无尾换行 + 单行命中 >cap（300）但
+/// ≤ 护栏——`at_cap=false` → 稀有词分支（非两阶段 B），一次性全量落地：
+/// matches.len()=精确 N、status「i/精确N」、导航放开全部 N（F3 可到第 N 处）。
+#[gpui::test]
+fn find_rare_word_last_line_no_newline_over_cap_full_lands(cx: &mut TestAppContext) {
+    // 前 3 行各 1 个 "a"（<cap）+ 末行无尾换行 300 个 "a" = 303 命中（>cap ≤ 护栏）。
+    let last_line_hits = 300usize;
+    let text = format!("a\na\na\n{}", "a".repeat(last_line_hits)); // 6B 前缀 + 300B 尾行
+    let total_hits = 3 + last_line_hits; // 303
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+    cx.update(|_, cx| {
+        ed.update(cx, |e, ecx| e.test_find_toggle_regex(ecx)); // 正则路径（逐行尾处理）
+    });
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("a", window, scx));
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+    cx.run_until_parked(); // 泵满后台单飞 → 稀有词分支一次落地
+
+    let (_, vis, n, cur, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert!(vis && q == "a");
+    assert_eq!(
+        n, total_hits,
+        "稀有词分支全量落地：matches.len()=精确 N（末行单行 300 命中全收）"
+    );
+    assert_eq!(cur, Some(0), "首个匹配为当前");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_total()),
+        Some(total_hits),
+        "稀有词分支给精确 total"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        format!("1/{total_hits}"),
+        "status i/精确N"
+    );
+    // 字节演算（K143）：前缀 "a\na\na\n" = 6B（a@0,2,4 + \n@1,3,5）；尾行起 @6、300 个 'a'
+    // 落 6..306。匹配升序：idx 0..2 = 前三行 'a'，idx ≥ 3 = 尾行（idx i → 起点 6+(i-3)）。
+    // 末命中 idx 302 → 起点 6+299=305..306。全量导航到第 N 处：F3 连续 total_hits-1 次。
+    for _ in 0..(total_hits - 1) {
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+    }
+    let (idx, cur) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().3, e.test_find_current_range())
+    });
+    assert_eq!(idx, Some(total_hits - 1), "导航放开全部 N（至第 N 处）");
+    assert_eq!(cur, Some(305..306), "末命中落点 = 末行末 'a'（字节 305）");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        format!("{total_hits}/{total_hits}"),
+        "回绕到末位 i=N"
+    );
+    let _ = input;
 }

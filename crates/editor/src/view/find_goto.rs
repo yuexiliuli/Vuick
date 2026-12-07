@@ -479,6 +479,14 @@ impl CodeEditor {
         self.find.land(ver, query, matches, capped, true);
         self.reveal_current_find();
         cx.notify();
+        // 同步首落命中仍超上限（`capped`）→ 复用既有后台续扫把精确 total/桶补上，使
+        // 「i/200+」只是过渡态。`start_find_background` 自带 `find_async_inflight` 单飞
+        // 守卫（幂等：已有循环在跑则其因 epoch 已变用最新快照重跑），且**不碰 `scanning`**
+        // ——已落地的「i/200+」保持可见直到后台阶段 B `land_detailed` 覆写精确数，无
+        // 「扫描中…」回闪；阶段 A 早停收前 cap + 阶段 B 只计 total/桶，毫秒级后台无阻塞。
+        if capped {
+            self.start_find_background(cx);
+        }
     }
 
     /// 起一轮**大档后台 find 扫描**单飞循环（镜像 `refresh_fold_brackets` 的同款姿势），
@@ -491,8 +499,11 @@ impl CodeEditor {
     ///   触发一次惰性 `rope_no_special_fold` 探针（memo 键 `(id, version)`，编辑/换文档
     ///   失效）；每次 query 不再物化/持有整份文本；
     /// - **常见词两阶段观感**：阶段 1 后台单遍扫集满 cap 即回主线程落地「i/200+」（毫秒
-    ///   可见），阶段 2 从停点按字节分块续扫 只补精确 total/桶（每块回主线程查代际，
-    ///   可及时响应新词），扫到 EOF 后 `land_detailed` 升级「i/精确N」+ 标尺桶密度；
+    ///   可见），阶段 2 从停点按字节分块续扫到 EOF **收集剩余全部匹配 + 精确 total/桶**
+    ///   （每块回主线程查代际，可及时响应新词），扫到 EOF 后 `land_detailed` **完整落地**
+    ///   ——全量 matches 整体替换 → 导航放开全部 N（F3/Enter 可遍历到第 N 处，对齐 VS Code）；
+    ///   全量收集有 [`config::limits::FIND_FULL_COLLECT_MAX_MATCHES`] 护栏，超限优雅降级
+    ///   为「前 200 导航 + 精确 total/桶」（count-only）；
     /// - **稀有词**：命中 < cap → 阶段 1 即扫到 EOF，一次性 `land_detailed`
     ///   （matches + 精确 total + 桶画像）；
     /// - **字节恒等**：字面量走块内 memmem/ByteFold、跨块接缝窗口；正则走逐 `\n` 段跨块
@@ -606,17 +617,21 @@ impl CodeEditor {
                     cap: Some(cap),
                 };
 
-                // —— 阶段 1：rope chunk 零拷贝整档扫（collect 前 cap + 行/桶簿记；后台）——
+                // —— 阶段 1：rope chunk 零拷贝整档扫（collect 前 cap + 行/桶簿记；后台。
+                // 收集上界 = 全量护栏（`collect_limit`），触顶行尾部也一并收集，杜绝
+                // 「触顶行被整行计数但尾部未入 matches」——阶段 2 从触顶行之后续扫时
+                // 不再缺尾部，全量收集才完整）——
                 let part = {
                     let rope = rope.clone();
                     let query = query.clone();
                     cx.background_executor()
                         .spawn(async move {
-                            crate::editor::find::scan_contiguous_rope(
+                            crate::editor::find::scan_contiguous_rope_collect(
                                 &rope,
                                 &query,
                                 options,
-                                cap,
+                                cap, // 触顶阈值（landing「i/200+」判定）
+                                config::limits::FIND_FULL_COLLECT_MAX_MATCHES, // 收集上界 = 护栏
                                 0,
                                 0,
                                 rope_len,
@@ -639,17 +654,49 @@ impl CodeEditor {
                     }
                     if part.at_cap {
                         // 常见词命中超 cap：先落地「i/200+」（毫秒可见），精确 total/桶
-                        // 由阶段 2 扫到 EOF 后 `land_detailed` 升级。
+                        // 由阶段 2 扫到 EOF 后 `land_detailed` 升级。**只落前 cap 个**——
+                        // 触顶行本身命中 >200 时 `part.matches` 已按收集上界（护栏
+                        // `collect_limit`）收满触顶行尾部（可达 500k）：整体落地会让
+                        // `matches.len()` 破 cap 而 status 硬编码「i/200+」、step 回绕于
+                        // matches.len()（与「200+」语义不一致）。`take(cap)` 使 status/
+                        // 导航一致地限前 200；**全量 `part.matches` 仍保留在 `part`** 供
+                        // 阶段 2 全量/降级落地（见下 `all_matches = part.matches.clone()`）。
+                        let stage_a_front = part
+                            .matches
+                            .iter()
+                            .take(cap)
+                            .cloned()
+                            .collect::<Vec<_>>();
                         this.find
-                            .land(ver, query.clone(), part.matches.clone(), true, true);
+                            .land(ver, query.clone(), stage_a_front, true, true);
                         this.reveal_current_find();
                         cx.notify();
                     } else {
-                        // 稀有词：阶段 1 已扫到 EOF → 一次性落地完整结果。
+                        // 稀有词：阶段 1 已扫到 EOF → 一次性落地完整结果。**同款护栏裁决**
+                        // （镜像阶段 2 的 `collect_all`）：正则 + 末行无尾换行等场景下
+                        // `at_cap` 不会在阶段 1 置位（cap 首个越过发生在无 `\n` 尾行、走
+                        // 正则逐行尾处理、整行计数后不判 cap），但 `collect_limit` 已把
+                        // `part.matches` 截断到护栏（500k）而 `part.total` 继续计到
+                        // >护栏——直接全量落地会 status「i/600000」而 step 回绕于
+                        // matches.len()=500k、末 10 万不可达，绕过「降级前 200」声明。
+                        // 与阶段 2 同条件：`total > 护栏` → 降级 `take(cap)`（count-only：
+                        // 前 200 导航 + 精确 total/桶）；否则全量落地。
+                        let collect_all =
+                            part.total <= config::limits::FIND_FULL_COLLECT_MAX_MATCHES;
+                        let degraded_matches = part
+                            .matches
+                            .iter()
+                            .take(cap)
+                            .cloned()
+                            .collect::<Vec<_>>();
                         this.find.land_detailed(
                             ver,
                             query.clone(),
-                            part.matches.clone(),
+                            if collect_all {
+                                part.matches.clone() // 全量：matches.len()=N，全量导航
+                            } else {
+                                degraded_matches // 降级：前 200 导航 + 精确 total/桶
+                            },
                             part.total > cap,
                             part.total,
                             part.buckets.clone(),
@@ -670,8 +717,13 @@ impl CodeEditor {
                     Step::Continue => {}
                 }
 
-                // —— 阶段 2：从阶段 1 停点续扫到 EOF（只计 total/桶；按字节分块，
-                // 每块回主线程查代际 + 关条守卫 —— 新 query 可在块间打断）——
+                // —— 阶段 2：从阶段 1 停点续扫到 EOF（**收集剩余全部匹配** + 精确
+                // total/桶；按字节分块，每块回主线程查代际 + 关条守卫 —— 新 query 可在
+                // 块间打断）。全量收集有 [`config::limits::FIND_FULL_COLLECT_MAX_MATCHES`]
+                // 护栏：每块只收「余下预算」个匹配（`scan_contiguous_rope` 的 cap 即预算，
+                // 收满只停收集、仍续计 total/桶），扫到 EOF 后按「精确 total 是否超护栏」
+                // 二选一落地（见下）——
+                let mut all_matches = part.matches.clone(); // A 前 cap 命中 + B 收集的并集
                 let mut total = part.total;
                 let mut buckets = part.buckets.clone();
                 let mut next_byte = part.next_byte;
@@ -681,6 +733,11 @@ impl CodeEditor {
                         break;
                     }
                     let to = (next_byte + B_CHUNK_BYTES).min(rope_len);
+                    // 剩余收集预算 = 护栏 − 已收集；预算耗尽（病态词）→ 后续块只计不收集。
+                    let remaining =
+                        config::limits::FIND_FULL_COLLECT_MAX_MATCHES
+                            .saturating_sub(all_matches.len());
+                    let collect = remaining > 0;
                     let seg = {
                         let rope = rope.clone();
                         let query = query.clone();
@@ -690,19 +747,20 @@ impl CodeEditor {
                                     &rope,
                                     &query,
                                     options,
-                                    cap,
+                                    if collect { remaining } else { 0 },
                                     next_byte,
                                     next_row,
                                     to,
                                     doc_lines,
                                     crate::editor::find::FIND_BUCKETS,
                                     no_special_fold,
-                                    false, // collect_matches：不收集（已有前 cap 命中）
-                                    false, // stop_at_cap：全扫本段
+                                    collect, // 收集剩余全部匹配（预算内）；耗尽后只计 total/桶
+                                    false,   // stop_at_cap：全扫本段
                                 )
                             })
                             .await
                     };
+                    all_matches.extend(seg.matches); // 预算用尽时 seg.matches 为空（只计不收集）
                     total += seg.total;
                     for (i, &v) in seg.buckets.iter().enumerate() {
                         buckets[i] += v;
@@ -727,8 +785,12 @@ impl CodeEditor {
                         Step::Continue => {}
                     }
                 }
-                // 扫到 EOF → 落地最终结果（代际+关条守卫后提交）：常见词 = 精确 total/桶
-                // 升级到已展示的「i/200+」之上；`land_detailed` 覆写（land 已清 total/桶）。
+                // 扫到 EOF → 落地最终结果（代际+关条守卫后提交）——
+                // - 精确 total ≤ 护栏 → **完整落地**：`land_detailed` 以「A+B 全量 matches」
+                //   整体替换 matches → `matches.len()` = N、导航 wrap 上限自动 = N
+                //   （F3/Enter 可遍历到第 N 处，>200 不再截断）+ 精确 total/桶；
+                // - total > 护栏（病态高频词）→ **优雅降级**：只传阶段 A 前 200 个 +
+                //   精确 total/桶（count-only，同上轮实现），不收集全量 → 不撑爆内存。
                 let fin = this
                     .update(cx, |this, cx| {
                         if epoch != this.find.scan_epoch {
@@ -738,10 +800,24 @@ impl CodeEditor {
                             this.find_async_inflight = false;
                             return Step::Finish;
                         }
+                        let collect_all =
+                            total <= config::limits::FIND_FULL_COLLECT_MAX_MATCHES;
+                        // 降级分支截断回「前 cap 个」（阶段 A 已含触顶行尾部 >cap，见
+                        // `scan_contiguous_rope_collect` 的 collect_limit）：导航保持前 200。
+                        let degraded_matches = part
+                            .matches
+                            .iter()
+                            .take(cap)
+                            .cloned()
+                            .collect::<Vec<_>>();
                         this.find.land_detailed(
                             ver,
                             query.clone(),
-                            part.matches.clone(),
+                            if collect_all {
+                                all_matches // 全量：matches.len()=N → 导航放开全部
+                            } else {
+                                degraded_matches // 降级：前 200 导航 + 精确 total/桶
+                            },
                             total > cap,
                             total,
                             buckets,

@@ -8,6 +8,13 @@ pub const EDITOR_WRAP_MAX_LINES: usize = 30_000;
 /// [`FOLD_CANDIDATE_FULL_MAX_LINES`]（200k）同量级：≤ 此档的空扫毫秒级、同步
 /// 保持现状逐字节不变（零回归）；越过即后台 + 代际合并（只服务最新 query）。
 pub const FIND_ASYNC_MAX_LINES: usize = 200_000;
+/// find 后台**全量收集匹配**的上限（「导航覆盖全部 N 次命中」的内存护栏）：后台续扫
+/// 从停点**收集剩余全部匹配**的过程中，收集到的匹配数超过此值 → **优雅降级**为
+/// 「前 [`FIND_MATCH_CAP`]（200）导航 + 精确 total/桶画像」（count-only，不收集全量）
+/// ——病态高频词（如单字母 "e" 全档几十万处）不撑爆内存，仍给精确计数与整档标尺。
+/// 取 500_000：`Vec<Range<usize>>`（Range = 两 × usize = 16B）≈ 8MB，远低于大档
+/// 缓存预算，且覆盖绝大多数真实查询（用户场景数十万命中内都能全量导航到第 N 处）。
+pub const FIND_FULL_COLLECT_MAX_MATCHES: usize = 500_000;
 /// 编辑区内「**全部替换**」的**后台化阈值**：文档行数**超过**该值时，「全部替换」
 /// 整链（匹配收集 + 替换产物构建 + undo 文本）下沉后台线程，主线程只做 O(1) 整树
 /// Rope 交换提交（见 `find_goto::start_replace_all_background`）。
