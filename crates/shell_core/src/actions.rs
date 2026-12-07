@@ -62,6 +62,12 @@ impl AppModel {
     pub fn make_tab(&mut self, host: &dyn AppHost, cx: &mut App) -> usize {
         // 自研编辑器组件：创建即空文档；语法高亮语言在打开文件时 set_language。
         let editor = cx.new(|cx| editor::CodeEditor::new(cx));
+        // 概览标尺运行时开关：构造期灌入当前模型值（新标签初值正确；toggle/设置导入后
+        // 已打开标签靠宿主渲染期推送覆盖，见 panes.rs `set_font_override` 同款）。
+        editor.update(cx, |ed, _| ed.set_overview_ruler(self.overview_ruler));
+        // 编辑区代码标题吸顶运行时开关：同样构造期播种当前模型值（与上面的
+        // overview_ruler 平行；toggle/导入后已打开标签靠渲染期推送覆盖）。
+        editor.update(cx, |ed, _| ed.set_sticky_scroll(self.editor_sticky_scroll));
         // 编辑内容被修改 → 置脏 + 同步内容/行列缓存 + 预览增量入口。
         let edit_sub = host.subscribe_editor(&editor, cx);
 
@@ -626,6 +632,12 @@ impl AppModel {
             // 「阅读面钉标题」随其它偏好一并落盘（否则一次字号/主题保存就把它重置
             // 回默认开；collect_prefs 是持久化唯一口径）。
             md_sticky_scroll: Some(self.md_sticky_scroll),
+            // 「概览标尺」随其它偏好一并落盘（否则一次字号/主题保存就把它重置回默认
+            // 开；collect_prefs 是持久化唯一口径）。
+            overview_ruler: Some(self.overview_ruler),
+            // 「编辑区代码标题吸顶」随其它偏好一并落盘（否则一次字号/主题保存就把它
+            // 重置回默认开；collect_prefs 是持久化唯一口径）。
+            editor_sticky_scroll: Some(self.editor_sticky_scroll),
             // 媒体打开位置两个开关随其它偏好一并落盘（否则一次字号/主题保存就把开关重置
             // 回默认开；collect_prefs 是持久化唯一口径）。
             media_new_window: Some(self.media_new_window),
@@ -839,5 +851,53 @@ mod tests {
         assert_eq!(prefs.md_sticky_scroll, Some(true), "开 → 落盘 Some(true)");
         let back = config::user::UserPrefs::from_json_value(&prefs.to_json_value());
         assert_eq!(back.md_sticky_scroll, Some(true), "collect_prefs → JSON → 读回一致");
+    }
+
+    /// 「概览标尺」开关 collect_prefs 汇总往返：默认开（对齐
+    /// `config::layout::OVERVIEW_RULER`）；显式关/开 → `collect_prefs` 以 `Some(..)` 落盘
+    /// 防清空（撤掉 `Some(self.overview_ruler)` 一行 → 本断言红）；经 `to_json_value` /
+    /// `from_json_value` 往返值一致（与 config 侧 roundtrip 互补，本测试覆盖模型 → prefs 面）。
+    #[test]
+    fn overview_ruler_collect_prefs_roundtrip() {
+        let host = PrefsHost;
+        // 默认开。
+        let m = AppModel::default();
+        assert_eq!(
+            m.overview_ruler,
+            config::layout::OVERVIEW_RULER,
+            "模型默认 = 概览标尺单一真值"
+        );
+        assert_eq!(m.collect_prefs(&host).overview_ruler, Some(true), "默认开 → 落盘 Some(true)");
+        // 显式关 → 落盘 Some(false) 且往返一致；toggle 幂等核心（关→开→关）在 shell 侧测试。
+        let mut off = AppModel::default();
+        off.overview_ruler = false;
+        let prefs = off.collect_prefs(&host);
+        assert_eq!(prefs.overview_ruler, Some(false), "关 → 落盘 Some(false)");
+        let back = config::user::UserPrefs::from_json_value(&prefs.to_json_value());
+        assert_eq!(back.overview_ruler, Some(false), "collect_prefs → JSON → 读回一致");
+    }
+
+    /// 「编辑区代码标题吸顶」开关 collect_prefs 汇总往返：默认开（对齐
+    /// `config::layout::STICKY_SCROLL`）；显式关/开 → `collect_prefs` 以 `Some(..)` 落盘
+    /// 防清空（撤掉 `Some(self.editor_sticky_scroll)` 一行 → 本断言红）；经 `to_json_value` /
+    /// `from_json_value` 往返值一致（与 config 侧 roundtrip 互补，本测试覆盖模型 → prefs 面）。
+    #[test]
+    fn editor_sticky_scroll_collect_prefs_roundtrip() {
+        let host = PrefsHost;
+        // 默认开。
+        let m = AppModel::default();
+        assert_eq!(
+            m.editor_sticky_scroll,
+            config::layout::STICKY_SCROLL,
+            "模型默认 = 编辑区 Sticky Scroll 单一真值"
+        );
+        assert_eq!(m.collect_prefs(&host).editor_sticky_scroll, Some(true), "默认开 → 落盘 Some(true)");
+        // 显式关 → 落盘 Some(false) 且往返一致；toggle 幂等核心（关→开→关）在 shell 侧测试。
+        let mut off = AppModel::default();
+        off.editor_sticky_scroll = false;
+        let prefs = off.collect_prefs(&host);
+        assert_eq!(prefs.editor_sticky_scroll, Some(false), "关 → 落盘 Some(false)");
+        let back = config::user::UserPrefs::from_json_value(&prefs.to_json_value());
+        assert_eq!(back.editor_sticky_scroll, Some(false), "collect_prefs → JSON → 读回一致");
     }
 }

@@ -1434,6 +1434,43 @@ fn overview_ruler_marks_find_hits(cx: &mut TestAppContext) {
     let _ = input;
 }
 
+/// 概览标尺**运行时开关**判别式（撤 `self.overview_ruler` 检查或撤 `set_overview_ruler`
+/// → 红）：默认种子 = 开（既有 `overview_ruler_marks_find_hits` 仍绿）；运行时
+/// `set_overview_ruler(false)` → 同一命中态下标记为空 Vec；再 `set_overview_ruler(true)`
+/// → 恢复非空。等价于查看菜单「概览标尺」开关切到编辑器后的渲染效果。
+#[gpui::test]
+fn overview_ruler_off_clears_marks_and_back(cx: &mut TestAppContext) {
+    // 22 行；行 {7,14,21} 含 "needle"。
+    let mut lines: Vec<String> = (0..=21).map(|i| format!("line{i}")).collect();
+    lines[7].push_str(" needle");
+    lines[14].push_str(" needle");
+    lines[21].push_str(" needle");
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+
+    let ed = ed_of(&host, cx);
+
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "needle", &input);
+
+    // 默认种子 = 开：命中态下标记非空。
+    let markers: Vec<ui::scrollbar::ScrollbarMarker> =
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_overview_markers(ecx)));
+    assert!(!markers.is_empty(), "默认概览标尺应开启 → 命中标记非空");
+    // 运行时关闭 → 同一命中态下清空（判别式：撤 `self.overview_ruler` 检查或撤 setter → 红）。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_overview_ruler(false)));
+    let empty: Vec<ui::scrollbar::ScrollbarMarker> =
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_overview_markers(ecx)));
+    assert_eq!(empty, Vec::new(), "set_overview_ruler(false) → 命中标记清空");
+    // 再开 → 恢复非空（判别式：setter 无效果 = 开不回 → 红）。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_overview_ruler(true)));
+    let back: Vec<ui::scrollbar::ScrollbarMarker> =
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_overview_markers(ecx)));
+    assert_eq!(back.len(), 3, "set_overview_ruler(true) → 3 个命中标记恢复");
+    let _ = input;
+}
+
 // ---------------------------------------------------------------------------
 // 大档后台化 + 全文桶密度标尺（2026-12-05；需求：查词不卡死 + 高频词标尺覆盖全档）
 //

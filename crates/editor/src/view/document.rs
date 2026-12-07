@@ -54,6 +54,8 @@ impl CodeEditor {
             row_cache: RowCache::default(),
             row_width_cache: RowWidthCache::default(),
             wrap: false,
+            overview_ruler: config::layout::OVERVIEW_RULER,
+            sticky_scroll: config::layout::STICKY_SCROLL,
             wrap_index: crate::editor::wrap::WrapIndex::new(),
             wrap_width_px: 0.,
             wrap_overflow_px: 0.,
@@ -701,6 +703,20 @@ impl CodeEditor {
         // 断行缓存按档失效（断行结果按档失效）。
         self.wrap_cache.clear();
         // 渲染（段表/窗口/量程随 `scroll_item_count` 在下一帧自动改观）。
+    }
+
+    /// 概览标尺（find 命中轨道标记）运行时开关。默认 `config::layout::OVERVIEW_RULER`；
+    /// 宿主面板渲染期逐帧推送模型值。无需失效——`overview_markers`/`ruler_markers` 每
+    /// 渲染帧从 find 状态现算，无按开关缓存的键。
+    pub fn set_overview_ruler(&mut self, enable: bool) {
+        self.overview_ruler = enable;
+    }
+
+    /// 编辑区代码标题吸顶（Sticky Scroll）运行时开关。默认 `config::layout::STICKY_SCROLL`；
+    /// 宿主面板渲染期逐帧推送模型值。无需失效——`compute_sticky_chain` 每渲染帧现算
+    /// （关 → 空链 → 钉头消失/滚动量程归位），无按开关缓存的键。
+    pub fn set_sticky_scroll(&mut self, enable: bool) {
+        self.sticky_scroll = enable;
     }
 
     /// A1 WordWrap：**行数/折叠结构变化**后重同步段表——按「折叠后可视行」逐行重新

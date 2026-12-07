@@ -84,7 +84,17 @@ impl EditorApp {
         let editor = self.model.borrow().tabs[self.model.borrow().active_tab].payload.editor.clone();
         // 字号覆盖（用户 Ctrl+=/- 调节；None=主题默认）。渲染时由 CodeEditor 自身读取。
         let font_size = self.model.borrow().font_size;
-        editor.update(cx, |ed, _| ed.set_font_override(Some(font_size)));
+        // 概览标尺运行时开关：宿主渲染期逐帧把模型值推给活动编辑器（toggle/设置导入后
+        // 已打开标签即时生效的唯一机制——每个被渲染标签每帧取最新模型值，无需全表广播）。
+        let overview_ruler = self.model.borrow().overview_ruler;
+        // 编辑区代码标题吸顶运行时开关：与概览标尺同一渲染期推送姿势（toggle/导入后
+        // 已打开标签下一帧钉头链/量程按开关重建）。
+        let editor_sticky_scroll = self.model.borrow().editor_sticky_scroll;
+        editor.update(cx, |ed, _| {
+            ed.set_font_override(Some(font_size));
+            ed.set_overview_ruler(overview_ruler);
+            ed.set_sticky_scroll(editor_sticky_scroll);
+        });
         let mut el = div()
             .id("editor-area")
             .debug_selector(|| "editor-area".into())

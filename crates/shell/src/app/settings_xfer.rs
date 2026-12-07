@@ -212,6 +212,15 @@ impl EditorApp {
             // 含显式关），即时生效（预览宿主下一帧按开关重建 band）；随 persist 落盘。
             self.model.borrow_mut().md_sticky_scroll =
                 prefs.md_sticky_scroll.unwrap_or(config::markdown::STICKY_SCROLL);
+            // 「概览标尺」开关：以导入值为准（诚实跟随，含显式关），即时生效（编辑器
+            // 宿主渲染期把模型值推给活动编辑器，下一帧轨道标记按开关重建）；随 persist 落盘。
+            self.model.borrow_mut().overview_ruler =
+                prefs.overview_ruler.unwrap_or(config::layout::OVERVIEW_RULER);
+            // 「编辑区代码标题吸顶」开关：以导入值为准（诚实跟随，含显式关），即时生效
+            // （编辑器宿主渲染期把模型值推给活动编辑器，下一帧钉头链/量程按开关重建）；
+            // 随 persist 落盘。
+            self.model.borrow_mut().editor_sticky_scroll =
+                prefs.editor_sticky_scroll.unwrap_or(config::layout::STICKY_SCROLL);
             // 媒体打开位置两个开关：以导入值为准（诚实跟随，含显式 false），即时生效。
             self.model.borrow_mut().media_new_window = prefs.media_new_window.unwrap_or(true);
             self.model.borrow_mut().reuse_media_window = prefs.reuse_media_window.unwrap_or(true);

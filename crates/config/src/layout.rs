@@ -47,7 +47,8 @@ pub const EDITOR_RULER_COLUMNS: &[usize] = &[];
 /// 概览标尺（overview ruler）：编辑器右侧竖向滚动条**轨道内**的命中标记（VSCode 同款，
 /// 画在轨道内、拇指之下；不再有滚动条左侧独立细竖带），把**全文搜索命中行**按文档
 /// 位置占比映射进轨道（见 editor 视图 `overview_markers` / ui `Scrollbar::track_markers`）。
-/// 默认开。
+/// 默认开。运行时开关经 `CodeEditor.overview_ruler`（查看菜单「概览标尺」+ UserPrefs
+/// 持久化）控制，本 const 只作默认种子 / 单一真值。
 pub const OVERVIEW_RULER: bool = true;
 
 /// Sticky Scroll：纵向滚动时把当前所在「括号/缩进推断的块头行」钉在编辑器顶部，

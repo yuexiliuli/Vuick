@@ -423,6 +423,8 @@ impl EditorApp {
         .separator()
         .item(Self::wrap_menu_item(weak.clone()))
         .item(Self::sticky_menu_item(weak.clone()))
+        .item(Self::overview_ruler_menu_item(weak.clone()))
+        .item(Self::editor_sticky_menu_item(weak.clone()))
         .separator()
         .item(Self::menu_action_item(
             THEME.menu_label,
@@ -759,6 +761,54 @@ impl EditorApp {
         })
         .on_click(move |_, window, cx| {
             let _ = weak2.update(cx, |this, cx| this.toggle_md_sticky_scroll(window, cx));
+        })
+    }
+
+    /// "概览标尺"菜单项（编辑器竖向滚动条轨道内 find 命中标记）：动态显示当前是否开启
+    /// （前导 ☑/☐），点击切换并立即持久化（同 [`Self::sticky_menu_item`] 的 ☑/☐ 动态项
+    /// 模式）。语义区与「自动换行 / 章节标题吸顶」相邻（查看菜单排版开关组）；
+    /// 无快捷键（命令表无对应项）。
+    fn overview_ruler_menu_item(weak: gpui::WeakEntity<Self>) -> PopupMenuItem {
+        let weak2 = weak.clone();
+        PopupMenuItem::element(move |_, cx| {
+            let on = weak
+                .upgrade()
+                .map(|e| e.read(cx).model.borrow().overview_ruler)
+                .unwrap_or(config::layout::OVERVIEW_RULER);
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(Self::toggle_item(on, "概览标尺"))
+        })
+        .on_click(move |_, window, cx| {
+            let _ = weak2.update(cx, |this, cx| this.toggle_overview_ruler(window, cx));
+        })
+    }
+
+    /// "代码标题吸顶"菜单项（编辑区 Sticky Scroll：滚动时把当前所在块头行钉在编辑器
+    /// 顶部）：动态显示当前是否开启（前导 ☑/☐），点击切换并立即持久化（同
+    /// [`Self::overview_ruler_menu_item`] 的 ☑/☐ 动态项模式）。与两个「吸顶」开关
+    /// （章节标题吸顶 / 概览标尺）同区（查看菜单排版开关组）；无快捷键（命令表无对应项）。
+    fn editor_sticky_menu_item(weak: gpui::WeakEntity<Self>) -> PopupMenuItem {
+        let weak2 = weak.clone();
+        PopupMenuItem::element(move |_, cx| {
+            let on = weak
+                .upgrade()
+                .map(|e| e.read(cx).model.borrow().editor_sticky_scroll)
+                .unwrap_or(config::layout::STICKY_SCROLL);
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_3()
+                .child(Self::toggle_item(on, "代码标题吸顶"))
+        })
+        .on_click(move |_, window, cx| {
+            let _ = weak2.update(cx, |this, cx| this.toggle_editor_sticky_scroll(window, cx));
         })
     }
 

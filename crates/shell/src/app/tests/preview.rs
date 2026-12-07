@@ -3728,3 +3728,103 @@
         assert!(!model_flag(cx), "收尾回默认关");
     }
 
+    /// 「概览标尺」开关（查看菜单项）：
+    /// ① 默认开（对齐 `config::layout::OVERVIEW_RULER`，模型字段单一真值）；
+    /// ② `toggle_overview_ruler` 翻转模型字段 + 走 collect_prefs 持久化口径（含
+    /// `Some(..)` 防清空）；经 `collect_prefs → JSON → 读回` 往返值一致；
+    /// ③ 关→开→关幂等（菜单 ☑/☐ 依据同一模型字段）。
+    #[gpui::test]
+    async fn overview_ruler_toggle_flips_persists_and_is_idempotent(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(500.), px(500.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let model_flag = |cx: &mut VisualTestContext| {
+            cx.update(|_w, cx| app.read(cx).model.borrow().overview_ruler)
+        };
+        // ① 默认开。
+        assert!(model_flag(cx), "概览标尺默认开");
+        // ② toggle 关 → 模型字段 + collect_prefs 落盘口径 + 往返。
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_overview_ruler(window, cx));
+        });
+        assert!(!model_flag(cx), "toggle 一次 → 关");
+        cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let prefs = a.collect_prefs();
+            assert_eq!(prefs.overview_ruler, Some(false), "关 → 落盘 Some(false)");
+            let back = config::user::UserPrefs::from_json_value(&prefs.to_json_value());
+            assert_eq!(back.overview_ruler, Some(false), "关 → 往返一致");
+        });
+        // ③ 关→开→关幂等。
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_overview_ruler(window, cx));
+        });
+        assert!(model_flag(cx), "关→开 → 开");
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_overview_ruler(window, cx));
+        });
+        assert!(!model_flag(cx), "关→开→关 → 关（幂等）");
+        // 收尾回默认开，避免影响同进程后续 shell 测试（模型字段全局共享）。
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_overview_ruler(window, cx));
+        });
+        assert!(model_flag(cx), "收尾回默认开");
+    }
+
+    /// 「代码标题吸顶」开关（查看菜单项，编辑区 Sticky Scroll）：
+    /// ① 默认开（对齐 `config::layout::STICKY_SCROLL`，模型字段单一真值）；
+    /// ② `toggle_editor_sticky_scroll` 翻转模型字段 + 走 collect_prefs 持久化口径（含
+    /// `Some(..)` 防清空）；经 `collect_prefs → JSON → 读回` 往返值一致；
+    /// ③ 关→开→关幂等（菜单 ☑/☐ 依据同一模型字段）。
+    #[gpui::test]
+    async fn editor_sticky_scroll_toggle_flips_persists_and_is_idempotent(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(500.), px(500.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let model_flag = |cx: &mut VisualTestContext| {
+            cx.update(|_w, cx| app.read(cx).model.borrow().editor_sticky_scroll)
+        };
+        // ① 默认开。
+        assert!(model_flag(cx), "代码标题吸顶默认开");
+        // ② toggle 关 → 模型字段 + collect_prefs 落盘口径 + 往返。
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_editor_sticky_scroll(window, cx));
+        });
+        assert!(!model_flag(cx), "toggle 一次 → 关");
+        cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let prefs = a.collect_prefs();
+            assert_eq!(
+                prefs.editor_sticky_scroll,
+                Some(false),
+                "关 → 落盘 Some(false)"
+            );
+            let back = config::user::UserPrefs::from_json_value(&prefs.to_json_value());
+            assert_eq!(
+                back.editor_sticky_scroll,
+                Some(false),
+                "关 → 往返一致"
+            );
+        });
+        // ③ 关→开→关幂等。
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_editor_sticky_scroll(window, cx));
+        });
+        assert!(model_flag(cx), "关→开 → 开");
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_editor_sticky_scroll(window, cx));
+        });
+        assert!(!model_flag(cx), "关→开→关 → 关（幂等）");
+        // 收尾回默认开，避免影响同进程后续 shell 测试（模型字段全局共享）。
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_editor_sticky_scroll(window, cx));
+        });
+        assert!(model_flag(cx), "收尾回默认开");
+    }
+

@@ -106,6 +106,14 @@ impl EditorApp {
             prefs
                 .md_sticky_scroll
                 .unwrap_or(config::markdown::STICKY_SCROLL),
+            // 「概览标尺」开关：None = 默认开（对齐 config::layout::OVERVIEW_RULER）。
+            prefs
+                .overview_ruler
+                .unwrap_or(config::layout::OVERVIEW_RULER),
+            // 「编辑区代码标题吸顶」开关：None = 默认开（对齐 config::layout::STICKY_SCROLL）。
+            prefs
+                .editor_sticky_scroll
+                .unwrap_or(config::layout::STICKY_SCROLL),
             // 媒体窗口记录尺寸：None（未记录）= 新开跟随发起窗口大小。
             prefs.music_window_size.map(|(w, h)| gpui::size(px(w), px(h))),
             prefs.video_window_size.map(|(w, h)| gpui::size(px(w), px(h))),

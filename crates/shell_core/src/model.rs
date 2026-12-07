@@ -239,6 +239,15 @@ pub struct AppModel {
     /// 预览宿主）渲染 Sticky band + 内容下移 `sticky_px`；关 = 不调 `sync_sticky`
     /// （sticky_px=0）+ 不渲染 band（内容 pad 回 `LIVE_BODY_PAD_Y`）。
     pub md_sticky_scroll: bool,
+    /// 「概览标尺」开关（编辑器竖向滚动条轨道内 find 命中标记，随 [`UserPrefs`]
+    /// 持久化，默认开对齐 `config::layout::OVERVIEW_RULER`）：开 = 编辑器 find 命中
+    /// 轨道标记渲染；关 = 不渲染。宿主渲染期逐帧把模型值推给活动编辑器。
+    pub overview_ruler: bool,
+    /// 「编辑区代码标题吸顶」（编辑器侧 Sticky Scroll，随 [`UserPrefs`] 持久化，
+    /// 默认开对齐 `config::layout::STICKY_SCROLL`）：开 = 编辑区顶部钉代码块头行
+    /// （sticky_px 占高 + 滚动量程扣除）；关 = `compute_sticky_chain` 空链、不钉。
+    /// 宿主渲染期逐帧把模型值推给活动编辑器。
+    pub editor_sticky_scroll: bool,
     /// 阅读进度存储（规范化路径 → 进度）。启动经 `load_cached` 注入；各保存点
     /// （关 tab / 滚动防抖）更新并落盘；重开文件时恢复读取。
     pub reading_progress: HashMap<String, ReadingProgress>,
@@ -360,6 +369,8 @@ impl AppModel {
         restore_reading_progress: bool,
         reduce_motion: bool,
         md_sticky_scroll: bool,
+        overview_ruler: bool,
+        editor_sticky_scroll: bool,
         music_window_size: Option<Size<Pixels>>,
         video_window_size: Option<Size<Pixels>>,
         main_window_size: Option<Size<Pixels>>,
@@ -388,6 +399,8 @@ impl AppModel {
             restore_reading_progress,
             reduce_motion,
             md_sticky_scroll,
+            overview_ruler,
+            editor_sticky_scroll,
             reading_progress,
             music_window_size,
             video_window_size,
@@ -581,6 +594,10 @@ impl Default for AppModel {
             reduce_motion: false,
             // 阅读面钉标题默认关（单一真值 config::markdown::STICKY_SCROLL）。
             md_sticky_scroll: config::markdown::STICKY_SCROLL,
+            // 概览标尺默认开（单一真值 config::layout::OVERVIEW_RULER）。
+            overview_ruler: config::layout::OVERVIEW_RULER,
+            // 编辑区代码标题吸顶默认开（单一真值 config::layout::STICKY_SCROLL）。
+            editor_sticky_scroll: config::layout::STICKY_SCROLL,
             reading_progress: HashMap::new(),
             music_window_size: None,
             video_window_size: None,

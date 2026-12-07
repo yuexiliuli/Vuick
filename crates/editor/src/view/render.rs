@@ -997,10 +997,11 @@ impl CodeEditor {
     }
 
     /// 概览标尺标记（`ScrollbarMarker` 输入，喂给 `Scrollbar::track_markers`）：仅
-    /// `OVERVIEW_RULER` 开启且 find 激活才产（track 内标记被删光 → 此函数空 = 判据红，
+    /// 运行时开关 `overview_ruler`（默认种子 `config::layout::OVERVIEW_RULER`）开启且
+    /// find 激活才产（track 内标记被删光 → 此函数空 = 判据红，
     /// 判别式「撤掉 markers 绘制 = 标尺标记消失」）。当前命中 accent、其余 fg_muted。
     pub(super) fn overview_markers(&self, cx: &mut Context<Self>) -> Vec<ScrollbarMarker> {
-        if !(config::layout::OVERVIEW_RULER && self.find.is_active(self.buffer.version())) {
+        if !(self.overview_ruler && self.find.is_active(self.buffer.version())) {
             return Vec::new();
         }
         let nav_colors = ui::theme::Theme::global(cx).colors;

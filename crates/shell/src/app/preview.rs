@@ -161,6 +161,33 @@ impl EditorApp {
         cx.notify();
     }
 
+    /// 切换「概览标尺」（编辑器竖向滚动条轨道内 find 命中标记）开/关：翻转 model 字段 +
+    /// 立即持久化 + notify（编辑器宿主渲染期逐帧把模型值推给活动编辑器，下一帧轨道标记
+    /// 按开关重建）。与其它偏好开关（`toggle_md_sticky_scroll` 等）同款三件套
+    /// （翻转 - 落盘 - notify）。渲染期推送已天然覆盖每个被渲染标签，此处不做全表广播。
+    #[doc(hidden)]
+    pub fn toggle_overview_ruler(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.model.borrow().overview_ruler;
+        self.model.borrow_mut().overview_ruler = next;
+        // 与其它偏好同款落盘（persist_prefs 已纳入 overview_ruler 字段）。
+        self.persist_prefs();
+        cx.notify();
+    }
+
+    /// 切换「代码标题吸顶」（编辑区 Sticky Scroll：滚动时把当前块头行钉在编辑器顶部）
+    /// 开/关：翻转 model 字段 + 立即持久化 + notify（编辑器宿主渲染期逐帧把模型值推给
+    /// 活动编辑器，下一帧 `compute_sticky_chain` 空链 → 钉头消失/量程归位）。与其它偏好
+    /// 开关（`toggle_overview_ruler` 等）同款三件套（翻转 - 落盘 - notify）。渲染期推送
+    /// 已天然覆盖每个被渲染标签，此处不做全表广播。
+    #[doc(hidden)]
+    pub fn toggle_editor_sticky_scroll(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let next = !self.model.borrow().editor_sticky_scroll;
+        self.model.borrow_mut().editor_sticky_scroll = next;
+        // 与其它偏好同款落盘（persist_prefs 已纳入 editor_sticky_scroll 字段）。
+        self.persist_prefs();
+        cx.notify();
+    }
+
     /// 是否 Markdown 文件（编辑区/预览默认换行的依据）。
     pub(super) fn is_markdown_path(p: &Path) -> bool {
         shell_preview::classify::is_markdown_path(p)

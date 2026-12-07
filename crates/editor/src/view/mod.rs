@@ -516,6 +516,14 @@ pub struct CodeEditor {
     /// A1 WordWrap 开关（`set_soft_wrap` 设置；`false` = 既有「1 逻辑行 = 1 可视行」
     /// 路径，段表 1:1，本批全部既有测试即基线）。
     wrap: bool,
+    /// 概览标尺（find 命中轨道标记）运行时开关。默认种子 `config::layout::OVERVIEW_RULER`；
+    /// 宿主面板渲染期逐帧推送模型值。无需失效——`overview_markers`/`ruler_markers` 每
+    /// 渲染帧从 find 状态现算，无按开关缓存的键。
+    overview_ruler: bool,
+    /// 编辑区代码标题吸顶（Sticky Scroll）运行时开关。默认种子 `config::layout::STICKY_SCROLL`；
+    /// 宿主面板渲染期逐帧推送模型值。无需失效——`compute_sticky_chain` 每渲染帧现算
+    /// （空链即钉头消失/滚动量程归位），无按开关缓存的键。
+    sticky_scroll: bool,
     /// A1 WordWrap 段索引（折叠后可视行 → wrap 断行段数前缀表；见 `wrap::WrapIndex`）。
     wrap_index: crate::editor::wrap::WrapIndex,
     /// 渲染期断行宽（px，= 文本区可视宽 `harea_w`；`sync_wrap_width` 每帧写入，
@@ -1127,7 +1135,7 @@ impl CodeEditor {
     /// 同时写入 `self.sticky_chain`（命中换算 / 点击跳转 / DIAG 共用同一帧快照）。
     /// `view_h` = 编辑区可视高（px，链长上限 25% 视口行数用）。
     pub(super) fn compute_sticky_chain(&self, view_h: f32) -> Vec<usize> {
-        if !config::layout::STICKY_SCROLL {
+        if !self.sticky_scroll {
             return Vec::new();
         }
         let top = self.viewport_top_line();

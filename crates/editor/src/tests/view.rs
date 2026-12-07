@@ -5538,6 +5538,78 @@ fn sticky_noop_on_brace_free_text(cx: &mut TestAppContext) {
     assert!(cx.debug_bounds("ce-sticky").is_none(), "无钉头元素");
 }
 
+/// 编辑区代码标题吸顶（Sticky Scroll）**运行时开关**判别式（撤 `self.sticky_scroll`
+/// 检查或撤 `set_sticky_scroll` → 红）：默认种子 = 开（既有 sticky 集成测试仍绿）；
+/// 滚进嵌套块体 → 默认钉（链非空、`sticky_px`>0）；`set_sticky_scroll(false)` → 同一
+/// 滚动态下链空 / 占高归 0；再 `set_sticky_scroll(true)` → 恢复钉。等价于查看菜单
+/// 「代码标题吸顶」开关切到编辑器后的渲染效果。
+#[gpui::test]
+fn sticky_scroll_off_clears_chain_and_back(cx: &mut TestAppContext) {
+    // struct(0) → fn mid(3) → if(5)，体在 6；闭 7/9/10；尾部纯文本（无块）。
+    let mut lines = vec![
+        "struct Outer {".to_string(),
+        "    let a0;".to_string(),
+        "    let a1;".to_string(),
+        "    fn mid() {".to_string(),
+        "        let b0;".to_string(),
+        "        if cond {".to_string(),
+        "            let c0;".to_string(),
+        "        }".to_string(),
+        "        let b1;".to_string(),
+        "    }".to_string(),
+        "}".to_string(),
+    ];
+    for i in 0..30 {
+        lines.push(format!("trailing {i}"));
+    }
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    cx.simulate_resize(size(px(900.), px(600.)));
+    settle(cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+
+    // 滚进 if 体（视口顶行 = 6）：默认种子 = 开 → 钉 3 层祖先链 + 占高 > 0。
+    let lh = cx.update(|_, cx| ed.read(cx).test_metrics().1);
+    let target = 6.0 * lh;
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_scroll_to_px(target)));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_chain()),
+        vec![0, 3, 5],
+        "默认 sticky 开 → 3 层祖先链"
+    );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_px()) > 0.,
+        "默认开 → 钉头占高 > 0"
+    );
+    // 运行时关闭 → 同一滚动态下链空 / 占高归 0（判别式：撤 `self.sticky_scroll` 检查
+    // 或撤 setter → 红）。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_sticky_scroll(false)));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_chain()),
+        Vec::<usize>::new(),
+        "set_sticky_scroll(false) → 链空"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_px()),
+        0.,
+        "set_sticky_scroll(false) → 钉头占高归 0"
+    );
+    // 再开 → 恢复钉（判别式：setter 无效果 = 开不回 → 红）。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_sticky_scroll(true)));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_chain()),
+        vec![0, 3, 5],
+        "set_sticky_scroll(true) → 恢复 3 层链"
+    );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_px()) > 0.,
+        "set_sticky_scroll(true) → 钉头占高恢复 > 0"
+    );
+}
+
 /// 判别式（大档行宽统计「抽样占位 → 后台 apply 校正」，2026-12-04）：大于
 /// `LINE_STATS_FULL_MAX_LINES` 行的文档经 `set_text` 时主线程**只做抽样占位**
 /// （`stats_pending` 立即 true、`max_line_units` 是采样估计——最长行压在非采样格
