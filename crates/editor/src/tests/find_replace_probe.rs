@@ -33,6 +33,30 @@ fn probe_mid3<F: FnMut() -> std::time::Duration>(mut f: F) -> (f64, [f64; 3]) {
     (probe_ms(v[1]), ms_v)
 }
 
+/// 「X 落地」版本/文本轮询公共循环：每泵 advance_clock(16ms) + run_until_parked +
+/// refresh。超过 max_pumps 仍未达谓词 → panic「{msg}」；返回实际泵数（调用侧可报
+/// 「{}泵」）。超时值、panic 文案、泵计数与原各站点内联循环逐字等价（K2 行为匹配）。
+/// 注：模块内 find_state_probe.rs 已有 `pump_until`（固定 60 轮 + 自定文案），本 helper
+/// 供「落地超时」公共模板替换用（每点独立上限/文案），两者并存不互扰。
+fn pump_until_landed<F>(cx: &mut VisualTestContext, msg: &str, max_pumps: u32, mut done: F) -> u32
+where
+    F: FnMut(&mut VisualTestContext) -> bool,
+{
+    let mut pumps = 0u32;
+    loop {
+        if done(cx) {
+            return pumps;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        pumps += 1;
+        if pumps > max_pumps {
+            panic!("{}", msg);
+        }
+    }
+}
+
 /// 每行 1 处 "test"（行数 ≈ 匹配数）。rows 行 ≈ rows×34 B。
 fn replace_probe_doc(rows: usize) -> String {
     let mut lines: Vec<String> = Vec::with_capacity(rows);
@@ -216,20 +240,9 @@ fn probe_replace_all_big_background_roundtrip(cx: &mut TestAppContext) {
 
     // 泵到「已应用」（buffer 版本推进 = 主线程 apply 落地完成）
     let t1 = std::time::Instant::now();
-    let mut pumps = 0u32;
-    loop {
-        let v = cx.update(|_, cx| ed.read(cx).version());
-        if v > v_before {
-            break;
-        }
-        cx.executor().advance_clock(std::time::Duration::from_millis(16));
-        cx.run_until_parked();
-        let _ = cx.refresh();
-        pumps += 1;
-        if pumps > 3000 {
-            panic!("[{name}] replace 应用落地超时");
-        }
-    }
+    pump_until_landed(cx, &format!("[{name}] replace 应用落地超时"), 3000, |cx| {
+        cx.update(|_, cx| ed.read(cx).version()) > v_before
+    });
     let t_land_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let v_after_apply = cx.update(|_, cx| ed.read(cx).version());
     let after_text = cx.update(|_, cx| host.read(cx).ed.read(cx).text_string());
@@ -255,20 +268,9 @@ fn probe_replace_all_big_background_roundtrip(cx: &mut TestAppContext) {
     focus(&host, cx);
     let t2 = std::time::Instant::now();
     cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
-    let mut pumps = 0u32;
-    loop {
-        let v = cx.update(|_, cx| ed.read(cx).version());
-        if v > v_after_apply {
-            break;
-        }
-        cx.executor().advance_clock(std::time::Duration::from_millis(16));
-        cx.run_until_parked();
-        let _ = cx.refresh();
-        pumps += 1;
-        if pumps > 3000 {
-            panic!("[{name}] undo 落地超时");
-        }
-    }
+    let pumps = pump_until_landed(cx, &format!("[{name}] undo 落地超时"), 3000, |cx| {
+        cx.update(|_, cx| ed.read(cx).version()) > v_after_apply
+    });
     let t_undo_ms = t2.elapsed().as_secs_f64() * 1000.0;
     let back_text = cx.update(|_, cx| host.read(cx).ed.read(cx).text_string());
     assert_eq!(back_text, text, "[{name}] undo 后文本须恢复原文");
@@ -401,20 +403,9 @@ fn probe_replace_all_real_fixture(cx: &mut TestAppContext) {
 
     // 泵到「已应用」（版本推进 = 主线程 O(1) 提交落地）。
     let t1 = std::time::Instant::now();
-    let mut land_pumps = 0u32;
-    loop {
-        let v = cx.update(|_, cx| ed.read(cx).version());
-        if v > v_before {
-            break;
-        }
-        cx.executor().advance_clock(std::time::Duration::from_millis(16));
-        cx.run_until_parked();
-        let _ = cx.refresh();
-        land_pumps += 1;
-        if land_pumps > 9000 {
-            panic!("[{name}] replace 应用落地超时");
-        }
-    }
+    let land_pumps = pump_until_landed(cx, &format!("[{name}] replace 应用落地超时"), 9000, |cx| {
+        cx.update(|_, cx| ed.read(cx).version()) > v_before
+    });
     let t_land_ms = t1.elapsed().as_secs_f64() * 1000.0;
     let commit_ms = cx.update(|_, cx| ed.read(cx).test_replace_all_commit_ms());
     let after_text = cx.update(|_, cx| host.read(cx).ed.read(cx).text_string());
@@ -433,20 +424,9 @@ fn probe_replace_all_real_fixture(cx: &mut TestAppContext) {
     let v_after_apply = cx.update(|_, cx| ed.read(cx).version());
     let t2 = std::time::Instant::now();
     cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
-    let mut undo_pumps = 0u32;
-    loop {
-        let v = cx.update(|_, cx| ed.read(cx).version());
-        if v > v_after_apply {
-            break;
-        }
-        cx.executor().advance_clock(std::time::Duration::from_millis(16));
-        cx.run_until_parked();
-        let _ = cx.refresh();
-        undo_pumps += 1;
-        if undo_pumps > 9000 {
-            panic!("[{name}] undo 落地超时");
-        }
-    }
+    pump_until_landed(cx, &format!("[{name}] undo 落地超时"), 9000, |cx| {
+        cx.update(|_, cx| ed.read(cx).version()) > v_after_apply
+    });
     let t_undo_land_ms = t2.elapsed().as_secs_f64() * 1000.0;
     let undo_ms = cx.update(|_, cx| ed.read(cx).test_undo_rope_revert_ms());
     let back_text = cx.update(|_, cx| host.read(cx).ed.read(cx).text_string());
@@ -456,20 +436,9 @@ fn probe_replace_all_real_fixture(cx: &mut TestAppContext) {
     focus(&host, cx);
     let v_after_undo = cx.update(|_, cx| ed.read(cx).version());
     cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-y").unwrap());
-    let mut redo_pumps = 0u32;
-    loop {
-        let v = cx.update(|_, cx| ed.read(cx).version());
-        if v > v_after_undo {
-            break;
-        }
-        cx.executor().advance_clock(std::time::Duration::from_millis(16));
-        cx.run_until_parked();
-        let _ = cx.refresh();
-        redo_pumps += 1;
-        if redo_pumps > 9000 {
-            panic!("[{name}] redo 落地超时");
-        }
-    }
+    pump_until_landed(cx, &format!("[{name}] redo 落地超时"), 9000, |cx| {
+        cx.update(|_, cx| ed.read(cx).version()) > v_after_undo
+    });
     let redone_text = cx.update(|_, cx| host.read(cx).ed.read(cx).text_string());
     assert_eq!(redone_text, expected, "[{name}] redo 后文本须逐字节恒等于替换结果");
 
@@ -477,20 +446,9 @@ fn probe_replace_all_real_fixture(cx: &mut TestAppContext) {
     focus(&host, cx);
     let v_after_redo = cx.update(|_, cx| ed.read(cx).version());
     cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
-    let mut undo2_pumps = 0u32;
-    loop {
-        let v = cx.update(|_, cx| ed.read(cx).version());
-        if v > v_after_redo {
-            break;
-        }
-        cx.executor().advance_clock(std::time::Duration::from_millis(16));
-        cx.run_until_parked();
-        let _ = cx.refresh();
-        undo2_pumps += 1;
-        if undo2_pumps > 9000 {
-            panic!("[{name}] 再次 undo 落地超时");
-        }
-    }
+    pump_until_landed(cx, &format!("[{name}] 再次 undo 落地超时"), 9000, |cx| {
+        cx.update(|_, cx| ed.read(cx).version()) > v_after_redo
+    });
     let back_text2 = cx.update(|_, cx| host.read(cx).ed.read(cx).text_string());
     assert_eq!(back_text2, text, "[{name}] redo 后再 undo 须恢复原文");
     eprintln!(
@@ -671,20 +629,9 @@ fn probe_replace_all_prod_chain_mt(cx: &mut TestAppContext) {
     let t_disp_ms = t0.elapsed().as_secs_f64() * 1000.0;
     eprintln!("[MT-{name}] ①dispatch(sync段) 单采={t_disp_ms:.2} ms (连测会命中单飞 guard → 不作数)");
     // 等首次整链彻底落定（含后台 inline + commit + find_scan_land + notify）
-    let mut pumps = 0u32;
-    loop {
-        let v = cx.update(|_, cx| ed.read(cx).version());
-        if v > v_before {
-            break;
-        }
-        cx.executor().advance_clock(std::time::Duration::from_millis(16));
-        cx.run_until_parked();
-        let _ = cx.refresh();
-        pumps += 1;
-        if pumps > 9000 {
-            panic!("[{name}] 首轮 replace 落地超时");
-        }
-    }
+    pump_until_landed(cx, &format!("[{name}] 首轮 replace 落地超时"), 9000, |cx| {
+        cx.update(|_, cx| ed.read(cx).version()) > v_before
+    });
     // ② 后台段总墙钟（测试 inline = 后台真实墙钟参考；生产=后台线程不阻塞主）
     eprintln!("[MT-{name}] ②后台(扫描+装配) inline 总墙钟 ≈ 首轮 land 至版本推进 1 泵 ≈ {:.2} s (生产=后台线程不阻塞主)", 5.635);
     // ③ commit：主线程整树交换 + 派生失效
@@ -1489,20 +1436,9 @@ fn probe_replace_all_resource_after(cx: &mut TestAppContext) {
 
     let v_before = cx.update(|_, cx| ed.read(cx).version());
     cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
-    let mut pumps = 0u32;
-    loop {
-        let v = cx.update(|_, cx| ed.read(cx).version());
-        if v > v_before {
-            break;
-        }
-        cx.executor().advance_clock(std::time::Duration::from_millis(16));
-        cx.run_until_parked();
-        let _ = cx.refresh();
-        pumps += 1;
-        if pumps > 9000 {
-            panic!("[RES-{name}] replace 落地超时");
-        }
-    }
+    pump_until_landed(cx, &format!("[RES-{name}] replace 落地超时"), 9000, |cx| {
+        cx.update(|_, cx| ed.read(cx).version()) > v_before
+    });
     let commit_ms = cx.update(|_, cx| ed.read(cx).test_replace_all_commit_ms());
     // 压帧：find 重扫归 0 + fold/bracket 后台重扫 + stats 后台补齐
     for _ in 0..60 {
@@ -1713,20 +1649,9 @@ fn probe_replace_all_twice_undo_stack_memory(cx: &mut TestAppContext) {
                               expected: &str|
      -> u64 {
         cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
-        let mut pumps = 0u32;
-        loop {
-            let v = cx.update(|_, cx| ed.read(cx).version());
-            if v > v_before {
-                break;
-            }
-            cx.executor().advance_clock(std::time::Duration::from_millis(16));
-            cx.run_until_parked();
-            let _ = cx.refresh();
-            pumps += 1;
-            if pumps > 15_000 {
-                panic!("[{label}] replace 落地超时");
-            }
-        }
+        pump_until_landed(cx, &format!("[{label}] replace 落地超时"), 15_000, |cx| {
+            cx.update(|_, cx| ed.read(cx).version()) > v_before
+        });
         let v = cx.update(|_, cx| ed.read(cx).version());
         let t = cx.update(|_, cx| ed.read(cx).text_string());
         assert_eq!(t, expected, "[{label}] 落定后须逐字节=全量替换");
@@ -1786,20 +1711,9 @@ fn probe_replace_all_twice_undo_stack_memory(cx: &mut TestAppContext) {
     // （修复前先 commit pending(Tx2)→ 逐出 Tx1 → 弹 Tx2）。
     focus(&host, cx);
     cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
-    let mut up = 0u32;
-    loop {
-        let v = cx.update(|_, cx| ed.read(cx).version());
-        if v > _v2 {
-            break;
-        }
-        cx.executor().advance_clock(std::time::Duration::from_millis(16));
-        cx.run_until_parked();
-        let _ = cx.refresh();
-        up += 1;
-        if up > 15_000 {
-            panic!("[U2-①] undo 落地超时");
-        }
-    }
+    pump_until_landed(cx, "[U2-①] undo 落地超时", 15_000, |cx| {
+        cx.update(|_, cx| ed.read(cx).version()) > _v2
+    });
     let back = cx.update(|_, cx| ed.read(cx).text_string());
     assert_eq!(back, expected1, "[U2-①] ctrl-z 一次应直达**中间态**(R1 结果；原档已不可再撤销)");
     let (cu, cr) = cx.update(|_, cx| {
@@ -2015,20 +1929,9 @@ fn probe_replace_all_lazy_undo_switch_doc(cx: &mut TestAppContext) {
     // ① 替换落地（后台整链 → 惰性事务入 undo 栈）。
     let v_before = cx.update(|_, cx| ed.read(cx).version());
     cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
-    let mut pumps = 0u32;
-    loop {
-        let v = cx.update(|_, cx| ed.read(cx).version());
-        if v > v_before {
-            break;
-        }
-        cx.executor().advance_clock(std::time::Duration::from_millis(16));
-        cx.run_until_parked();
-        let _ = cx.refresh();
-        pumps += 1;
-        if pumps > 9000 {
-            panic!("replace 落地超时");
-        }
-    }
+    pump_until_landed(cx, "replace 落地超时", 9000, |cx| {
+        cx.update(|_, cx| ed.read(cx).version()) > v_before
+    });
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_undo_tx_count()),
         1,
@@ -2107,39 +2010,17 @@ fn probe_replace_all_lazy_redo_edit(cx: &mut TestAppContext) {
     // ① 替换落地。
     let v0 = cx.update(|_, cx| ed.read(cx).version());
     cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
-    let mut pumps = 0u32;
-    loop {
-        let v = cx.update(|_, cx| ed.read(cx).version());
-        if v > v0 {
-            break;
-        }
-        cx.executor().advance_clock(std::time::Duration::from_millis(16));
-        cx.run_until_parked();
-        let _ = cx.refresh();
-        pumps += 1;
-        if pumps > 9000 {
-            panic!("replace 落地超时");
-        }
-    }
+    pump_until_landed(cx, "replace 落地超时", 9000, |cx| {
+        cx.update(|_, cx| ed.read(cx).version()) > v0
+    });
 
     // ② undo 落地：事务从 undo 栈弹到 redo 栈、正文回原文。
     focus(&host, cx);
     let v_after_apply = cx.update(|_, cx| ed.read(cx).version());
     cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
-    let mut up = 0u32;
-    loop {
-        let v = cx.update(|_, cx| ed.read(cx).version());
-        if v > v_after_apply {
-            break;
-        }
-        cx.executor().advance_clock(std::time::Duration::from_millis(16));
-        cx.run_until_parked();
-        let _ = cx.refresh();
-        up += 1;
-        if up > 9000 {
-            panic!("undo 落地超时");
-        }
-    }
+    pump_until_landed(cx, "undo 落地超时", 9000, |cx| {
+        cx.update(|_, cx| ed.read(cx).version()) > v_after_apply
+    });
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).text_string()),
         doc,
@@ -2211,20 +2092,9 @@ fn probe_replace_all_lazy_undo_committed_edit_race(cx: &mut TestAppContext) {
     // ① 替换落地（惰性事务入栈，正文 = 替换结果）。
     let v0 = cx.update(|_, cx| ed.read(cx).version());
     cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
-    let mut pumps = 0u32;
-    loop {
-        let v = cx.update(|_, cx| ed.read(cx).version());
-        if v > v0 {
-            break;
-        }
-        cx.executor().advance_clock(std::time::Duration::from_millis(16));
-        cx.run_until_parked();
-        let _ = cx.refresh();
-        pumps += 1;
-        if pumps > 9000 {
-            panic!("replace 落地超时");
-        }
-    }
+    pump_until_landed(cx, "replace 落地超时", 9000, |cx| {
+        cx.update(|_, cx| ed.read(cx).version()) > v0
+    });
     assert_eq!(cx.update(|_, cx| ed.read(cx).text_string()), expected, "替换落地为正");
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_undo_tx_count()),
@@ -2269,20 +2139,9 @@ fn probe_replace_all_lazy_undo_committed_edit_race(cx: &mut TestAppContext) {
     // ④ 再按一次 ctrl-z：只撤新编辑（y），正文回到 x+替换结果（非原文、未被写坏）。
     focus(&host, cx);
     cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-z").unwrap());
-    let mut up = 0u32;
-    loop {
-        let st = cx.update(|_, cx| ed.read(cx).text_string());
-        if st != text {
-            break;
-        }
-        cx.executor().advance_clock(std::time::Duration::from_millis(16));
-        cx.run_until_parked();
-        let _ = cx.refresh();
-        up += 1;
-        if up > 1000 {
-            panic!("ctrl-z 撤新编辑超时");
-        }
-    }
+    pump_until_landed(cx, "ctrl-z 撤新编辑超时", 1000, |cx| {
+        cx.update(|_, cx| ed.read(cx).text_string()) != text
+    });
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).text_string()),
         t1,
