@@ -15,7 +15,7 @@ async fn switch_overlay_shows_image_not_paper_and_auto_removes(cx: &mut TestAppC
     // hold 到 cap（供断言「覆盖层在场 + 页 0 为 Image」）。撤 page_base_image 兜底 = 红。
     let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             v.slots[0].thumb =
                 Some(render_image_from_bgra(vec![0x31; 4 * 8 * 8], 8, 8).expect("测试位图"));
         });
@@ -108,7 +108,7 @@ async fn switch_overlay_shows_image_not_paper_and_auto_removes(cx: &mut TestAppC
 async fn switch_reduce_motion_skips_overlay(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host(cx);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+        holder.borrowv().update(cx, |v, vcx| {
             vcx.set_reduce_motion(true);
             v.set_page_mode(PageMode::Facing, vcx);
         });
@@ -141,7 +141,7 @@ async fn switch_ready_requires_new_density_cover(cx: &mut TestAppContext) {
     //   continuous page_card_display_w = page_width()=snap(840×1,1)=840、dim0.0=1200
     //   → render_scale(840,1,1200)=clamp(0.7,0.5,min(1.5,16)=1.5)=0.7
     let old_cscale = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         render_scale(v.page_card_display_w(0), v.scale_factor, v.dims[0].0)
     });
     // 真实翻转 Continuous→Facing：建轻过渡覆盖层。
@@ -162,7 +162,7 @@ async fn switch_ready_requires_new_density_cover(cx: &mut TestAppContext) {
     // 仍恒 false → 多帧后覆盖层依旧在场。
     let old_img = render_image_from_bgra(vec![0x21; 4 * 8 * 8], 8, 8).expect("测试位图");
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             for p in 0..v.dims.len() {
                 v.slots[p].cover = Some(old_img.clone());
                 v.slots[p].cover_scale = old_cscale;
@@ -188,7 +188,7 @@ async fn switch_ready_requires_new_density_cover(cx: &mut TestAppContext) {
     // 注入**新密度** cover（= 当前 Facing 密度 render_scale(page_card_display_w(0),sf,dims[0].0)）
     // → 目标带全部页服务当前密度 → 下帧摘罩。
     let (new_cscale, n) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             render_scale(v.page_card_display_w(0), v.scale_factor, v.dims[0].0),
             v.dims.len(),
@@ -200,7 +200,7 @@ async fn switch_ready_requires_new_density_cover(cx: &mut TestAppContext) {
     );
     let new_img = render_image_from_bgra(vec![0x22; 4 * 8 * 8], 8, 8).expect("测试位图");
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             for p in 0..n {
                 v.slots[p].cover = Some(new_img.clone());
                 v.slots[p].cover_scale = new_cscale;
@@ -247,7 +247,7 @@ async fn switch_ready_thumb_only_holds_to_cap(cx: &mut TestAppContext) {
     // → 翻转后恒 false。
     let img = render_image_from_bgra(vec![0x31; 4 * 8 * 8], 8, 8).expect("测试位图");
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             for p in 0..v.dims.len() {
                 v.slots[p].thumb = Some(img.clone());
             }
@@ -268,7 +268,7 @@ async fn switch_ready_thumb_only_holds_to_cap(cx: &mut TestAppContext) {
         let _ = cx.refresh();
         cx.run_until_parked();
         let (active, p0_img) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.switch_overlay_active(), v.switch_overlay_page_image(0))
         });
         assert!(
@@ -302,7 +302,7 @@ async fn switch_hold_cap_extends_beyond_96ms(cx: &mut TestAppContext) {
     }
     let img = render_image_from_bgra(vec![0x32; 4 * 8 * 8], 8, 8).expect("测试位图");
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             for p in 0..v.dims.len() {
                 v.slots[p].thumb = Some(img.clone());
             }
@@ -395,7 +395,7 @@ async fn switch_overlay_covers_new_band_pages(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (new_band, pages, active) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.switch_visible_band_for_test(PageMode::Continuous),
             v.switch_overlay_pages(),
@@ -461,7 +461,7 @@ async fn facing_to_continuous_no_flash_frames(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (fb, fdens) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let band = v.switch_visible_band_for_test(PageMode::Facing);
         let d = if let Some(&(s, _)) = band.as_ref() {
             v.dims
@@ -501,7 +501,7 @@ async fn facing_to_continuous_no_flash_frames(cx: &mut TestAppContext) {
     });
     // DIAG：翻转后立即读 restore_pending / reading_progress（验证 restore 是否被设置）。
     cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         eprintln!(
             "[DIAG] after flip: page_mode={:?} restore_pending={:?} reading_progress={:?} scroll_y={:.0}",
             v.page_mode(),
@@ -550,7 +550,7 @@ async fn facing_to_continuous_no_flash_frames(cx: &mut TestAppContext) {
             });
         }
         let (active, white) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let white: Vec<usize> = v
                 .switch_overlay_pages()
                 .iter()
@@ -596,7 +596,7 @@ async fn facing_to_continuous_no_flash_frames(cx: &mut TestAppContext) {
             removed_at = fr;
             // 摘罩帧：目标带是否全部服务当前密度。
             let (bad, d) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 if let Some((bs, be)) = v.switch_visible_band_for_test(PageMode::Continuous) {
                     let d = render_scale(
                         v.page_card_display_w(bs),
@@ -631,7 +631,7 @@ async fn facing_to_continuous_no_flash_frames(cx: &mut TestAppContext) {
             // DIAG：白页的 cur 与当前 Continuous 滚动偏移（验证确实是「A3 在 restore 前按旧
             // 滚动 merge 的非目标带页」）。
             let probe = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let sc = f32::from(-v.scroll.offset().y);
                 let p5 = v.switch_overlay_page_rect(5);
                 let p6 = v.switch_overlay_page_rect(6);
@@ -711,7 +711,7 @@ async fn facing_to_continuous_position_jitter_diag(cx: &mut TestAppContext) {
     // 翻转前捕获：Facing 当前滚动 + 连续分支 restore 目标滚动（镜像 ensure.rs 连续分支，
     // 与 switch.rs `restore_target_scroll_y` 同式——body 期望 y 的滚动真值）。
     let (sy_facing, sy_target) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let sy_facing = f32::from(-v.scroll.offset().y);
         let (page, frac, _z) = v.reading_progress().expect("Facing 阅读进度");
         let k = page.min(v.dims.len().saturating_sub(1));
@@ -766,7 +766,7 @@ async fn facing_to_continuous_position_jitter_diag(cx: &mut TestAppContext) {
         cx.run_until_parked();
         // 本帧泵已跑 → 采样本帧 overlay 几何（fr=0 读取正是在注入之前 = 修复作用相）。
         let active = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             // 期望滚动：restore_pending 仍置位 → 投影滚动（修复用它）；已清 → 当前真实滚动
             //（== 投影值，两相同几何）。
             let expected_sy = if v.restore_pending.is_some() {
@@ -828,7 +828,7 @@ async fn facing_to_continuous_position_jitter_diag(cx: &mut TestAppContext) {
             // 用翻转前捕获的 restore 目标滚动 `sy_target`（= restore_pending (page,frac) 的
             // 逆换算值），并清 restore_pending 镜像 apply 的 take。
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+                holder.borrowv().update(cx, |v, _cx| {
                     v.scroll
                         .set_offset(gpui::point(gpui::px(0.), gpui::px(-sy_target)));
                     v.restore_pending = None;
@@ -935,7 +935,7 @@ async fn facing_to_continuous_zoom_base_residue_degrade_white(cx: &mut TestAppCo
     let _ = cx.refresh();
     cx.run_until_parked();
     let (p20_img, active) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.switch_overlay_page_image(20), v.switch_overlay_active())
     });
     eprintln!(
@@ -1122,7 +1122,7 @@ async fn switch_slide_lifts_only_at_ready_or_grace(cx: &mut TestAppContext) {
     cx.update(|w, _w| w.set_scale_factor(1.0));
     let img = render_image_from_bgra(vec![0x31; 4 * 8 * 8], 8, 8).expect("测试位图");
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             for p in 0..v.dims.len() {
                 v.slots[p].thumb = Some(img.clone());
             }
@@ -1184,7 +1184,7 @@ async fn switch_slide_lifts_only_at_ready_or_grace(cx: &mut TestAppContext) {
     // （早退判别）；推满 progress → 下帧摘（< grace）。
     flip(&holder, cx, PageMode::Continuous);
     let (n, new_cscale) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.dims.len(),
             render_scale(v.page_card_display_w(0), v.scale_factor, v.dims[0].0),
@@ -1192,7 +1192,7 @@ async fn switch_slide_lifts_only_at_ready_or_grace(cx: &mut TestAppContext) {
     });
     let ready_img = render_image_from_bgra(vec![0x22; 4 * 8 * 8], 8, 8).expect("测试位图");
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             for p in 0..n {
                 v.slots[p].cover = Some(ready_img.clone());
                 v.slots[p].cover_scale = new_cscale;
@@ -1245,7 +1245,7 @@ async fn switch_overlay_upgrades_image_in_place(cx: &mut TestAppContext) {
     cx.update(|w, _w| w.set_scale_factor(1.0));
     let old_img = render_image_from_bgra(vec![0x31; 4 * 8 * 8], 8, 8).expect("测试位图");
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             v.slots[0].thumb = Some(old_img.clone());
         });
     });
@@ -1261,7 +1261,7 @@ async fn switch_overlay_upgrades_image_in_place(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (first, rect_before) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.switch_overlay_page_image(0)
                 .expect("页 0 初始应有 thumb 图"),
@@ -1273,7 +1273,7 @@ async fn switch_overlay_upgrades_image_in_place(cx: &mut TestAppContext) {
         "前置：overlay 页 0 图即捕捉时读侧 thumb（同 Arc）"
     );
     let (n, new_cscale) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.dims.len(),
             render_scale(v.page_card_display_w(0), v.scale_factor, v.dims[0].0),
@@ -1281,7 +1281,7 @@ async fn switch_overlay_upgrades_image_in_place(cx: &mut TestAppContext) {
     });
     let new_img = render_image_from_bgra(vec![0x22; 4 * 8 * 8], 8, 8).expect("测试位图");
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             for p in 0..n {
                 v.slots[p].cover = Some(new_img.clone());
                 v.slots[p].cover_scale = new_cscale;
@@ -1514,7 +1514,7 @@ async fn grid_enter_exit_keeps_thumb_cache(cx: &mut TestAppContext) {
     let (_root, cx) = open_grid_host_fixture(&holder, cx, 1);
     // 等可视带全部 FULL 卡落地（idle 全清升级；同 grid_idle_upgrade 轮询姿势）。
     let full_bucket = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         grid_bucket_width(v.grid_card_width())
     });
     let mut all_full = false;
@@ -1525,7 +1525,7 @@ async fn grid_enter_exit_keeps_thumb_cache(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         all_full = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -1557,7 +1557,7 @@ async fn grid_enter_exit_keeps_thumb_cache(cx: &mut TestAppContext) {
     }
     assert!(all_full, "进网格 240 帧内可视带应全部升级到全清桶");
     let (exit_bytes, exit_full_pages) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let full: Vec<usize> = v
             .grid_thumbs
             .iter()
@@ -1583,7 +1583,7 @@ async fn grid_enter_exit_keeps_thumb_cache(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (thumbs, pending, bytes) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_thumbs.len(), v.pending_grid.len(), v.grid_bytes)
     });
     assert!(
@@ -1605,7 +1605,7 @@ async fn grid_enter_exit_keeps_thumb_cache(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let dispatch = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         v.obs.grid_dispatch_order.clone()
     });
     let redispatch: Vec<usize> = dispatch
@@ -1635,7 +1635,7 @@ async fn grid_slide_animates_from_reading_rect(cx: &mut TestAppContext) {
     // 进网格已发生（open_grid_host_fixture 内含 enter_grid；t≈0 滑动刚起步）：
     // from_rect(0) == 切换前阅读（Continuous）rect。
     let (from0, reading0, active) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.switch_overlay_page_from_rect(0).expect("页 0 from"),
             v.switch_page_rect_for_test(PageMode::Continuous, 0)
@@ -1815,7 +1815,7 @@ async fn grid_exit_toggle_slides_to_reading_rect(cx: &mut TestAppContext) {
     // 「中断续跑」会取入场 overlay 的 cur（≈阅读位）当 from，测不到「网格卡 from」。
     advance_pump(cx, 850, 4);
     assert!(
-        cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_mode()),
+        cx.update(|_w, cx| holder.borrowv().read(cx).grid_mode()),
         "前置：应在网格"
     );
     let entry_done = cx.update(|_w, cx| {
@@ -1857,7 +1857,7 @@ async fn grid_exit_toggle_slides_to_reading_rect(cx: &mut TestAppContext) {
     // 手算期望（K177）：网格卡 = grid cell(0) + Toolbar + 滚动偏移（退出后 grid_scroll
     // 保留）；阅读 rect = 退出前阅读旧位（打开时阅读页 0 顶，scroll 保持原样）。
     let (exp_grid, exp_reading) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let dims = v.grid_layout_dims().to_vec();
         let b = v.grid_scroll.bounds();
         let l = grid_layout(
@@ -1980,7 +1980,7 @@ async fn grid_exit_double_click_slides_to_target_page(cx: &mut TestAppContext) {
     // 手算期望（K177）：from=网格 card(1) + Toolbar + 滚动偏移；to=阅读 Continuous rect
     // （scroll 已定位到页 1 顶 —— 双击路径先 scroll_to_page 再退出）。
     let (exp_grid, exp_reading) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let dims = v.grid_layout_dims().to_vec();
         let b = v.grid_scroll.bounds();
         let l = grid_layout(
@@ -2021,7 +2021,7 @@ async fn grid_exit_double_click_slides_to_target_page(cx: &mut TestAppContext) {
     );
     // 切到阅读模式（grid 退出）。
     assert!(
-        !cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_mode()),
+        !cx.update(|_w, cx| holder.borrowv().read(cx).grid_mode()),
         "双击后应退出网格模式"
     );
     // 中段 cur 介于 + 终态摘罩。
@@ -2094,7 +2094,7 @@ async fn grid_entry_other_pages_animate_from_reading_rect(cx: &mut TestAppContex
     });
     // 手算期望（K177）：from = 阅读 Continuous rect（scroll 0、页顶）。
     let exp_reading = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         v.switch_page_rect_for_test(PageMode::Continuous, 5)
             .expect("页 5 阅读 rect")
     });
@@ -2139,7 +2139,7 @@ async fn grid_entry_other_pages_animate_from_reading_rect(cx: &mut TestAppContex
     );
     // 当前浏览页（页 0，阅读视口内）from_opacity / alpha 恒 1（可见缩小，Folio 语义）。
     let (a0, f0) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.switch_overlay_page_alpha(0).expect("页 0 alpha"),
             v.switch_overlay_pages().contains(&0),
@@ -2219,7 +2219,7 @@ async fn grid_rotation_e2e_ensure_consumes_pending_and_clears(cx: &mut TestAppCo
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, mut cx) = open_grid_host_fixture(&holder, cx, 0);
     let (n, d0) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.dims.len(), v.dims[0])
     });
     assert!(n >= 2 && d0.0 != d0.1, "夹具页 0 应为非正方形且页数 >=2");
@@ -2231,7 +2231,7 @@ async fn grid_rotation_e2e_ensure_consumes_pending_and_clears(cx: &mut TestAppCo
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         primed = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             v.grid_thumbs.contains_key(&0)
         });
         if primed {
@@ -2241,7 +2241,7 @@ async fn grid_rotation_e2e_ensure_consumes_pending_and_clears(cx: &mut TestAppCo
     assert!(primed, "前置：页 0 应有网格缩略图（动画源）");
     // 旋转页 0（+90°，网格 seam 保持网格模式）。锁重载落定（dims 互换）作为启动观察起点。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.grid_apply_rotate(vec![0], 1, cx);
         });
     });
@@ -2257,7 +2257,7 @@ async fn grid_rotation_e2e_ensure_consumes_pending_and_clears(cx: &mut TestAppCo
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let (start, cleared) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let started = v
                 .grid_rotate_anim
                 .as_ref()
@@ -2279,7 +2279,7 @@ async fn grid_rotation_e2e_ensure_consumes_pending_and_clears(cx: &mut TestAppCo
         "新全清栅格替换后动画应摘下（grid_rotate_anim → None）——撤摘下接线 = 红"
     );
     let anim_img = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         v.grid_rotate_anim_image(0)
     });
     assert!(
@@ -2301,7 +2301,7 @@ async fn rotated_hit_char_aligned(cx: &mut TestAppContext) {
     let _pdf_guard = test_util::lock().lock().unwrap();
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, mut cx) = open_reading_fixture(&holder, cx, 0);
-    let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.len());
+    let n = cx.update(|_w, cx| holder.borrowv().read(cx).dims.len());
     // 预载前若干页找一页有非 synthetic 字符盒的（命中断言需要真实文本层；夹具文本页）。
     let mut page = None;
     for cand in 0..n.min(12) {
@@ -2316,7 +2316,7 @@ async fn rotated_hit_char_aligned(cx: &mut TestAppContext) {
             continue;
         }
         let has = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             v.text_pages
                 .get(&cand)
                 .map(|t| t.chars.iter().any(|c| !c.synthetic))
@@ -2331,11 +2331,11 @@ async fn rotated_hit_char_aligned(cx: &mut TestAppContext) {
         eprintln!("SKIP: 夹具前 {n} 页无文本层（无字符盒可命中）");
         return;
     };
-    let (w0, h0) = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims[page]);
+    let (w0, h0) = cx.update(|_w, cx| holder.borrowv().read(cx).dims[page]);
     assert!(w0 != h0, "命中页应为非正方形（互换才可判别）");
     // 旋转该页顺旋 90°（quarter=+1）→ dims[page] 宽高互换。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.rotate_pages(vec![page], 1, cx);
         });
     });
@@ -2353,7 +2353,7 @@ async fn rotated_hit_char_aligned(cx: &mut TestAppContext) {
     });
     assert!(loaded, "旋转页文本应可重载");
     let (ci, cxp, cyp) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let t = v.text_pages.get(&page).expect("重载后文本应已缓存");
         let (i, c) = t
             .chars
@@ -2372,7 +2372,7 @@ async fn rotated_hit_char_aligned(cx: &mut TestAppContext) {
             .read(cx)
             .pt_to_window(w, page, cxp, cyp)
     });
-    let hit = cx.update(|w, cx| holder.borrow().as_ref().unwrap().read(cx).hit_test(w, wpos));
+    let hit = cx.update(|w, cx| holder.borrowv().read(cx).hit_test(w, wpos));
     assert_eq!(
         hit,
         Some((page, ci)),
@@ -2397,7 +2397,7 @@ async fn rotate_pending_annot_quads_follow_content(cx: &mut TestAppContext) {
     let _pdf_guard = test_util::lock().lock().unwrap();
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, mut cx) = open_reading_fixture(&holder, cx, 0);
-    let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.len());
+    let n = cx.update(|_w, cx| holder.borrowv().read(cx).dims.len());
     // 预载前若干页找「非正方形 + 有连续非 synthetic 字符盒」的页（命中/烘焙需真实文本层）。
     let mut target = None;
     for cand in 0..n.min(12) {
@@ -2412,7 +2412,7 @@ async fn rotate_pending_annot_quads_follow_content(cx: &mut TestAppContext) {
             continue;
         }
         let (w0, h0, run) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let (w0, h0) = v.dims[cand];
             let mut run = None;
             if let Some(t) = v.text_pages.get(&cand) {
@@ -2437,14 +2437,14 @@ async fn rotate_pending_annot_quads_follow_content(cx: &mut TestAppContext) {
     // 选区 R 的旋转前显示空间 quads（rot=0：显示空间≡内容空间，selection_spans_pt 输出
     // 即 annotate_selection 落盘用几何）。
     let old_spans = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let text = v.text_pages.get(&page).expect("扫描页文本应已缓存");
         selection_spans_pt(text, lo, hi)
     });
     assert!(!old_spans.is_empty(), "选区 R 应产出至少一个 quad");
     // 造一条 pending 高亮（quads 与 annotate_selection 同源：selection_spans_pt 逐行矩形）。
     let id = cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             let quads = old_spans.iter().map(|&(l, b, r, t)| [l, b, r, t]).collect();
             v.add_annotation(page, AnnotKind::Highlight, quads, cx);
             v.pending_annots.last().map(|a| a.id).expect("应已加入一条")
@@ -2452,7 +2452,7 @@ async fn rotate_pending_annot_quads_follow_content(cx: &mut TestAppContext) {
     });
     // 旋转该页顺旋 90°（quarter=+1）→ dims[page] 宽高互换。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.rotate_pages(vec![page], 1, cx);
         });
     });
@@ -2469,7 +2469,7 @@ async fn rotate_pending_annot_quads_follow_content(cx: &mut TestAppContext) {
     });
     assert!(loaded, "旋转页文本应可重载");
     let new_spans = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let text = v.text_pages.get(&page).expect("旋转后文本应已缓存");
         selection_spans_pt(text, lo, hi)
     });
@@ -2481,7 +2481,7 @@ async fn rotate_pending_annot_quads_follow_content(cx: &mut TestAppContext) {
     // 判别式断言：旋转后 pending quads 应逐点吻合新显示空间 spans（±0.5pt）。
     let within = |a: f32, b: f32| (a - b).abs() <= 0.5;
     let got = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         v.pending_annots
             .iter()
             .find(|a| a.page == page)
@@ -2522,7 +2522,7 @@ async fn rotate_pending_annot_quads_follow_content(cx: &mut TestAppContext) {
     assert_eq!(hit, Some(id), "旋转后命中应落在该注释新 quads 内");
     // 撤销：RestoreMemory 恢复旧字节 + 旋转前快照 → quads 还原（不间断旋转后的变换改造）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.undo_last(cx);
         });
     });
@@ -2530,7 +2530,7 @@ async fn rotate_pending_annot_quads_follow_content(cx: &mut TestAppContext) {
         v.is_loaded() && v.dims[page] == (w0, h0)
     });
     let restored = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         v.pending_annots
             .iter()
             .find(|a| a.page == page)
@@ -2564,7 +2564,7 @@ async fn grid_mode_insert_blank_page_stays_in_grid(cx: &mut TestAppContext) {
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, mut cx) = open_grid_host_fixture(&holder, cx, 0);
     let (n, scroll_y0) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.dims.len(), f32::from(-v.scroll.offset().y))
     });
     assert!(n >= 2, "夹具页数需 ≥2，实际 {n}");
@@ -2573,7 +2573,7 @@ async fn grid_mode_insert_blank_page_stays_in_grid(cx: &mut TestAppContext) {
         "插入前应处于网格视图"
     );
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.insert_blank_page_after(0, cx);
         });
     });
@@ -2581,7 +2581,7 @@ async fn grid_mode_insert_blank_page_stays_in_grid(cx: &mut TestAppContext) {
         v.is_loaded() && v.dims.len() == n + 1
     });
     let (count, mode, scroll_y) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.dims.len(), v.grid_mode(), f32::from(-v.scroll.offset().y))
     });
     assert_eq!(count, n + 1, "插入后页数 +1");

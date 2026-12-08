@@ -1,4 +1,5 @@
     use super::*;
+    use crate::test_support::HolderV;
 
     /// 本模块 pdfium 测试的串行锁（实现见 [`test_util::lock`]）。
     fn pdf_lock() -> &'static std::sync::Mutex<()> {
@@ -274,7 +275,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let st = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (
                     v.pending_tiles.len() + v.pending_cover.len() + v.pending_prefetch_cover.len(),
                     !v.prev_fast && !v.tile_pump_running,
@@ -296,7 +297,7 @@
             }
         }
         let (pt, pc, pp, pf, pump) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.pending_tiles.len(),
                 v.pending_cover.len(),
@@ -330,7 +331,7 @@
         page: usize,
     ) -> f32 {
         cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let top = v.page_tops[page];
             let sy = f32::from(-v.scroll.offset().y);
             top - sy
@@ -381,7 +382,7 @@
         py: f32,
     ) -> Option<gpui::Point<gpui::Pixels>> {
         cx.update(|window, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             if page >= v.dims.len() {
                 return None;
             }

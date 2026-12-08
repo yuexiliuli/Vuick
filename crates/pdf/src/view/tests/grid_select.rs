@@ -26,7 +26,7 @@ async fn grid_checkbox_toggles_selection_with_visual(cx: &mut TestAppContext) {
     let mut loaded = false;
     for _ in 0..600 {
         cx.run_until_parked();
-        loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
@@ -59,7 +59,7 @@ async fn grid_checkbox_toggles_selection_with_visual(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (selected, count, mode) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_selected(0), v.grid_selected_count(), v.grid_mode())
     });
     assert!(selected, "勾选该卡后页 0 应进入选中集");
@@ -77,7 +77,7 @@ async fn grid_checkbox_toggles_selection_with_visual(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (selected, count) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_selected(0), v.grid_selected_count())
     });
     assert!(!selected, "再次勾选应取消选中");
@@ -107,7 +107,7 @@ async fn grid_ctrl_click_toggles_selection_without_exit(cx: &mut TestAppContext)
     let mut loaded = false;
     for _ in 0..600 {
         cx.run_until_parked();
-        loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
@@ -126,7 +126,7 @@ async fn grid_ctrl_click_toggles_selection_without_exit(cx: &mut TestAppContext)
         cx.run_until_parked();
     }
     let (selected, mode) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_selected(0), v.grid_mode())
     });
     assert!(selected, "Ctrl+单击应选中页 0");
@@ -138,7 +138,7 @@ async fn grid_ctrl_click_toggles_selection_without_exit(cx: &mut TestAppContext)
         cx.run_until_parked();
     }
     let (selected, mode) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_selected(0), v.grid_mode())
     });
     assert!(!selected, "再次 Ctrl+单击应取消选中");
@@ -168,7 +168,7 @@ async fn grid_shift_click_selects_closed_range(cx: &mut TestAppContext) {
     let mut loaded = false;
     for _ in 0..600 {
         cx.run_until_parked();
-        loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
@@ -212,7 +212,7 @@ async fn grid_shift_click_selects_closed_range(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (actual, anchor, mode) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.grid_selected.clone(),
             v.grid_selection_anchor(),
@@ -248,14 +248,14 @@ async fn grid_toolbar_select_all_and_clear(cx: &mut TestAppContext) {
     let mut loaded = false;
     for _ in 0..600 {
         cx.run_until_parked();
-        loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
     }
     assert!(loaded, "PDF 应加载完成");
     enter_grid(&holder, cx);
-    let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.len());
+    let n = cx.update(|_w, cx| holder.borrowv().read(cx).dims.len());
     // 点「全选」→ 全部选中
     let sa = cx
         .debug_bounds("pdf-grid-tool-select-all-on")
@@ -318,7 +318,7 @@ async fn grid_toolbar_exit_clears_selection(cx: &mut TestAppContext) {
     let mut loaded = false;
     for _ in 0..600 {
         cx.run_until_parked();
-        loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
@@ -339,7 +339,7 @@ async fn grid_toolbar_exit_clears_selection(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (sel, count, mode) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_selected(1), v.grid_selected_count(), v.grid_mode())
     });
     assert!(sel && count == 1 && mode, "前置：应处于选中 1 页的网格态");
@@ -354,7 +354,7 @@ async fn grid_toolbar_exit_clears_selection(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (mode, count, anchor) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.grid_mode(),
             v.grid_selected_count(),
@@ -390,7 +390,7 @@ async fn grid_click_card_exit_clears_selection(cx: &mut TestAppContext) {
     let mut loaded = false;
     for _ in 0..600 {
         cx.run_until_parked();
-        loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
@@ -418,7 +418,7 @@ async fn grid_click_card_exit_clears_selection(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (mode, count) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_mode(), v.grid_selected_count())
     });
     assert!(!mode, "双击卡应退出网格");
@@ -460,7 +460,7 @@ async fn grid_toolbar_action_buttons_state(cx: &mut TestAppContext) {
     let mut loaded = false;
     for _ in 0..600 {
         cx.run_until_parked();
-        loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
@@ -523,7 +523,7 @@ async fn grid_toolbar_action_buttons_handler_wired(cx: &mut TestAppContext) {
     let _pdf_guard = test_util::lock().lock().unwrap();
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, cx) = open_grid_host_fixture(&holder, cx, 0);
-    let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.len());
+    let n = cx.update(|_w, cx| holder.borrowv().read(cx).dims.len());
     assert!(n >= 2, "夹具页数需 ≥2，实际 {n}");
     // 勾选两页 → 四按钮全部可用（on）。
     let sel0 = cx.debug_bounds("pdf-grid-item-0").unwrap().center();
@@ -560,7 +560,7 @@ async fn grid_toolbar_action_buttons_handler_wired(cx: &mut TestAppContext) {
             cx.run_until_parked();
         }
         let (count, mode) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.dims.len(), v.grid_mode())
         });
         assert_eq!(count, n, "点击 {selector}（测试桩）不应改变页数");
@@ -682,7 +682,7 @@ async fn grid_drag_drop_reorders_page_order(cx: &mut TestAppContext) {
     let _pdf_guard = test_util::lock().lock().unwrap();
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, mut cx) = open_grid_host(&holder, cx);
-    let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.len());
+    let n = cx.update(|_w, cx| holder.borrowv().read(cx).dims.len());
     assert!(n > 8, "夹具页数需 >8，实际 {n}");
     // Ctrl+单击卡 0 预选（wave5 路径，此刻仍是网格内）
     let p0 = cx.debug_bounds("pdf-grid-item-0").unwrap().center();
@@ -739,7 +739,7 @@ async fn grid_drag_drop_reorders_page_order(cx: &mut TestAppContext) {
     });
     assert_eq!(dragging, Some(vec![0]), "拖已选卡 0 被拖组应为 [0]");
     assert!(
-        cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_mode()),
+        cx.update(|_w, cx| holder.borrowv().read(cx).grid_mode()),
         "拖拽中不应退出网格（拖拽/点卡互斥）"
     );
     // 移动到目标（卡 5 中心）→ 插入位 5；插入指示线随之在场；再松手提交
@@ -769,7 +769,7 @@ async fn grid_drag_drop_reorders_page_order(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     // 期望：原尺寸序列做 apply_reorder(n, [0], 5) → 页 0 移到页 5 前。
-    let orig_dims = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.clone());
+    let orig_dims = cx.update(|_w, cx| holder.borrowv().read(cx).dims.clone());
     let expect: Vec<(f32, f32)> = {
         let order = apply_reorder(n, &[0], 5);
         assert_eq!(order.len(), n, "重排应返回全排列");
@@ -780,14 +780,14 @@ async fn grid_drag_drop_reorders_page_order(cx: &mut TestAppContext) {
     });
     // 重排后：页数不变、仍网格（拖拽不跳页）、选中已清（reload 语义）、拖拽态已清。
     let (count, mode, drag_state) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.dims.len(), v.grid_mode(), v.grid_drag.is_some())
     });
     assert_eq!(count, n, "重排后页数不变");
     assert!(mode, "拖拽重排后应保持网格模式（不跳页）");
     assert!(!drag_state, "drop 后拖拽态应清");
     let sel = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         v.grid_selected_count()
     });
     assert_eq!(sel, 0, "重排成功经 reload 清选中（wave5 契约）");
@@ -804,7 +804,7 @@ async fn grid_drag_unselected_card_replaces_selection_then_drags(cx: &mut TestAp
     let _pdf_guard = test_util::lock().lock().unwrap();
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, mut cx) = open_grid_host(&holder, cx);
-    let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.len());
+    let n = cx.update(|_w, cx| holder.borrowv().read(cx).dims.len());
     // 先选中页 0（Ctrl），再拖**未选**的页 3 → 应替换为 {3}
     let s0 = cx.debug_bounds("pdf-grid-item-0").unwrap().center();
     cx.simulate_click(
@@ -830,7 +830,7 @@ async fn grid_drag_unselected_card_replaces_selection_then_drags(cx: &mut TestAp
         cx.run_until_parked();
     }
     let (dragging, sel) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.grid_drag.as_ref().map(|d| d.dragging.clone()),
             v.grid_selected.clone(),
@@ -847,7 +847,7 @@ async fn grid_drag_unselected_card_replaces_selection_then_drags(cx: &mut TestAp
         cx.run_until_parked();
     }
     cx.simulate_mouse_up(target, MouseButton::Left, gpui::Modifiers::default());
-    let orig_dims = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.clone());
+    let orig_dims = cx.update(|_w, cx| holder.borrowv().read(cx).dims.clone());
     let expect: Vec<(f32, f32)> = {
         let order = apply_reorder(n, &[3], 5);
         order.iter().map(|&i| orig_dims[i]).collect()
@@ -855,7 +855,7 @@ async fn grid_drag_unselected_card_replaces_selection_then_drags(cx: &mut TestAp
     wait_grid_until(&holder, &mut cx, move |v| {
         v.is_loaded() && v.dims.len() == n && v.dims == expect
     });
-    let mode = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_mode());
+    let mode = cx.update(|_w, cx| holder.borrowv().read(cx).grid_mode());
     assert!(mode, "拖未选卡重排后仍应网格模式");
 }
 
@@ -870,7 +870,7 @@ async fn grid_drag_drop_outside_abandons_keeping_selection(cx: &mut TestAppConte
     let _pdf_guard = test_util::lock().lock().unwrap();
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, cx) = open_grid_host(&holder, cx);
-    let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.len());
+    let n = cx.update(|_w, cx| holder.borrowv().read(cx).dims.len());
     // 预选 {0}
     let s0 = cx.debug_bounds("pdf-grid-item-0").unwrap().center();
     cx.simulate_click(
@@ -918,7 +918,7 @@ async fn grid_drag_drop_outside_abandons_keeping_selection(cx: &mut TestAppConte
         cx.run_until_parked();
     }
     let (count, sel, mode, drag_some) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.dims.len(),
             v.grid_selected_count(),
@@ -944,7 +944,7 @@ async fn grid_apply_delete_removes_pages_and_keeps_grid(cx: &mut TestAppContext)
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, mut cx) = open_grid_host_fixture(&holder, cx, 0);
     let (n, orig_dims) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.dims.len(), v.dims.clone())
     });
     assert!(n >= 4, "夹具页数需 ≥4，实际 {n}");
@@ -954,7 +954,7 @@ async fn grid_apply_delete_removes_pages_and_keeps_grid(cx: &mut TestAppContext)
     let orig2 = live_page_probe(&holder, &mut cx, 2);
     let orig_last = live_page_probe(&holder, &mut cx, n - 1);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.grid_apply_delete(vec![1, 3], cx);
         });
     });
@@ -968,7 +968,7 @@ async fn grid_apply_delete_removes_pages_and_keeps_grid(cx: &mut TestAppContext)
         .map(|(_, d)| *d)
         .collect();
     let (count, mode, dims_after, sel) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.dims.len(),
             v.grid_mode(),
@@ -1001,7 +1001,7 @@ async fn grid_apply_split_writes_range_trims_and_undo(cx: &mut TestAppContext) {
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, mut cx) = open_grid_host_fixture(&holder, cx, 0);
     let (n, orig_dims) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.dims.len(), v.dims.clone())
     });
     assert!(n >= 4, "夹具页数需 ≥4，实际 {n}");
@@ -1012,7 +1012,7 @@ async fn grid_apply_split_writes_range_trims_and_undo(cx: &mut TestAppContext) {
     let orig3 = live_page_probe(&holder, &mut cx, 3);
     let out = grid_tool_output("split-range");
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.grid_apply_split((1, 3), out.clone(), cx);
         });
     });
@@ -1049,7 +1049,7 @@ async fn grid_apply_split_writes_range_trims_and_undo(cx: &mut TestAppContext) {
         .map(|(_, d)| *d)
         .collect();
     let (count, mode, dims_after, sel) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.dims.len(),
             v.grid_mode(),
@@ -1066,14 +1066,14 @@ async fn grid_apply_split_writes_range_trims_and_undo(cx: &mut TestAppContext) {
     assert_eq!(cur0_probe, orig0, "当前首页渲染 = 原页 0");
     // ③ 可撤销：undo_last 回 n 页（新文件仍在）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.undo_last(cx);
         });
     });
     wait_seam_until(&holder, &mut cx, move |v| {
         v.is_loaded() && v.dims.len() == n
     });
-    let restored_dims = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.clone());
+    let restored_dims = cx.update(|_w, cx| holder.borrowv().read(cx).dims.clone());
     assert_eq!(restored_dims, orig_dims, "撤销后页尺寸序列还原");
     assert!(out.exists(), "撤销后新文件仍存在: {}", out.display());
     let _ = std::fs::remove_file(&out);
@@ -1091,7 +1091,7 @@ async fn grid_apply_extract_writes_checked_pages_current_unchanged(cx: &mut Test
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, mut cx) = open_grid_host_fixture(&holder, cx, 0);
     let (n, orig_dims) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.dims.len(), v.dims.clone())
     });
     assert!(n >= 3, "夹具页数需 ≥3，实际 {n}");
@@ -1102,7 +1102,7 @@ async fn grid_apply_extract_writes_checked_pages_current_unchanged(cx: &mut Test
     // 经 `grid_extract_clicked` 归序，这里以非排序入参断言 seam `grid_apply_extract` **自身**
     // 归序后导出产物页序 = 勾选页升序 [0,2]）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.grid_selected.extend([2usize, 0]);
             v.grid_apply_extract(vec![2, 0], out.clone(), cx);
         });
@@ -1112,7 +1112,7 @@ async fn grid_apply_extract_writes_checked_pages_current_unchanged(cx: &mut Test
     let out_clone = out.clone();
     wait_seam_until(&holder, &mut cx, move |_v| out_clone.exists());
     let (sel, mode) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_selected_count(), v.grid_mode())
     });
     assert_eq!(sel, 0, "提取异步成功后选中清空（副本语义）");
@@ -1136,7 +1136,7 @@ async fn grid_apply_extract_writes_checked_pages_current_unchanged(cx: &mut Test
     w_new.close(d_new);
     // 当前不变：页数/尺寸原样。
     let (count, dims_after) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.dims.len(), v.dims.clone())
     });
     assert_eq!(count, n, "提取后当前页数不变");
@@ -1157,14 +1157,14 @@ async fn grid_apply_extract_failure_keeps_selection(cx: &mut TestAppContext) {
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, cx) = open_grid_host_fixture(&holder, cx, 0);
     let (n, cur_path) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.dims.len(), v.path.clone())
     });
     assert!(n >= 2, "夹具页数需 ≥2，实际 {n}");
     // 勾选 {0,1}，然后提取到**当前文档路径** → `extract_target_precheck` 同步拒 → 不
     // 发起异步、`last_modify_error` 置位、选中保留（可重试）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.grid_selected.extend([0usize, 1]);
             v.grid_apply_extract(vec![0, 1], cur_path, cx);
         });
@@ -1173,7 +1173,7 @@ async fn grid_apply_extract_failure_keeps_selection(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (sel, err) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.grid_selected_count(),
             v.last_modify_error().map(String::from),
@@ -1186,7 +1186,7 @@ async fn grid_apply_extract_failure_keeps_selection(cx: &mut TestAppContext) {
     );
     assert_eq!(sel, 2, "提取失败不清选（保持可重试）");
     assert_eq!(
-        cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.len()),
+        cx.update(|_w, cx| holder.borrowv().read(cx).dims.len()),
         n,
         "预检失败不改变模型页数"
     );
@@ -1205,7 +1205,7 @@ async fn grid_apply_merge_appends_source_and_keeps_grid(cx: &mut TestAppContext)
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, mut cx) = open_grid_host_fixture(&holder, cx, 0);
     let (n, orig_dims) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.dims.len(), v.dims.clone())
     });
     assert!(n >= 1, "夹具页数需 ≥1，实际 {n}");
@@ -1220,7 +1220,7 @@ async fn grid_apply_merge_appends_source_and_keeps_grid(cx: &mut TestAppContext)
     let src1 = page_probe(&w_src, d_src, 1);
     w_src.close(d_src);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.grid_apply_merge(src_p, cx);
         });
     });
@@ -1229,7 +1229,7 @@ async fn grid_apply_merge_appends_source_and_keeps_grid(cx: &mut TestAppContext)
         v.is_loaded() && v.dims.len() == n + m
     });
     let (count, mode, sel, dims_all) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.dims.len(),
             v.grid_mode(),
@@ -1264,7 +1264,7 @@ async fn rotate_page_then_undo_restores(cx: &mut TestAppContext) {
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, mut cx) = open_reading_fixture(&holder, cx, 0);
     let (n, p, orig_dims) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let pg = v
             .current_page()
             .map(|(a, _)| a.saturating_sub(1))
@@ -1279,7 +1279,7 @@ async fn rotate_page_then_undo_restores(cx: &mut TestAppContext) {
     );
     // 旋转当前页顺旋 90°（quarter=+1）→ dims[p] 宽高互换、页数不变。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.rotate_pages(vec![p], 1, cx);
         });
     });
@@ -1287,14 +1287,14 @@ async fn rotate_page_then_undo_restores(cx: &mut TestAppContext) {
         v.is_loaded() && v.dims.len() == n && v.dims[p] == (h0, w0)
     });
     let (ops, rotated) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.pending_page_ops, v.dims[p])
     });
     assert_eq!(ops, 1, "旋转应记 1 次待保存页操作");
     assert_eq!(rotated, (h0, w0), "旋转后 dims[p] 应宽高互换");
     // 撤销：恢复操作前镜像 → dims[p] 还原、待存页操作计数回退。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.undo_last(cx);
         });
     });
@@ -1302,7 +1302,7 @@ async fn rotate_page_then_undo_restores(cx: &mut TestAppContext) {
         v.is_loaded() && v.dims.len() == n && v.dims[p] == orig_dims[p]
     });
     let (ops, restored) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.pending_page_ops, v.dims[p])
     });
     assert_eq!(ops, 0, "撤销后待保存页操作应回退为 0");
@@ -1323,7 +1323,7 @@ async fn grid_rotate_left_then_undo(cx: &mut TestAppContext) {
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, mut cx) = open_grid_host_fixture(&holder, cx, 0);
     let (n, d0, d1, mode) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.dims.len(), v.dims[0], v.dims[1], v.grid_mode())
     });
     assert!(n >= 2, "夹具页数需 ≥2，实际 {n}");
@@ -1333,7 +1333,7 @@ async fn grid_rotate_left_then_undo(cx: &mut TestAppContext) {
         "页 0/1 应为非正方形（互换才可判别）"
     );
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.grid_selected.extend([0usize, 1]);
             v.grid_apply_rotate(vec![0, 1], -1, cx);
         });
@@ -1342,7 +1342,7 @@ async fn grid_rotate_left_then_undo(cx: &mut TestAppContext) {
         v.is_loaded() && v.dims.len() == n && v.dims[0] == (d0.1, d0.0) && v.dims[1] == (d1.1, d1.0)
     });
     let (count, mode, sel) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.dims.len(), v.grid_mode(), v.grid_selected_count())
     });
     assert_eq!(count, n, "旋转后页数不变");
@@ -1351,7 +1351,7 @@ async fn grid_rotate_left_then_undo(cx: &mut TestAppContext) {
     // 撤销：整批还原两页 dims（restore-memory 撤销走重载；hold 位已随旋转重载消费 →
     // 回阅读态是既有撤销语义，此处只锁 dims 还原）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.undo_last(cx);
         });
     });
@@ -1359,7 +1359,7 @@ async fn grid_rotate_left_then_undo(cx: &mut TestAppContext) {
         v.is_loaded() && v.dims.len() == n && v.dims[0] == d0 && v.dims[1] == d1
     });
     let restored = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.dims[0], v.dims[1])
     });
     assert_eq!(restored, (d0, d1), "撤销后两页 dims 应还原");
@@ -1444,7 +1444,7 @@ async fn grid_layout_cache_hit_shares_arc_and_geometry_identical(cx: &mut TestAp
         vcx.run_until_parked();
     }
     let (l1, l2, fresh) = vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         // `None` 口径（进入网格/缩放无窗口路径）：vw = grid_scroll bounds 宽。
         let vw = f32::from(v.grid_scroll.bounds().size.width).max(1.0);
         let l1 = v.grid_layout_cached(None);
@@ -1492,7 +1492,7 @@ async fn grid_rotation_keeps_stable_anchor_layout(cx: &mut TestAppContext) {
     let (_root, mut cx) = open_grid_host_fixture(&holder, cx, 0);
     // 网格视口宽（真实渲染帧已落位 → grid_scroll.bounds 有效，与 expected_grid_band 同源）。
     let (n, d0, vw) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.dims.len(),
             v.dims[0],
@@ -1503,7 +1503,7 @@ async fn grid_rotation_keeps_stable_anchor_layout(cx: &mut TestAppContext) {
     assert!(d0.0 != d0.1, "页 0 应为非正方形（互换才可判别）");
     // 旋转前布局：磁盘新开 `apply_loaded` 已把锚刷新 = dims。
     let l_before = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         assert_eq!(
             v.grid_layout_dims(),
             v.dims.as_slice(),
@@ -1519,7 +1519,7 @@ async fn grid_rotation_keeps_stable_anchor_layout(cx: &mut TestAppContext) {
     });
     // 旋转页 0 +90°（顺旋）→ dims[0] 宽高互换、页数不变、保持网格模式。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.rotate_pages(vec![0], 1, cx);
         });
     });
@@ -1527,7 +1527,7 @@ async fn grid_rotation_keeps_stable_anchor_layout(cx: &mut TestAppContext) {
         v.is_loaded() && v.dims.len() == n && v.dims[0] == (d0.1, d0.0)
     });
     let (l_after, anchor0) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             grid_layout(
                 v.grid_layout_dims(),
@@ -1559,7 +1559,7 @@ async fn grid_rotation_keeps_stable_anchor_layout(cx: &mut TestAppContext) {
     // 判别（红）：改用旋转后 dims 算 grid_layout → 被转页 cell_h 互换（旧病根）。
     let ch_before = l_before.cell_h[0];
     let ch_rot = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let lr = grid_layout(&v.dims, v.grid_card_width(), GRID_GAP, GRID_PADDING, vw);
         lr.cell_h[0]
     });
@@ -1578,7 +1578,7 @@ async fn grid_thumb_contain_centered_in_cell(cx: &mut TestAppContext) {
     // 竖格 6 页 A4（612×792 —— 格高 > 格宽）；页 0 注入横躺位图 320×180（竖格内横图 → 宽贴格、高 letterbox）。
     let (holder, cx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 6]);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(true, cx);
             let img =
                 render_image_from_bgra(vec![0x7f; 4 * 320 * 180], 320, 180).expect("测试位图");
@@ -1630,7 +1630,7 @@ async fn grid_thumb_contain_centered_in_cell(cx: &mut TestAppContext) {
 async fn grid_low_density_thumb_shown_on_screen(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(true, cx);
             let img = render_image_from_bgra(vec![0x60; 4 * 10 * 10], 10, 10).expect("测试位图");
             v.grid_thumbs.insert(
@@ -1666,7 +1666,7 @@ async fn grid_quick_thumbnail_shown_not_paper(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
     cx.update(|w, _| w.set_scale_factor(1.0));
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(true, cx);
             let img = render_image_from_bgra(vec![0x6F; 4 * 64 * 64], 64, 64).expect("测试位图");
             v.grid_thumbs.insert(
@@ -1702,7 +1702,7 @@ async fn grid_thumbnail_displayable_any_image_true(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
     cx.update(|w, _| w.set_scale_factor(1.0));
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(true, cx);
             // ③ 前置：全空 → false。
             assert!(!v.grid_thumb_displayable(0), "无任何图 → 不上屏（纸占位）");
@@ -1741,7 +1741,7 @@ async fn grid_thumbnail_displayable_any_image_true(cx: &mut TestAppContext) {
 async fn grid_render_uses_slot_bridge_for_visible_page(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(true, cx);
         });
     });
@@ -1757,7 +1757,7 @@ async fn grid_render_uses_slot_bridge_for_visible_page(cx: &mut TestAppContext) 
     );
     // 注入读侧底图桥（纯桥路径）：只落 slots[0].thumb，grid_thumbs 缺席。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             assert!(
                 v.grid_thumbs.get(&0).is_none(),
                 "前置：合成宿主 grid_thumbs 缺席该页（纯读侧桥路径）"
@@ -1798,7 +1798,7 @@ async fn grid_render_uses_slot_bridge_for_visible_page(cx: &mut TestAppContext) 
 async fn grid_full_density_thumb_shown(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(true, cx);
             let img =
                 render_image_from_bgra(vec![0x7f; 4 * 300 * 300], 300, 300).expect("测试位图");
@@ -1845,7 +1845,7 @@ async fn grid_full_density_bucket_thumb_not_misrejected(cx: &mut TestAppContext)
     // 会把显示矩×sf抬进更高桶（FULL 288×387 @ sf2 恒比显示 279.8 大 → 旧精确门也不红）。
     cx.update(|w, _| w.set_scale_factor(1.0));
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(true, cx);
             let img =
                 render_image_from_bgra(vec![0x7f; 4 * 128 * 172], 128, 172).expect("测试位图");
@@ -1895,7 +1895,7 @@ async fn grid_storm_quick_thumb_shown_not_blank(cx: &mut TestAppContext) {
     // 仅设字段会被覆盖（镜像 8784-8787 的窗口 DPI 口径）。
     cx.update(|w, _| w.set_scale_factor(1.0));
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(true, cx);
             // QUICK 低清桶：`grid_bucket_width(grid_quick_target_px(140))=64`（演算见上），
             // 与真实 worker 风暴产物的原生宽同桶；64 ≥ GRID_QUICK_MIN_PX(64) 恰为合法快档。
@@ -1920,7 +1920,7 @@ async fn grid_storm_quick_thumb_shown_not_blank(cx: &mut TestAppContext) {
     }
     // 预检：仍处风暴态（本测试锁「风暴显示路径」；idle 非风暴的 QUICK 上屏由
     // `grid_quick_thumbnail_shown_not_paper` 锁，二者互补）。
-    let still_storm = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_storm);
+    let still_storm = cx.update(|_w, cx| holder.borrowv().read(cx).grid_storm);
     assert!(
         still_storm,
         "预检：注入后仍处风暴态（GRID_STORM_IDLE_FRAMES=10 未过）"
@@ -1962,7 +1962,7 @@ async fn grid_storm_cached_quick_displayed_not_white(cx: &mut TestAppContext) {
     }
     // 风暴：每帧大步进 3 行带 ×5 帧（镜像 5409 既有姿态）→ 新带 + 风暴态（只派 QUICK）。
     let _ = storm_scroll_frames(&holder, &mut cx, 5);
-    let storm_engaged = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_storm);
+    let storm_engaged = cx.update(|_w, cx| holder.borrowv().read(cx).grid_storm);
     assert!(
         storm_engaged,
         "快滚风暴应置 grid_storm=true（风暴分支只派 QUICK）"
@@ -1978,7 +1978,7 @@ async fn grid_storm_cached_quick_displayed_not_white(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let pages = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -2076,7 +2076,7 @@ async fn grid_thumb_recolor_params_night_gpu(cx: &mut TestAppContext) {
     // 合成宿主 4 页 100×100（无 worker → 不触碰 pdfium；同其它合成网格测试姿势）。
     let (holder, cx) = open_paged_host_pages(cx, vec![(100.0, 100.0); 4]);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             // `minimal_viewer` 硬编码 gpu_recolor=false（tests.rs:681）——显式对齐真实构造
             // `PdfViewer::new` 的 `gpu_recolor: gpu_recolor_gate()`（open/mod.rs:181）读门控。
             v.gpu_recolor = crate::recolor::gpu_recolor_gate();
@@ -2155,7 +2155,7 @@ async fn grid_thumb_recolor_params_night_gpu(cx: &mut TestAppContext) {
     // 判别 2：CPU 回退（view 字段 gpu_recolor=false，模拟门控关的 viewer）→ 分支 gpu_params
     // =None → 观测 false（该档无 R8 显红可能）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.gpu_recolor = false;
             cx.notify();
         });
@@ -2180,7 +2180,7 @@ async fn grid_thumb_recolor_params_night_gpu(cx: &mut TestAppContext) {
 
     // 判别 3：浅色档（ink=None → BGRA，`luma_gate_active`=false）→ 观测 false。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.gpu_recolor = true;
             v.set_recolor(
                 Some(RecolorParams {
@@ -2221,7 +2221,7 @@ async fn grid_rotated_placeholder_keeps_stable_cell(cx: &mut TestAppContext) {
     // 竖格 6 页（A4 竖）；无 worker → 纯占位路径。
     let (holder, cx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 6]);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(true, cx);
             // 模拟旋转后状态（apply_loaded 旋转分支的真实结果）：显示 dims 互换、稳定锚保留。
             let orig = v.dims.clone();
@@ -2236,7 +2236,7 @@ async fn grid_rotated_placeholder_keeps_stable_cell(cx: &mut TestAppContext) {
     }
     // 真实渲染路径：无图页从第一帧就落占位。
     let (hits, has_thumb) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.obs.grid_placeholder_hits.get(),
             v.grid_thumbs.contains_key(&0),
@@ -2245,11 +2245,11 @@ async fn grid_rotated_placeholder_keeps_stable_cell(cx: &mut TestAppContext) {
     assert!(hits > 0, "无图页应落占位（从一开始显示），hits={hits}");
     assert!(!has_thumb, "合成 viewer 无 worker → 页 0 无缩略图");
     let vw = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         f32::from(v.grid_scroll.bounds().size.width)
     });
     let expected = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let l = grid_layout(
             v.grid_layout_dims(),
             v.grid_card_width(),
@@ -2267,7 +2267,7 @@ async fn grid_rotated_placeholder_keeps_stable_cell(cx: &mut TestAppContext) {
     );
     // 判别前提：若锚失效（格随旋转后 dims）→ cell_h 互换 → 格盒高变化。
     let rot_cell_h = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         grid_layout(&v.dims, v.grid_card_width(), GRID_GAP, GRID_PADDING, vw).cell_h[0]
     });
     assert!(
@@ -2295,7 +2295,7 @@ async fn grid_rotation_keeps_bridge_no_placeholder_growth(cx: &mut TestAppContex
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, cx) = open_grid_host_fixture(&holder, cx, 0);
     let (n, d0, d1, full_bucket) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.dims.len(),
             v.dims[0],
@@ -2317,7 +2317,7 @@ async fn grid_rotation_keeps_bridge_no_placeholder_growth(cx: &mut TestAppContex
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         primed = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (band_start..=band_end).all(|p| v.grid_thumbs.contains_key(&p))
                 && v.grid_thumbs
                     .get(&0)
@@ -2335,7 +2335,7 @@ async fn grid_rotation_keeps_bridge_no_placeholder_growth(cx: &mut TestAppContex
         "前置：可视带全部页缩略图应打满且页 0/1 升到全清桶（{band_start}..={band_end}）"
     );
     let (baseline, id0_pre, id1_pre) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.obs.grid_placeholder_hits.get(),
             v.grid_thumbs.get(&0).map(|t| t.image.id.0).unwrap_or(0),
@@ -2344,7 +2344,7 @@ async fn grid_rotation_keeps_bridge_no_placeholder_growth(cx: &mut TestAppContex
     });
     // 旋转 {0,1}（网格 seam：保持网格模式）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.grid_selected.extend([0usize, 1]);
             v.grid_apply_rotate(vec![0, 1], 1, cx);
         });
@@ -2360,7 +2360,7 @@ async fn grid_rotation_keeps_bridge_no_placeholder_growth(cx: &mut TestAppContex
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let (applied, has0, has1, hits, b0, b1, id0, id1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.is_loaded()
                     && v.dims.len() == n
@@ -2425,7 +2425,7 @@ async fn grid_rotation_anim_state_machine(cx: &mut TestAppContext) {
     // 6 页 A4 竖（合成 viewer，无 pdfium）；页 0/1 注入非对称 40×60 图案 stale 旧缩略图。
     let (holder, mut cx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 6]);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(true, cx);
             for p in [0usize, 1] {
                 // stale 哨兵 bucket=0 = 旋转 reload 后 apply_loaded 的真实状态。
@@ -2447,7 +2447,7 @@ async fn grid_rotation_anim_state_machine(cx: &mut TestAppContext) {
     // ① 直接驱动 `prepare_grid_rotate`（`ensure_window_grid` 被 worker 守卫——合成 viewer
     //    无 worker 不经 ensure 管线；状态机方法直接驱动以确定性断言，判别式对方法生效）。
     cx.update(|w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+        holder.borrowv().update(cx, |v, vcx| {
             v.prepare_grid_rotate(&[0usize, 1], 1, w, vcx);
         });
     });
@@ -2464,7 +2464,7 @@ async fn grid_rotation_anim_state_machine(cx: &mut TestAppContext) {
     };
     pump(&mut cx);
     let (id0, bytes0, tl, has1, f_applied) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let a = v
             .grid_rotate_anim
             .as_ref()
@@ -2498,7 +2498,7 @@ async fn grid_rotation_anim_state_machine(cx: &mut TestAppContext) {
         pump(&mut cx);
     }
     let (id1, bytes1, applied_mid) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let t = v
             .grid_rotate_anim
             .as_ref()
@@ -2529,7 +2529,7 @@ async fn grid_rotation_anim_state_machine(cx: &mut TestAppContext) {
         pump(&mut cx);
     }
     let (b_end, applied_end, sw, sh, sl, spx) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let a = v
             .grid_rotate_anim
             .as_ref()
@@ -2562,7 +2562,7 @@ async fn grid_rotation_anim_state_machine(cx: &mut TestAppContext) {
     );
     // ④ 模拟新全清栅格替换（stale→全清桶）→ pump 摘下动画（targets 空 → grid_rotate_anim None）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _vcx| {
+        holder.borrowv().update(cx, |v, _vcx| {
             let full = grid_bucket_width(v.grid_card_width());
             for p in [0usize, 1] {
                 if let Some(t) = v.grid_thumbs.get_mut(&p) {
@@ -2577,7 +2577,7 @@ async fn grid_rotation_anim_state_machine(cx: &mut TestAppContext) {
             .advance_clock(std::time::Duration::from_millis(16));
         pump(&mut cx);
         cleared = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             v.grid_rotate_anim.is_none()
         });
         if cleared {
@@ -2590,7 +2590,7 @@ async fn grid_rotation_anim_state_machine(cx: &mut TestAppContext) {
     );
     // 摘下后渲染 100% 回退 S1 桥路径：目标页动画取图应为 None（不留半态）。
     let anim_img = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         v.grid_rotate_anim_image(0)
     });
     assert!(
@@ -2609,7 +2609,7 @@ async fn grid_rotation_anim_state_machine(cx: &mut TestAppContext) {
 async fn grid_rotate_quantized_applied_terminal(cx: &mut TestAppContext) {
     let (holder, mut cx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 6]);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(true, cx);
             let px: Vec<u8> = (0..(40u32 * 60 * 4) as usize)
                 .map(|i| ((i * 13 + 37) % 251) as u8)
@@ -2627,7 +2627,7 @@ async fn grid_rotate_quantized_applied_terminal(cx: &mut TestAppContext) {
     });
     set_grid_rot_steps_for_test(8); // 量化档（8 步）
     cx.update(|w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+        holder.borrowv().update(cx, |v, vcx| {
             v.prepare_grid_rotate(&[0usize], 1, w, vcx);
         });
     });
@@ -2648,7 +2648,7 @@ async fn grid_rotate_quantized_applied_terminal(cx: &mut TestAppContext) {
         pump(&mut cx);
     }
     let (applied, b_end, sw, sh, sl, spx) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let a = v
             .grid_rotate_anim
             .as_ref()
@@ -2692,7 +2692,7 @@ async fn grid_rotate_quantized_applied_terminal(cx: &mut TestAppContext) {
 async fn grid_rotate_ccw_signed_arc_mid(cx: &mut TestAppContext) {
     let (holder, mut cx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 6]);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(true, cx);
             let px: Vec<u8> = (0..(40u32 * 60 * 4) as usize)
                 .map(|i| ((i * 13 + 5) % 251) as u8)
@@ -2709,7 +2709,7 @@ async fn grid_rotate_ccw_signed_arc_mid(cx: &mut TestAppContext) {
         });
     });
     cx.update(|w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+        holder.borrowv().update(cx, |v, vcx| {
             v.prepare_grid_rotate(&[0usize], -1, w, vcx);
         });
     });
@@ -2727,7 +2727,7 @@ async fn grid_rotate_ccw_signed_arc_mid(cx: &mut TestAppContext) {
         .advance_clock(std::time::Duration::from_millis(100));
     pump(&mut cx); // 中间帧
     let (q, started, bytes, sw, sh, sl, spx, now) = cx.update(|_w, app| {
-        let v = holder.borrow().as_ref().unwrap().read(app);
+        let v = holder.borrowv().read(app);
         let a = v.grid_rotate_anim.as_ref().expect("动画应仍在途中");
         let t = a.targets.iter().find(|t| t.page == 0).expect("目标 0");
         (

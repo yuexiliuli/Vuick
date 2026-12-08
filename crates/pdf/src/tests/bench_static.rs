@@ -48,7 +48,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -62,7 +62,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             settled = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_tiles.is_empty()
                     && v.pending_cover.is_empty()
                     && !v.tile_pump_running
@@ -73,7 +73,7 @@
         }
         let ready_ms = t0.elapsed().as_secs_f64() * 1e3;
         let (tile_reqs, cover_reqs, raster_reqs, sf, dw, dh) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.tile_reqs, v.obs.cover_reqs, v.obs.raster_reqs, _w.scale_factor(), v.dims[0].0, v.dims[0].1)
         });
         eprintln!(
@@ -128,13 +128,13 @@
             for _ in 0..400 {
                 cx.run_until_parked();
                 loaded =
-                    cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+                    cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
                 if loaded {
                     break;
                 }
             }
             assert!(loaded, "应加载完成");
-            cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).page_count())
+            cx.update(|_w, cx| holder.borrowv().read(cx).page_count())
         };
         assert!(n >= 50, "长文夹具应 ≥50 页: {n}");
         for _ in 0..300 {
@@ -144,7 +144,7 @@
 
         // 2) 静置确认成立：settled + 签名在位 + 无在途 + 非快速
         let quiescent = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.window_settled,
                 v.window_sig.is_some(),
@@ -161,7 +161,7 @@
 
         // 3) 连发无变化帧：被门控跳过（计数递增）、不产生待派、状态不掉
         let skips_before = cx
-            .update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.idle_gate_skips);
+            .update(|_w, cx| holder.borrowv().read(cx).obs.idle_gate_skips);
         for _ in 0..20 {
             cx.update(|_w, cx| {
                 holder
@@ -174,7 +174,7 @@
             cx.run_until_parked();
         }
         let (skips_after, still) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.obs.idle_gate_skips,
                 (v.window_settled, v.pending_tiles.is_empty(), v.pending_cover.is_empty()),
@@ -202,7 +202,7 @@
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.run_until_parked();
             let in_flight = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 // 大跨度跳页会进快速态 → 占位（中清/缩略）先调度，之后才补瓦片/封面；
                 // 四类在途任一非空都证明「变化帧立即恢复调度」。
                 !v.pending_tiles.is_empty()
@@ -222,7 +222,7 @@
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.run_until_parked();
             let settled_again = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (v.pending_tiles.is_empty() && v.pending_cover.is_empty() && !v.tile_pump_running)
                     && v.window_settled
             });
@@ -231,7 +231,7 @@
             }
         }
         let resettle = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.pending_tiles.is_empty(), v.pending_cover.is_empty(), v.window_settled)
         });
         assert_eq!(resettle, (true, true, true), "滚动重定居应再次静置确认: {resettle:?}");
@@ -284,14 +284,14 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
             }
         }
         assert!(loaded, "应加载完成");
-        let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).page_count());
+        let n = cx.update(|_w, cx| holder.borrowv().read(cx).page_count());
         let t_open = t_all.elapsed();
         for _ in 0..40 {
             cx.executor().advance_clock(Duration::from_millis(16));
@@ -351,7 +351,7 @@
                 std::thread::sleep(Duration::from_millis(3));
                 total_iters += 1;
                 let st = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     (
                         v.pending_tiles.is_empty()
                             && v.pending_cover.is_empty()
@@ -368,7 +368,7 @@
 
         // 最终渲染驻留内存估算（只依赖公共字段/布局函数）
         let (tile_bytes, covers, mids, thumbs, cover_bytes) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sf = 1.0f32;
             let mut covers_held = 0usize;
@@ -464,14 +464,14 @@
         let mut loaded = false;
         for _ in 0..400 {
             cx.run_until_parked();
-            loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+            loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
             if loaded {
                 break;
             }
         }
         assert!(loaded, "应加载完成");
         let open_ms = t0.elapsed().as_secs_f64() * 1e3;
-        let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).page_count());
+        let n = cx.update(|_w, cx| holder.borrowv().read(cx).page_count());
 
         // Facing 首屏稳定：加载后到「在途全清 + 泵停」的墙钟（首次栅格 + 上传收口）
         let t1 = Instant::now();
@@ -483,7 +483,7 @@
             std::thread::sleep(Duration::from_millis(2));
             ready_iters += 1;
             settled = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_tiles.is_empty() && v.pending_cover.is_empty() && !v.tile_pump_running
             });
             if settled {
@@ -492,16 +492,16 @@
         }
         let ready_ms = t1.elapsed().as_secs_f64() * 1e3;
         let (tile0, cover0, rast0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.tile_reqs, v.obs.cover_reqs, v.obs.raster_reqs)
         });
         let rerend0 =
-            cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.cover_re_renders);
+            cx.update(|_w, cx| holder.borrowv().read(cx).obs.cover_re_renders);
 
         // Facing 深跳：0 -> n-5（位移 > JUMP_PAGES_THRESHOLD=7 → nav_gen++ + 落点 preview 底图）
         let target = (n as i64 - 5).max(1) as usize;
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(target);
                 cx.notify();
             });
@@ -515,7 +515,7 @@
             std::thread::sleep(Duration::from_millis(2));
             jump_iters += 1;
             jump_settled = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_tiles.is_empty() && v.pending_cover.is_empty() && !v.tile_pump_running
             });
             if jump_settled {
@@ -526,7 +526,7 @@
         // 落点驻留内存构成（封面按 Facing 卡宽 page_card_display_w 估算，与调度同口径）
         let (tile1, cover1, rast1, covers_held, mids_held, thumbs_held, tile_bytes, cover_bytes) =
             cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let sf = 1.0f32;
                 let mut covers_held = 0usize;
                 let mut mids_held = 0usize;
@@ -622,7 +622,7 @@
         // 立即进入 Facing：与 `diag_facing_cold_open_and_deep_jump_wallclock` 同姿势——冷开
         // 前若干调度帧 Facing 未生效（`page_visible_rect` 全 None），正是 T1 守卫的触发段。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
             });
         });
@@ -632,7 +632,7 @@
         let mut loaded = false;
         for _ in 0..400 {
             cx.run_until_parked();
-            loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+            loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
             if loaded {
                 break;
             }
@@ -644,7 +644,7 @@
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.run_until_parked();
             settled = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_tiles.is_empty() && v.pending_cover.is_empty() && !v.tile_pump_running
             });
             if settled {
@@ -652,7 +652,7 @@
             }
         }
         let (c1, rr1, r1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.cover_reqs, v.obs.cover_re_renders, v.obs.raster_reqs)
         });
         eprintln!(

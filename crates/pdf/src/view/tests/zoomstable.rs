@@ -8,7 +8,7 @@ use super::*;
 async fn zoomstable_band_swaps_zero_during_armed_sweep(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 780.0)]);
     let (dim, scale0) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let card_w = v.page_card_display_w(0);
         let dim = v.dims[0];
         let scale0 = render_scale(card_w, v.scale_factor, dim.0);
@@ -21,7 +21,7 @@ async fn zoomstable_band_swaps_zero_during_armed_sweep(cx: &mut TestAppContext) 
     for k in 1..=4u32 {
         let d = scale0 * (1.0 + 0.2 * k as f32);
         cx.update(|_w, cx| {
-            let ent = holder.borrow().as_ref().unwrap().clone();
+            let ent = holder.borrowv().clone();
             ent.update(cx, |v, _| {
                 let s0 = &mut v.slots[0];
                 s0.tile_scale = d;
@@ -50,7 +50,7 @@ async fn zoomstable_band_swaps_zero_during_armed_sweep(cx: &mut TestAppContext) 
             cx.run_until_parked();
         }
         let (band_empty, band_scale) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.slots[0].zoom_base.is_empty(), v.slots[0].zoom_base_scale)
         });
         assert!(
@@ -60,7 +60,7 @@ async fn zoomstable_band_swaps_zero_during_armed_sweep(cx: &mut TestAppContext) 
     }
     // settle 收口后带仍恒空（无残留）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.zoom_armed = false;
             v.settle_tile_burst = true;
         });
@@ -70,7 +70,7 @@ async fn zoomstable_band_swaps_zero_during_armed_sweep(cx: &mut TestAppContext) 
         cx.run_until_parked();
     }
     let (band_empty, band_scale) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.slots[0].zoom_base.is_empty(), v.slots[0].zoom_base_scale)
     });
     assert!(band_empty && band_scale.abs() <= 1e-4, "settle 后 zoom_base 仍恒空（无残留带）");
@@ -84,7 +84,7 @@ async fn zoomstable_band_swaps_zero_during_armed_sweep(cx: &mut TestAppContext) 
 async fn zoomstable_visible_base_whole_page_every_armed_frame(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 780.0), (210.0, 800.0)]);
     let per_page: Vec<(usize, f32)> = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (0..v.dims.len())
             .map(|p| {
                 let cw = v.page_card_display_w(p);
@@ -98,7 +98,7 @@ async fn zoomstable_visible_base_whole_page_every_armed_frame(cx: &mut TestAppCo
         render_image_from_bgra(vec![ch, ch, ch, 255], 1, 1).expect("构造 1×1 测试位图")
     };
     cx.update(|_w, cx| {
-        let ent = holder.borrow().as_ref().unwrap().clone();
+        let ent = holder.borrowv().clone();
         ent.update(cx, |v, _| {
             for &(p, scale) in &per_page {
                 let s = &mut v.slots[p];
@@ -122,7 +122,7 @@ async fn zoomstable_visible_base_whole_page_every_armed_frame(cx: &mut TestAppCo
     let mut all_ok = true;
     for _ in 0..8 {
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.zoom_armed = true;
                 v.zoom_idle_frames = 0;
             });
@@ -132,7 +132,7 @@ async fn zoomstable_visible_base_whole_page_every_armed_frame(cx: &mut TestAppCo
             cx.run_until_parked();
         }
         let (ok, overlay_ok) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sy = f32::from(-v.scroll.offset().y);
             let vh = f32::from(v.scroll.bounds().size.height);
@@ -184,7 +184,7 @@ async fn zoomstable_visible_base_whole_page_every_armed_frame(cx: &mut TestAppCo
 async fn zoomstable_settle_swap_no_white_frame(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 780.0)]);
     let (scale, bmp) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let card_w = v.page_card_display_w(0);
         let dim = v.dims[0];
         let scale = render_scale(card_w, v.scale_factor, dim.0);
@@ -199,7 +199,7 @@ async fn zoomstable_settle_swap_no_white_frame(cx: &mut TestAppContext) {
     // 注入：当前密度 cover 缺席（走「组齐原子换」而非 cover-now 豁免）+ 旧档 prev_cover 底 +
     // 当前密度瓦片**整组**（全 row×col，overs「可见+margin」→ `group_complete` 必真）。
     cx.update(|_w, cx| {
-        let ent = holder.borrow().as_ref().unwrap().clone();
+        let ent = holder.borrowv().clone();
         ent.update(cx, |v, _| {
             let s0 = &mut v.slots[0];
             s0.cover = None;
@@ -290,7 +290,7 @@ fn zoomgt4_preroll_s5(
         render_image_from_bgra(vec![ch, ch, ch, 255], 1, 1).expect("构造 1×1 测试位图")
     };
     let (card_w, sf, cur, cscale, rows, cols) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let card_w = v.page_card_display_w(page);
         let dim = v.dims[page];
         let sf = v.scale_factor;
@@ -310,7 +310,7 @@ fn zoomgt4_preroll_s5(
     );
     let cover_img = mk(0x20);
     cx.update(|_w, cx| {
-        let ent = holder.borrow().as_ref().unwrap().clone();
+        let ent = holder.borrowv().clone();
         ent.update(cx, |v, _| {
             let s = &mut v.slots[page];
             s.cover = Some(cover_img.clone());
@@ -336,7 +336,7 @@ fn zoomgt4_preroll_s5(
         });
     });
     cx.update(|window, cx| {
-        let ent = holder.borrow().as_ref().unwrap().clone();
+        let ent = holder.borrowv().clone();
         ent.update(cx, |v, _| {
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
             let vh = f32::from(v.scroll.bounds().size.height);
@@ -359,7 +359,7 @@ async fn zoomgt4_s5_retires_cover_to_prev_cover_bridge(cx: &mut TestAppContext) 
     }
     let (cur, _cscale, cover_img) = zoomgt4_preroll_s5(&holder, cx, 0);
     let (cover_none, prev_some, same_arc) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let s = &v.slots[0];
         (
             s.cover.is_none(),
@@ -390,7 +390,7 @@ async fn zoomgt4_armed_arc_base_nonempty_hits_zero(cx: &mut TestAppContext) {
     }
     let (_cur, _cscale, _cover_img) = zoomgt4_preroll_s5(&holder, cx, 0);
     let (card_w, dim, scale) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let card_w = v.page_card_display_w(0);
         let dim = v.dims[0];
         let scale = render_scale(card_w, v.scale_factor, dim.0);
@@ -424,7 +424,7 @@ async fn zoomgt4_armed_arc_base_nonempty_hits_zero(cx: &mut TestAppContext) {
             cx.run_until_parked();
         }
         let (armed, ok) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let ok =
                 crate::view::render::page_base_chain(&v.slots[0], scale, card_w, dim, v.scale_factor)
                     .base
@@ -464,7 +464,7 @@ async fn zoomgt4_zoomout_from_high_settle_no_paper(cx: &mut TestAppContext) {
     }
     let (_cur, _cscale, _cover_img) = zoomgt4_preroll_s5(&holder, cx, 0);
     let (dim, scale0, z0) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let card_w = v.page_card_display_w(0);
         let dim = v.dims[0];
         let scale0 = render_scale(card_w, v.scale_factor, dim.0);
@@ -499,7 +499,7 @@ async fn zoomgt4_zoomout_from_high_settle_no_paper(cx: &mut TestAppContext) {
             cx.run_until_parked();
         }
         let (z, ok) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             // 用**当前**卡片显示宽（缩放已变）计算密度与 base 链，勿用缩放前存档值；
             // render_scale 在本页宽下被 1.5·sf=6.0 clamp 饱和，缩放下移以 `v.zoom` 观测。
             let cw_now = v.page_card_display_w(0);
@@ -560,7 +560,7 @@ async fn zoomgt4_high_zoom_scroll_new_rows_base_ok(cx: &mut TestAppContext) {
     });
     // 程序化滚动：落到第 2 页区域（新行入视口）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             let target = v.page_tops[2] + 10.0;
             v.scroll.set_offset(gpui::point(px(0.), px(-target)));
         });
@@ -570,7 +570,7 @@ async fn zoomgt4_high_zoom_scroll_new_rows_base_ok(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (all_base, hits1) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let pw = v.page_width();
         let sy = f32::from(-v.scroll.offset().y);
         let vh = f32::from(v.scroll.bounds().size.height);
@@ -616,7 +616,7 @@ async fn zoomgt4_held_cover_memory_bounded(cx: &mut TestAppContext) {
     let _ = zoomgt4_preroll_s5(&holder, cx, 1);
     // 静态 rest（非 armed、无新调度）→ evict 不扩张 prev。
     let (prev_count, est_total_mb) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let mut prev_count = 0usize;
         let mut prev_bytes = 0u64;
         for (p, s) in v.slots.iter().enumerate() {
@@ -667,7 +667,7 @@ async fn perfmeter_waterline_counts_prev_prefetch_bytes(cx: &mut TestAppContext)
     let pref_img = render_image_from_bgra(vec![0x40u8; (fsw * fsh * 4) as usize], fsw, fsh)
         .expect("prefetch 测试位图");
     cx.update(|_w, cx| {
-        let ent = holder.borrow().as_ref().unwrap().clone();
+        let ent = holder.borrowv().clone();
         ent.update(cx, |v, _| {
             v.slots[0].prev_cover = Some(prev_img);
             v.slots[0].prefetch_cover = Some(pref_img);
@@ -675,7 +675,7 @@ async fn perfmeter_waterline_counts_prev_prefetch_bytes(cx: &mut TestAppContext)
         });
     });
     let wl = cx.update(|w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         v.estimate_memory_waterline(w.scale_factor())
     });
     eprintln!(
@@ -727,18 +727,18 @@ async fn zoomgt4_settle_no_cover_re_dispatch_loop(cx: &mut TestAppContext) {
     }
     let (_cur, _cscale, _cover_img) = zoomgt4_preroll_s5(&holder, cx, 0);
     let rr0 = cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().read(cx).obs.cover_re_renders
+        holder.borrowv().read(cx).obs.cover_re_renders
     });
     let mut cover_none_all = true;
     for _ in 0..30 {
         let _ = cx.refresh();
         cx.run_until_parked();
         cover_none_all &= cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).slots[0].cover.is_none()
+            holder.borrowv().read(cx).slots[0].cover.is_none()
         });
     }
     let rr1 = cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().read(cx).obs.cover_re_renders
+        holder.borrowv().read(cx).obs.cover_re_renders
     });
     assert!(cover_none_all, "settle 后 30 帧 cover 应保持 None（S5 标记防环守卫）");
     assert_eq!(rr1, rr0, "settle 后不得有 re-dispatch 重渲（cover_re_renders {rr0}→{rr1} 零增长）");

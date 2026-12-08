@@ -142,7 +142,7 @@ async fn zoom_base_nonempty_no_single_never_falls_to_loading_paper(cx: &mut Test
     let (holder, cx) = open_paged_host_pages(cx, vec![(200.0, 780.0)]);
     // 取当前渲染密度（host contain-fit 后的实际 scale），armed 弧用该密度 cover 供底。
     let (card_w, dim, sf, scale) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let card_w = v.page_card_display_w(0);
         let dim = v.dims[0];
         let sf = v.scale_factor;
@@ -155,7 +155,7 @@ async fn zoom_base_nonempty_no_single_never_falls_to_loading_paper(cx: &mut Test
     let base_cover =
         render_image_from_bgra(vec![0x30, 0x30, 0x30, 255], 1, 1).expect("构造 1×1 测试位图");
     cx.update(|_w, cx| {
-        let ent = holder.borrow().as_ref().unwrap().clone();
+        let ent = holder.borrowv().clone();
         ent.update(cx, |v, _| {
             let s0 = &mut v.slots[0];
             s0.cover = Some(base_cover.clone());
@@ -180,7 +180,7 @@ async fn zoom_base_nonempty_no_single_never_falls_to_loading_paper(cx: &mut Test
     let mut all_base = true;
     for _ in 0..8 {
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.zoom_armed = true;
                 v.zoom_idle_frames = 0;
             });
@@ -190,7 +190,7 @@ async fn zoom_base_nonempty_no_single_never_falls_to_loading_paper(cx: &mut Test
             cx.run_until_parked();
         }
         all_base &= cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             crate::view::render::page_base_chain(&v.slots[0], scale, card_w, dim, sf)
                 .base
                 .is_some()
@@ -217,7 +217,7 @@ async fn zoom_base_nonempty_no_single_never_falls_to_loading_paper(cx: &mut Test
     // 对拍（证判别非平凡）：把底图源全清空（模拟旧「S5 回收后链空」的闪帧根因组合）→
     // chain.base=None（armed 期由 S5 早退 + relocate 迁桥保证不出现）。
     let any_hit = cx.update(|_w, cx| {
-        let ent = holder.borrow().as_ref().unwrap().clone();
+        let ent = holder.borrowv().clone();
         ent.update(cx, |v, _| {
             let s0 = &mut v.slots[0];
             s0.cover = None;
@@ -954,13 +954,13 @@ async fn w2_cover_failure_blacklist_enables_tile_fallback(cx: &mut TestAppContex
 
     // 封面失败计数注入：`collect_cover_results` 对 `res=None` 计失败。
     let cscale = cx.read(|app| {
-        let v = holder.borrow().as_ref().unwrap().read(app);
+        let v = holder.borrowv().read(app);
         cover_scale(v.dims[0], v.page_width(), 1.0)
     });
     let drive_failure = |holder: &Rc<RefCell<Option<gpui::Entity<PdfViewer>>>>,
                          cx: &mut gpui::VisualTestContext| {
         cx.update(|_w, app| {
-            holder.borrow().as_ref().unwrap().update(app, |v, _cx| {
+            holder.borrowv().update(app, |v, _cx| {
                 let (tx, rx) = mpsc::channel();
                 let _ = tx.send(None::<RenderResult>);
                 v.pending_cover.insert(0, (cscale, 0, 0, rx)); // 请求世代 0 == 当前（未切档）
@@ -970,7 +970,7 @@ async fn w2_cover_failure_blacklist_enables_tile_fallback(cx: &mut TestAppContex
     };
     drive_failure(&holder, &mut cx);
     let (f1, bl1) = cx.read(|app| {
-        let v = holder.borrow().as_ref().unwrap().read(app);
+        let v = holder.borrowv().read(app);
         (v.cover_failures[&0], v.cover_blacklist.contains(&0))
     });
     assert_eq!(f1, 1, "第 1 次失败计数");
@@ -978,7 +978,7 @@ async fn w2_cover_failure_blacklist_enables_tile_fallback(cx: &mut TestAppContex
     drive_failure(&holder, &mut cx);
     drive_failure(&holder, &mut cx);
     let (f3, bl3) = cx.read(|app| {
-        let v = holder.borrow().as_ref().unwrap().read(app);
+        let v = holder.borrowv().read(app);
         (v.cover_failures[&0], v.cover_blacklist.contains(&0))
     });
     assert_eq!(f3, 3, "第 3 次失败计数");
@@ -986,7 +986,7 @@ async fn w2_cover_failure_blacklist_enables_tile_fallback(cx: &mut TestAppContex
 
     // 拉黑后再失败 → 计数不再增长（不盲目重试封面）。
     drive_failure(&holder, &mut cx);
-    let f4 = cx.read(|app| holder.borrow().as_ref().unwrap().read(app).cover_failures[&0]);
+    let f4 = cx.read(|app| holder.borrowv().read(app).cover_failures[&0]);
     assert_eq!(f4, 3, "拉黑后不再递增失败计数（停止盲目重试）");
 
     // skip_covered 翻转：拉黑前该页（封面 affordable 同密度）不派瓦片；拉黑后回退瓦片。
@@ -998,7 +998,7 @@ async fn w2_cover_failure_blacklist_enables_tile_fallback(cx: &mut TestAppContex
             v.plan_tiles_in_window(0..=0, 0, v.page_width(), 1.0, 0.0, 900.0, window)
         };
         let after = {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             v.plan_tiles_in_window(0..=0, 0, v.page_width(), 1.0, 0.0, 900.0, window)
         };
         (before, after)
@@ -1055,7 +1055,7 @@ async fn zoom_missing_cover_plan_skips_only_when_cover_in_slot_or_inflight(
     cx.update(|window, app| {
         // 构造前置确认：该页确为 cover-served（affordable && cscale≈scale）。
         let (cscale, dim, scale) = {
-            let vv = holder.borrow().as_ref().unwrap().read(app);
+            let vv = holder.borrowv().read(app);
             let dim = vv.dims[0];
             let pw = vv.page_width();
             (cover_scale(dim, pw, 1.0), dim, render_scale(pw, 1.0, dim.0))
@@ -1068,7 +1068,7 @@ async fn zoom_missing_cover_plan_skips_only_when_cover_in_slot_or_inflight(
         // 2a：封面缺失（默认槽位无封面、0.5 preview 低清底仍在，如清掉 cover 槽的页）
         // → 不得跳过瓦片 → plan 返回该页可见瓦片（最终锐利供给）。
         let missing = {
-            let vv = holder.borrow().as_ref().unwrap().read(app);
+            let vv = holder.borrowv().read(app);
             plan(vv, window)
         };
         assert!(
@@ -1077,12 +1077,12 @@ async fn zoom_missing_cover_plan_skips_only_when_cover_in_slot_or_inflight(
         );
 
         // 2b-在途：pending_cover 含该页（当前 cscale）→ 仍走 skip。
-        holder.borrow().as_ref().unwrap().update(app, |vv, _| {
+        holder.borrowv().update(app, |vv, _| {
             let (_, rx) = mpsc::channel::<Option<RenderResult>>();
             vv.pending_cover.insert(0, (cscale, 0, 0, rx));
         });
         let inflight = {
-            let vv = holder.borrow().as_ref().unwrap().read(app);
+            let vv = holder.borrowv().read(app);
             plan(vv, window)
         };
         assert!(
@@ -1091,13 +1091,13 @@ async fn zoom_missing_cover_plan_skips_only_when_cover_in_slot_or_inflight(
         );
 
         // 2b-在槽：封面在槽且 cover_scale≈cscale → 仍走 skip。
-        holder.borrow().as_ref().unwrap().update(app, |vv, _| {
+        holder.borrowv().update(app, |vv, _| {
             vv.pending_cover.clear();
             vv.slots[0].cover = crate::render_image_from_bgra(vec![0u8; 4 * 8 * 8], 8, 8).ok();
             vv.slots[0].cover_scale = cscale;
         });
         let in_slot = {
-            let vv = holder.borrow().as_ref().unwrap().read(app);
+            let vv = holder.borrowv().read(app);
             plan(vv, window)
         };
         assert!(
@@ -1106,12 +1106,12 @@ async fn zoom_missing_cover_plan_skips_only_when_cover_in_slot_or_inflight(
         );
 
         // 对照：封面缺失且（S5/S2/S4 同标记）cover_scale=0 → 一律回退瓦片（不冻结）。
-        holder.borrow().as_ref().unwrap().update(app, |vv, _| {
+        holder.borrowv().update(app, |vv, _| {
             vv.slots[0].cover = None;
             vv.slots[0].cover_scale = 0.0;
         });
         let stale = {
-            let vv = holder.borrow().as_ref().unwrap().read(app);
+            let vv = holder.borrowv().read(app);
             plan(vv, window)
         };
         assert!(
@@ -1170,7 +1170,7 @@ async fn settle_prevents_mixed_density_tiles_on_stale_cover(cx: &mut TestAppCont
     // 读取渲染态几何（与 `build_visible_page_cards` / `schedule_tiles` 同一套数学）：
     // 当前页 + 当前 render_scale + 可见矩形（含 margin）的瓦片格集。
     let (page, group_cells, scale, total) = cx.update(|window, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let page = 0;
         let dim = v.dims[page];
         let pw = v.page_width();
@@ -1212,7 +1212,7 @@ async fn settle_prevents_mixed_density_tiles_on_stale_cover(cx: &mut TestAppCont
 
     // 阶段 1：制造「封面不可负担」病理三元态——旧密度底（prev_cover）+ 部分新密度瓦片。
     let hits0 = cx.update(|_w, cx| {
-        let ent = holder.borrow().as_ref().unwrap().clone();
+        let ent = holder.borrowv().clone();
         ent.update(cx, |v, _| {
             let slot = &mut v.slots[page];
             slot.cover = None;
@@ -1246,7 +1246,7 @@ async fn settle_prevents_mixed_density_tiles_on_stale_cover(cx: &mut TestAppCont
         cx.run_until_parked();
     }
     let (drawn1, partial, hits1) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.obs.last_frame_tiles_drawn.get(),
             v.slots[page].tiles.len(),
@@ -1265,7 +1265,7 @@ async fn settle_prevents_mixed_density_tiles_on_stale_cover(cx: &mut TestAppCont
 
     // 阶段 2：补齐整组瓦片 → 下帧一次全到位呈现（原子换）。
     cx.update(|_w, cx| {
-        let ent = holder.borrow().as_ref().unwrap().clone();
+        let ent = holder.borrowv().clone();
         ent.update(cx, |v, cx| {
             let slot = &mut v.slots[page];
             for &(row, col) in &group_cells {
@@ -1284,7 +1284,7 @@ async fn settle_prevents_mixed_density_tiles_on_stale_cover(cx: &mut TestAppCont
         cx.run_until_parked();
     }
     let (drawn2, full, hits2) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.obs.last_frame_tiles_drawn.get(),
             v.slots[page].tiles.len(),
@@ -1638,7 +1638,7 @@ async fn release_stops_fast_state_pump(cx: &mut TestAppContext) {
     // 模拟快速滚动：置 fast 态（`update_fast_flag` 的等价终态：speed_state=Fast +
     // prev_fast=true 两者恒同步）。
     cx.update(|_, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _c| {
+        holder.borrowv().update(cx, |v, _c| {
             v.speed_state = SpeedState::Fast;
             v.prev_fast = true;
         });
@@ -1698,7 +1698,7 @@ async fn evict_zoom_base_group_complete_uses_schedule_disp_h(cx: &mut TestAppCon
     let (holder, cx) = open_paged_host_pages(cx, vec![(793.0, 1123.0); 2]);
     // ① 切 Facing 并让 ensure 用真实视口建一次分页快照（指纹落位，后续注入不被重建）。
     cx.update(|_window, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.page_mode = PageMode::Facing;
         });
     });
@@ -1711,7 +1711,7 @@ async fn evict_zoom_base_group_complete_uses_schedule_disp_h(cx: &mut TestAppCon
     // ~1.8 倍，schedule 窗仅 ~1 行 → evict 旧自推窗严格更大）。zoom/scale_factor 冻结 1.0；
     // `PagedFingerprint`（dims/viewport/cols/fit_width）不变 → ensure 不重建、注入持续生效。
     cx.update(|_window, cx| {
-        let ent = holder.borrow().as_ref().unwrap().clone();
+        let ent = holder.borrowv().clone();
         ent.update(cx, |v, _| {
             v.zoom = 1.0;
             v.scale_factor = 1.0;
@@ -1734,7 +1734,7 @@ async fn evict_zoom_base_group_complete_uses_schedule_disp_h(cx: &mut TestAppCon
     // ③ 读几何：schedule 真源 vs 旧 evict 自推（前置判别：旧自推窗须严格 ⊇ schedule 窗
     // 且 ≠ ——否则红测无判别力，K201）。
     let (card_w, disp_h_sched, scale, range_sched, range_evict_old) = cx.update(|window, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let page = 0usize;
         let dim = v.dims[page];
         let card_w = v.page_card_display_w(page);
@@ -1783,7 +1783,7 @@ async fn evict_zoom_base_group_complete_uses_schedule_disp_h(cx: &mut TestAppCon
     //    收口：disp_h 同源时（schedule 窗已铺满）zoom_base 应被清。
     let make_img = || render_image_from_bgra(vec![0u8; 4 * 4 * 4], 4, 4).expect("测试位图");
     cx.update(|_window, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             let slot = &mut v.slots[0];
             slot.tile_scale = scale;
             slot.tiles.clear();
@@ -1822,7 +1822,7 @@ async fn evict_zoom_base_group_complete_uses_schedule_disp_h(cx: &mut TestAppCon
         });
     });
     let cleared = cx.update(|window, cx| {
-        let ent = holder.borrow().as_ref().unwrap().clone();
+        let ent = holder.borrowv().clone();
         ent.update(cx, |v, _| {
             let viewport_h = f32::from(v.scroll.bounds().size.height);
             let scroll_y = f32::from(-v.scroll.offset().y);
@@ -1858,7 +1858,7 @@ async fn evict_zoom_base_cleared_when_cover_served(cx: &mut TestAppContext) {
     let make_img = || render_image_from_bgra(vec![0u8; 4 * 4 * 4], 4, 4).expect("测试位图");
     // 页 0：低倍 cover-served（无瓦片）+ 残留 zoom_base（缩出高倍途经带、cover 已回位，T4 场景）。
     cx.update(|_w, cx| {
-        let ent = holder.borrow().as_ref().unwrap().clone();
+        let ent = holder.borrowv().clone();
         ent.update(cx, |v, _| {
             let card_w = v.page_card_display_w(0);
             let dim = v.dims[0];
@@ -1879,7 +1879,7 @@ async fn evict_zoom_base_cleared_when_cover_served(cx: &mut TestAppContext) {
         });
     });
     let cleared = cx.update(|window, cx| {
-        let ent = holder.borrow().as_ref().unwrap().clone();
+        let ent = holder.borrowv().clone();
         ent.update(cx, |v, _| {
             let viewport_h = f32::from(v.scroll.bounds().size.height);
             let scroll_y = f32::from(-v.scroll.offset().y);

@@ -41,7 +41,7 @@ async fn pdf_scroll_storm_waste(cx: &mut TestAppContext) {
         vcx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let (ok, err) = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.is_loaded(),
                 v.state.load_error.as_ref().map(|e| e.to_string()),
@@ -65,7 +65,7 @@ async fn pdf_scroll_storm_waste(cx: &mut TestAppContext) {
         vcx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let s = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.pending_tiles.is_empty(),
                 v.pending_cover.is_empty(),
@@ -78,7 +78,7 @@ async fn pdf_scroll_storm_waste(cx: &mut TestAppContext) {
     }
 
     let (pages, max_off, view_h, pw, dims) = vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let vh = f32::from(v.scroll.bounds().size.height);
         (
             v.dims.len(),
@@ -129,7 +129,7 @@ async fn pdf_scroll_storm_waste(cx: &mut TestAppContext) {
 
     // ---- 最小需求 floor：直接渲最后 pass 的最终可见页 @ cover scale（理想系统只渲这组）----
     let (worker, doc_id, sf) = vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.worker.clone().expect("应已连 worker"),
             v.doc_id,
@@ -255,7 +255,7 @@ async fn grid_single_density_settle_probe(cx: &mut TestAppContext) {
         let _ = vcx.refresh();
         vcx.run_until_parked();
         std::thread::sleep(Duration::from_millis(2));
-        let ok = vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        let ok = vcx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if ok {
             loaded = true;
             break;
@@ -277,7 +277,7 @@ async fn grid_single_density_settle_probe(cx: &mut TestAppContext) {
         // 进入网格取真实滚动容器几何（sf 不改逻辑布局，只改 worker 目标设备 px）。
         enter_grid(&holder, vcx);
         let (worker, doc_id, vw, vh, dims, grid_card) = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             (
                 v.worker.clone().expect("应已连 worker"),
@@ -298,7 +298,7 @@ async fn grid_single_density_settle_probe(cx: &mut TestAppContext) {
         for _ in 0..1500 {
             storm_pump_frame(vcx);
             let (pg, textured) = vcx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (
                     v.pending_grid.len(),
                     (b0..=b1).all(|p| v.grid_thumbs.contains_key(&p)),
@@ -479,7 +479,7 @@ async fn grid_single_density_settle_probe(cx: &mut TestAppContext) {
 
         // 退出网格（清 view 网格资源），供下一 sf 重新进入。
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_grid_mode(false, cx);
             });
         });
@@ -545,7 +545,7 @@ async fn fast_storm_never_start_discriminative(cx: &mut TestAppContext) {
         let _ = vcx.refresh();
         vcx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let ok = vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        let ok = vcx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if ok {
             loaded = true;
             break;
@@ -560,7 +560,7 @@ async fn fast_storm_never_start_discriminative(cx: &mut TestAppContext) {
         vcx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let s = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.pending_tiles.is_empty(),
                 v.pending_cover.is_empty(),
@@ -572,7 +572,7 @@ async fn fast_storm_never_start_discriminative(cx: &mut TestAppContext) {
         }
     }
     let (pages, max_off, view_h) = vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let vh = f32::from(v.scroll.bounds().size.height);
         (v.dims.len(), (v.total_height - vh).max(0.0), vh)
     });
@@ -590,14 +590,14 @@ async fn fast_storm_never_start_discriminative(cx: &mut TestAppContext) {
     for k in 0..160usize {
         let off = ((k + 1) as f32 * step_f).min(max_off);
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.scroll.set_offset(gpui::point(px(0.), px(-off)));
             });
         });
         storm_pump_frame(&mut vcx);
         // ① 结构断言：pending_cover 每页距「当前可见中心」≤ horizon（滚走页封面不进队）。
         let (center, pend) = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.scroll.offset().y);
             let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
             let vis = storm_visible_pages(v, v.page_width(), off_y, vh);
@@ -634,7 +634,7 @@ async fn fast_storm_never_start_discriminative(cx: &mut TestAppContext) {
     for _ in 0..150usize {
         storm_pump_frame(&mut vcx);
         let (ok, vis) = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.scroll.offset().y);
             let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
             let vis = storm_visible_pages(v, v.page_width(), off_y, vh);
@@ -710,7 +710,7 @@ async fn grid_storm_prewarm_no_scrolled_away_render(cx: &mut TestAppContext) {
         let _ = vcx.refresh();
         vcx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let ok = vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        let ok = vcx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if ok {
             loaded = true;
             break;
@@ -719,7 +719,7 @@ async fn grid_storm_prewarm_no_scrolled_away_render(cx: &mut TestAppContext) {
     assert!(loaded, "长档网格判别式应加载完成");
     // 进入网格 + 首屏清尾（预熟把起滚首带填进 worker 缓存 → 首带卡不重复渲）。
     let (_vw, vh, rows, total_h) = vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let l = grid_layout(
             &v.dims,
@@ -769,7 +769,7 @@ async fn grid_storm_prewarm_no_scrolled_away_render(cx: &mut TestAppContext) {
     for k in 0..frames {
         let off = max_off * (k + 1) as f32 / frames as f32;
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.grid_scroll.set_offset(gpui::point(px(0.), px(-off)));
             });
         });
@@ -778,7 +778,7 @@ async fn grid_storm_prewarm_no_scrolled_away_render(cx: &mut TestAppContext) {
         // = 可视 ± GRID_ROW_BUFFER+GRID_KEEP_ROWS 行）——「派发/驻留窗不越界到已滚走整带」的
         // 结构不变量（替代旧「距中心 ≤4 行」紧界伪断言，见函数文档③）。
         let (pending, keep) = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.grid_scroll.offset().y);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
@@ -803,7 +803,7 @@ async fn grid_storm_prewarm_no_scrolled_away_render(cx: &mut TestAppContext) {
         // ① 风暴窗 union：与 view 推送同一纯函数（可视带 + 方向 GRID_STORM_AHEAD_ROWS 行）。
         // 方向恒 +1（单调下滚）；`grid_storm_window_range(dir=1)` 就等于 view 每帧中心变时的推送。
         if let Some(win) = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.grid_scroll.offset().y);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
@@ -839,7 +839,7 @@ async fn grid_storm_prewarm_no_scrolled_away_render(cx: &mut TestAppContext) {
     // sweep 结束后有卡 = 该页在风暴期内被 worker 渲出上屏）必须 ⊆ 窗 union 区间——窗外
     // never-start 被破坏（worker 渲了滚走的旧带页）即使计数侥幸在界内也会在此集合级红。
     let storm_added_outside: Vec<usize> = vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         v.grid_thumbs
             .keys()
             .copied()
@@ -871,7 +871,7 @@ async fn grid_storm_prewarm_no_scrolled_away_render(cx: &mut TestAppContext) {
         storm_pump_frame(&mut vcx);
         settle_frames = fi + 1;
         let (ok, band) = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.grid_scroll.offset().y);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
@@ -897,7 +897,7 @@ async fn grid_storm_prewarm_no_scrolled_away_render(cx: &mut TestAppContext) {
     }
     // ② 终局断言：停滚 ≤GRID_SETTLE_FRAMES_BOUND 帧内落底带每页「有图」。
     let (need, consumed) = vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (final_band.1 - final_band.0 + 1, {
             let (p0, p1) = final_band;
             (p0..=p1).filter(|p| v.grid_thumbs.contains_key(p)).count()
@@ -968,7 +968,7 @@ async fn fast_storm_multi_page_visible_never_start_keeps_all_visible(cx: &mut Te
         let _ = vcx.refresh();
         vcx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
-        let ok = vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        let ok = vcx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if ok {
             loaded = true;
             break;
@@ -982,7 +982,7 @@ async fn fast_storm_multi_page_visible_never_start_keeps_all_visible(cx: &mut Te
         vcx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let s = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.pending_tiles.is_empty(),
                 v.pending_cover.is_empty(),
@@ -1001,7 +1001,7 @@ async fn fast_storm_multi_page_visible_never_start_keeps_all_visible(cx: &mut Te
     // ① 设小 zoom；② 按新 `page_width` 重算 layout（`compute_layout`，同
     // `set_zoom` 姿势——`base_w` 与 zoom 正交，后续 `ensure_window` 不覆写）；③ 复核可见页数。
     vcx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.zoom = 0.05;
             let pw = v.page_width();
             let (tops, total) = compute_layout(&v.dims, pw);
@@ -1013,7 +1013,7 @@ async fn fast_storm_multi_page_visible_never_start_keeps_all_visible(cx: &mut Te
     });
     storm_pump_frame(&mut vcx);
     let (pages, total_height, _view_h, vis0) = vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
         let off_y = f32::from(-v.scroll.offset().y);
         let vis = storm_visible_pages(v, v.page_width(), off_y, vh);
@@ -1039,14 +1039,14 @@ async fn fast_storm_multi_page_visible_never_start_keeps_all_visible(cx: &mut Te
     for k in 0..30usize {
         let off = (k + 1) as f32 * 2.1;
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.scroll.set_offset(gpui::point(px(0.), px(-off)));
                 v.scroll_velocity = 400.0; // 强制 Fast 带（EMA 会被零位移子调用稀释）
             });
         });
         storm_pump_frame(&mut vcx);
         let (vis, pend, cover_has, tile_has) = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
             let off_y = f32::from(-v.scroll.offset().y);
             let vis = storm_visible_pages(v, v.page_width(), off_y, vh);
@@ -1101,7 +1101,7 @@ async fn fast_storm_multi_page_visible_never_start_keeps_all_visible(cx: &mut Te
     for _ in 0..150usize {
         storm_pump_frame(&mut vcx);
         let (ok, vis) = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.scroll.offset().y);
             let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
             let vis = storm_visible_pages(v, v.page_width(), off_y, vh);

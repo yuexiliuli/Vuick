@@ -21,7 +21,7 @@ async fn grid_enter_renders_container_with_derived_virtualized_cards(cx: &mut Te
     let mut loaded = false;
     for _ in 0..600 {
         cx.run_until_parked();
-        loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
@@ -44,7 +44,7 @@ async fn grid_enter_renders_container_with_derived_virtualized_cards(cx: &mut Te
         "网格滚动容器应渲染"
     );
     let (range, drawn) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.obs.grid_last_range.get(), v.obs.grid_last_drawn.get())
     });
     assert_eq!(
@@ -88,14 +88,14 @@ async fn grid_double_click_card_exits_and_jumps_to_page(cx: &mut TestAppContext)
     let mut loaded = false;
     for _ in 0..600 {
         cx.run_until_parked();
-        loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
     }
     assert!(loaded, "PDF 应加载完成");
     enter_grid(&holder, cx);
-    let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.len());
+    let n = cx.update(|_w, cx| holder.borrowv().read(cx).dims.len());
 
     // 双击「第 2 张卡」（页下标 1）中心 → 退出网格 + 单列跳转到该页（wave3 跳页语义迁到双击）
     let c1 = cx
@@ -106,14 +106,14 @@ async fn grid_double_click_card_exits_and_jumps_to_page(cx: &mut TestAppContext)
     // 记退出前缓存槽数，退出后断言「不减少（保留）」且仅在途清空。
     pump_until(&holder, cx, 120, |v| !v.grid_thumbs.is_empty());
     let thumbs_before =
-        cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_thumbs.len());
+        cx.update(|_w, cx| holder.borrowv().read(cx).grid_thumbs.len());
     assert!(thumbs_before > 0, "前置：网格缩略图应已入槽");
     simulate_grid_double_click(cx, c1);
     for _ in 0..3 {
         cx.run_until_parked();
     }
     let (mode, cur) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_mode(), v.current_page())
     });
     assert!(!mode, "双击卡应退出网格模式");
@@ -125,7 +125,7 @@ async fn grid_double_click_card_exits_and_jumps_to_page(cx: &mut TestAppContext)
     // Path-K B6（P1）语义翻转：退出**保留**缓存（重入零重派）、仅在途请求清空。异步
     // worker 期间新缩略图仍可陆续入槽 → 断言「不减少」而非相等。
     let (thumbs, pending) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_thumbs.len(), v.pending_grid.len())
     });
     assert!(
@@ -158,7 +158,7 @@ async fn grid_single_click_selects_card_stays_in_grid(cx: &mut TestAppContext) {
     let mut loaded = false;
     for _ in 0..600 {
         cx.run_until_parked();
-        loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
@@ -176,7 +176,7 @@ async fn grid_single_click_selects_card_stays_in_grid(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (selected, count, mode) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_selected(1), v.grid_selected_count(), v.grid_mode())
     });
     assert!(selected, "普通单击应选中页 1");
@@ -189,7 +189,7 @@ async fn grid_single_click_selects_card_stays_in_grid(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (selected, count, mode) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_selected(1), v.grid_selected_count(), v.grid_mode())
     });
     assert!(!selected, "再次普通单击应取消选中（toggle）");
@@ -214,7 +214,7 @@ async fn grid_zoom_resizes_cards_and_refetches_thumbnails(cx: &mut TestAppContex
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, cx) = open_grid_host_fixture(&holder, cx, 1);
     let (vw, vh, n, dims) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         (
             b.size.width.as_f32(),
@@ -226,7 +226,7 @@ async fn grid_zoom_resizes_cards_and_refetches_thumbnails(cx: &mut TestAppContex
     assert!(n > 120, "夹具应足量页（pdf测试2.pdf），实际 {n}");
     // 前置：初始卡宽 = 140×grid_zoom（grid_zoom 默认 1.0），阅读 self.zoom 独立为 1.0。
     let (gz0, rz0) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_zoom, v.zoom)
     });
     assert!(
@@ -248,7 +248,7 @@ async fn grid_zoom_resizes_cards_and_refetches_thumbnails(cx: &mut TestAppContex
     // 网格模式程序化缩放：set_grid_zoom(×2)（doc(hidden) 测试面）→ 卡宽派生 + 跨桶
     // 清旧缩略图（下一帧 ensure_window_grid 按新卡宽重取）；阅读 self.zoom 不变。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_zoom(grid_zoom, cx);
         });
     });
@@ -278,7 +278,7 @@ async fn grid_zoom_resizes_cards_and_refetches_thumbnails(cx: &mut TestAppContex
         "缩放后网格渲染带应收敛到新布局派生区间 {band_after:?}"
     );
     let (card_w, mode, vis_range, gz1, rz1) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.grid_card_width(),
             v.grid_mode(),
@@ -333,12 +333,12 @@ async fn grid_zoom_resizes_cards_and_refetches_thumbnails(cx: &mut TestAppContex
     // 反向独立性：网格内程序化改**阅读** zoom（set_zoom）×1.5 → 卡宽仍按 grid_zoom
     // （不变）、仅 self.zoom 变化、仍停留网格（卡宽不被阅读缩放联动）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.set_zoom(1.5);
         });
     });
     let (card_after_read, read_after, mode2) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_card_width(), v.zoom, v.grid_mode())
     });
     assert!(
@@ -371,7 +371,7 @@ async fn grid_ctrl_wheel_zooms_cards_reanchors_scroll_and_keeps_mode(cx: &mut Te
     let (_root, cx) = open_grid_host_fixture(&holder, cx, 1);
     // 前置：给网格一个非零滚动偏移（滚到第 3 行顶），供缩放重锚断言（offset × ratio 同比）。
     let off_target = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let layout = grid_layout(
             &v.dims,
@@ -383,7 +383,7 @@ async fn grid_ctrl_wheel_zooms_cards_reanchors_scroll_and_keeps_mode(cx: &mut Te
         layout.row_top[2]
     });
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.grid_scroll
                 .set_offset(gpui::point(px(0.), px(-off_target)));
         });
@@ -393,7 +393,7 @@ async fn grid_ctrl_wheel_zooms_cards_reanchors_scroll_and_keeps_mode(cx: &mut Te
         cx.run_until_parked();
     }
     let (gz0, read0, card0, off0) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.grid_zoom,
             v.zoom,
@@ -423,7 +423,7 @@ async fn grid_ctrl_wheel_zooms_cards_reanchors_scroll_and_keeps_mode(cx: &mut Te
         cx.run_until_parked();
     }
     let (gz1, read1, card1, off1, mode) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.grid_zoom,
             v.zoom,
@@ -459,7 +459,7 @@ async fn grid_ctrl_wheel_zooms_cards_reanchors_scroll_and_keeps_mode(cx: &mut Te
         cx.run_until_parked();
     }
     let (gz2, read2, card2, off2) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.grid_zoom,
             v.zoom,
@@ -501,7 +501,7 @@ async fn grid_ctrl_wheel_clamps_columns_to_two_and_nine(cx: &mut TestAppContext)
     let (_root, cx) = open_grid_host_fixture(&holder, cx, 1);
     // 前置：渲染同口径 vw（与 render/tiles/set_grid_zoom 同一来源 = grid_scroll bounds 宽）。
     let (vw, gz0) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_scroll.bounds().size.width.as_f32(), v.grid_zoom)
     });
     assert!(vw > 100.0, "前置：网格视口宽应有效：{vw}");
@@ -521,7 +521,7 @@ async fn grid_ctrl_wheel_clamps_columns_to_two_and_nine(cx: &mut TestAppContext)
 
     // ① 放大：连滚大档（factor=1+ZOOM_STEP=1.12）直到 grid_zoom 不再增长（钳到 z_max）。
     let wheel_until_stable = |cx: &mut VisualTestContext, delta: f32| {
-        let mut prev = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_zoom);
+        let mut prev = cx.update(|_w, cx| holder.borrowv().read(cx).grid_zoom);
         let mut gz = prev;
         for _ in 0..200 {
             cx.simulate_event(grid_zoom_wheel(true, delta));
@@ -529,7 +529,7 @@ async fn grid_ctrl_wheel_clamps_columns_to_two_and_nine(cx: &mut TestAppContext)
                 let _ = cx.refresh();
                 cx.run_until_parked();
             }
-            let next = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_zoom);
+            let next = cx.update(|_w, cx| holder.borrowv().read(cx).grid_zoom);
             gz = next;
             if (next - prev).abs() < 1e-6 {
                 break;
@@ -545,7 +545,7 @@ async fn grid_ctrl_wheel_clamps_columns_to_two_and_nine(cx: &mut TestAppContext)
     );
     // 列数按「渲染同口径」= 2（不可能到 1 列）。
     let cols_up = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         grid_layout(&v.dims, v.grid_card_width(), GRID_GAP, GRID_PADDING, vw).cols
     });
     assert_eq!(cols_up, 2, "放大极限应恒 2 列（不可能到 1 列）：{cols_up}");
@@ -556,7 +556,7 @@ async fn grid_ctrl_wheel_clamps_columns_to_two_and_nine(cx: &mut TestAppContext)
         let _ = cx.refresh();
         cx.run_until_parked();
     }
-    let after = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_zoom);
+    let after = cx.update(|_w, cx| holder.borrowv().read(cx).grid_zoom);
     assert!(
         (after - before).abs() < 1e-6,
         "钉上限后放大不应变化：{before} → {after}"
@@ -569,7 +569,7 @@ async fn grid_ctrl_wheel_clamps_columns_to_two_and_nine(cx: &mut TestAppContext)
         "缩小应钳到 z_min={z_min}，实际 {gz_down}"
     );
     let cols_down = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         grid_layout(&v.dims, v.grid_card_width(), GRID_GAP, GRID_PADDING, vw).cols
     });
     assert_eq!(
@@ -583,14 +583,14 @@ async fn grid_ctrl_wheel_clamps_columns_to_two_and_nine(cx: &mut TestAppContext)
         let _ = cx.refresh();
         cx.run_until_parked();
     }
-    let after = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_zoom);
+    let after = cx.update(|_w, cx| holder.borrowv().read(cx).grid_zoom);
     assert!(
         (after - before).abs() < 1e-6,
         "钉下限后缩小不应变化：{before} → {after}"
     );
 
     // 全程未退出网格 / 未跳页。
-    let mode = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_mode());
+    let mode = cx.update(|_w, cx| holder.borrowv().read(cx).grid_mode());
     assert!(mode, "列数钳缩放应停留网格模式");
 }
 
@@ -628,11 +628,11 @@ async fn grid_viewport_shrink_normalizes_zoom_to_new_column_bounds(cx: &mut Test
         GRID_MIN_COLS,
     );
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_zoom(100.0, cx); // 100 超上限 → 钳到 z_max(wide)
         });
     });
-    let gz_before = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_zoom);
+    let gz_before = cx.update(|_w, cx| holder.borrowv().read(cx).grid_zoom);
     assert!(
         (gz_before - z_max_wide).abs() < 1e-3,
         "前置：宽视口 set_grid_zoom(100) 应钳到 z_max(wide)={z_max_wide}，实际 {gz_before}"
@@ -650,7 +650,7 @@ async fn grid_viewport_shrink_normalizes_zoom_to_new_column_bounds(cx: &mut Test
             cx.run_until_parked();
         }
         (vw_narrow, gz_after) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.grid_scroll.bounds().size.width.as_f32(), v.grid_zoom)
         });
         let (_, z_max) = grid_zoom_limits_for_cols(
@@ -676,7 +676,7 @@ async fn grid_viewport_shrink_normalizes_zoom_to_new_column_bounds(cx: &mut Test
     );
     // 列数随新视口重收为 2（不可能到 1）。
     let cols = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         grid_layout(
             &v.dims,
             v.grid_card_width(),
@@ -688,7 +688,7 @@ async fn grid_viewport_shrink_normalizes_zoom_to_new_column_bounds(cx: &mut Test
     });
     assert_eq!(cols, 2, "视口拉窄归一化后列数应 2：{cols}");
     // 网格模式保持（归一化不退出网格）。
-    let mode = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_mode());
+    let mode = cx.update(|_w, cx| holder.borrowv().read(cx).grid_mode());
     assert!(mode, "视口拉窄归一化应停留网格模式");
 }
 
@@ -718,24 +718,24 @@ async fn reading_zoom_independent_of_grid_card_width(cx: &mut TestAppContext) {
     let mut loaded = false;
     for _ in 0..600 {
         cx.run_until_parked();
-        loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
     }
     assert!(loaded, "PDF 应加载完成");
     assert!(
-        !cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_mode()),
+        !cx.update(|_w, cx| holder.borrowv().read(cx).grid_mode()),
         "前置：应在单列阅读模式"
     );
     // 单列阅读缩放到 1.5（程序化 set_zoom，等同阅读 Ctrl+滚轮改 self.zoom）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.set_zoom(1.5);
         });
     });
     let (read_z0, card_reading) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.zoom, v.grid_card_width())
     });
     assert!(
@@ -749,7 +749,7 @@ async fn reading_zoom_independent_of_grid_card_width(cx: &mut TestAppContext) {
     // 进入网格：卡宽应仍按独立 grid_zoom（默认 1.0）= 140，而非 140×1.5=210。
     enter_grid(&holder, cx);
     let (card, grid_z, read_z1, mode) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.grid_card_width(), v.grid_zoom, v.zoom, v.grid_mode())
     });
     assert!(
@@ -767,11 +767,11 @@ async fn reading_zoom_independent_of_grid_card_width(cx: &mut TestAppContext) {
     assert!(mode, "应在网格模式");
     // 退出网格回阅读：self.zoom 仍 1.5（网格缩放不串读阅读）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(false, cx);
         });
     });
-    let read_z2 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+    let read_z2 = cx.update(|_w, cx| holder.borrowv().read(cx).zoom);
     assert!(
         (read_z2 - 1.5).abs() < 1e-3,
         "退出网格后阅读 zoom 应保持 1.5：{read_z2}"
@@ -821,7 +821,7 @@ async fn grid_ctrl_wheel_same_bucket_reuses_thumbs_cross_bucket_keeps_bridge(
         "前置：网格缩略图应已入槽（同桶复用断言需有缓存可观察）"
     );
     let bucket0 = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         grid_bucket_width(v.grid_card_width())
     });
     assert_eq!(
@@ -837,7 +837,7 @@ async fn grid_ctrl_wheel_same_bucket_reuses_thumbs_cross_bucket_keeps_bridge(
         cx.run_until_parked();
     }
     let (card_mid, bucket_mid, thumbs_mid) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.grid_card_width(),
             grid_bucket_width(v.grid_card_width()),
@@ -857,7 +857,7 @@ async fn grid_ctrl_wheel_same_bucket_reuses_thumbs_cross_bucket_keeps_bridge(
     // 顶住新卡盒防整屏占位白闪）；此刻调度重派尚未发生，已入槽图应仍属旧桶 128（全
     // 部 stale）。
     let (thumbs_kept, all_stale, bucket_after) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let bucket = grid_bucket_width(v.grid_card_width());
         let buckets: Vec<u32> = v.grid_thumbs.values().map(|t| t.bucket).collect();
         let all_stale = !buckets.is_empty() && buckets.iter().all(|&b| b != bucket);
@@ -926,7 +926,7 @@ async fn grid_ctrl_wheel_cross_bucket_no_placeholder_growth(cx: &mut TestAppCont
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         band_primed = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (band_start..=band_end).all(|p| v.grid_thumbs.contains_key(&p))
         });
         if band_primed {
@@ -950,7 +950,7 @@ async fn grid_ctrl_wheel_cross_bucket_no_placeholder_growth(cx: &mut TestAppCont
     });
     cx.simulate_event(grid_zoom_wheel(true, 240.0));
     let bucket_after = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         grid_bucket_width(v.grid_card_width())
     });
     // 跨桶事件到新桶图替换桥为止：逐帧渲染，占位计数必须不增长（桥图顶上，R-B）。
@@ -962,7 +962,7 @@ async fn grid_ctrl_wheel_cross_bucket_no_placeholder_growth(cx: &mut TestAppCont
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let (hits, now_replaced) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.obs.grid_placeholder_hits.get(),
                 v.grid_thumbs.values().any(|t| t.bucket == bucket_after),
@@ -1004,7 +1004,7 @@ async fn grid_scroll_moves_band_and_releases_old_cards(cx: &mut TestAppContext) 
     let mut loaded = false;
     for _ in 0..600 {
         cx.run_until_parked();
-        loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
@@ -1021,7 +1021,7 @@ async fn grid_scroll_moves_band_and_releases_old_cards(cx: &mut TestAppContext) 
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         old_primed = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (old_start..=old_end).all(|p| v.grid_thumbs.contains_key(&p))
         });
         if old_primed {
@@ -1034,7 +1034,7 @@ async fn grid_scroll_moves_band_and_releases_old_cards(cx: &mut TestAppContext) 
     );
     // 滚到第 6 行顶（内容坐标系 y = row_top[5]）并推进渲染帧
     let offset = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let layout = grid_layout(
             &v.dims,
@@ -1046,7 +1046,7 @@ async fn grid_scroll_moves_band_and_releases_old_cards(cx: &mut TestAppContext) 
         layout.row_top[5]
     });
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.grid_scroll.set_offset(gpui::point(px(0.), px(-offset)));
         });
     });
@@ -1062,7 +1062,7 @@ async fn grid_scroll_moves_band_and_releases_old_cards(cx: &mut TestAppContext) 
         "滚到第 6 行后可视带应明显下移：{old_start} → {new_start}"
     );
     let (range, drawn) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.obs.grid_last_range.get(), v.obs.grid_last_drawn.get())
     });
     assert_eq!(
@@ -1081,7 +1081,7 @@ async fn grid_scroll_moves_band_and_releases_old_cards(cx: &mut TestAppContext) 
         "保留窗应覆盖可视带：[{k_start},{k_end}] 不包 [{new_start},{new_end}]"
     );
     let (thumbs_keys, pending_keys) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.grid_thumbs.keys().copied().collect::<Vec<usize>>(),
             v.pending_grid.keys().copied().collect::<Vec<usize>>(),
@@ -1102,7 +1102,7 @@ async fn grid_scroll_moves_band_and_releases_old_cards(cx: &mut TestAppContext) 
     // 卡不再立即释放，回看即显（C 保活替代硬驱逐；K138 锁真实对位量：行 1 首页 =
     // row_page_start[1] = old 带所在行页）。
     let boundary_page = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let layout = grid_layout(
             &v.dims,
@@ -1144,7 +1144,7 @@ async fn grid_scroll_small_round_trip_keeps_thumbs_no_reload(cx: &mut TestAppCon
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         primed = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (band_start..=band_end).all(|p| v.grid_thumbs.contains_key(&p))
         });
         if primed {
@@ -1157,7 +1157,7 @@ async fn grid_scroll_small_round_trip_keeps_thumbs_no_reload(cx: &mut TestAppCon
     );
     // 滚下 1 行（offset = 行 1 顶，内容坐标系 y = row_top[1]）
     let down_offset = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let layout = grid_layout(
             &v.dims,
@@ -1169,7 +1169,7 @@ async fn grid_scroll_small_round_trip_keeps_thumbs_no_reload(cx: &mut TestAppCon
         layout.row_top[1]
     });
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.grid_scroll
                 .set_offset(gpui::point(px(0.), px(-down_offset)));
         });
@@ -1185,7 +1185,7 @@ async fn grid_scroll_small_round_trip_keeps_thumbs_no_reload(cx: &mut TestAppCon
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         down_primed = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (b1_start..=b1_end).all(|p| v.grid_thumbs.contains_key(&p))
         });
         if down_primed {
@@ -1210,7 +1210,7 @@ async fn grid_scroll_small_round_trip_keeps_thumbs_no_reload(cx: &mut TestAppCon
     let target = band_end;
     // 滚回顶部（offset 0）
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.grid_scroll.set_offset(gpui::point(px(0.), px(0.)));
         });
     });
@@ -1221,7 +1221,7 @@ async fn grid_scroll_small_round_trip_keeps_thumbs_no_reload(cx: &mut TestAppCon
     // (7a) 回程零重载：占位计数不增长（回看页全有图可画）
     // (7b) 回看页不在 pending_grid（带宽内已有图不再发请求）
     let (hits_back, has_target, target_pending) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.obs.grid_placeholder_hits.get(),
             v.grid_thumbs.get(&target).is_some(),
@@ -1265,7 +1265,7 @@ async fn grid_scroll_far_evicts_beyond_keep_window(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         primed = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (band_start..=band_end).all(|p| v.grid_thumbs.contains_key(&p))
         });
         if primed {
@@ -1278,7 +1278,7 @@ async fn grid_scroll_far_evicts_beyond_keep_window(cx: &mut TestAppContext) {
     );
     // 连滚到第 7 行顶（offset = row_top[6]）：需夹具 ≥8 行（本地 pdf测试2.pdf 数十页级）
     let jump_offset = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let layout = grid_layout(
             &v.dims,
@@ -1291,7 +1291,7 @@ async fn grid_scroll_far_evicts_beyond_keep_window(cx: &mut TestAppContext) {
         layout.row_top[6]
     });
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.grid_scroll
                 .set_offset(gpui::point(px(0.), px(-jump_offset)));
         });
@@ -1303,7 +1303,7 @@ async fn grid_scroll_far_evicts_beyond_keep_window(cx: &mut TestAppContext) {
     // 新保留窗（同口径派生）：所有保留卡/在途必在窗内（结构性有界）
     let ((k_start, k_end), _) = expected_grid_keep(&holder, cx, jump_offset);
     let (thumbs_keys, pending_keys) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.grid_thumbs.keys().copied().collect::<Vec<usize>>(),
             v.pending_grid.keys().copied().collect::<Vec<usize>>(),
@@ -1321,7 +1321,7 @@ async fn grid_scroll_far_evicts_beyond_keep_window(cx: &mut TestAppContext) {
         "行 0 页 {band_start} 应超保留窗逐出（结构性有界）"
     );
     let boundary_page = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let layout = grid_layout(
             &v.dims,
@@ -1372,7 +1372,7 @@ async fn grid_fast_scroll_quick_tier_lands_texture(cx: &mut TestAppContext) {
         std::thread::sleep(std::time::Duration::from_millis(2));
         if qb_distinct
             && cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let b = v.grid_scroll.bounds();
                 let l = grid_layout(
                     &v.dims,
@@ -1405,7 +1405,7 @@ async fn grid_fast_scroll_quick_tier_lands_texture(cx: &mut TestAppContext) {
     eprintln!("DIAG_GRID|quick_tier_lands frames={frame} saw_quick={saw_quick} qb={qb} fb={fb}");
     // bucket ∈ {低清, 全清}（低清退化时 qb==fb 仍 ∈ 集合）
     let non_tier = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let l = grid_layout(
             &v.dims,
@@ -1461,7 +1461,7 @@ async fn grid_idle_upgrade_reaches_full_bucket(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let (full_now, quick_now) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -1538,7 +1538,7 @@ async fn grid_first_screen_lowres_fill_then_upgrade(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let (full_now, quick_now) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -1612,7 +1612,7 @@ async fn grid_idle_skips_quick_when_cover_serves_grid(cx: &mut TestAppContext) {
     // 阅读态 grid_scroll.bounds()=0（容器未渲）→ 回落窗口宽 1500（open_reading_fixture 的
     // resize 1500×900，与进入网格首帧 grid_viewport 回退同源）。
     let (bs, be, sf) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let layout = grid_layout(&v.dims, GRID_CARD_WIDTH, GRID_GAP, GRID_PADDING, 1500.0);
         let (s, e) = grid_visible_range(&layout, 0.0, 900.0).expect("网格首屏应存在可见带");
         (s, e, v.scale_factor.max(1.0))
@@ -1623,7 +1623,7 @@ async fn grid_idle_skips_quick_when_cover_serves_grid(cx: &mut TestAppContext) {
     let cover = render_image_from_bgra(vec![0x41; 4 * 8 * 8], 8, 8).expect("测试位图");
     // 一次更新内：清读侧底图链 → 前段页注入 cover（cover_scale=网格卡密度，A5 守卫成立）→ 进网格。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             for slot in v.slots.iter_mut() {
                 slot.cover = None;
                 slot.cover_scale = 0.0;
@@ -1655,7 +1655,7 @@ async fn grid_idle_skips_quick_when_cover_serves_grid(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let (never_q, saw_q, full_ok) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -1734,7 +1734,7 @@ async fn grid_storm_skips_quick_when_cover_serves_grid(cx: &mut TestAppContext) 
     // 视口 ~900 → 末 2 行在 scroll 到 rows-2 行的风暴窗（可视±2 行）内必可见。
     // 首带（offset 0，可视±2 行）不含末 2 行 → enter idle 不 pre-fill 这些注入页（判别干净）。
     let (bottom_start, n, sf, rows) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let l = grid_layout(&v.dims, GRID_CARD_WIDTH, GRID_GAP, GRID_PADDING, 1500.0);
         (
             l.row_page_start[l.rows.saturating_sub(2)],
@@ -1749,7 +1749,7 @@ async fn grid_storm_skips_quick_when_cover_serves_grid(cx: &mut TestAppContext) 
     let cover = render_image_from_bgra(vec![0x42; 4 * 8 * 8], 8, 8).expect("测试位图");
     // 一次更新内：清底图链 → 底部 2 行页注入 cover → 进网格（首 7 帧 idle 只处理首带）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             for slot in v.slots.iter_mut() {
                 slot.cover = None;
                 slot.cover_scale = 0.0;
@@ -1773,7 +1773,7 @@ async fn grid_storm_skips_quick_when_cover_serves_grid(cx: &mut TestAppContext) 
     // 风暴滚动：每帧下滚 ~2 行（相邻帧 offset 差 ≥ GRID_STORM_CHANGE_PX=1 → 必入风暴态），
     // 落点 = rows-2（底部注入页必进风暴窗）。
     let offsets: Vec<f32> = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let l = grid_layout(&v.dims, GRID_CARD_WIDTH, GRID_GAP, GRID_PADDING, 1500.0);
         (1..l.rows.saturating_sub(1))
             .step_by(2)
@@ -1782,7 +1782,7 @@ async fn grid_storm_skips_quick_when_cover_serves_grid(cx: &mut TestAppContext) 
     });
     for off in offsets {
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.grid_scroll.set_offset(gpui::point(px(0.), px(-off)));
             });
         });
@@ -1802,7 +1802,7 @@ async fn grid_storm_skips_quick_when_cover_serves_grid(cx: &mut TestAppContext) 
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let (never_q, saw_q) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -1859,12 +1859,12 @@ async fn t_grid_entry_focuses_reading_page(cx: &mut TestAppContext) {
     let _guard = test_util::lock().lock().unwrap();
     let holder: Rc<RefCell<Option<Entity<PdfViewer>>>> = Rc::default();
     let (_root, cx) = open_reading_fixture(&holder, cx, 1);
-    let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.len());
+    let n = cx.update(|_w, cx| holder.borrowv().read(cx).dims.len());
     assert!(n > 40, "夹具需 >40 页，实际 {n}");
     // 滚到文档中后某页（非末页，留足下滚空间让居中偏移 > 0）。
     let target = (n / 3 + 5).min(n.saturating_sub(10));
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.scroll_to_page(target);
         });
     });
@@ -1888,7 +1888,7 @@ async fn t_grid_entry_focuses_reading_page(cx: &mut TestAppContext) {
     );
     // 进网格：不再无条件滚顶，pending 目标页 = 当前阅读页（A）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+        holder.borrowv().update(cx, |v, vcx| {
             v.set_grid_mode(true, vcx);
         });
     });
@@ -1915,7 +1915,7 @@ async fn t_grid_entry_focuses_reading_page(cx: &mut TestAppContext) {
     assert!(consumed, "pending 目标页应在网格布局就绪后消费");
     // 期望 off = 目标页所在行居中（与 `grid_entry_scroll_off` 同一公式；此处用真实几何）。
     let (got_off, want_off, vh, target_visible) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let vw = b.size.width.as_f32();
         let vh = b.size.height.as_f32();
@@ -1965,14 +1965,14 @@ async fn t_grid_dispatch_fills_ascending_page_order(cx: &mut TestAppContext) {
     let (_root, cx) = open_reading_fixture(&holder, cx, 1);
     // 禁用动画/覆盖层（reduce_motion → 切换覆盖层不建；无 on_next_frame 续拍帧干扰直接调度观测）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |_v, vcx| {
+        holder.borrowv().update(cx, |_v, vcx| {
             vcx.set_reduce_motion(true);
         });
     });
     // 进网格（阅读页 0 → pending=Some(0)）。等 pending 消费（网格滚动容器布局就绪后首帧，
     // 该帧跳过派发 → 此刻 pending_grid / grid_thumbs 皆空 = 观测起点干净）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+        holder.borrowv().update(cx, |v, vcx| {
             v.set_grid_mode(true, vcx);
         });
     });
@@ -2003,7 +2003,7 @@ async fn t_grid_dispatch_fills_ascending_page_order(cx: &mut TestAppContext) {
     let mut first_seen: Vec<usize> = Vec::new();
     // 网格布局在入场消费后稳定（偏移恒 0）→ 一次性标定可视带，供终止判定。
     let band: Option<(usize, usize)> = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let l = grid_layout(
             &v.dims,
@@ -2018,7 +2018,7 @@ async fn t_grid_dispatch_fills_ascending_page_order(cx: &mut TestAppContext) {
     for _ in 0..400 {
         // 一次性直接调度（obs 只含本次 batch 的派发序）。
         cx.update(|window, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.schedule_grid_thumbs(window);
             });
         });
@@ -2100,7 +2100,7 @@ async fn grid_first_screen_band_timing_g1(cx: &mut TestAppContext) {
         let _ = vcx.refresh();
         vcx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
-        if vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded()) {
+        if vcx.update(|_w, cx| holder.borrowv().read(cx).is_loaded()) {
             loaded = true;
             break;
         }
@@ -2114,14 +2114,14 @@ async fn grid_first_screen_band_timing_g1(cx: &mut TestAppContext) {
         vcx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    let n = vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.len());
+    let n = vcx.update(|_w, cx| holder.borrowv().read(cx).dims.len());
     // 同步微基准（ground truth，诊断用）：低清 vs 全清**同步栅格带**成本——不经调度
     // 路径，直接 `worker.request_grid` 串行 recv（对齐 `pdf_long_stage_timings` 的
     // `grid_band_ms=577.8/15 卡` 全清口径），给「低清档实际栅格成本」真值，判首屏
     // 理论下限（面积 1/4 ⇒ ~9-10ms/卡）在本机/本夹具是否成立（image 档解码可能不随
     // 出图尺寸线性缩——`低清卡也触发整图解码`）。
     let (sync_full_ms, sync_quick_ms, sync_cards) = vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let w = v.worker.clone().expect("worker 应就绪");
         let doc_id = v.doc_id;
         let sc = v.scale_factor.max(1.0);
@@ -2142,12 +2142,12 @@ async fn grid_first_screen_band_timing_g1(cx: &mut TestAppContext) {
     });
     let t0 = std::time::Instant::now();
     vcx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(true, cx);
         });
     });
     let (fb, qb) = vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let sc = v.scale_factor.max(1.0);
         (
             grid_bucket_width(v.grid_card_width()),
@@ -2171,7 +2171,7 @@ async fn grid_first_screen_band_timing_g1(cx: &mut TestAppContext) {
         // 行，物化全集合）。分别报「首屏可见有内容」与「整带铺满」两个墙钟。
         let (vis_textured_all, band_textured_all, vis_full_all, any_quick) =
             vcx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let b = v.grid_scroll.bounds();
                 let l = grid_layout(
                     &v.dims,
@@ -2272,7 +2272,7 @@ async fn grid_storm_placeholder_delta_bounded(cx: &mut TestAppContext) {
     });
     let _ = storm_scroll_frames(&holder, cx, 5);
     // ① 风暴态生效：快滚最后一帧后 grid_storm 应为 true（分支选择器走低清派发）。
-    let storm_engaged = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_storm);
+    let storm_engaged = cx.update(|_w, cx| holder.borrowv().read(cx).grid_storm);
     assert!(
         storm_engaged,
         "快滚风暴应置 grid_storm=true（低清分支生效）"
@@ -2306,7 +2306,7 @@ async fn grid_storm_placeholder_delta_bounded(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         ready = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -2339,7 +2339,7 @@ async fn grid_storm_placeholder_delta_bounded(cx: &mut TestAppContext) {
         "DIAG_GRID|placeholder_settle_frames={settle_frames} bound={QUICK_SETTLE_FRAMES_BOUND}"
     );
     assert!(ready, "停滚后可见带应全有纹理（低清/全清顶上）");
-    let storm_after = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_storm);
+    let storm_after = cx.update(|_w, cx| holder.borrowv().read(cx).grid_storm);
     assert!(
         !storm_after,
         "停滚 idle（连续 ≥GRID_STORM_IDLE_FRAMES 帧几乎静止）后 grid_storm 应复位 false"
@@ -2424,7 +2424,7 @@ async fn grid_upgrade_keeps_thumb_bridge(cx: &mut TestAppContext) {
         (present, any_quick, all_full)
     };
     let (mut prev, mut saw_quick, _) =
-        cx.update(|_w, cx| band_state(holder.borrow().as_ref().unwrap().read(cx)));
+        cx.update(|_w, cx| band_state(holder.borrowv().read(cx)));
     let mut all_full = false;
     for _ in 0..240 {
         cx.executor()
@@ -2433,7 +2433,7 @@ async fn grid_upgrade_keeps_thumb_bridge(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let (present, any_quick, full_now) =
-            cx.update(|_w, cx| band_state(holder.borrow().as_ref().unwrap().read(cx)));
+            cx.update(|_w, cx| band_state(holder.borrowv().read(cx)));
         // 桥不变式：上一帧带内有图的页本帧必须仍有图（升级替换不空窗）。
         for lost in prev.difference(&present) {
             assert!(false, "升级期 thumb 空窗：页 {lost} 上一帧有图、本帧消失");
@@ -2471,7 +2471,7 @@ async fn grid_fast_scroll_flash_bound_diagnostic(cx: &mut TestAppContext) {
     let (_root, cx) = open_grid_host_fixture(&holder, cx, 1);
     // 几何/布局：真实 grid_scroll bounds → 与渲染/调度同一几何（K177）。
     let (rows, cols, pages) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let l = grid_layout(
             &v.dims,
@@ -2492,7 +2492,7 @@ async fn grid_fast_scroll_flash_bound_diagnostic(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         primed = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (s0..=e0).all(|p| v.grid_thumbs.contains_key(&p))
         });
         if primed {
@@ -2503,7 +2503,7 @@ async fn grid_fast_scroll_flash_bound_diagnostic(cx: &mut TestAppContext) {
     // 快滚目标行：行 1, 1+STEP, …（每帧 +STEP 行带），≤ rows-4 留出带外保留窗空间。
     const STEP: usize = 3;
     let targets: Vec<f32> = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let l = grid_layout(
             &v.dims,
@@ -2550,7 +2550,7 @@ async fn grid_fast_scroll_flash_bound_diagnostic(cx: &mut TestAppContext) {
     let mut rows_out: Vec<(f32, usize, usize, usize, u64)> = Vec::new();
     for off in targets {
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.grid_scroll.set_offset(gpui::point(px(0.), px(-off)));
             });
         });
@@ -2560,7 +2560,7 @@ async fn grid_fast_scroll_flash_bound_diagnostic(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let (unloaded, kept, evicted, hits) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -2586,7 +2586,7 @@ async fn grid_fast_scroll_flash_bound_diagnostic(cx: &mut TestAppContext) {
         });
         rows_out.push((off, unloaded, kept, evicted, hits));
         prev_band = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -2620,7 +2620,7 @@ async fn grid_fast_scroll_flash_bound_diagnostic(cx: &mut TestAppContext) {
     let mut frames_band: Option<usize> = None;
     let mut ready_per_frame: Vec<usize> = Vec::new();
     let mut prev_ready =
-        cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_thumbs.len());
+        cx.update(|_w, cx| holder.borrowv().read(cx).grid_thumbs.len());
     for it in 0..600 {
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(16));
@@ -2628,7 +2628,7 @@ async fn grid_fast_scroll_flash_bound_diagnostic(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let (vis_ok, band_ok, ready_now) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -2698,7 +2698,7 @@ async fn diag_prewarm_full(
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let (worker, doc_id, page_count) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.worker.clone().expect("已打开文档应已连 worker"),
             v.doc_id,
@@ -2706,7 +2706,7 @@ async fn diag_prewarm_full(
         )
     });
     let (near, window, full_bucket, quick_bucket) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let (_, window, near, _, _) = v.grid_prewarm_pushed.expect("进入网格后应已推送带宽几何");
         let scale = v.scale_factor.max(1.0);
         let full_card = v.grid_card_width();
@@ -2788,7 +2788,7 @@ async fn diag_scroll_flow(
     use std::time::Instant;
     // ① 页数/几何/满档字节估算 → 整本驻留覆盖比（scale_factor=2、默认卡宽）。
     let (pages, sf, card_px, bucket, aspect) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let full_card = v.grid_card_width();
         let sf = v.scale_factor.max(1.0);
         let bucket = grid_bucket_width(full_card * sf);
@@ -2833,7 +2833,7 @@ async fn diag_scroll_flow(
     );
     // ③ 快滚：每帧 +3 行带 × 多帧（跨多屏），采样 (off, unloaded_visible, hits)。
     let targets: Vec<f32> = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let l = grid_layout(
             &v.dims,
@@ -2863,7 +2863,7 @@ async fn diag_scroll_flow(
     let cache_before = worker.grid_cache_len(doc_id);
     let scroll_t0 = Instant::now();
     let mut prev_band = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let l = grid_layout(
             &v.dims,
@@ -2877,7 +2877,7 @@ async fn diag_scroll_flow(
     let mut rows_out: Vec<(f32, usize, usize, usize, u64)> = Vec::new();
     for off in &targets {
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.grid_scroll.set_offset(gpui::point(px(0.), px(-off)));
             });
         });
@@ -2887,7 +2887,7 @@ async fn diag_scroll_flow(
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let (unloaded, kept, evicted, hits) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -2913,7 +2913,7 @@ async fn diag_scroll_flow(
         });
         rows_out.push((*off, unloaded, kept, evicted, hits));
         prev_band = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -2953,7 +2953,7 @@ async fn diag_scroll_flow(
     let mut frames_band: Option<usize> = None;
     let mut ready_per_frame: Vec<usize> = Vec::new();
     let mut prev_ready =
-        cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).grid_thumbs.len());
+        cx.update(|_w, cx| holder.borrowv().read(cx).grid_thumbs.len());
     for it in 0..600 {
         cx.executor()
             .advance_clock(std::time::Duration::from_millis(16));
@@ -2961,7 +2961,7 @@ async fn diag_scroll_flow(
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         let (vis_ok, band_ok, ready_now) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -3091,7 +3091,7 @@ async fn grid_prewarm_band_done(
     }
     let (worker, doc_id, page_count, center, near, window, full_bucket, quick_bucket) =
         cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let (center, window, near, _logical_bucket, _storm) =
                 v.grid_prewarm_pushed.expect("进入网格后应已推送带宽几何");
             let scale = v.scale_factor.max(1.0);
@@ -3199,7 +3199,7 @@ async fn grid_prewarm_fills_and_scroll_cached(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         settled = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -3222,7 +3222,7 @@ async fn grid_prewarm_fills_and_scroll_cached(cx: &mut TestAppContext) {
     );
     // 回程：回滚到顶部，推进到顶部带全有纹理（顶部带 = 原近带仍驻留 worker → 缓存命中）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.grid_scroll.set_offset(gpui::point(px(0.), px(0.)));
         });
     });
@@ -3234,7 +3234,7 @@ async fn grid_prewarm_fills_and_scroll_cached(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         back_settled = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -3286,7 +3286,7 @@ async fn grid_keep_all_no_reevap_on_far_return(cx: &mut TestAppContext) {
     let (_root, cx) = open_grid_host_fixture(&holder, cx, 1);
     // 缩至 2 列（140×4=560）→ 窗口 ±10 行 ×2 ≈42 页 < 87 页（窗口与远带都可观测）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_zoom(4.0, cx);
         });
     });
@@ -3311,7 +3311,7 @@ async fn grid_keep_all_no_reevap_on_far_return(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         settled = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -3341,7 +3341,7 @@ async fn grid_keep_all_no_reevap_on_far_return(cx: &mut TestAppContext) {
     });
     // 回滚到顶部（原近带仍驻留 → 缓存命中）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.grid_scroll.set_offset(gpui::point(px(0.), px(0.)));
         });
     });
@@ -3353,7 +3353,7 @@ async fn grid_keep_all_no_reevap_on_far_return(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         back_settled = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -3483,14 +3483,14 @@ async fn grid_scroll_recenters_band_cached_rollback(cx: &mut TestAppContext) {
     let (_root, cx) = open_grid_host_fixture(&holder, cx, 1);
     // 缩至 2 列（140×4=560）→ 窗口 ±10 行 ×2 ≈42 页 < 87 页，窗口语义可观测。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_zoom(4.0, cx);
         });
     });
     pump_grid_frames(cx, 30);
     // 预熟定心于中段行（row 12，留足上下窗口空间；87p 2 列 ≈44 行）。
     let mid_off = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let l = grid_layout(
             &v.dims,
@@ -3504,7 +3504,7 @@ async fn grid_scroll_recenters_band_cached_rollback(cx: &mut TestAppContext) {
         l.row_top[12]
     });
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.grid_scroll.set_offset(gpui::point(px(0.), px(-mid_off)));
         });
     });
@@ -3521,7 +3521,7 @@ async fn grid_scroll_recenters_band_cached_rollback(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         settled = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -3551,7 +3551,7 @@ async fn grid_scroll_recenters_band_cached_rollback(cx: &mut TestAppContext) {
     });
     // 回滚到中段原近带（直接落到中段行顶，单帧跳变——中间无逐行穿行带）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.grid_scroll.set_offset(gpui::point(px(0.), px(-mid_off)));
         });
     });
@@ -3563,7 +3563,7 @@ async fn grid_scroll_recenters_band_cached_rollback(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         back_settled = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.grid_scroll.bounds();
             let l = grid_layout(
                 &v.dims,
@@ -3641,7 +3641,7 @@ async fn grid_visible_band_invariant_kept(cx: &mut TestAppContext) {
     );
     // ③ 上滚风暴回顶部 → 停稳，可视带仍恒有纹理（回看近带缓存命中零重载）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.grid_scroll.set_offset(gpui::point(px(0.), px(0.)));
         });
     });
@@ -3672,7 +3672,7 @@ async fn grid_storm_direction_prefetch_ahead_first(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         primed = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (first_band.0..=first_band.1).all(|p| v.grid_thumbs.contains_key(&p))
         });
         if primed {
@@ -3684,7 +3684,7 @@ async fn grid_storm_direction_prefetch_ahead_first(cx: &mut TestAppContext) {
     // 风暴阈值 → 下一帧必入风暴态 dir=+1。取中部带保证超前中心（中心 + cols×2 页）
     // 不越文档末尾（87 页 5 列 ≈18 行，row_top[3] ≈ 页 15-20，超前 ≈ 25-30 < 87）。
     let jump_off = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let l = grid_layout(
             &v.dims,
@@ -3697,7 +3697,7 @@ async fn grid_storm_direction_prefetch_ahead_first(cx: &mut TestAppContext) {
         l.row_top[3]
     });
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.grid_scroll.set_offset(gpui::point(px(0.), px(-jump_off)));
         });
     });
@@ -3711,7 +3711,7 @@ async fn grid_storm_direction_prefetch_ahead_first(cx: &mut TestAppContext) {
     std::thread::sleep(std::time::Duration::from_millis(2));
     // 读本帧派发序 + 风暴/方向/新带中心（与 `schedule_grid_thumbs` 同口径 `(s+e)/2`）。
     let (order, storm, dir, center, band) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let l = grid_layout(
             &v.dims,
@@ -3763,7 +3763,7 @@ async fn grid_thumbnails_fetched_into_slots(cx: &mut TestAppContext) {
     let mut loaded = false;
     for _ in 0..600 {
         cx.run_until_parked();
-        loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }

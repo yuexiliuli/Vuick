@@ -1,6 +1,7 @@
 
 use super::*;
 use crate::pdf::parser::grid_bucket_width;
+use crate::test_support::HolderV;
 use crate::pdf::test_util;
 use gpui::AppContext as _;
 use gpui::Entity;
@@ -400,7 +401,7 @@ impl Render for GridHost {
 /// 随后进入网格并渲染足够帧使 `grid_last_range`/`grid_last_drawn` 探针落地。
 fn enter_grid(holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>, cx: &mut VisualTestContext) {
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_grid_mode(true, cx);
         });
     });
@@ -424,7 +425,7 @@ fn expected_grid_band(
     offset: f32,
 ) -> ((usize, usize), usize, usize) {
     let (vw, vh, dims) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         (
             b.size.width.as_f32(),
@@ -447,7 +448,7 @@ fn expected_grid_keep(
     offset: f32,
 ) -> ((usize, usize), usize) {
     let (vw, vh, dims) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         (
             b.size.width.as_f32(),
@@ -518,7 +519,7 @@ fn pump_until(
     mut cond: impl FnMut(&PdfViewer) -> bool,
 ) {
     for _ in 0..max {
-        let ok = cx.update(|_w, cx| cond(holder.borrow().as_ref().unwrap().read(cx)));
+        let ok = cx.update(|_w, cx| cond(holder.borrowv().read(cx)));
         if ok {
             return;
         }
@@ -536,7 +537,7 @@ fn pump_until_capture<R>(
     mut sample: impl FnMut(&PdfViewer) -> Option<R>,
 ) -> R {
     for _ in 0..max {
-        if let Some(r) = cx.update(|_w, cx| sample(holder.borrow().as_ref().unwrap().read(cx))) {
+        if let Some(r) = cx.update(|_w, cx| sample(holder.borrowv().read(cx))) {
             return r;
         }
         let _ = cx.refresh();
@@ -648,7 +649,7 @@ fn paged_content_top(
     cx: &mut VisualTestContext,
 ) -> f32 {
     cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         f32::from(-v.scroll.offset().y)
     })
 }
@@ -661,7 +662,7 @@ fn paged_window_pos(
     cy: f32,
 ) -> gpui::Point<gpui::Pixels> {
     let (bl, bt) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.scroll.bounds();
         (b.left().as_f32(), b.top().as_f32())
     });
@@ -678,7 +679,7 @@ fn paged_fit_layout(
 ) -> std::sync::Arc<PagedLayout> {
     cx.update(|_w, cx| {
         std::sync::Arc::clone(
-            holder.borrow().as_ref().unwrap().read(cx)
+            holder.borrowv().read(cx)
                 .paged_layout_cell
                 .borrow()
                 .as_ref()
@@ -699,7 +700,7 @@ fn expected_display_rect(
     page: usize,
 ) -> Option<(f32, f32, f32, f32)> {
     let (vw, vh, dims, zoom) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.scroll.bounds();
         (
             f32::from(b.size.width),
@@ -744,7 +745,7 @@ fn paged_card_content_rect(
     };
     let b = cx.debug_bounds(id)?;
     let (sl, st, offx, offy) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let sb = v.scroll.bounds();
         (
             sb.left().as_f32(),
@@ -772,7 +773,7 @@ fn grid_test_buckets(
     cx: &mut VisualTestContext,
 ) -> (u32, u32) {
     cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let card = v.grid_card_width();
         let scale = v.scale_factor.max(1.0);
         (
@@ -792,7 +793,7 @@ fn storm_scroll_frames(
     frames: usize,
 ) -> (f32, (usize, usize)) {
     let offsets: Vec<f32> = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let l = grid_layout(
             &v.dims,
@@ -825,7 +826,7 @@ fn storm_scroll_frames(
     );
     for off in offsets {
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.grid_scroll.set_offset(gpui::point(px(0.), px(-off)));
             });
         });
@@ -837,7 +838,7 @@ fn storm_scroll_frames(
         last = (
             off,
             cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let b = v.grid_scroll.bounds();
                 let l = grid_layout(
                     &v.dims,
@@ -860,7 +861,7 @@ fn grid_visible_all_textured(
     cx: &mut VisualTestContext,
 ) -> bool {
     cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         let l = grid_layout(
             &v.dims,
@@ -920,7 +921,7 @@ fn open_grid_host_path<'a>(
     let mut loaded = false;
     for _ in 0..600 {
         vcx.run_until_parked();
-        loaded = vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = vcx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
@@ -940,7 +941,7 @@ fn wait_grid_until(
 ) {
     for _ in 0..600 {
         if cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             cond(v)
         }) {
             return;
@@ -979,7 +980,7 @@ fn open_grid_host_fixture<'a>(
     let mut loaded = false;
     for _ in 0..600 {
         vcx.run_until_parked();
-        loaded = vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = vcx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
@@ -1010,7 +1011,7 @@ fn open_reading_fixture<'a>(
     let mut loaded = false;
     for _ in 0..600 {
         vcx.run_until_parked();
-        loaded = vcx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+        loaded = vcx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
         if loaded {
             break;
         }
@@ -1038,7 +1039,7 @@ fn wait_seam_until(
 ) {
     for _ in 0..800 {
         if cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             cond(v)
         }) {
             return;
@@ -1076,7 +1077,7 @@ fn live_page_probe(
     page: usize,
 ) -> (u32, u32, u64) {
     let (worker, doc_id) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.worker.clone(), v.doc_id)
     });
     page_probe(&worker.expect("文档已加载应有 worker"), doc_id, page)
@@ -1120,7 +1121,7 @@ fn storm_view_snapshot(
     vcx: &mut VisualTestContext,
 ) -> (u64, u64, u64, SpeedState, usize) {
     vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.obs.raster_reqs,
             v.obs.prefetch_reqs,
@@ -1179,7 +1180,7 @@ fn run_storm_pass(
             max_off * (k + 1) as f32 / frames as f32
         };
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.scroll.set_offset(gpui::point(px(0.), px(-off)));
             });
         });
@@ -1209,7 +1210,7 @@ fn run_storm_pass(
         storm_pump_frame(vcx);
         settle_frames = fi + 1;
         let (ok, vis) = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.scroll.offset().y);
             let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
             let vis = storm_visible_pages(v, v.page_width(), off_y, vh);
@@ -1229,7 +1230,7 @@ fn run_storm_pass(
     }
     let settle_wall_ms = t_settle.elapsed().as_secs_f64() * 1e3;
     let (consumed, holds_cover, holds_pref, nav_now, zoom_now) = vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let consumed = final_vis
             .iter()
             .filter(|&&p| {
@@ -1272,14 +1273,14 @@ fn storm_drain_and_to_top(
     vcx: &mut VisualTestContext,
 ) {
     vcx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.scroll.set_offset(gpui::point(px(0.), px(0.)));
         });
     });
     for _ in 0..400 {
         storm_pump_frame(vcx);
         let s = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.pending_tiles.is_empty(),
                 v.pending_cover.is_empty(),
@@ -1307,12 +1308,12 @@ fn run_grid_storm_pass(
     vcx: &mut VisualTestContext,
 ) -> (f64, usize, usize, usize, usize) {
     let (vw, vh) = vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.grid_scroll.bounds();
         (b.size.width.as_f32(), b.size.height.as_f32())
     });
     let (rows, total_h) = vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let l = grid_layout(
             &v.dims,
             GRID_CARD_WIDTH,
@@ -1332,13 +1333,13 @@ fn run_grid_storm_pass(
     for k in 0..frames {
         let off = max_off * (k + 1) as f32 / frames as f32;
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.grid_scroll.set_offset(gpui::point(px(0.), px(-off)));
             });
         });
         storm_pump_frame(vcx);
         let (st, pg) = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.grid_storm, v.pending_grid.len())
         });
         if st {
@@ -1358,7 +1359,7 @@ fn run_grid_storm_pass(
         storm_pump_frame(vcx);
         settle_frames = fi + 1;
         let (ok, bnd) = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let l = grid_layout(
                 &v.dims,
                 GRID_CARD_WIDTH,
@@ -1381,7 +1382,7 @@ fn run_grid_storm_pass(
     }
     let wall_ms = t_settle.elapsed().as_secs_f64() * 1e3;
     let (needed, consumed) = vcx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let l = grid_layout(
             &v.dims,
             GRID_CARD_WIDTH,

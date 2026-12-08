@@ -1,4 +1,5 @@
     use super::*;
+    use crate::test_support::HolderV;
     use crate::pdf::test_util;
     use gpui::{AppContext as _, Entity, TestAppContext, VisualTestContext};
     use std::cell::RefCell;
@@ -28,7 +29,7 @@
         let mut loaded = false;
         for _ in 0..1200 {
             cx.run_until_parked();
-            loaded = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).is_loaded());
+            loaded = cx.update(|_w, cx| holder.borrowv().read(cx).is_loaded());
             if loaded {
                 break;
             }
@@ -46,7 +47,7 @@
         for _ in 0..1200 {
             cx.run_until_parked();
             let ok = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.is_loaded() && cond(v)
             });
             if ok {
@@ -61,7 +62,7 @@
         cx: &mut VisualTestContext,
         holder: &Rc<RefCell<Option<Entity<PdfViewer>>>>,
     ) -> Vec<(f32, f32)> {
-        cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).dims.clone())
+        cx.update(|_w, cx| holder.borrowv().read(cx).dims.clone())
     }
 
     /// wave8 评审 R6：撤销栈**整档快照条目预算** —— 连续 >[`UNDO_MAX_MEM_ENTRIES`] 个
@@ -145,7 +146,7 @@
         let mut order: Vec<usize> = (0..n).collect();
         order.reverse();
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.reorder_pages(order, cx);
             });
         });
@@ -188,7 +189,7 @@
         // 删最前 2 页 → 期望新序列 = 原 [2..n]。
         let expect_after: Vec<(f32, f32)> = dims[2..].to_vec();
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.batch_delete_pages(vec![0, 1], cx);
             });
         });
@@ -197,7 +198,7 @@
         assert_eq!(dims2, expect_after, "批删 [0,1] 后页面模型 = 原 [2..]");
         // 撤销（Ctrl+Z 语义的字典链路）→ 页数/尺寸序列还原。
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.undo_last(cx);
             });
         });
@@ -225,7 +226,7 @@
         wait_loaded(&mut vcx, &holder);
         let n = dims_of(&mut vcx, &holder).len();
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.batch_delete_pages(vec![0, n], cx); // n 越界
             });
         });
@@ -265,7 +266,7 @@
         let n = dims_of(&mut vcx, &holder).len();
         let short: Vec<usize> = (0..n.saturating_sub(1)).collect();
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.reorder_pages(short, cx);
             });
         });
@@ -328,7 +329,7 @@
         assert!(n >= 3, "夹具页数需 ≥3，实际 {n}");
         let out = wave7b_out("export");
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.export_pages_to(vec![0, 2], out.clone(), cx);
             });
         });
@@ -392,7 +393,7 @@
             .collect();
         let out = wave7b_out("split");
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.split_pages_to((1, 2), out.clone(), cx);
             });
         });
@@ -415,7 +416,7 @@
         );
         // 撤销（Ctrl+Z 语义）→ 回 N 页、尺寸还原。
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.undo_last(cx);
             });
         });
@@ -453,7 +454,7 @@
             m
         };
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.merge_pdf_file(src_path, cx);
             });
         });
@@ -471,7 +472,7 @@
         );
         // 撤销 → 回 N 页（尺寸序列还原）。
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.undo_last(cx);
             });
         });
@@ -499,7 +500,7 @@
         let n = dims_of(&mut vcx, &holder).len();
         let out = wave7b_out("split-invalid");
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.split_pages_to((0, n), out.clone(), cx); // 终点 n 越界
             });
         });
@@ -538,7 +539,7 @@
         let n = dims_of(&mut vcx, &holder).len();
         let missing = wave7b_out("merge-missing");
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.merge_pdf_file(missing, cx);
             });
         });
@@ -583,7 +584,7 @@
         }
         let ov2 = oversize.clone();
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.merge_pdf_file(ov2, cx);
             });
         });
@@ -636,7 +637,7 @@
         let n = dims_of(&mut vcx, &holder).len();
         // out == 当前文档路径 → 预检同步置错；不起异步、不重编码。
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.export_pages_to(vec![0, 1], cur.clone(), cx);
             });
         });
@@ -690,12 +691,12 @@
         let dims = dims_of(&mut vcx, &holder);
         let n = dims.len();
         let (ops0, undo0) = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.pending_page_ops, v.undo_stack.len())
         });
         let identity: Vec<usize> = (0..n).collect();
         vcx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.reorder_pages(identity, cx);
             });
         });
@@ -704,7 +705,7 @@
             vcx.run_until_parked();
         }
         let (ops1, undo1, dims1, err) = vcx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.pending_page_ops,
                 v.undo_stack.len(),
@@ -754,7 +755,7 @@
         for _ in 0..1200 {
             cx.run_until_parked();
             let ok = cx.update(|app| {
-                canon(holder.borrow().as_ref().unwrap().read(app).outlines()) == ground_c
+                canon(holder.borrowv().read(app).outlines()) == ground_c
             });
             if ok {
                 filled = true;

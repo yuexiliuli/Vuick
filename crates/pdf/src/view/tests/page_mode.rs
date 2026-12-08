@@ -127,7 +127,7 @@ async fn fit_width_facing_spread_fills_width(cx: &mut TestAppContext) {
     // contain fit_w = 700×0.70614 ≈ 494.3 < cap_w → 判别域（fit 与 contain 分道）。
     cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(700.)));
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_page_mode(PageMode::Facing, cx);
         });
     });
@@ -136,7 +136,7 @@ async fn fit_width_facing_spread_fills_width(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (w0, w1, spread, pad) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let l = std::sync::Arc::clone(
             v.paged_layout_cell
                 .borrow()

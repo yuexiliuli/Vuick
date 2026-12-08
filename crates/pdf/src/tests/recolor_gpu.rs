@@ -49,7 +49,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -64,7 +64,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let settled = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_tiles.is_empty()
                     && v.pending_cover.is_empty()
                     && v.pending_mid.is_empty()
@@ -78,7 +78,7 @@
 
         // 切档前快照：栅格请求计数、瓦片字节、第 0 槽封面/瓦片位图的 Arc 身份。
         let (req0, bytes0, cover0, tiles0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let cover_ptr = v.slots.first().and_then(|s| {
                 s.cover.as_ref().map(|c| std::sync::Arc::as_ptr(c) as usize)
             });
@@ -101,7 +101,7 @@
 
         // 切到夜间档。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_recolor(
                     Some(RecolorParams {
                         bg: [0x20, 0x20, 0x20],
@@ -118,7 +118,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             drained = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_recolor.is_none()
                     && v.pending_tiles.is_empty()
                     && v.pending_cover.is_empty()
@@ -130,7 +130,7 @@
         }
         assert!(drained, "切档后重着色刷新应收完（worker 有缓存原图可回传）");
         let (req1, bytes1, cover1, tiles1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let cover_ptr = v.slots.first().and_then(|s| {
                 s.cover.as_ref().map(|c| std::sync::Arc::as_ptr(c) as usize)
             });
@@ -153,7 +153,7 @@
             || tiles0.iter().any(|p| !tiles1.contains(p));
         assert!(image_replaced, "到位位图应被新着色副本替换（Arc 身份变化）");
         let recolor_ok = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).recolor()
+            holder.borrowv().read(cx).recolor()
         });
         assert_eq!(
             recolor_ok,
@@ -166,7 +166,7 @@
 
         // 切回默认（None）：同样 0 新栅格。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_recolor(None, cx);
             });
         });
@@ -176,7 +176,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             drained2 = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_recolor.is_none() && !v.tile_pump_running
             });
             if drained2 {
@@ -185,7 +185,7 @@
         }
         assert!(drained2, "切回默认档重着色刷新应收完");
         let (req2, _bytes2, _cover2, _tiles2) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let cover_ptr = v.slots.first().and_then(|s| {
                 s.cover.as_ref().map(|c| std::sync::Arc::as_ptr(c) as usize)
             });
@@ -203,7 +203,7 @@
         });
         assert_eq!(req2, req0, "切回默认档同样应收到 0 条新栅格命令");
         let recolor_back = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).recolor()
+            holder.borrowv().read(cx).recolor()
         });
         assert_eq!(recolor_back, None, "默认档应清回直通");
     }
@@ -338,7 +338,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -351,7 +351,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let settled = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_tiles.is_empty()
                     && v.pending_cover.is_empty()
                     && v.pending_mid.is_empty()
@@ -363,7 +363,7 @@
             }
         }
         let req0 = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).obs.raster_reqs
+            holder.borrowv().read(cx).obs.raster_reqs
         });
         // 各切档阶段统一「停稳」：泵/帧推进直到在途请求清空（真实 worker 渲染回传），
         // 再取 raster_reqs——避免「同门控 0 重栅」断言被未停稳的收尾派发污染。
@@ -373,7 +373,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(3));
                 let done = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     v.pending_tiles.is_empty()
                         && v.pending_cover.is_empty()
                         && v.pending_mid.is_empty()
@@ -389,7 +389,7 @@
         // 切到夜间档（GPU + FullBand + ink = **R8 门控翻转**）：位图数据格式从 BGRA 翻到
         // R8 luma（-4×），受影响页**重栅化一次**（P2 接受口径）→ 新栅格命令数应增加。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_recolor(
                     Some(RecolorParams {
                         bg: [0x20, 0x20, 0x20],
@@ -401,7 +401,7 @@
         });
         settle(cx);
         let req1 = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).obs.raster_reqs
+            holder.borrowv().read(cx).obs.raster_reqs
         });
         assert!(
             req1 > req0,
@@ -440,7 +440,7 @@
 
         // 同门控内参数微调（换纸/墨色，仍是 R8 FullBand + ink）→ **0 重栅**（只改图元参数）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_recolor(
                     Some(RecolorParams {
                         bg: [0x21, 0x21, 0x21],
@@ -452,7 +452,7 @@
         });
         settle(cx);
         let req2 = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).obs.raster_reqs
+            holder.borrowv().read(cx).obs.raster_reqs
         });
         assert_eq!(
             req2, req1,
@@ -462,7 +462,7 @@
         // 切到浅色/去重着色（`ink=None`）= **R8 门控翻转回 BGRA** → 受影响页再重栅化一次
         //（P2 接受口径）；着色仍在 GPU（RecolorSprite 保留），但数据源回到 4BPP。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_recolor(
                     Some(RecolorParams {
                         bg: [0xC7, 0xED, 0xCC],
@@ -474,7 +474,7 @@
         });
         settle(cx);
         let req3 = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).obs.raster_reqs
+            holder.borrowv().read(cx).obs.raster_reqs
         });
         assert!(
             req3 > req2,
@@ -551,7 +551,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -576,7 +576,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let st = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (
                     v.pending_tiles.is_empty(),
                     v.pending_cover.is_empty(),
@@ -603,7 +603,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let st = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (
                     v.pending_tiles.is_empty(),
                     v.pending_cover.is_empty(),
@@ -618,10 +618,10 @@
 
         // 切档前：raw 缓存全量条目数（应覆盖毒页，> 可见集）。
         let full_cache = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             v.worker.as_ref().unwrap().raw_cache_len(v.doc_id)
         });
-        let req0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.raster_reqs);
+        let req0 = cx.update(|_w, cx| holder.borrowv().read(cx).obs.raster_reqs);
 
         // 切夜间 → 泵/帧推进到重着色刷新收完。
         cx.update(|_w, cx| {
@@ -645,7 +645,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             drained = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_recolor.is_none() && !v.tile_pump_running
             });
             if drained {
@@ -656,7 +656,7 @@
 
         // 可见集断言。
         let (scope_keys, received, req1, tiles_present) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let scope_keys: Vec<(RawKind, usize, u32, u32)> = v
                 .obs.recolor_scope
                 .iter()
@@ -757,12 +757,12 @@
         let p_b = RecolorParams { bg: [0x20, 0x20, 0x20], ink: Some([0xD8, 0xD8, 0xD8]) };
         for p in [p_a, p_b] {
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                holder.borrowv().update(cx, |v, cx| {
                     v.set_recolor(Some(p), cx);
                 });
             });
         }
-        let epoch_pre = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).recolor_epoch);
+        let epoch_pre = cx.update(|_w, cx| holder.borrowv().read(cx).recolor_epoch);
         assert_eq!(epoch_pre, 2, "接线前两次 set_recolor → view 世代 2");
 
         // 驱动加载完成 + 首屏停稳。
@@ -771,7 +771,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -784,7 +784,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             settled = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_tiles.is_empty() && v.pending_cover.is_empty() && !v.tile_pump_running
             });
             if settled {
@@ -796,7 +796,7 @@
         // BLOCK 断言：接线后世代对齐 → 结果被采纳 → 页 0 有封面或瓦片；若 worker 世代恒
         // 落后（旧实现），结果全被丢弃 → 重派 → 永不停稳且页 0 无内容（上面 settled 已证空转）。
         let (epoch, has_content, cover_reqs) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.recolor_epoch,
                 v.slots
@@ -859,7 +859,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -871,7 +871,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let settled = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_tiles.is_empty()
                     && v.pending_cover.is_empty()
                     && v.pending_mid.is_empty()
@@ -882,9 +882,9 @@
                 break;
             }
         }
-        let req0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.raster_reqs);
+        let req0 = cx.update(|_w, cx| holder.borrowv().read(cx).obs.raster_reqs);
         let full_cache = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             v.worker.as_ref().unwrap().raw_cache_len(v.doc_id)
         });
 
@@ -910,7 +910,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             drained = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_recolor.is_none() && !v.tile_pump_running
             });
             if drained {
@@ -920,7 +920,7 @@
         assert!(drained, "重着色刷新应收完（部分刷新不崩）");
 
         let (scope_keys, received, req1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let scope_keys: Vec<(RawKind, usize, u32, u32)> = v
                 .obs.recolor_scope
                 .iter()
@@ -1008,7 +1008,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -1022,7 +1022,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let st = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (
                     v.pending_tiles.is_empty(),
                     v.pending_cover.is_empty(),
@@ -1035,10 +1035,10 @@
                 break;
             }
         }
-        let req0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.raster_reqs);
+        let req0 = cx.update(|_w, cx| holder.borrowv().read(cx).obs.raster_reqs);
         // 全缓存条目数（含滚动路过的毒页）——与可见集 scope 对比「只刷可见集」的比例证据。
         let full_cache = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             v.worker.as_ref().unwrap().raw_cache_len(v.doc_id)
         });
         // 3 轮交替切档（夜间/默认/护眼），多轮取中位：每轮都验证 raster_delta=0（切档 0 栅格）。
@@ -1054,7 +1054,7 @@
             let t0 = Instant::now();
             let mut first_ready: Option<f64> = None;
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                holder.borrowv().update(cx, |v, cx| {
                     v.set_recolor(p, cx);
                 });
             });
@@ -1064,7 +1064,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(2));
                 let (rc, pr, received_n) = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     (v.obs.raster_reqs, v.pending_recolor.is_none(), v.obs.recolor_received.len())
                 });
                 if first_ready.is_none() && received_n > 0 {
@@ -1086,7 +1086,7 @@
             v[v.len() / 2]
         };
         let scope = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).obs.recolor_scope.len()
+            holder.borrowv().read(cx).obs.recolor_scope.len()
         });
         eprintln!(
             "[BENCH-RECOLOR] switch_ms_med={:.0} first_ready_ms_med={:.0} entries_final={entries_done:?} visible_scope={scope} full_cache={full_cache} raster_delta=0 rounds={}",

@@ -252,7 +252,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(2));
                 let (sp, vel) = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     (v.speed_state, v.scroll_velocity)
                 });
                 max_vel = max_vel.max(vel);
@@ -275,7 +275,7 @@
         // 收口最终发生（非零派发）且状态收敛。
         zoom_wait_frames(cx, 40);
         let (z, armed) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.zoom, v.zoom_armed)
         });
         assert!(z > 1.0, "应有缩放发生：zoom={z}");
@@ -297,7 +297,7 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         zoom_wait_frames(cx, 40);
         let (c0, tl0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.cover_reqs, v.obs.tile_reqs)
         });
         // 连续 8 档缩放（每档后推进 2 帧，防抖窗内 armed 恒活），逐档采样计数净增：
@@ -315,12 +315,12 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(2));
                 let armed = cx.update(|_w, cx| {
-                    holder.borrow().as_ref().unwrap().read(cx).zoom_armed
+                    holder.borrowv().read(cx).zoom_armed
                 });
                 armed_seen |= armed;
             }
             let (c, t) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (v.obs.cover_reqs, v.obs.tile_reqs)
             });
             let dc = c - prev.0;
@@ -355,7 +355,7 @@
         let (c0b, t0b) = prev;
         zoom_wait_frames(cx, 30);
         let (c1, tl1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.cover_reqs, v.obs.tile_reqs)
         });
         assert!(
@@ -375,7 +375,7 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         zoom_wait_frames(cx, 40);
         let (c0, tl0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.cover_reqs, v.obs.tile_reqs)
         });
         // 两档放大后不再缩放 → 防抖到期 → 收口。
@@ -387,7 +387,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             cleared = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 !v.zoom_armed && v.speed_state != crate::pdf::view::SpeedState::VeryFast
             });
             if cleared {
@@ -400,7 +400,7 @@
         // 瓦片 / 走廊 preview / 中清 / 缩略任一在槽即可——真实渲染帧数由 worker 决定（测试
         // 平台 2× DPI + debug 高密栅格极慢），本断言只锁「收口后视图不再空白」。
         let (pw, sf, all_ready) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sf = w.scale_factor();
             let off_y = f32::from(-v.scroll.offset().y);
@@ -443,10 +443,10 @@
                 });
         });
         zoom_wait_frames(cx, 40);
-        let off0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).scroll.offset());
-        let w0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).page_width());
+        let off0 = cx.update(|_w, cx| holder.borrowv().read(cx).scroll.offset());
+        let w0 = cx.update(|_w, cx| holder.borrowv().read(cx).page_width());
         // Z1：记录缩放前 layout（锚点公式需要旧 tops 与新 tops 对账）。
-        let tops0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).page_tops.clone());
+        let tops0 = cx.update(|_w, cx| holder.borrowv().read(cx).page_tops.clone());
         let mut max_vel = 0.0f32;
         for _ in 0..6 {
             cx.simulate_event(zoom_wheel(true, 240.0));
@@ -455,14 +455,14 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(2));
                 let vel = cx.update(|_w, cx| {
-                    holder.borrow().as_ref().unwrap().read(cx).scroll_velocity
+                    holder.borrowv().read(cx).scroll_velocity
                 });
                 max_vel = max_vel.max(vel);
             }
         }
         zoom_wait_frames(cx, 40);
         let (wn, offn, topsn, dims) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.page_width(),
                 v.scroll.offset(),
@@ -514,7 +514,7 @@
         cx.simulate_event(zoom_wheel(true, 240.0));
         zoom_wait_frames(cx, 2); // armed：relocate 已把手势前封面迁入 prev_cover
         let (center, pscale) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sf = w.scale_factor();
             let sy = f32::from(-v.scroll.offset().y);
@@ -532,7 +532,7 @@
         // 不换」守卫；生产路径由真实 relocate 建立同态）。同时清掉初始走廊 preview
         // （首载空闲预取给页 0 填过廊封面，须清场才能观测「新 preview 到达是否写入」）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 let s = &mut v.slots[center];
                 if let Some(c) = s.cover.take()
                     && let Some(prev) = s.prev_cover.replace(c)
@@ -546,7 +546,7 @@
             });
         });
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.pending_prefetch_cover.clear();
             });
         });
@@ -559,14 +559,14 @@
             width: bw,
             height: bh,
             recolor_epoch: cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).recolor_epoch
+                holder.borrowv().read(cx).recolor_epoch
             }),
             luma: false,
         };
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Some(res)).unwrap();
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.pending_prefetch_cover.insert(center, (pscale, v.nav_gen, rx));
             });
         });
@@ -577,7 +577,7 @@
         for _ in 0..20 {
             cx.executor().advance_clock(Duration::from_millis(1));
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                holder.borrowv().update(cx, |v, _| {
                     v.zoom_armed = true;
                     v.zoom_idle_frames = 0;
                 });
@@ -585,7 +585,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(0));
             not_swapped = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let s = &v.slots[center];
                 // 注入条目**已被消费**（collect 跑过该页）且底基（cover/prev_cover）仍驻留、
                 // prefetch_cover 未被新档替换——防「注入仍在途 → 空满足」。
@@ -624,7 +624,7 @@
         cx.simulate_event(zoom_wheel(true, 240.0)); // +1 档进入 armed：cscale 变 → relocate 迁 prev
         zoom_wait_frames(cx, 2);
         let (center, cscale_now, epoch, nav) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sf = w.scale_factor();
             let sy = f32::from(-v.scroll.offset().y);
@@ -637,7 +637,7 @@
         });
         assert!(
             cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let s = &v.slots[center];
                 s.cover.is_none() && s.prev_cover.is_some()
             }),
@@ -655,7 +655,7 @@
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Some(res)).unwrap();
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.pending_cover.insert(center, (cscale_now, epoch, nav, rx));
             });
         });
@@ -667,7 +667,7 @@
         for _ in 0..20 {
             cx.executor().advance_clock(Duration::from_millis(1));
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                holder.borrowv().update(cx, |v, _| {
                     v.zoom_armed = true;
                     v.zoom_idle_frames = 0;
                 });
@@ -675,7 +675,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(0));
             let st = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let s = &v.slots[center];
                 (
                     !v.pending_cover.contains_key(&center),
@@ -725,13 +725,13 @@
         // 显式退出 armed，专验「非 armed 时过期档封面上既有 S4 桥」这条独立路径（settle 后
         // 最终档前的陈旧回传仍作最佳过渡）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.zoom_armed = false;
                 v.zoom_idle_frames = 0;
             });
         });
         let (p, req_scale, epoch, nav, had_cover) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sf = w.scale_factor();
             let p = 0usize.min(v.dims.len() - 1);
@@ -743,7 +743,7 @@
         // 模拟「缩放瞬间旧封面已移走」：手动清空当前档 cover（防抖内 schedule_covers 不
         // 重派，worker 不会竞争覆盖注入）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 let s = &mut v.slots[p];
                 s.cover = None;
                 s.cover_scale = 0.0;
@@ -764,7 +764,7 @@
         let (tx, rx) = std::sync::mpsc::channel();
         tx.send(Some(res)).unwrap();
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.pending_cover.insert(p, (req_scale, epoch, nav, rx));
             });
         });
@@ -777,7 +777,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             let st = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let s = &v.slots[p];
                 (
                     s.prev_cover.is_some() && s.cover.is_none(),
@@ -817,7 +817,7 @@
                 cx.executor().advance_clock(Duration::from_millis(16));
                 cx.run_until_parked();
             }
-            z_cur = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+            z_cur = cx.update(|_w, cx| holder.borrowv().read(cx).zoom);
             if z_cur >= 2.6 {
                 break;
             }
@@ -825,7 +825,7 @@
         assert!(z_cur >= 2.6, "应已放大到高倍（zoom={z_cur:.2}）");
         // 注入「cap 截断 cover 在位 + 当前密度瓦片就位」的稳态（绕过 worker）。
         let (p, cscale, cur, zb_len, t_len, tile_scale) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sf = w.scale_factor();
             let p = 0usize.min(v.dims.len() - 1);
@@ -844,7 +844,7 @@
         let cimg = crate::pdf::render_image_from_bgra(vec![200u8; 4 * 4 * 4], 4, 4).unwrap();
         let timg = crate::pdf::render_image_from_bgra(vec![220u8; 4 * 4 * 4], 4, 4).unwrap();
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 let s = &mut v.slots[p];
                 s.cover = Some(cimg);
                 s.cover_scale = cscale;
@@ -869,7 +869,7 @@
         for _ in 0..4 {
             cx.executor().advance_clock(Duration::from_millis(1));
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                holder.borrowv().update(cx, |v, _| {
                     v.zoom_armed = true;
                     v.zoom_idle_frames = 0;
                 });
@@ -877,7 +877,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(1));
             still_hold = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let s = &v.slots[p];
                 v.zoom_armed && s.cover.is_some() && s.cover_scale.abs() > 1e-4
             });
@@ -893,7 +893,7 @@
         // 组齐态交给下方手动铺满网格触发退休；撤 retire 的「可见区全在槽」前置即在未齐帧提前
         // 退休 → 本断言红。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.zoom_armed = false;
                 v.zoom_idle_frames = 0;
                 v.speed_state = crate::pdf::view::SpeedState::Slow;
@@ -906,7 +906,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             let (missing_p, held) = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let vh = f32::from(v.scroll.bounds().size.height);
                 let missing = v
                     .visible_tile_presence(w.scale_factor(), vh, w)
@@ -932,7 +932,7 @@
         );
         // 铺满整页瓦片网格（含可见矩形必然全在槽）→ 才允许回收。
         let (rows, cols) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sf = w.scale_factor();
             let bmp = layout::page_bitmap_size(v.dims[p], layout::render_scale(pw, sf, v.dims[p].0));
@@ -940,7 +940,7 @@
         });
         let tile = crate::pdf::render_image_from_bgra(vec![220u8; 4 * 4 * 4], 4, 4).unwrap();
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 for row in 0..rows {
                     for col in 0..cols {
                         v.slots[p].tiles.insert(
@@ -963,7 +963,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             retired = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let s = &v.slots[p];
                 s.cover.is_none() || s.cover_scale.abs() <= 1e-4
             });
@@ -974,7 +974,7 @@
         assert!(retired, "高倍可见区瓦片铺满后可 cover 应被回收（消双驻留+边隙透雾）");
         // double_hold 计数（封面+瓦片双持有）恒 0。
         let double_hold = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (0..v.dims.len())
                 .filter(|&p| {
                     let s = &v.slots[p];
@@ -1001,7 +1001,7 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         zoom_wait_frames(cx, 40);
         let (p, cscale) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sf = w.scale_factor();
             let p = 0usize.min(v.dims.len() - 1);
@@ -1011,7 +1011,7 @@
         let cimg = crate::pdf::render_image_from_bgra(vec![200u8; 4 * 4 * 4], 4, 4).unwrap();
         // 手动构造「stale cover 在位」：缩放前的旧档整页（cover_scale=1.2×当前档）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 let s = &mut v.slots[p];
                 s.cover = Some(cimg);
                 s.cover_scale = cscale * 1.2;
@@ -1026,7 +1026,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             relocated = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let s = &v.slots[p];
                 s.cover.is_none() && s.prev_cover.is_some()
             });
@@ -1058,7 +1058,7 @@
         zoom_wait_frames(cx, 40);
         // 锚页 K=2：滚到页 2 顶部（scroll_y = tops[2]）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 let top2 = v.page_tops.get(2).copied().unwrap_or(0.0);
                 v.scroll
                     .set_offset(gpui::point(gpui::px(0.0), gpui::px(-top2)));
@@ -1114,7 +1114,7 @@
         zoom_wait_frames(cx, 40);
         // 滚到文档中部页（留足上下余量，防缩放触顶/触底 clamp 破坏锚定）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(40.min(v.page_count().saturating_sub(2)));
                 cx.notify();
             });
@@ -1129,7 +1129,7 @@
             for &(fx, fy) in &[(0.5f32, 0.2f32), (0.5, 0.4), (0.3, 0.3), (0.7, 0.25)] {
                 // 基座：初 zoom（无焦点绝对缩放 → 顶锚，安全）→ 再滚回目标页位。
                 cx.update(|_w, cx| {
-                    holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                    holder.borrowv().update(cx, |v, cx| {
                         v.set_zoom_abs(zoom0, cx);
                         v.scroll_to_page(40.min(v.page_count().saturating_sub(2)));
                         cx.notify();
@@ -1138,7 +1138,7 @@
                 zoom_wait_frames(cx, 6);
                 // 取首可见页 + 页内 PDF 点 + 其窗口位。
                 let (page, dim, pos) = cx.update(|w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     let sy = f32::from(-v.scroll.offset().y).max(0.0);
                     let page =
                         layout::first_visible_page(&v.dims, &v.page_tops, v.page_width(), sy);
@@ -1162,7 +1162,7 @@
                 cx.simulate_event(zoom_wheel_at(true, 240.0, pos));
                 zoom_wait_frames(cx, 6);
                 let (z1, after) = cx.update(|w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     let after = v.pt_to_window(w, page, dim.0 * fx, dim.1 * (1.0 - fy));
                     (v.zoom, after)
                 });
@@ -1196,7 +1196,7 @@
         zoom_wait_frames(cx, 40);
         // 前提基座：zoom=3（连续 page_width≈1909 > 视口 → 溢出）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_zoom_abs(3.0, cx);
                 v.scroll_to_page(40.min(v.page_count().saturating_sub(2)));
                 cx.notify();
@@ -1206,7 +1206,7 @@
         // 预置横向滚动（右移 150px）：给缩放双向留横向量程——连续溢出页列贴左缘（column_left
         // = PAD=20），贴左缘缩小需负 scroll（越界 clamp）会试不出「量程内 x 锚定精确」。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 let off = v.scroll.offset();
                 v.scroll
                     .set_offset(gpui::point(gpui::px(off.x.as_f32() - 150.0), off.y));
@@ -1214,7 +1214,7 @@
         });
         zoom_wait_frames(cx, 4);
         let (has_over, page, dim, pos) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let over = v.horizontal_overflow();
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
             let page = layout::first_visible_page(&v.dims, &v.page_tops, v.page_width(), sy);
@@ -1260,7 +1260,7 @@
         // 切 Facing（真实路径 set_page_mode，等分页布局快照装配后再滚页——分页快照未就绪时
         // scroll_to_page 回落连续 tops 会被后续分页布局打乱，须先 pump 建快照）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
                 cx.notify();
             });
@@ -1270,7 +1270,7 @@
         for &zoom0 in &[2.0f32, 3.0] {
             for &(fx, fy) in &[(0.5f32, 0.2f32), (0.5, 0.4), (0.3, 0.3)] {
                 cx.update(|_w, cx| {
-                    holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                    holder.borrowv().update(cx, |v, cx| {
                         v.set_zoom_abs(zoom0, cx);
                         v.scroll_to_page(50.min(v.page_count().saturating_sub(2)));
                         cx.notify();
@@ -1279,7 +1279,7 @@
                 zoom_wait_frames(cx, 6);
                 // 分页取「首可见行的行首页」作锚（页顶在视口内）。
                 let (page, dim, pos) = cx.update(|w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     let guard = v.paged_layout_cell.borrow();
                     let layout = guard.as_ref().expect("Facing 应有分页快照");
                     let zoom = v.zoom.max(0.01);
@@ -1307,7 +1307,7 @@
                 cx.simulate_event(zoom_wheel_at(true, 240.0, pos));
                 zoom_wait_frames(cx, 6);
                 let (z1, after) = cx.update(|w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     let after = v.pt_to_window(w, page, dim.0 * fx, dim.1 * (1.0 - fy));
                     (v.zoom, after)
                 });
@@ -1335,7 +1335,7 @@
         let (_root, mut cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         zoom_wait_frames(cx, 40);
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
                 v.set_zoom_abs(2.5, cx);
                 cx.notify();
@@ -1345,7 +1345,7 @@
         // 两相：先等分页快照装配，再滚到中部行（快照缺位时 scroll_to_page 回落连续 tops
         // 会被后续分页布局打乱 → 停在文档顶，缩小时贴顶 clamp 破坏本用例的锚定验证）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(50.min(v.page_count().saturating_sub(2)));
                 cx.notify();
             });
@@ -1353,7 +1353,7 @@
         zoom_wait_frames(cx, 6);
         // 预置横向滚动（右移 150px）：分页同左缘贴边风险（见连续溢出用例注释）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 let off = v.scroll.offset();
                 v.scroll
                     .set_offset(gpui::point(gpui::px(off.x.as_f32() - 150.0), off.y));
@@ -1361,7 +1361,7 @@
         });
         zoom_wait_frames(cx, 4);
         let (page, dim, pos) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             // 前提：分页 spread > 视口（横向溢出）。
             let guard = v.paged_layout_cell.borrow();
             let layout = guard.as_ref().expect("Facing 应有分页快照");
@@ -1420,14 +1420,14 @@
         zoom_wait_frames(cx, 40);
         // 深页（第 20 页）：PAGE_PAD_Y/GAP 常量区累计大、Z1 与「整段 ×ratio」差值显著。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(20.min(v.page_count().saturating_sub(1)));
                 cx.notify();
             });
         });
         zoom_wait_frames(cx, 8);
         let (tops0, w0, sy0, dims0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.page_tops.clone(),
                 v.page_width(),
@@ -1443,7 +1443,7 @@
         ));
         zoom_wait_frames(cx, 6);
         let (tops1, w1, sy1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.page_tops.clone(),
                 v.page_width(),
@@ -1483,7 +1483,7 @@
         // 基座：深页 + zoom=0.5（contain 与 fit-width 两档下页宽都 < 视口、页列居中、无横向
         // 滚动量程；一档放大 ×1.12→0.56 两档下都保持非溢出——判别域与 fit-width 档无关）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_zoom_abs(0.5, cx);
                 v.scroll_to_page(40.min(v.page_count().saturating_sub(2)));
                 cx.notify();
@@ -1493,7 +1493,7 @@
         const FX: f32 = 0.7; // 页内偏右（偏离中心）：旧语义会把页列向右平移跟到鼠标 x（不居中）
         const FY: f32 = 0.45;
         let (page, dim, pos, w0, max_sx0, over0, left, vw) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
             let page = layout::first_visible_page(&v.dims, &v.page_tops, v.page_width(), sy);
             let dim = v.dims[page];
@@ -1521,7 +1521,7 @@
         cx.simulate_event(zoom_wheel_at(true, 240.0, pos));
         zoom_wait_frames(cx, 6);
         let (z1, w1, xoff, mid_pos, over1) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let mid = v.pt_to_window(w, page, dim.0 * 0.5, dim.1 * (1.0 - FY));
             (
                 v.zoom,
@@ -1566,14 +1566,14 @@
         // 基座：zoom=0.5（contain 与 fit-width 两档下都非溢出；单档放大×1.12→0.56 仍非溢出，
         // 判别域与 fit-width 档无关——含 offset 宿主下不依赖 FitWidthContainGuard 覆写槽）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_zoom_abs(0.5, cx);
                 cx.notify();
             });
         });
         zoom_wait_frames(cx, 6);
         let (bounds, sf) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.scroll.bounds(), w.scale_factor())
         });
         eprintln!(
@@ -1595,7 +1595,7 @@
         let vh = f32::from(bounds.size.height);
         let vw = f32::from(bounds.size.width);
         let (page, px_c, py_c) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
             let pw = v.page_width();
             let cy = sy + vh / 2.0;
@@ -1609,7 +1609,7 @@
         let center_y = bounds.top().as_f32() + vh / 2.0;
         // 缩放前中心点应在视口中心（坐标链自检）。
         let before = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             v.pt_to_window(w, page, px_c, py_c)
         });
         eprintln!(
@@ -1622,7 +1622,7 @@
         // 鼠标屏位 = 页内取点 m（含容器偏移的真实窗口位），真实 Ctrl+滚轮放大一档（非溢出
         // → 视口中心锚）。
         let m = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             v.pt_to_window(w, page, v.dims[page].0 * 0.5, v.dims[page].1 * (1.0 - 0.35))
         });
         assert!(
@@ -1633,7 +1633,7 @@
         cx.simulate_event(zoom_wheel_at(true, 240.0, m));
         zoom_wait_frames(cx, 6);
         let (after, z1, over) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let a = v.pt_to_window(w, page, px_c, py_c);
             (a, v.zoom, v.horizontal_overflow())
         });
@@ -1662,7 +1662,7 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         zoom_wait_frames(cx, 40);
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_zoom_abs(1.0, cx);
                 v.scroll_to_page(40.min(v.page_count().saturating_sub(2)));
                 cx.notify();
@@ -1672,7 +1672,7 @@
         // 取「视口中心」对应的页内 PDF 点（连续口径：cy = sy + vh/2 → 页 K + frac；py =
         // dim.1·(1−frac)）。该点即为中心锚要钉住的文档点，逐档应保持视口中心。
         let (page, px_c, py_c, left, top, vw, vh) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.scroll.bounds();
             let vw = f32::from(b.size.width);
             let vh = f32::from(b.size.height);
@@ -1690,11 +1690,11 @@
         let center = (left + vw / 2.0, top + vh / 2.0);
         // 鼠标固定屏位＝近右缘页内点（旧语义下缩小时会把它推出页缘进沟槽 → 顶锚跳）。
         let m = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             v.pt_to_window(w, page, v.dims[page].0 * 0.88, v.dims[page].1 * (1.0 - 0.3))
         });
         let pre = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let p = v.pt_to_window(w, page, px_c, py_c);
             format!(
                 "zoom={} sy={:.1} center=({:.1},{:.1}) got=({:.1},{:.1})",
@@ -1713,7 +1713,7 @@
             cx.simulate_event(zoom_wheel_at(true, -240.0, m));
             zoom_wait_frames(cx, 6);
             let (p, over, z) = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (
                     v.pt_to_window(w, page, px_c, py_c),
                     v.horizontal_overflow(),
@@ -1756,7 +1756,7 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         zoom_wait_frames(cx, 40);
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_zoom_abs(0.5, cx);
                 v.scroll_to_page(40.min(v.page_count().saturating_sub(2)));
                 cx.notify();
@@ -1766,7 +1766,7 @@
         // 取「视口中心」对应的页内 PDF 点（连续口径：cy = sy + vh/2 → 页 K + frac；py =
         // dim.1·(1−frac)）。
         let (page, px_c, py_c, left, top, vw, vh, dim) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.scroll.bounds();
             let vw = f32::from(b.size.width);
             let vh = f32::from(b.size.height);
@@ -1784,7 +1784,7 @@
         let center = (left + vw / 2.0, top + vh / 2.0);
         // 第 1 档：鼠标在页内（fx=0.5）→ 真实 focus。
         let m = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             v.pt_to_window(w, page, dim.0 * 0.5, dim.1 * (1.0 - 0.35))
         });
         cx.simulate_event(zoom_wheel_at(true, 240.0, m));
@@ -1794,7 +1794,7 @@
         cx.simulate_event(zoom_wheel_at(true, 240.0, gpui::point(gpui::px(10.), m.y)));
         zoom_wait_frames(cx, 6);
         let (after, z2, over) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.pt_to_window(w, page, px_c, py_c),
                 v.zoom,
@@ -1829,7 +1829,7 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         zoom_wait_frames(cx, 40);
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
                 v.set_zoom_abs(0.5, cx);
                 v.scroll_to_page(40.min(v.page_count().saturating_sub(2)));
@@ -1838,7 +1838,7 @@
         });
         zoom_wait_frames(cx, 12);
         let ((page, _dim, m), sy0, vh, w0) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let guard = v.paged_layout_cell.borrow();
             let l = guard.as_ref().expect("Facing 应有分页快照");
             let spread = l.spread_max * v.zoom.max(0.01);
@@ -1868,7 +1868,7 @@
         cx.simulate_event(zoom_wheel_at(true, 240.0, m));
         zoom_wait_frames(cx, 6);
         let (z1, w1, xoff, sy1, max_sy) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
             let max_sy = v.scroll.max_offset().y.as_f32().max(0.0);
             (v.zoom, v.page_width(), v.x_zoom_offset, sy, max_sy)
@@ -1905,7 +1905,7 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         zoom_wait_frames(cx, 40);
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_zoom_abs(0.5, cx);
                 v.scroll_to_page(40.min(v.page_count().saturating_sub(2)));
                 cx.notify();
@@ -1914,7 +1914,7 @@
         zoom_wait_frames(cx, 8);
         // 页内 fx=0.7 鼠标缩放一档（非溢出）→ P1 中心锚：页列恒居中（off==0）+ 兜底锚置位。
         let m = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
             let page = layout::first_visible_page(&v.dims, &v.page_tops, v.page_width(), sy);
             let dim = v.dims[page];
@@ -1923,7 +1923,7 @@
         cx.simulate_event(zoom_wheel_at(true, 240.0, m));
         zoom_wait_frames(cx, 6);
         let (off_before, last_before, z) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.x_zoom_offset, v.last_mouse_focus.is_some(), v.zoom)
         });
         eprintln!(
@@ -1935,14 +1935,14 @@
         );
         // 滑条程序化绝对缩放（window=None）→ 复位归中 + 清兜底锚。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_zoom_abs(z * 1.25, cx);
                 cx.notify();
             });
         });
         zoom_wait_frames(cx, 4);
         let (off_after, last_after) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.x_zoom_offset, v.last_mouse_focus)
         });
         eprintln!(
@@ -1975,7 +1975,7 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         zoom_wait_frames(cx, 40);
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_zoom_abs(1.0, cx);
                 v.scroll_to_page(40.min(v.page_count().saturating_sub(2)));
                 cx.notify();
@@ -1985,7 +1985,7 @@
         const FX: f32 = 0.51;
         const FY: f32 = 0.3;
         let (page, dim, m) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
             let page = layout::first_visible_page(&v.dims, &v.page_tops, v.page_width(), sy);
             let dim = v.dims[page];
@@ -2005,7 +2005,7 @@
             cx.simulate_event(zoom_wheel_at(true, 240.0, m));
             zoom_wait_frames(cx, 6);
             let (z, over, w, after) = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (v.zoom, v.horizontal_overflow(), v.page_width(), v.pt_to_window(w, page, px_, py_))
             });
             if over {
@@ -2050,7 +2050,7 @@
         // 注入 3 枚「缩放中间档」在途封面（scale=1.2×当前 cscale，必非当前档）。
         cx.update(|w, cx| {
             let sf = w.scale_factor();
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 for p in 0..3usize.min(v.dims.len()) {
                     let cscale = layout::cover_scale(v.dims[p], v.page_width(), sf);
                     let (_, rx) =
@@ -2069,7 +2069,7 @@
         for _ in 0..6 {
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                holder.borrowv().update(cx, |v, _| {
                     v.zoom_armed = true;
                     v.zoom_idle_frames = 0;
                 });
@@ -2077,7 +2077,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             stale_gone = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let pw = v.page_width();
                 let sf = w.scale_factor();
                 (0..3usize.min(v.dims.len())).all(|p| {
@@ -2097,12 +2097,12 @@
         );
         // 防抖到期收口 → 最终档 cover/tile 派发（非零游走）。
         let (c0, t0, r0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.cover_reqs, v.obs.tile_reqs, v.obs.raster_reqs)
         });
         zoom_wait_frames(cx, 30);
         let (c1, t1, r1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.cover_reqs, v.obs.tile_reqs, v.obs.raster_reqs)
         });
         eprintln!(
@@ -2135,7 +2135,7 @@
             std::cell::RefCell<Option<gpui::Entity<crate::pdf::PdfViewer>>>,
         >| {
             let (c0, t0) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (v.obs.cover_reqs, v.obs.tile_reqs)
             });
             for _ in 0..3 {
@@ -2149,7 +2149,7 @@
             // 防抖到期 + 收口推进。
             zoom_wait_frames(cx, 25);
             let (c1, t1) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (v.obs.cover_reqs, v.obs.tile_reqs)
             });
             (c1 - c0, t1 - t0)
@@ -2189,7 +2189,7 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         // 直接滚到文档底（offset = -max_offset；新布局推进几帧让 bounds 落地）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 let vh = f32::from(v.scroll.bounds().size.height);
                 let max = (v.total_height - vh).max(0.0);
                 v.scroll.set_offset(gpui::point(gpui::px(0.0), gpui::px(-max)));
@@ -2205,7 +2205,7 @@
                 std::thread::sleep(Duration::from_millis(2));
                 // 构造三问：offset 是否越界、last_scroll_y 是否与 offset 一致。
                 let (sy, last_sy, max_sy, top_bottom) = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     let vh = f32::from(v.scroll.bounds().size.height);
                     let sy = f32::from(-v.scroll.offset().y);
                     let max_sy = (v.total_height - vh).max(0.0);
@@ -2230,7 +2230,7 @@
         );
         // 收口（防抖到期）不残留。
         zoom_wait_frames(cx, 30);
-        let armed = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom_armed);
+        let armed = cx.update(|_w, cx| holder.borrowv().read(cx).zoom_armed);
         assert!(!armed, "防抖应收口");
     }
 
@@ -2250,11 +2250,11 @@
         zoom_wait_frames(cx, 40);
         // 文档中部页，40% 高度（远离页顶/文档底两条 clamp 边界）。
         let target = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.dims.len().saturating_sub(1) / 2).max(1)
         });
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 let top = v.page_tops[target];
                 let h = crate::pdf::layout::display_height(v.dims[target], v.page_width());
                 v.scroll
@@ -2265,7 +2265,7 @@
         // 基准：页内相对偏移 readout（top 现读，消除 base_w 适配噪声）。
         let read_inpage = |cx: &mut gpui::VisualTestContext, target: usize| -> f32 {
             cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let sy = f32::from(-v.scroll.offset().y);
                 let h = crate::pdf::layout::display_height(v.dims[target], v.page_width());
                 (sy - v.page_tops[target]) - h * 0.4
@@ -2324,7 +2324,7 @@
         cx.simulate_event(zoom_wheel(true, 240.0));
         zoom_wait_frames(cx, 2);
         let (center, cscale) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sf = w.scale_factor();
             let sy = f32::from(-v.scroll.offset().y);
@@ -2336,7 +2336,7 @@
             (center, cscale)
         });
         let have_base = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let s = &v.slots[center];
             (s.cover.is_some() && (s.cover_scale - cscale).abs() <= 1e-4) || s.prev_cover.is_some()
         });
@@ -2352,7 +2352,7 @@
         for _ in 0..8 {
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                holder.borrowv().update(cx, |v, _| {
                     v.zoom_armed = true;
                     v.zoom_idle_frames = 0;
                 });
@@ -2360,7 +2360,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             base_ok = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 if !v.zoom_armed {
                     return false;
                 }
@@ -2397,7 +2397,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             settled = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 if v.zoom_armed {
                     return false;
                 }
@@ -2433,7 +2433,7 @@
     ) -> f32 {
         for _ in 0..20 {
             let below = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let pw = v.page_width();
                 let sf = w.scale_factor();
                 let sy = f32::from(-v.scroll.offset().y);
@@ -2451,7 +2451,7 @@
         }
         zoom_wait_frames(cx, 8);
         cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sf = w.scale_factor();
             let sy = f32::from(-v.scroll.offset().y);
@@ -2557,7 +2557,7 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         zoom_wait_frames(cx, 40);
         let (c0, t0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.cover_reqs, v.obs.tile_reqs)
         });
         // 真实缩放 1 档进入 armed；保持 armed 推进若干帧（每帧调度都走 armed 分支）。
@@ -2568,7 +2568,7 @@
         for _ in 0..6 {
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                holder.borrowv().update(cx, |v, _| {
                     v.zoom_armed = true;
                     v.zoom_idle_frames = 0;
                 });
@@ -2576,7 +2576,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             let (c, t) = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let pw = v.page_width();
                 let sf = w.scale_factor();
                 for (&pg, &(sc, _, _, _)) in &v.pending_cover {
@@ -2633,7 +2633,7 @@
         for _ in 0..120 {
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                holder.borrowv().update(cx, |v, _| {
                     v.zoom_armed = true;
                     v.zoom_idle_frames = 0;
                 });
@@ -2641,7 +2641,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             landed = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let pw = v.page_width();
                 let sf = w.scale_factor();
                 let sy = f32::from(-v.scroll.offset().y);
@@ -2694,7 +2694,7 @@
             usize,
             Option<std::sync::Arc<gpui::RenderImage>>,
         > = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sy = f32::from(-v.scroll.offset().y);
             let vh = f32::from(v.scroll.bounds().size.height);
@@ -2710,7 +2710,7 @@
         for _ in 0..80 {
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                holder.borrowv().update(cx, |v, _| {
                     v.zoom_armed = true;
                     v.zoom_idle_frames = 0;
                 });
@@ -2718,7 +2718,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             let (low, fr) = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let pw = v.page_width();
                 let sf = w.scale_factor();
                 let sy = f32::from(-v.scroll.offset().y);
@@ -2791,7 +2791,7 @@
         // 且预留一档余量：+1 档 1.12×2.0=2.24 仍 < cap）。
         for _ in 0..20 {
             let below = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let pw = v.page_width();
                 let sf = w.scale_factor();
                 let sy = f32::from(-v.scroll.offset().y);
@@ -2810,7 +2810,7 @@
         zoom_wait_frames(cx, 6); // settle
         // 前置：当前可见页 render_scale 严格 ≤ cap（低/中倍、cover-served、无瓦片）。
         let (low_ok, scale) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sf = w.scale_factor();
             let sy = f32::from(-v.scroll.offset().y);
@@ -2840,7 +2840,7 @@
         for _ in 0..8 {
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                holder.borrowv().update(cx, |v, _| {
                     v.zoom_armed = true;
                     v.zoom_idle_frames = 0;
                 });
@@ -2848,7 +2848,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             let (ze, bo, zb_all) = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let pw = v.page_width();
                 let sf = w.scale_factor();
                 let sy = f32::from(-v.scroll.offset().y);
@@ -2963,7 +2963,7 @@
         let mut cover_frames_total = 0u32;
         let mut min_ratio = 1.0f32;
         let mut max_pending = 0usize;
-        let scan_start_zoom = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+        let scan_start_zoom = cx.update(|_w, cx| holder.borrowv().read(cx).zoom);
         eprintln!("PROBE-P2 scan_start_zoom={scan_start_zoom}");
         // 再缩 8 档压到 ZOOM_MIN 附近（fit 低倍下页宽受 contain 约束、render_scale 有下限），
         // 让扫描的前段落在 cover-served 低/中倍 regime（本线失败根因档——0.5 preview 糊底）。
@@ -2981,7 +2981,7 @@
             std::thread::sleep(Duration::from_millis(2));
             let (pt, pc, pf, armed, all_ge, cover_served, ratios, nvis, slot0) =
                 cx.update(|w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     let pw = v.page_width();
                     let sf = w.scale_factor();
                     let sy = f32::from(-v.scroll.offset().y);
@@ -3082,7 +3082,7 @@
         let read_ledger =
             |cx: &mut gpui::VisualTestContext| -> (Vec<String>, Vec<usize>) {
                 cx.update(|w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     zoom_blur_ledger(v, w.scale_factor())
                 })
             };
@@ -3097,7 +3097,7 @@
 
         // ② 滚到第 3 页附近（真实跳转路径），推 quiescent。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.scroll_to_page(3.min(v.dims.len().saturating_sub(1)));
             });
         });
@@ -3116,7 +3116,7 @@
         zoom_wait_frames(cx, 8);
         let (z_up, rows_up, _st_up) = {
             let (rows, st) = read_ledger(cx);
-            let z = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+            let z = cx.update(|_w, cx| holder.borrowv().read(cx).zoom);
             (z, rows, st)
         };
         eprintln!(
@@ -3132,7 +3132,7 @@
         let (qa, mut stuck_a) = zoom_blur_quiesce(&holder, cx, 1200, 3);
         let (z_back, rows_back) = {
             let (rows, _) = read_ledger(cx);
-            let z = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+            let z = cx.update(|_w, cx| holder.borrowv().read(cx).zoom);
             (z, rows)
         };
         eprintln!(
@@ -3172,7 +3172,7 @@
         let (qb, mut stuck_b) = zoom_blur_quiesce(&holder, cx, 1200, 3);
         let (z_bl, rows_bl) = {
             let (rows, _) = read_ledger(cx);
-            let z = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+            let z = cx.update(|_w, cx| holder.borrowv().read(cx).zoom);
             (z, rows)
         };
         eprintln!(
@@ -3209,14 +3209,14 @@
 
         // ⑦ 诊断（不硬断言）：滚走（第5页）再滚回（第3页），看卡糊/低密态是否恢复。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 let last = v.dims.len().saturating_sub(1);
                 v.scroll_to_page(5.min(last));
             });
         });
         zoom_wait_frames(cx, 10);
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.scroll_to_page(3.min(v.dims.len().saturating_sub(1)));
             });
         });
@@ -3318,7 +3318,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             let (busy, stuck) = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let busy = v.zoom_armed
                     || !v.pending_cover.is_empty()
                     || !v.pending_tiles.is_empty();
@@ -3335,7 +3335,7 @@
             }
         }
         let stuck = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             zoom_blur_ledger(v, w.scale_factor()).1
         });
         (false, stuck)
@@ -3401,7 +3401,7 @@
         let mut zoom = 1.0f32;
         for _ in 0..max_notches {
             let (below, z) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sf = w.scale_factor();
             let sy = f32::from(-v.scroll.offset().y);
@@ -3416,7 +3416,7 @@
             }
             cx.simulate_event(zoom_wheel(true, -240.0));
             zoom_wait_frames(cx, 2);
-            zoom = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+            zoom = cx.update(|_w, cx| holder.borrowv().read(cx).zoom);
         }
         (false, zoom)
     }
@@ -3488,7 +3488,7 @@
             // 取一可见页的账（tag=T 瞬态 / S 稳态）。糊 = 当前显示底图密度比 < 1.0。
             let row = |cx: &mut gpui::VisualTestContext, tag: &str, step: i32| {
                 cx.update(|w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     let sf = w.scale_factor();
                     let pw = v.page_width();
                     let sy = f32::from(-v.scroll.offset().y);
@@ -3549,7 +3549,7 @@
             // 内瓦片 1:1 覆盖（终态 ≥ 目标密度，杜绝「未达满密被当 settled 冻结」）。
             let converge = |cx: &mut gpui::VisualTestContext| {
                 let bad = cx.update(|w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     let vh = f32::from(v.scroll.bounds().size.height);
                     zoom_blur_convergence_violations(v, w.scale_factor(), vh, w)
                 });
@@ -3608,7 +3608,7 @@
                 cx.executor().advance_clock(Duration::from_millis(16));
                 cx.run_until_parked();
             }
-            z_cur = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+            z_cur = cx.update(|_w, cx| holder.borrowv().read(cx).zoom);
             if z_cur >= 2.6 {
                 break;
             }
@@ -3622,7 +3622,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             (dispatch, burst_consumed) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (v.obs.settle_tile_burst_dispatch, !v.settle_tile_burst)
             });
             if dispatch > 0 {
@@ -3683,7 +3683,7 @@
                     cx.executor().advance_clock(Duration::from_millis(16));
                     cx.run_until_parked();
                 }
-                z = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+                z = cx.update(|_w, cx| holder.borrowv().read(cx).zoom);
                 if z >= config::pdf::ZOOM_MAX - 0.05 {
                     break;
                 }
@@ -3700,7 +3700,7 @@
             // 逐可见页断言「可见矩形 + MARGIN 每格都在槽」（与 A1 验收口径逐字：格子全在、
             // 无缺格）。修前逐出可见片 → missing>0（红）。
             let (missing, cell_total, tile_bytes, budget, npin) = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let vh = f32::from(v.scroll.bounds().size.height);
                 let rows = v.visible_tile_presence(w.scale_factor(), vh, w);
                 let cell_total: u64 = rows.iter().map(|&(_, _, t)| t as u64).sum();
@@ -3750,7 +3750,7 @@
                 cx.executor().advance_clock(Duration::from_millis(16));
                 cx.run_until_parked();
             }
-            z = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+            z = cx.update(|_w, cx| holder.borrowv().read(cx).zoom);
             if z >= config::pdf::ZOOM_MAX - 0.05 {
                 break;
             }
@@ -3760,7 +3760,7 @@
         eprintln!("[A2] quiescent={q}");
         let snapshot = |cx: &mut gpui::VisualTestContext| -> (Vec<(usize, u32, u32)>, u64, usize) {
             cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let pw = v.page_width();
                 let sy = f32::from(-v.scroll.offset().y);
                 let vh = f32::from(v.scroll.bounds().size.height);
@@ -3819,7 +3819,7 @@
                 cx.executor().advance_clock(Duration::from_millis(16));
                 cx.run_until_parked();
             }
-            z = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+            z = cx.update(|_w, cx| holder.borrowv().read(cx).zoom);
             if z >= config::pdf::ZOOM_MAX - 0.05 {
                 break;
             }
@@ -3829,7 +3829,7 @@
         eprintln!("[A3] 初始收敛 quiescent={q}");
         // ① 覆写预算硬顶 → 构造「预算触顶 + 组不齐」。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.tile_budget_cap_override = Some(6 * 1024 * 1024);
             });
         });
@@ -3851,7 +3851,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             (degraded, tiles_drained) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (v.degraded.contains(&0), v.slots[0].tiles.is_empty())
             });
             if degraded && tiles_drained {
@@ -3869,7 +3869,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             prefetch_ok = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.slots[0].prefetch_cover.is_some()
                     && (v.slots[0].prefetch_cover_scale
                         - (crate::pdf::layout::cover_scale(v.dims[0], v.page_width(), 2.0)
@@ -3888,7 +3888,7 @@
         );
         // ④ 自愈：移除覆写 + 缩小视口 → 帧不再触顶 → 恢复 1:1（可见格全在槽）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 v.tile_budget_cap_override = None;
             });
         });
@@ -3908,7 +3908,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(2));
             recovered = cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let vh = f32::from(v.scroll.bounds().size.height);
                 v.visible_tile_presence(w.scale_factor(), vh, w)
                     .iter()
@@ -3958,7 +3958,7 @@
                 cx.executor().advance_clock(Duration::from_millis(16));
                 cx.run_until_parked();
             }
-            z = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+            z = cx.update(|_w, cx| holder.borrowv().read(cx).zoom);
             if z >= config::pdf::ZOOM_MAX - 0.05 {
                 break;
             }
@@ -3970,7 +3970,7 @@
         let void1 = crate::pdf::parser::render_guard_voided();
         let (q, _) = zoom_blur_quiesce(&holder, cx, 1100, 2);
         let (void2, npend, missing) = cx.update(|w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let vh = f32::from(v.scroll.bounds().size.height);
             let rows = v.visible_tile_presence(w.scale_factor(), vh, w);
             let missing = rows.iter().filter(|&&(_, m, _)| m > 0).count();

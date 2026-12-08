@@ -100,7 +100,7 @@ fn t2_jump_window_fallback_to_target_row_clamps() {
 async fn paged_facing_renders_two_per_row(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host(cx);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_page_mode(PageMode::Facing, cx);
         });
     });
@@ -141,7 +141,7 @@ async fn paged_facing_renders_two_per_row(cx: &mut TestAppContext) {
     // 「行 1 顶 < 视口底」的旧 r0-only 口径。期望值从 `paged_render_window` 独立重算
     // （K177）——3 页文档共 2 行、顶端可见行 (0,0) + 缓冲到行 1 → 窗含页 2。
     let render_includes_p2 = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let zoom = v.zoom.max(0.01);
         let offset = f32::from(-v.scroll.offset().y).max(0.0);
         let vh = f32::from(v.scroll.bounds().size.height);
@@ -174,7 +174,7 @@ async fn paged_facing_renders_two_per_row(cx: &mut TestAppContext) {
 async fn paged_layout_rebuilds_only_on_fingerprint_change(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(793.0, 1123.0); 3]);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_page_mode(PageMode::Facing, cx);
         });
     });
@@ -211,7 +211,7 @@ async fn paged_layout_rebuilds_only_on_fingerprint_change(cx: &mut TestAppContex
             .paged_layout_rebuilds
     });
     let fp_before =
-        cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).paged_fingerprint);
+        cx.update(|_w, cx| holder.borrowv().read(cx).paged_fingerprint);
     assert_eq!(
         still, settled,
         "同视口静止帧不应重建分页布局（问题 B：纯滚动/静止零重建），{settled} -> {still}"
@@ -225,7 +225,7 @@ async fn paged_layout_rebuilds_only_on_fingerprint_change(cx: &mut TestAppContex
         let _ = cx.refresh();
         cx.run_until_parked();
         (resized, fp_after) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.paged_layout_rebuilds, v.paged_fingerprint)
         });
         if resized > still {
@@ -253,7 +253,7 @@ async fn paged_mode_off_uses_continuous_layout(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (page_width, tops, disp_h0, vw) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let pw = v.page_width();
         (
             pw,
@@ -374,7 +374,7 @@ async fn paged_facing_mid_row_persists_no_snap(cx: &mut TestAppContext) {
     // 行中位（K177）：row0_top=20 + 行高 679.04/2 = 359.52。
     let mid = row0_top + l.row_height(0) / 2.0;
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.scroll.set_offset(gpui::point(px(0.), px(-mid)));
         });
     });
@@ -409,7 +409,7 @@ async fn paged_scroll_to_page_jumps_to_row(cx: &mut TestAppContext) {
     let want_unclamped = expected_paged_cell(&holder, cx, 2, 2).expect("页 2").1;
     // 末行（行 1）顶 + 视口 700 超出文档底 → scroll_to_page 按分页量程夹（末行底对底）。
     let max_scroll = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.scroll.bounds();
         let l = paged_layout(
             &v.dims,
@@ -450,7 +450,7 @@ async fn scroll_to_page_centered_geometry(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(793.0, 1123.0); 5]);
     let target = 2usize;
     let (top, disp_h, vh, total) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let top = v.page_tops[target];
         let disp_h = display_height(v.dims[target], v.page_width());
         let vh = f32::from(v.scroll.bounds().size.height);
@@ -463,12 +463,12 @@ async fn scroll_to_page_centered_geometry(cx: &mut TestAppContext) {
         "前置：页显示高 ≠ 视口高（居中 ≠ 顶对齐），want={want:.2} top={top:.2}"
     );
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.scroll_to_page_centered(target);
         });
     });
     let got = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         f32::from(-v.scroll.offset().y)
     });
     assert!(
@@ -478,7 +478,7 @@ async fn scroll_to_page_centered_geometry(cx: &mut TestAppContext) {
 
     // Facing（双列）：期望 = row_top[r]×zoom −（vh − cell_h[page]×zoom)/2，clamp 分页量程。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_page_mode(PageMode::Facing, cx);
         });
     });
@@ -487,7 +487,7 @@ async fn scroll_to_page_centered_geometry(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (row_top, cell_h, vh2, max2) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let guard = v.paged_layout_cell.borrow();
         let l = guard.as_ref().expect("Facing 快照应在场");
         let r = (target / l.cols).min(l.rows.saturating_sub(1));
@@ -505,12 +505,12 @@ async fn scroll_to_page_centered_geometry(cx: &mut TestAppContext) {
         "前置：Facing 页显示高 < 视口高（居中 ≠ 行顶对齐），want2={want2:.2} row_top={row_top:.2}"
     );
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+        holder.borrowv().update(cx, |v, _| {
             v.scroll_to_page_centered(target);
         });
     });
     let got2 = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         f32::from(-v.scroll.offset().y)
     });
     assert!(
@@ -598,7 +598,7 @@ async fn paged_zoom_keeps_anchored_row_on_screen(cx: &mut TestAppContext) {
     // 滚到行 1 顶（内容顶 = row_top[1]，非末行不超量程）。
     let row1_top = l1.row_top[1];
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             v.scroll.set_offset(gpui::point(px(0.), px(-row1_top)));
         });
     });
@@ -608,7 +608,7 @@ async fn paged_zoom_keeps_anchored_row_on_screen(cx: &mut TestAppContext) {
     }
     // 缩放前首可见行 = 1。
     let (r0_before, _) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let l = v.paged_layout_cell.borrow();
         let l = l.as_ref().unwrap();
         let zoom = v.zoom.max(0.01);
@@ -631,7 +631,7 @@ async fn paged_zoom_keeps_anchored_row_on_screen(cx: &mut TestAppContext) {
     }
     // 缩放后首可见行仍 = 1。
     let (r0_after, content_top_after) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let l = v.paged_layout_cell.borrow();
         let l = l.as_ref().unwrap();
         let zoom = v.zoom.max(0.01);
@@ -677,7 +677,7 @@ async fn paged_reading_progress_restore_roundtrip(cx: &mut TestAppContext) {
     let frac_target = 0.5f32;
     let sy = l.row_top[test_row] + l.row_height(test_row) * frac_target;
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             v.scroll.set_offset(gpui::point(px(0.), px(-sy)));
         });
     });
@@ -703,7 +703,7 @@ async fn paged_reading_progress_restore_roundtrip(cx: &mut TestAppContext) {
     );
     // 恢复：set_restore_anchor + 手动塞 restore_pending（测试夹具不走 apply_loaded）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             v.set_restore_anchor(page, frac_read, zoom);
             v.restore_pending = Some((page, frac_read));
             v.zoom = zoom;
@@ -762,7 +762,7 @@ async fn grid_roundtrip_from_facing_preserves_reading_page(cx: &mut TestAppConte
         cx.run_until_parked();
     }
     let (p0, c0) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.reading_progress().map(|x| x.0),
             v.current_page().map(|x| x.0),
@@ -801,7 +801,7 @@ async fn grid_roundtrip_from_facing_preserves_reading_page(cx: &mut TestAppConte
         cx.run_until_parked();
     }
     let facing = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.reading_progress(), v.current_page())
     });
     let (facing_page, facing_frac, _) = facing.0.expect("Facing 应读到进度");
@@ -828,7 +828,7 @@ async fn grid_roundtrip_from_facing_preserves_reading_page(cx: &mut TestAppConte
             .update(cx, |v, cx| v.set_grid_mode(true, cx));
     });
     let pending_before = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         v.grid_pending_entry_page
     });
     eprintln!("DIAG 步骤3 网格 pending_before: {pending_before:?}");
@@ -844,7 +844,7 @@ async fn grid_roundtrip_from_facing_preserves_reading_page(cx: &mut TestAppConte
         cx.run_until_parked();
     }
     let (g_rp, g_cp) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.reading_progress(), v.current_page())
     });
     eprintln!(
@@ -875,7 +875,7 @@ async fn grid_roundtrip_from_facing_preserves_reading_page(cx: &mut TestAppConte
             .update(cx, |v, cx| v.set_page_mode(PageMode::Continuous, cx));
     });
     let pending_after = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         v.restore_pending
     });
     eprintln!("DIAG 步骤4 网格切出 restore_pending: {pending_after:?}");
@@ -903,7 +903,7 @@ async fn grid_roundtrip_from_facing_preserves_reading_page(cx: &mut TestAppConte
         cx.run_until_parked();
     }
     let (c1, r1) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.current_page().map(|x| x.0),
             v.reading_progress().map(|x| x.0),
@@ -930,13 +930,13 @@ async fn reopen_restore_anchor_resets_zoom_to_fit_width(cx: &mut TestAppContext)
     let (holder, cx) = open_paged_host(cx); // 已加载（dims 非空）
     let (page, frac, saved_zoom) = (2usize, 0.42f32, 2.7f32);
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             v.set_restore_anchor(page, frac, saved_zoom);
             v.apply_restore_anchor();
         });
     });
     let (zoom, pending, anchor) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.zoom, v.restore_pending, v.restore_anchor)
     });
     assert_eq!(
@@ -957,7 +957,7 @@ async fn zoom_nonoverflow_center_anchor_recenters(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host(cx); // 连续 3 页 A4，视口 1000×700，base_w=840
     // 基座：zoom=1（页宽 840 < 视口 1000 → 非溢出）+ 滚到第 1 页中段（上下留余量防 clamp）。
     cx.update(|_w, cx| {
-        holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+        holder.borrowv().update(cx, |v, cx| {
             v.set_zoom_abs(1.0, cx);
             v.scroll_to_page(1);
             v.scroll_to_top_px(1450.0);
@@ -970,7 +970,7 @@ async fn zoom_nonoverflow_center_anchor_recenters(cx: &mut TestAppContext) {
     }
     // 前提取证：视口几何 + 鼠标屏位（页内偏右点，x/y 均离开视口中心 → 判别有意义）。
     let (page, dim, m, sy0, w0, tops0, dims0, left, top, vw, vh) = cx.update(|w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let b = v.scroll.bounds();
         let vw = b.size.width.as_f32();
         let vh = b.size.height.as_f32();
@@ -1023,7 +1023,7 @@ async fn zoom_nonoverflow_center_anchor_recenters(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let (z1, w1, xoff1, sy1, tops1, total1) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (
             v.zoom,
             v.page_width(),
@@ -1045,7 +1045,7 @@ async fn zoom_nonoverflow_center_anchor_recenters(cx: &mut TestAppContext) {
     );
     // 页中列对位视口中心（K138 真实对位量，旧实现带 xoff → 偏）。
     let mid_x = cx.update(|w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         v.pt_to_window(w, page, dim.0 * 0.5, dim.1 * (1.0 - 0.25))
             .x
             .as_f32()
@@ -1085,7 +1085,7 @@ async fn paged_window_sig_changes_on_cell_width(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let sig_before = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let pw = v.page_width();
         let vh = f32::from(v.scroll.bounds().size.height);
         WindowSig::of(v, f32::from(-v.scroll.offset().y), pw, 1.0, vh)
@@ -1103,7 +1103,7 @@ async fn paged_window_sig_changes_on_cell_width(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let sig_after = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let pw = v.page_width();
         let vh = f32::from(v.scroll.bounds().size.height);
         WindowSig::of(v, f32::from(-v.scroll.offset().y), pw, 1.0, vh)
@@ -1263,7 +1263,7 @@ async fn paged_display_rect_matches_render_and_hit(cx: &mut TestAppContext) {
         let center_cx = exp.0 + exp.2 / 2.0;
         let center_cy = exp.1 + exp.3 / 2.0;
         let (bl, bt, offx, offy) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let b = v.scroll.bounds();
             (
                 b.left().as_f32(),

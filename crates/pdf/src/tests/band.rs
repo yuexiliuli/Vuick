@@ -52,7 +52,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -72,7 +72,7 @@
         pump(cx, 40); // 首屏清尾
 
         let n = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).page_count()
+            holder.borrowv().read(cx).page_count()
         });
         assert!(n >= 40, "测试文档应至少有 40 页，实际 {n}");
 
@@ -111,7 +111,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(3));
                 let st = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     (
                         v.pending_tiles.is_empty(),
                         v.pending_cover.is_empty(),
@@ -132,7 +132,7 @@
 
             // 渲染到位：真正可见的每一页都应有内容（封面或瓦片）；封面驻留有界
             let (off_y, miss, covers_held) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let pw = v.page_width();
                 let off_y = f32::from(-v.scroll.offset().y);
                 let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
@@ -217,7 +217,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -230,7 +230,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let st = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (
                     v.pending_tiles.is_empty() && v.pending_cover.is_empty() && !v.tile_pump_running,
                     !v.prev_fast,
@@ -263,7 +263,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let s = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let off_y = f32::from(-v.scroll.offset().y);
                 let pw = v.page_width();
                 let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
@@ -354,14 +354,14 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
             }
         }
         assert!(loaded, "应加载完成");
-        let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).page_count());
+        let n = cx.update(|_w, cx| holder.borrowv().read(cx).page_count());
         assert!(n >= 40, "测试文档应至少有 40 页，实际 {n}");
         let settle = |cx: &mut gpui::VisualTestContext| {
             for _ in 0..400 {
@@ -369,7 +369,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(3));
                 let st = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     v.pending_tiles.is_empty() && v.pending_cover.is_empty() && !v.prev_fast
                 });
                 if st {
@@ -388,7 +388,7 @@
             std::thread::sleep(Duration::from_millis(3));
         }
         let entered = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.speed_state == crate::pdf::view::SpeedState::Fast, v.scroll_velocity)
         });
         eprintln!(
@@ -399,7 +399,7 @@
 
         // 阶段 1：Fast 带内持续滚动 18 帧 → 只派封面不派瓦片
         let (c0, t0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.cover_reqs, v.obs.tile_reqs)
         });
         let mut fast_frames = 0usize;
@@ -411,7 +411,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let st = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (
                     v.speed_state,
                     v.pending_cover.len(),
@@ -427,7 +427,7 @@
             }
         }
         let (c1, t1, pc1, pt1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.obs.cover_reqs,
                 v.obs.tile_reqs,
@@ -456,7 +456,7 @@
         // 阶段 2：停稳后可见页全部以满密度封面临位（B「滚到哪清晰到哪」，非占位）
         settle(cx);
         let vis_covered = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.scroll.offset().y);
             let pw = v.page_width();
             let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
@@ -511,7 +511,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -524,7 +524,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(3));
                 let st = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     v.pending_tiles.is_empty() && v.pending_cover.is_empty() && !v.prev_fast
                 });
                 if st {
@@ -543,7 +543,7 @@
             std::thread::sleep(Duration::from_millis(3));
         }
         let entered = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.speed_state == crate::pdf::view::SpeedState::VeryFast, v.scroll_velocity)
         });
         eprintln!(
@@ -554,7 +554,7 @@
 
         // 阶段 1：VeryFast 内持续平移到滚不动为止 → 不得派任何新栅格
         let (c0, t0, pc0, pt0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.obs.cover_reqs,
                 v.obs.tile_reqs,
@@ -571,7 +571,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let st = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (
                     v.speed_state,
                     v.obs.cover_reqs,
@@ -588,7 +588,7 @@
             pan_frames += 1;
         }
         let (c1, t1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.cover_reqs, v.obs.tile_reqs)
         });
         eprintln!(
@@ -726,7 +726,7 @@
         cx: &mut gpui::VisualTestContext,
     ) -> (usize, u64) {
         cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let mut cnt = 0usize;
             let mut bytes = 0u64;
             for (p, s) in v.slots.iter().enumerate() {
@@ -785,7 +785,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -793,7 +793,7 @@
         }
         assert!(loaded, "应加载完成");
         let n = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).page_count()
+            holder.borrowv().read(cx).page_count()
         });
         assert!(n >= 40, "测试文档应至少有 40 页，实际 {n}");
 
@@ -897,7 +897,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let pf_done = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_prefetch_cover.is_empty()
             });
             if pf_done {
@@ -946,7 +946,7 @@
             }
         }
         let z = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).zoom
+            holder.borrowv().read(cx).zoom
         });
         assert!(z > 1.5, "Ctrl+滚轮应放大到高倍密度为主：{z}");
         for _ in 0..40 {
@@ -1018,7 +1018,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let pf_done = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_prefetch_cover.is_empty()
             });
             if pf_done {
@@ -1097,7 +1097,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -1105,7 +1105,7 @@
         }
         assert!(loaded, "应加载完成");
         let n = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).page_count()
+            holder.borrowv().read(cx).page_count()
         });
         assert!(n >= 40, "测试文档应至少有 40 页，实际 {n}");
         // 暖 60 帧让自适应页宽 / 滚动容器布局稳定。
@@ -1133,7 +1133,7 @@
                 cx.executor().advance_clock(Duration::from_millis(16));
                 cx.run_until_parked();
             }
-            z = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+            z = cx.update(|_w, cx| holder.borrowv().read(cx).zoom);
             if z >= 2.3 {
                 break;
             }
@@ -1215,7 +1215,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let pf_done = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_prefetch_cover.is_empty()
             });
             if pf_done {
@@ -1280,7 +1280,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -1288,7 +1288,7 @@
         }
         assert!(loaded, "应加载完成");
         let n = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).page_count()
+            holder.borrowv().read(cx).page_count()
         });
         assert!(n >= 40, "测试文档应至少有 40 页，实际 {n}");
         for _ in 0..60 {
@@ -1302,7 +1302,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(3));
                 let st = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     (v.pending_cover.is_empty() && v.pending_tiles.is_empty(), !v.prev_fast)
                 });
                 if st == (true, true) {
@@ -1325,7 +1325,7 @@
         };
         let cover_meta = |cx: &mut gpui::VisualTestContext, p: usize| {
             cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let cscale_full = layout::cover_scale(
                     v.dims[p],
                     v.page_width(),
@@ -1374,7 +1374,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let st = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let pw = v.page_width();
                 let sy = f32::from(-v.scroll.offset().y);
                 let vh = f32::from(v.scroll.bounds().size.height);
@@ -1468,7 +1468,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -1476,7 +1476,7 @@
         }
         assert!(loaded, "应加载完成");
         let n = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).page_count()
+            holder.borrowv().read(cx).page_count()
         });
         assert!(n >= 40, "测试文档应至少有 40 页，实际 {n}");
 
@@ -1489,7 +1489,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(3));
                 let st = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     (v.pending_cover.is_empty(), !v.prev_fast)
                 });
                 if st == (true, true) {
@@ -1521,7 +1521,7 @@
             std::thread::sleep(Duration::from_millis(3));
         }
         let pre_cover_pages = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let c: Vec<usize> = v
                 .slots
                 .iter()
@@ -1538,7 +1538,7 @@
         jump(cx, 10);
         settle(cx);
         let (have10, have11, stray_bridges, cover_pages) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let cover_pages: Vec<usize> = v
                 .slots
                 .iter()
@@ -1556,15 +1556,15 @@
         eprintln!(
             "[D1-TEST] phase1 jump=10 off_y={:.0} dir={} cover_pages={cover_pages:?} tops10/12/13={:?}",
             cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 f32::from(-v.scroll.offset().y)
             }),
             cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.scroll_dir
             }),
             cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (
                     v.page_tops.get(10).copied(),
                     v.page_tops.get(12).copied(),
@@ -1581,7 +1581,7 @@
         jump(cx, 9);
         settle(cx);
         let (cover_gone, bridged, bridge_count) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let s = &v.slots[10];
             (
                 s.cover.is_none(),
@@ -1605,7 +1605,7 @@
         jump(cx, 10);
         settle(cx);
         let (recovered, bridge_released, bridge_pages) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pages: Vec<usize> = v
                 .slots
                 .iter()
@@ -1675,7 +1675,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -1694,7 +1694,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(3));
                 let st = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     v.pending_tiles.is_empty()
                         && v.pending_cover.is_empty()
                         && !v.prev_fast
@@ -1708,7 +1708,7 @@
         };
         // 校验「打开/长跳停稳后每可见页有底图 + 静置零加载」：阶段 s。
         let read_hits = |cx: &mut gpui::VisualTestContext| {
-            cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.loading_placeholder_hits.get())
+            cx.update(|_w, cx| holder.borrowv().read(cx).obs.loading_placeholder_hits.get())
         };
         let check_phase = |cx: &mut gpui::VisualTestContext, tag: &str| {
             // 停稳后再推 5 帧静置，采样「加载中」计数是否零增长
@@ -1719,7 +1719,7 @@
             }
             let hits_before = read_hits(cx);
             let (vis_missing, vis_count) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let off_y = f32::from(-v.scroll.offset().y);
                 let pw = v.page_width();
                 let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
@@ -1815,7 +1815,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -1833,7 +1833,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(3));
                 let st = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     (v.pending_cover.is_empty() && v.pending_tiles.is_empty(), !v.prev_fast)
                 });
                 if st == (true, true) {
@@ -1859,14 +1859,14 @@
         jump(cx, 20);
         settle(cx);
         // idle 期推 60 帧：空闲分支逐帧派发走廊 + 泵收集，直到 [vis±2] 填满/预算
-        let p0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.prefetch_reqs);
+        let p0 = cx.update(|_w, cx| holder.borrowv().read(cx).obs.prefetch_reqs);
         for _ in 0..60 {
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
         }
         let (p1, pf_covers, pf_bytes, off_y) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.scroll.offset().y);
             let mut cnt = 0usize;
             let mut bytes = 0u64;
@@ -1891,7 +1891,7 @@
         assert!(p1 > p0, "idle 期应实际派发走廊封面（prefetch_reqs 应增长）");
         assert!(!pf_covers.is_empty(), "idle 期后走廊页应有廊封面入槽");
         let vis_first = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.scroll.offset().y);
             layout::first_visible_page(&v.dims, &v.page_tops, v.page_width(), off_y)
         });
@@ -1918,7 +1918,7 @@
             std::thread::sleep(Duration::from_millis(3));
         }
         let (pf_covers2, off_y2, bytes2) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.scroll.offset().y);
             let mut bytes = 0u64;
             let pages: Vec<usize> = v
@@ -1939,7 +1939,7 @@
             bytes2 / 1024 / 1024,
         );
         let vis_first2 = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.scroll.offset().y);
             layout::first_visible_page(&v.dims, &v.page_tops, v.page_width(), off_y)
         });
@@ -1969,7 +1969,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let pf_done = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_prefetch_cover.is_empty()
             });
             if pf_done {
@@ -1977,7 +1977,7 @@
             }
         }
         let (prefetch_reqs_before, pf_converged) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.prefetch_reqs, v.pending_prefetch_cover.is_empty())
         });
         // 再连推 30 帧静置：走廊在途保持 0、预取请求数不再增长（收敛而非空转）。
@@ -1988,7 +1988,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let (pf_inflight, reqs_now) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (v.pending_prefetch_cover.is_empty(), v.obs.prefetch_reqs)
             });
             pf_never_nonempty &= pf_inflight;
@@ -2050,14 +2050,14 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
             }
         }
         assert!(loaded, "应加载完成");
-        let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).page_count());
+        let n = cx.update(|_w, cx| holder.borrowv().read(cx).page_count());
         assert!(n >= 40, "测试文档应至少有 40 页，实际 {n}");
         // 暖 60 帧让自适应页宽/滚动容器布局稳定（thumb_backdrop/cover_retire_bridge 同款）
         for _ in 0..60 {
@@ -2071,7 +2071,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(3));
                 let st = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     v.pending_tiles.is_empty()
                         && v.pending_cover.is_empty()
                         && v.pending_prefetch_cover.is_empty()
@@ -2088,12 +2088,12 @@
 
         let read_hits = |cx: &mut gpui::VisualTestContext| {
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).obs.loading_placeholder_hits.get()
+                holder.borrowv().read(cx).obs.loading_placeholder_hits.get()
             })
         };
         let hits0 = read_hits(cx);
-        let nav0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).nav_gen);
-        let cov0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.cover_reqs);
+        let nav0 = cx.update(|_w, cx| holder.borrowv().read(cx).nav_gen);
+        let cov0 = cx.update(|_w, cx| holder.borrowv().read(cx).obs.cover_reqs);
 
         // 一次性 30 页大跳（模拟滚动条拖到终点：单帧位移 ≫ JUMP_PAGES_THRESHOLD）
         cx.update(|_w, cx| {
@@ -2117,7 +2117,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             base_ready = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let s = &v.slots[30];
                 s.cover.is_some() || s.prefetch_cover.is_some() || s.thumb.is_some() || s.mid.is_some()
             });
@@ -2131,7 +2131,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             cover_full = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.slots[30].cover.is_some()
             });
             if cover_full {
@@ -2153,7 +2153,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             settled = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_tiles.is_empty()
                     && v.pending_cover.is_empty()
                     && v.pending_prefetch_cover.is_empty()
@@ -2175,7 +2175,7 @@
         let hits2 = read_hits(cx);
         // 真可见页全部有底图（thumb_backdrop 同款口径：只查视口内，不含 MARGIN 缓冲页）
         let (vis_missing, vis_count) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.scroll.offset().y);
             let pw = v.page_width();
             let vh = f32::from(v.scroll.bounds().size.height).max(1.0);
@@ -2207,7 +2207,7 @@
         );
         // 大跳确已发生（nav_gen 推进 + 落点封面派发）
         let (nav1, cov1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.nav_gen, v.obs.cover_reqs)
         });
         assert!(nav1 > nav0, "大跳应推进 nav_gen：{nav0}→{nav1}");
@@ -2257,7 +2257,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -2275,7 +2275,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(3));
                 let st = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     v.pending_tiles.is_empty()
                         && v.pending_cover.is_empty()
                         && v.pending_prefetch_cover.is_empty()
@@ -2292,7 +2292,7 @@
 
         // 基线：直调 worker 渲染目标页封面一次，量出单张封面串行墙钟（展望筒估算）。
         let (worker, doc_id, cscale) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let w = v.worker.as_ref().unwrap().clone();
             let c = crate::pdf::layout::cover_scale(v.dims[30], v.page_width(), 1.0);
             (w, v.doc_id, c)
@@ -2303,12 +2303,12 @@
         let solo_render_ms = t0.elapsed().as_secs_f64() * 1e3;
 
         let (cov0, nav0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.cover_reqs, v.nav_gen)
         });
         // 30 页大跳
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(30);
                 cx.notify();
             });
@@ -2325,7 +2325,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let (sp, nav, pc, c30) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let sp = match v.speed_state {
                     crate::pdf::view::SpeedState::Idle => "Idle",
                     crate::pdf::view::SpeedState::Slow => "Slow",
@@ -2348,7 +2348,7 @@
         }
         let e2e_ms = wall0.elapsed().as_secs_f64() * 1e3;
         let (cov1, nav1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.obs.cover_reqs, v.nav_gen)
         });
         let dispatch_frames = pend_first_frame.map_or(0, |f| f + 1); // 落点→封面在途 = 派发段
@@ -2424,7 +2424,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -2442,7 +2442,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(3));
                 let st = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     v.pending_tiles.is_empty()
                         && v.pending_cover.is_empty()
                         && v.pending_prefetch_cover.is_empty()
@@ -2457,9 +2457,9 @@
         };
         settle(cx);
 
-        let tile0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.tile_reqs);
+        let tile0 = cx.update(|_w, cx| holder.borrowv().read(cx).obs.tile_reqs);
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(30);
                 cx.notify();
             });
@@ -2473,7 +2473,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let (base30, base31, cover30, tile_start) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let has = |p: usize| {
                     let s = &v.slots[p];
                     s.cover.is_some()
@@ -2605,7 +2605,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -2618,7 +2618,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(3));
                 let st = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     v.pending_tiles.is_empty()
                         && v.pending_cover.is_empty()
                         && v.pending_mid.is_empty()
@@ -2634,7 +2634,7 @@
         settle(cx);
 
         let (nav0, cov0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.nav_gen, v.obs.cover_reqs)
         });
         assert_eq!(nav0, 0, "基线世代应 0");
@@ -2656,7 +2656,7 @@
             std::thread::sleep(Duration::from_millis(3));
         }
         let (nav1, pend1, cov1, mirror1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.nav_gen,
                 v.pending_cover.len(),
@@ -2682,7 +2682,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             covered = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.slots[30].cover.is_some()
             });
             if covered {
@@ -2734,7 +2734,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -2753,7 +2753,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(3));
                 let st = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     v.pending_tiles.is_empty()
                         && v.pending_cover.is_empty()
                         && v.pending_prefetch_cover.is_empty()
@@ -2769,7 +2769,7 @@
         settle(cx);
 
         let (p0, vis0, off0, pages0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.scroll.offset().y);
             let vis0 = layout::first_visible_page(&v.dims, &v.page_tops, v.page_width(), off_y);
             let pages: Vec<usize> = v
@@ -2789,7 +2789,7 @@
         // 触发场景（此前 `prev_fast` 直接拒派，走廊不补）。滚动目标页 3、4、5 此前无封面 →
         // 走廊沿前向侧补 0.5 密度廊封面。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(3);
                 cx.notify();
             });
@@ -2801,7 +2801,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let st = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (
                     v.obs.prefetch_reqs,
                     v.speed_state == crate::pdf::view::SpeedState::VeryFast,
@@ -2817,7 +2817,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             settled = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 v.pending_prefetch_cover.is_empty()
                     && v.pending_cover.is_empty()
                     && v.pending_tiles.is_empty()
@@ -2830,7 +2830,7 @@
         }
         assert!(settled, "重武装后应补清（走廊在途落定）");
         let (p1, bytes, pages1, vis1, off_y1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let off_y = f32::from(-v.scroll.offset().y);
             let vis1 = layout::first_visible_page(&v.dims, &v.page_tops, v.page_width(), off_y);
             let mut bytes = 0u64;
@@ -2923,7 +2923,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -2939,7 +2939,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(3));
                 let st = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     v.pending_tiles.is_empty() && v.pending_cover.is_empty() && !v.tile_pump_running
                 });
                 if st {
@@ -2949,19 +2949,19 @@
             false
         };
         assert!(settled_now(cx), "首屏应在 400 帧内停稳");
-        let t0 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).obs.tile_reqs);
+        let t0 = cx.update(|_w, cx| holder.borrowv().read(cx).obs.tile_reqs);
 
         // 远跳翻页（快速态走占位 → 停稳补封面）：目标页同样 affordable 且同密度 →
         // 封面先行供给、不得派发瓦片（旧语义翻页会补一屏瓦片 → `tile_reqs` 增长）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(12);
                 cx.notify();
             });
         });
         assert!(settled_now(cx), "翻页后应在 400 帧内停稳");
         let (t1, cover_reqs, raster_reqs, n, sf) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.obs.tile_reqs,
                 v.obs.cover_reqs,
@@ -2974,7 +2974,7 @@
         // 封面 affordable 判定与调度同源（用**真实**窗口 scale_factor，测试平台为 2×）。
         let (affordable0, all_assertible, density_match0, cover_present, tiles_on_page) =
             cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let pw = v.page_width();
                 let sf = _w.scale_factor();
                 let page = v.current_page().map(|(p, _)| p - 1).unwrap_or(0);

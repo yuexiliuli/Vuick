@@ -66,7 +66,7 @@
             cx.run_until_parked();
         }
         let (w0, total0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.page_width(), v.total_height)
         });
         // **自适应宽度**（fit-width，默认）：宿主容器 1200×900（ZoomProbe w=1200、h_full）、
@@ -78,7 +78,7 @@
         );
         // 先滚到第 5 页，留出纵向滚动余量；布局稳定后记录滚动偏移作为缩放锚点
         cx.update(|_w, cx| {
-            let pdf = holder.borrow().as_ref().unwrap().clone();
+            let pdf = holder.borrowv().clone();
             pdf.update(cx, |v, cx| {
                 v.scroll_to_page(5);
                 cx.notify();
@@ -88,7 +88,7 @@
             cx.run_until_parked();
         }
         let off0 = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).scroll.offset()
+            holder.borrowv().read(cx).scroll.offset()
         });
         assert!(
             off0.y.as_f32() < 0.0,
@@ -96,7 +96,7 @@
         );
         // Z1：记录缩放前 layout（锚点公式需旧/新 tops 对账；dims 全文档不变）。
         let (tops0, dims0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.page_tops.clone(), v.dims.clone())
         });
 
@@ -118,7 +118,7 @@
             cx.run_until_parked();
         }
         let (w1, z1, total1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.page_width(), v.zoom, v.total_height)
         });
         assert!(w1 > w0, "Ctrl+向上滚应放大：{w0} → {w1}");
@@ -128,7 +128,7 @@
         // 换算 + 页内相对位移同比，常量区（PAGE_PAD_Y/PAGE_GAP）不被 ×ratio 放大（旧
         // 「整段 ×ratio」在深页每档漂移 (ratio−1)(PAD+K·GAP)，正是行上下跳动源）。
         let (off1, tops1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.scroll.offset(), v.page_tops.clone())
         });
         let sy0 = -off0.y.as_f32();
@@ -146,14 +146,14 @@
         // 普通滚轮（无 Ctrl）→ 缩放不变，且照常滚动
         let z_before = z1;
         let off_before_plain = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).scroll.offset()
+            holder.borrowv().read(cx).scroll.offset()
         });
         cx.simulate_event(wheel(false, 240.0));
         for _ in 0..3 {
             cx.run_until_parked();
         }
         let (z2, off2) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.zoom, v.scroll.offset())
         });
         assert!((z2 - z_before).abs() < 1e-4, "普通滚轮不应改变缩放：{z_before}→{z2}");
@@ -164,13 +164,13 @@
 
         // Ctrl+向下滚（y<0）→ 缩小：锚定基准 = 当前（普通滚轮已滚动后）的偏移
         let tops_before_out =
-            cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).page_tops.clone());
+            cx.update(|_w, cx| holder.borrowv().read(cx).page_tops.clone());
         cx.simulate_event(wheel(true, -240.0));
         for _ in 0..4 {
             cx.run_until_parked();
         }
         let (w3, z3, off3, tops3) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.page_width(),
                 v.zoom,
@@ -263,7 +263,7 @@
         // 一段可拖字符（k..k+3）的窗口坐标（此时文档在顶部，offset.y=0，前几页可见；
         // 同 shell `first_char_range_points` 姿势）。
         let ((_page, _k), (p1, p3)) = cx.update(|window, cx| {
-            let pv = holder.borrow().as_ref().unwrap().clone();
+            let pv = holder.borrowv().clone();
             let mut found: Option<(
                 (usize, usize),
                 (gpui::Point<gpui::Pixels>, gpui::Point<gpui::Pixels>),
@@ -303,7 +303,7 @@
             cx.run_until_parked();
         }
         let (panning_fit, sel_card_fit) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.panning, v.sel_card.is_some())
         });
         assert!(!panning_fit, "适配宽下拖选不应进入平移：panning={panning_fit}");
@@ -312,7 +312,7 @@
         // ---- 阶段 2（放大 ×2 → 横向溢出）：左键拖拽 = 平移，无选中/无菜单 ----
         // 先滚到第 5 页，留出纵向滚动余量（同 pdf_ctrl_wheel_zooms_in_out）。
         cx.update(|_w, cx| {
-            let pdf = holder.borrow().as_ref().unwrap().clone();
+            let pdf = holder.borrowv().clone();
             pdf.update(cx, |v, cx| {
                 v.scroll_to_page(5);
                 cx.notify();
@@ -341,7 +341,7 @@
             }
         }
         let (overflow, off_before) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.scroll.max_offset().x.as_f32() > 1.0, v.scroll.offset())
         });
         assert!(overflow, "Ctrl+滚轮放大 6 档后应横向溢出");
@@ -358,7 +358,7 @@
             cx.run_until_parked();
         }
         let (off_after, panning_after, sel_card_after) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.scroll.offset(), v.panning, v.sel_card.is_some())
         });
         assert!(!panning_after, "平移松手后应退出 panning");
@@ -397,7 +397,7 @@
         };
         let read = |cx: &mut gpui::VisualTestContext| {
             cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (
                     v.page_width(),
                     v.zoom,
@@ -489,7 +489,7 @@
         };
         pump(cx);
         let (pw, container) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.page_width(), f32::from(v.scroll.bounds().size.width))
         });
         let pad = config::pdf::PAGE_PAD_X;
@@ -522,7 +522,7 @@
         pump(cx);
         // 锚到第 5 页（index 4）顶，再下移到页内 ~40%（构造页内相对进度）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(4);
                 cx.notify();
             });
@@ -531,7 +531,7 @@
             cx.run_until_parked();
         }
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 let top = v.page_tops[4];
                 let disp_h = layout::display_height(v.dims[4], v.page_width());
                 v.scroll
@@ -541,7 +541,7 @@
         pump(cx);
         // 记录旧几何（tops_old / 页宽 / 页内比例）。
         let (pw_old, tops_old, sy_old, frac_old) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let sy = f32::from(-v.scroll.offset().y);
             let disp_h = layout::display_height(v.dims[4], v.page_width());
             let frac = (sy - v.page_tops[4]) / disp_h;
@@ -555,7 +555,7 @@
         cx.simulate_resize(gpui::size(gpui::px(900.), gpui::px(700.)));
         pump(cx);
         let (page, frac_new, pw_new, container) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             // 锚点页 K = 旧布局下 sy_old 的 first_visible_page（应 = 4）。
             let k = layout::first_visible_page(&v.dims, &tops_old, pw_old, sy_old);
             let sy = f32::from(-v.scroll.offset().y);
@@ -623,7 +623,7 @@
         for _ in 0..200 {
             cx.run_until_parked();
             let loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -637,7 +637,7 @@
         };
         pump(cx);
         let (pw, container) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.page_width(), f32::from(v.scroll.bounds().size.width))
         });
         // contain 口径：min(内容宽, 视口高×doc_min_ar)。
@@ -685,7 +685,7 @@
             cx.run_until_parked();
             std::thread::sleep(std::time::Duration::from_millis(5));
             let (c0, c1) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let content0 = v.slots.first().map(|s| {
                     s.cover.is_some() || !s.tiles.is_empty() // 封面或瓦片皆可（封面到位即回收瓦片）
                 });
@@ -704,7 +704,7 @@
             cx.run_until_parked();
         }
         let (pages, page0_tiles, page0_scale, page0_cover, page1_cover) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let page0 = v.slots.first();
             let page1 = v.slots.get(1);
             (
@@ -746,7 +746,7 @@
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let (pending_t, pending_c, pump_running) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.pending_tiles.len(),
                 v.pending_cover.len(),
@@ -781,7 +781,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(std::time::Duration::from_millis(5));
                 let done = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     v.pending_tiles.is_empty()
                         && v.pending_cover.is_empty()
                         && !v.tile_pump_running
@@ -791,7 +791,7 @@
                 }
             }
             let (pending_t, pending_c, covers_held) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let held = v
                     .slots
                     .iter()

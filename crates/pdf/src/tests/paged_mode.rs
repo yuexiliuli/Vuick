@@ -64,7 +64,7 @@
         // 同步读入前若干页图片盒，找第一张可定位的图
         let mut target: Option<(usize, usize)> = None;
         cx.update(|_w, cx| {
-            let pdf = holder.borrow().as_ref().unwrap().clone();
+            let pdf = holder.borrowv().clone();
             for page in 0..20usize {
                 pdf.update(cx, |v, _| {
                     v.load_images_for_test(page);
@@ -87,7 +87,7 @@
         };
         // 先滚到该页（image_pos 是窗口坐标，图不在视口内则收不到派发）
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().clone().update(cx, |v, cx| {
+            holder.borrowv().clone().update(cx, |v, cx| {
                 v.scroll_to_page(page);
                 cx.notify();
             });
@@ -112,14 +112,14 @@
         );
 
         let hit = cx.update(|window, cx| {
-            let pv = holder.borrow().as_ref().unwrap().clone();
+            let pv = holder.borrowv().clone();
             pv.read(cx).image_at_window_pos(window, center)
         });
         assert_eq!(hit, Some((page, obj)), "图中心应命中该图 (p{page} obj{obj})");
 
         // 预置一条文本选区（模拟「已有文本选中」），验证左键点图互斥清除
         cx.update(|window, cx| {
-            let pdf = holder.borrow().as_ref().unwrap().clone();
+            let pdf = holder.borrowv().clone();
             pdf.update(cx, |v, cx| {
                 v.open_selection_card_for_test((page, 0), (page, 1), window, cx);
             });
@@ -128,7 +128,7 @@
             cx.run_until_parked();
         }
         let had_sel = cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().read(cx).sel_anchor.is_some()
+            holder.borrowv().read(cx).sel_anchor.is_some()
         });
         assert!(had_sel, "预置文本选区应存在（互斥前提）");
 
@@ -141,7 +141,7 @@
             cx.run_until_parked();
         }
         let (sel_img, sel_clear) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.selected_image, v.sel_anchor.is_none())
         });
         assert_eq!(sel_img, Some((page, obj)), "点图应选中该图");
@@ -155,7 +155,7 @@
         for _ in 0..3 {
             cx.run_until_parked();
         }
-        let sel_img2 = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).selected_image);
+        let sel_img2 = cx.update(|_w, cx| holder.borrowv().read(cx).selected_image);
         assert_eq!(sel_img2, None, "点空白应清除图片选中");
     }
 
@@ -177,7 +177,7 @@
             cx.run_until_parked();
             std::thread::sleep(Duration::from_millis(3));
             let st = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 (
                     v.pending_cover.is_empty() && v.pending_tiles.is_empty(),
                     !v.prev_fast && !v.tile_pump_running,
@@ -233,14 +233,14 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
             }
         }
         assert!(loaded, "应加载完成");
-        let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).page_count());
+        let n = cx.update(|_w, cx| holder.borrowv().read(cx).page_count());
         assert!(n >= 220, "夹具应 ≥220 页（深跳需远离首屏），实际 {n}");
         for _ in 0..60 {
             cx.executor().advance_clock(Duration::from_millis(16));
@@ -249,7 +249,7 @@
         }
         // 切分页模式（Facing）并停稳（分页快照装配 + 首屏分页调度收敛）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
             });
         });
@@ -259,7 +259,7 @@
         // cap_w = (1460−PAGED_GAP_X=1)/2 = 729.5 → cell_w = cap_w = 729.5
         // （spread = 2×729.5+1 = 1460 恰满内容宽）。回退 contain-fit 为 min(729.5, 636.4)。
         let (cw, sf) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.page_cell_width(200), _w.scale_factor())
         });
         assert!(
@@ -269,7 +269,7 @@
         // 深跳页 200 → 停稳。
         let jump = |cx: &mut gpui::VisualTestContext, page: usize| {
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                holder.borrowv().update(cx, |v, cx| {
                     v.scroll_to_page(page);
                     cx.notify();
                 });
@@ -279,7 +279,7 @@
         paged_settle(cx, &holder);
         // 主判据：停稳后目标页 200 已有底图链 + 满密度封面（A 线：调度窗含深页 → 封面被请求）。
         let (cover_ok, base_ok, hits) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let s = &v.slots[200];
             (
                 s.cover.is_some(),
@@ -368,7 +368,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -382,12 +382,12 @@
         }
         // 夹具页数自适应（本机 target/pdf测试2.pdf 87 页、深档假设 259 页——按 page_count 取
         // 冷页，两尺寸通用，K194）。
-        let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).page_count());
+        let n = cx.update(|_w, cx| holder.borrowv().read(cx).page_count());
         assert!(n >= 40, "测试文档应足够深跳，实际 {n} 页");
         // 先定重着色档（Night）再进 Facing：占位色随视图 `self.recolor` 直接消费（同步生效，
         // 不依赖 worker 回传）。占位底色 = 重着色纸色（与就绪内容零亮度跳变）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+            holder.borrowv().update(cx, |v, vcx| {
                 v.set_recolor(
                     Some(crate::recolor::RecolorParams {
                         bg: [0x20, 0x20, 0x20],
@@ -398,7 +398,7 @@
             });
         });
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+            holder.borrowv().update(cx, |v, vcx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, vcx);
             });
         });
@@ -431,7 +431,7 @@
         };
         let jump = |cx: &mut gpui::VisualTestContext, page: usize| {
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+                holder.borrowv().update(cx, |v, vcx| {
                     v.scroll_to_page(page);
                     vcx.notify();
                 });
@@ -442,7 +442,7 @@
                            cx: &mut gpui::VisualTestContext,
                            pages: std::ops::Range<usize>| {
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+                holder.borrowv().update(cx, |v, _| {
                     for p in pages {
                         if let Some(s) = v.slots.get_mut(p) {
                             s.cover = None;
@@ -461,7 +461,7 @@
                                     cx: &mut gpui::VisualTestContext,
                                     target: u64| {
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |_v, vcx| vcx.notify());
+                holder.borrowv().update(cx, |_v, vcx| vcx.notify());
             });
             let mut latched = 0u64;
             for _ in 0..120 {
@@ -500,7 +500,7 @@
         );
         // 关重着色 → 再清冷页底图源 + 刷新 → 占位底色回落白纸（Folio 一致）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, vcx| {
+            holder.borrowv().update(cx, |v, vcx| {
                 v.set_recolor(None, vcx);
             });
         });
@@ -558,7 +558,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -571,20 +571,20 @@
             std::thread::sleep(Duration::from_millis(3));
         }
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
             });
         });
         paged_settle(cx, &holder);
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(200);
                 cx.notify();
             });
         });
         paged_settle(cx, &holder);
         let (cw, got, expected, cover_ok) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let sf = _w.scale_factor();
             let cw = v.page_cell_width(200);
             let expected = crate::pdf::layout::cover_scale(v.dims[200], cw, sf);
@@ -637,7 +637,7 @@
         for _ in 0..400 {
             cx.run_until_parked();
             loaded = cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().read(cx).is_loaded()
+                holder.borrowv().read(cx).is_loaded()
             });
             if loaded {
                 break;
@@ -651,14 +651,14 @@
         }
         let set_mode = |cx: &mut gpui::VisualTestContext, mode: crate::pdf::view::PageMode| {
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                holder.borrowv().update(cx, |v, cx| {
                     v.set_page_mode(mode, cx);
                 });
             });
         };
         let jump = |cx: &mut gpui::VisualTestContext, page: usize| {
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                holder.borrowv().update(cx, |v, cx| {
                     v.scroll_to_page(page);
                     cx.notify();
                 });
@@ -683,7 +683,7 @@
         jump(&mut *cx, 40);
         paged_settle(cx, &holder);
         let (b40, b41) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let base = |p: usize| {
                 let s = &v.slots[p];
                 s.cover.is_some()
@@ -736,14 +736,14 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         // 连续：滚动到第 10 页（index 9）顶对齐视口顶（scroll_to_page 连续口径 = -page_tops[9]）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(9);
                 cx.notify();
             });
         });
         zoom_wait_frames(cx, 40);
         let (_sy0, cont_page, cont_disp_h) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let sy = f32::from(-v.scroll.offset().y);
             let p = v.current_page().map(|(p, _)| p).unwrap_or(0);
             let dh = v
@@ -761,14 +761,14 @@
         );
         // 切换 Facing（真实路径 = shell status_bar.rs:590 的 set_page_mode，不重锚 scroll）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
             });
         });
         paged_settle(cx, &holder);
         // 读 Facing 实况 + 页对应期望（行 4 = 页 9|10）。
         let (facing_page, ..) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let l = v.paged_layout_cell.borrow();
             let l = l.as_ref().expect("Facing 应有分页快照");
             let sy = f32::from(-v.scroll.offset().y);
@@ -802,20 +802,20 @@
         let holder = zoom_holder();
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(9);
                 cx.notify();
             });
         });
         zoom_wait_frames(cx, 40);
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
             });
         });
         paged_settle(cx, &holder);
         let (sy1, r0, row_top_r0, r0_expect, _row4_top) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let l = v.paged_layout_cell.borrow();
             let l = l.as_ref().expect("Facing 应有分页快照");
             let sy = f32::from(-v.scroll.offset().y);
@@ -858,14 +858,14 @@
         let holder = zoom_holder();
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
             });
         });
         zoom_wait_frames(cx, 12);
         // 读 fit（zoom=1）卡宽与 sf（K177：dev1 = cell_w·sf）。
         let (cw0, sf) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let r = v.paged_display_rect(0).expect("页 0 应有显示矩形");
             (r.w, _w.scale_factor())
         });
@@ -879,13 +879,13 @@
         zooms.push(zi);
         for z in zooms {
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                holder.borrowv().update(cx, |v, cx| {
                     v.set_zoom_abs(z, cx);
                 });
             });
             zoom_wait_frames(cx, 3);
             let (dev_w, bmp_w, disp_w) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let sf = _w.scale_factor();
                 let r = v.paged_display_rect(0).expect("页 0 应有显示矩形");
                 let card_w = r.w;
@@ -918,14 +918,14 @@
         let holder = zoom_holder();
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
                 v.set_zoom_abs(2.5, cx); // 高倍横向溢出（spread>视口）
             });
         });
         zoom_wait_frames(cx, 10);
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(50.min(v.page_count().saturating_sub(2)));
                 cx.notify();
             });
@@ -933,7 +933,7 @@
         zoom_wait_frames(cx, 6);
         // 前置：横向溢出成立（spread > 视口）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 let l = v.paged_layout_cell.borrow();
                 let layout = l.as_ref().expect("Facing 应有分页快照");
                 let spread = layout.spread_max * v.zoom.max(0.01);
@@ -943,7 +943,7 @@
         });
         // 横向右移 150css（offset.x 变小 = 内容右移 → 页左缘滚出屏）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 let off = v.scroll.offset();
                 v.scroll
                     .set_offset(gpui::point(gpui::px(off.x.as_f32() - 150.0), off.y));
@@ -951,7 +951,7 @@
         });
         zoom_wait_frames(cx, 4);
         let (page, card_left, card_w, got, off_x, vw, scrollx) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let pw = v.page_width();
             let sy = f32::from(-v.scroll.offset().y);
             let vh = f32::from(v.scroll.bounds().size.height);
@@ -1011,7 +1011,7 @@
         let holder = zoom_holder();
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
             });
         });
@@ -1022,14 +1022,14 @@
         for _ in 0..40 {
             cx.simulate_event(zoom_wheel(true, 240.0));
             zoom_wait_frames(cx, 2);
-            z = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).zoom);
+            z = cx.update(|_w, cx| holder.borrowv().read(cx).zoom);
             if z >= 4.0 {
                 break;
             }
         }
         assert!(z >= 4.0, "[T-F3] 应推到 zoom≥4：实际 {z}");
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(50.min(v.page_count().saturating_sub(2)));
                 cx.notify();
             });
@@ -1037,7 +1037,7 @@
         zoom_wait_frames(cx, 6);
         // 横向右移 300css（真切片与 x=0 切片错开 ≥1 瓦片格 → 判别力；300 << max_sx≈spread−视口）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _| {
+            holder.borrowv().update(cx, |v, _| {
                 let off = v.scroll.offset();
                 v.scroll
                     .set_offset(gpui::point(gpui::px(off.x.as_f32() - 300.0), off.y));
@@ -1051,7 +1051,7 @@
                 cx.run_until_parked();
                 std::thread::sleep(Duration::from_millis(2));
                 let busy = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     v.zoom_armed || !v.pending_cover.is_empty() || !v.pending_tiles.is_empty()
                 });
                 if !busy {
@@ -1070,7 +1070,7 @@
         // 密度匹配/缺口数）。返回 (page, miss, first_col, zoom_base_cleared, covered)。
         let snap = |cx: &mut gpui::VisualTestContext| -> Option<(usize, u32, u32, bool, bool)> {
             cx.update(|w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let sf = w.scale_factor();
                 let sy = f32::from(-v.scroll.offset().y);
                 let sy_fit = -(sy.max(0.0) / v.zoom.max(0.01));
@@ -1171,20 +1171,20 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         // Facing：跳页 9（index 9）→ 行 4 顶（页 9|10 所在行）对齐视口顶。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
             });
         });
         paged_settle(cx, &holder);
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(9);
                 cx.notify();
             });
         });
         paged_settle(cx, &holder);
         let (facing_page, sy0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let p = v.current_page().map(|(p, _)| p).unwrap_or(0);
             let sy = f32::from(-v.scroll.offset().y);
             (p, sy)
@@ -1192,13 +1192,13 @@
         assert_eq!(facing_page, 9, "前提：Facing 行 4 行首页应 = 9（页 9|10 所在行）");
         // 切 Continuous（真实路径 = set_page_mode，不重锚 scroll）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Continuous, cx);
             });
         });
         zoom_wait_frames(cx, 40);
         let (cont_page, sy1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let p = v.current_page().map(|(p, _)| p).unwrap_or(0);
             let sy = f32::from(-v.scroll.offset().y);
             (p, sy)
@@ -1226,24 +1226,24 @@
         let _guard = crate::pdf::test_util::lock().lock().unwrap();
         let holder = zoom_holder();
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
-        let n = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).page_count());
+        let n = cx.update(|_w, cx| holder.borrowv().read(cx).page_count());
         assert!(n >= 259, "夹具应 ≥259 页（末行 ragged 需奇数页），实际 {n}");
         // Facing → scroll_to_page(258)（0 基末页）→ 末行 129 顶对齐视口顶。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
             });
         });
         paged_settle(cx, &holder);
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(258);
                 cx.notify();
             });
         });
         paged_settle(cx, &holder);
         let (facing_page, l_ok, sy0, max0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
             let l = v.paged_layout_cell.borrow();
             let l = l.as_ref().expect("Facing 应有分页快照");
@@ -1272,13 +1272,13 @@
         );
         // 切 Continuous：restore 连续分支 k = 258（page_tops[258]）→ 首可见页 259。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Continuous, cx);
             });
         });
         zoom_wait_frames(cx, 40);
         let (cont_page, sy1, total_h) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.current_page().map(|(p, _)| p).unwrap_or(0),
                 f32::from(-v.scroll.offset().y).max(0.0),
@@ -1295,13 +1295,13 @@
         );
         // 再切回 Facing：r = min(258/2, 130−1) = 129 → row_top[129]（末行顶）→ 首可见页 259。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
             });
         });
         paged_settle(cx, &holder);
         let (facing2_page, sy2, max2) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
             let l = v.paged_layout_cell.borrow();
             let l = l.as_ref().expect("Facing 应有分页快照");
@@ -1332,27 +1332,27 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         // 连续：滚动到第 10 页顶（index 9）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.scroll_to_page(9);
                 cx.notify();
             });
         });
         zoom_wait_frames(cx, 40);
         let (p0,) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (v.current_page().map(|(p, _)| p).unwrap_or(0),)
         });
         assert_eq!(p0, 10, "前提：连续模式应显示第 10 页");
         // 同帧双翻转（中间不泵帧）：先 Facing 再 Continuous。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
                 v.set_page_mode(crate::pdf::view::PageMode::Continuous, cx);
             });
         });
         zoom_wait_frames(cx, 40);
         let (pm, p1, sy1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             (
                 v.page_mode(),
                 v.current_page().map(|(p, _)| p).unwrap_or(0),
@@ -1386,7 +1386,7 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         // 连续：滚到第 10 页中部（frac=0.5），并 self 证 reading_progress 读 (9, ≈0.5)。
         let sy0 = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let disp_h = v
                 .page_tops
                 .get(1)
@@ -1396,7 +1396,7 @@
             v.page_tops[9] + 0.5 * disp_h
         });
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+            holder.borrowv().update(cx, |v, _cx| {
                 v.scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-sy0)));
             });
         });
@@ -1418,13 +1418,13 @@
         );
         // 切 Facing：restore 分页分支 r=9/2=4、sy = row_top[4]×zoom + frac×row_h×zoom。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
             });
         });
         paged_settle(cx, &holder);
         let (facing_page, offset_f, row_h_read, frac_f, page10_visible) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let zoom = v.zoom.max(0.01);
             let sy = f32::from(-v.scroll.offset().y).max(0.0);
             let vh = f32::from(v.scroll.bounds().size.height);
@@ -1459,13 +1459,13 @@
         assert!((frac_f - 0.5).abs() < 0.01, "Facing 侧 reading_progress frac≈0.5，实况 {frac_f}");
         // 切回 Continuous：restore 连续分支 k = row_page_start[4] = 8、frac≈0.5 保留。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Continuous, cx);
             });
         });
         zoom_wait_frames(cx, 40);
         let (pm, p2, f2) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let rp = v.reading_progress().map(|(p, f, _)| (p, f)).unwrap_or((0, 0.0));
             (v.page_mode(), v.current_page().map(|(p, _)| p).unwrap_or(0), rp.1)
         });
@@ -1519,14 +1519,14 @@
         let holder = zoom_holder();
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+            holder.borrowv().update(cx, |v, _cx| {
                 v.set_zoom(1.0);
             });
         });
         zoom_wait_frames(cx, 4);
         // 连续：定位第 10 页（index 9）中部 frac=0.5（live page_tops 手算，K177 演算）。
         let sy0 = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             assert!(v.page_count() >= 10, "夹具应 ≥10 页，实际 {}", v.page_count());
             let disp_h = v
                 .page_tops
@@ -1537,13 +1537,13 @@
             v.page_tops[9] + 0.5 * disp_h
         });
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+            holder.borrowv().update(cx, |v, _cx| {
                 v.scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-sy0)));
             });
         });
         zoom_wait_frames(cx, 8);
         let (p0, f0, cp0) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let rp = v.reading_progress().map(|(p, f, _)| (p, f)).expect("应读到进度");
             (rp.0, rp.1, v.current_page().map(|(p, _)| p).unwrap_or(0))
         });
@@ -1555,14 +1555,14 @@
         );
         // 切 Facing：restore 分页分支 r=9/2=4 → 行 4（页 9|10）顶 + 0.5×行高。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
             });
         });
         paged_settle(cx, &holder);
         // Facing 实况取证（bug 证据）：首可见行应含页 10；reading_progress 却捕获行左页 index 8。
         let (facing_page, capt_page, capt_frac, row_has_10) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let l = v.paged_layout_cell.borrow();
             let l = l.as_ref().expect("Facing 应有分页快照");
             let zoom = v.zoom.max(0.01);
@@ -1590,13 +1590,13 @@
         );
         // 切回 Continuous：应回到读者实际在读的页——第 10 页（index 9、frac 0.5）。
         cx.update(|_w, cx| {
-            holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                 v.set_page_mode(crate::pdf::view::PageMode::Continuous, cx);
             });
         });
         zoom_wait_frames(cx, 10);
         let (pm, cp1, p1, f1) = cx.update(|_w, cx| {
-            let v = holder.borrow().as_ref().unwrap().read(cx);
+            let v = holder.borrowv().read(cx);
             let rp = v.reading_progress().map(|(p, f, _)| (p, f)).unwrap_or((0, 0.0));
             (
                 v.page_mode(),
@@ -1647,13 +1647,13 @@
         for zoom in [0.75f32, 1.5] {
             // 连续：绝对缩放 → 定位第 10 页（index 9）中部 frac=0.5（live page_tops 手算）。
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+                holder.borrowv().update(cx, |v, _cx| {
                     v.set_zoom(zoom);
                 });
             });
             zoom_wait_frames(cx, 4);
             let sy0 = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let disp_h = v
                     .page_tops
                     .get(1)
@@ -1663,13 +1663,13 @@
                 v.page_tops[9] + 0.5 * disp_h
             });
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+                holder.borrowv().update(cx, |v, _cx| {
                     v.scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-sy0)));
                 });
             });
             zoom_wait_frames(cx, 6);
             let (p0, f0, cp0) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let rp = v.reading_progress().map(|(p, f, _)| (p, f)).expect("应读到进度");
                 (rp.0, rp.1, v.current_page().map(|(p, _)| p).unwrap_or(0))
             });
@@ -1681,19 +1681,19 @@
             );
             // → Facing（r=9/2=4）→ 切回 Continuous。
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                holder.borrowv().update(cx, |v, cx| {
                     v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
                 });
             });
             paged_settle(cx, &holder);
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                holder.borrowv().update(cx, |v, cx| {
                     v.set_page_mode(crate::pdf::view::PageMode::Continuous, cx);
                 });
             });
             zoom_wait_frames(cx, 10);
             let (cp1, p1, f1) = cx.update(|_w, cx| {
-                let v = holder.borrow().as_ref().unwrap().read(cx);
+                let v = holder.borrowv().read(cx);
                 let rp = v.reading_progress().map(|(p, f, _)| (p, f)).unwrap_or((0, 0.0));
                 (
                     v.current_page().map(|(p, _)| p).unwrap_or(0),
@@ -1734,7 +1734,7 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         for zoom in [0.75f32, 1.2, 2.0] {
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+                holder.borrowv().update(cx, |v, _cx| {
                     v.set_zoom(zoom);
                 });
             });
@@ -1742,7 +1742,7 @@
             for target in [8usize, 9] {
                 // 连续：定位目标页中部 frac=0.5（live page_tops 手算，K177 演算）。
                 let sy0 = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     assert!(v.page_count() > target, "夹具应 >{target} 页，实际 {}", v.page_count());
                     let disp_h = v
                         .page_tops
@@ -1753,13 +1753,13 @@
                     v.page_tops[target] + 0.5 * disp_h
                 });
                 cx.update(|_w, cx| {
-                    holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+                    holder.borrowv().update(cx, |v, _cx| {
                         v.scroll.set_offset(gpui::point(gpui::px(0.), gpui::px(-sy0)));
                     });
                 });
                 zoom_wait_frames(cx, 6);
                 let (p0, f0, cp0) = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     let rp = v.reading_progress().map(|(p, f, _)| (p, f)).expect("应读到进度");
                     (rp.0, rp.1, v.current_page().map(|(p, _)| p).unwrap_or(0))
                 });
@@ -1771,13 +1771,13 @@
                 );
                 // → Facing：restore 按 page%cols 钉 sticky 列 → 读 reading_progress 应仍目标页。
                 cx.update(|_w, cx| {
-                    holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                    holder.borrowv().update(cx, |v, cx| {
                         v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
                     });
                 });
                 paged_settle(cx, &holder);
                 let (fp, ff, row_has_target) = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     let l = v.paged_layout_cell.borrow();
                     let l = l.as_ref().expect("Facing 应有分页快照");
                     let zoom_l = v.zoom.max(0.01);
@@ -1804,13 +1804,13 @@
                 );
                 // → 切回 Continuous：应仍回目标页/frac≈0.5（偶页往返对称于奇页）。
                 cx.update(|_w, cx| {
-                    holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                    holder.borrowv().update(cx, |v, cx| {
                         v.set_page_mode(crate::pdf::view::PageMode::Continuous, cx);
                     });
                 });
                 zoom_wait_frames(cx, 10);
                 let (p1, f1, cp1) = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     let rp = v.reading_progress().map(|(p, f, _)| (p, f)).unwrap_or((0, 0.0));
                     (rp.0, rp.1, v.current_page().map(|(p, _)| p).unwrap_or(0))
                 });
@@ -1851,7 +1851,7 @@
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         for zoom in [0.75f32, 1.2, 2.0] {
             cx.update(|_w, cx| {
-                holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+                holder.borrowv().update(cx, |v, _cx| {
                     v.set_zoom(zoom);
                 });
             });
@@ -1859,19 +1859,19 @@
             for target in [8usize, 9] {
                 // 进 Facing → scroll_to_page 跳页（导航锚事件：钉 target % cols）。
                 cx.update(|_w, cx| {
-                    holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                    holder.borrowv().update(cx, |v, cx| {
                         v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
                     });
                 });
                 paged_settle(cx, &holder);
                 cx.update(|_w, cx| {
-                    holder.borrow().as_ref().unwrap().update(cx, |v, _cx| {
+                    holder.borrowv().update(cx, |v, _cx| {
                         v.scroll_to_page(target);
                     });
                 });
                 paged_settle(cx, &holder);
                 let (fp0, ff0) = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     let rp = v.reading_progress().map(|(p, f, _)| (p, f)).unwrap_or((0, 0.0));
                     (rp.0, rp.1)
                 });
@@ -1885,13 +1885,13 @@
                 );
                 // → 切 Continuous（k = target 顶）→ 应保持目标页。
                 cx.update(|_w, cx| {
-                    holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                    holder.borrowv().update(cx, |v, cx| {
                         v.set_page_mode(crate::pdf::view::PageMode::Continuous, cx);
                     });
                 });
                 zoom_wait_frames(cx, 10);
                 let (pc, _fc) = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     let rp = v.reading_progress().map(|(p, f, _)| (p, f)).unwrap_or((0, 0.0));
                     (rp.0, rp.1)
                 });
@@ -1901,13 +1901,13 @@
                 );
                 // → 切回 Facing：restore 按 page%cols 重钉 → 仍目标页。
                 cx.update(|_w, cx| {
-                    holder.borrow().as_ref().unwrap().update(cx, |v, cx| {
+                    holder.borrowv().update(cx, |v, cx| {
                         v.set_page_mode(crate::pdf::view::PageMode::Facing, cx);
                     });
                 });
                 paged_settle(cx, &holder);
                 let (fp1, _ff1) = cx.update(|_w, cx| {
-                    let v = holder.borrow().as_ref().unwrap().read(cx);
+                    let v = holder.borrowv().read(cx);
                     let rp = v.reading_progress().map(|(p, f, _)| (p, f)).unwrap_or((0, 0.0));
                     (rp.0, rp.1)
                 });

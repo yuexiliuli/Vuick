@@ -20,7 +20,7 @@ async fn double_click_selects_word(cx: &mut TestAppContext) {
             .as_ref()
             .unwrap()
             .update(cx, |v, _| v.load_text_for_test(0));
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let t = v.text_pages.get(&0).expect("页 0 文本应已缓存");
         let words = clean_words(t);
         assert!(!words.is_empty(), "页 0 应含干净词（>3 字连续非空白段）");
@@ -37,7 +37,7 @@ async fn double_click_selects_word(cx: &mut TestAppContext) {
 
     // ① 单击 = 点位选中（既有语义不回归）：selected_text 仅 1 字符，非整词。
     simulate_multi_click(&mut cx, at, &[1]);
-    let single = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).selected_text());
+    let single = cx.update(|_w, cx| holder.borrowv().read(cx).selected_text());
     assert_eq!(
         single.as_ref().map(|s| s.chars().count()),
         Some(1),
@@ -46,7 +46,7 @@ async fn double_click_selects_word(cx: &mut TestAppContext) {
 
     // ② 同点双击 → 选中整词（判别：撤计数分支退回点位 = 1 字符 ≠ 词 → 红）。
     simulate_multi_click(&mut cx, at, &[1, 2]);
-    let got = cx.update(|_w, cx| holder.borrow().as_ref().unwrap().read(cx).selected_text());
+    let got = cx.update(|_w, cx| holder.borrowv().read(cx).selected_text());
     assert_eq!(got.as_deref(), Some(expected.as_str()), "双击应选中整词");
 }
 
@@ -72,7 +72,7 @@ async fn triple_click_selects_full_line(cx: &mut TestAppContext) {
             .as_ref()
             .unwrap()
             .update(cx, |v, _| v.load_text_for_test(0));
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         let t = v.text_pages.get(&0).expect("页 0 文本应已缓存");
         let (lo, hi) = clean_words(t)
             .iter()
@@ -96,7 +96,7 @@ async fn triple_click_selects_full_line(cx: &mut TestAppContext) {
     // 三击 → 选中整行。
     simulate_multi_click(&mut cx, at, &[1, 2, 3]);
     let (got, range) = cx.update(|_w, cx| {
-        let v = holder.borrow().as_ref().unwrap().read(cx);
+        let v = holder.borrowv().read(cx);
         (v.selected_text(), v.selection())
     });
     assert_eq!(

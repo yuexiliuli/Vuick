@@ -84,3 +84,29 @@ pub fn open_pdf_and_settle<'a>(
     assert!(loaded, "测试 PDF 应加载完成: {pdf_name}");
     (root, holder, cx)
 }
+
+/// holder（`Rc<RefCell<Option<Entity<PdfViewer>>>>`）的只读速通：
+/// `holder.borrowv().read(cx)` 等价于 holder `borrow()` 后接 `as_ref().unwrap()`
+/// 解包的旧写法（借用随语句结束释放）。
+///
+/// 返回持有 `Ref` 借用的守卫而非裸 `&Entity`（借用在函数内 drop 即悬垂，
+/// 必须是带声明周期借用的守卫），语义与旧写法逐字节等价。
+pub(crate) trait HolderV {
+    fn borrowv(&self) -> PdfHolderRef<'_>;
+}
+
+/// `Entity<PdfViewer>` 的只读借用守卫：持有一个 `Ref`，`*g` 解到实体。
+pub(crate) struct PdfHolderRef<'a>(std::cell::Ref<'a, Option<Entity<PdfViewer>>>);
+
+impl std::ops::Deref for PdfHolderRef<'_> {
+    type Target = Entity<PdfViewer>;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().unwrap()
+    }
+}
+
+impl HolderV for std::rc::Rc<std::cell::RefCell<Option<Entity<PdfViewer>>>> {
+    fn borrowv(&self) -> PdfHolderRef<'_> {
+        PdfHolderRef(self.borrow())
+    }
+}
