@@ -609,7 +609,10 @@ impl VideoReader {
     /// 偏高的主因；`nonkey=false`（精确 seek/播放）恢复全帧。
     /// 每次命令 seek 前重设（复用 reader 也按命令切换；改动即时生效、无需单独边界处理——
     /// 紧接的 seek/packet 解码即按新 `skip_frame` 执行）。
+    /// 方法内自持 [`FFMPEG_LOCK`]（K28 锁纪律统一到方法级）：FFI/测试/内部直调都经过同一把
+    /// FFmpeg 串行闸，与 seek/取帧共享的锁一致，杜绝并发写 `skip_frame` 数据竞争。
     pub fn set_skip_nonkey(&mut self, nonkey: bool) {
+        let _ffmpeg_guard = FFMPEG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use ffmpeg::ffi::AVDiscard;
         let skip = if nonkey {
             AVDiscard::AVDISCARD_NONKEY

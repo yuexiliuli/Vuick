@@ -306,6 +306,7 @@ impl BitStream {
     /// 注：热路径已迁移至 `HotStream::decode_mcu_block`（寄存器化局部状态），
     /// 本函数保留作语义参照（dormancy，K24），勿删。
     #[inline(never)]
+    // dormancy：热路径已迁 HotStream（寄存器化局部状态），本函数保留作语义参照（K24），勿删。
     #[allow(dead_code)]
     pub fn decode_mcu_block<'a>(
         &mut self,
@@ -372,6 +373,7 @@ impl BitStream {
 
     /// 跳过（丢弃）一个 MCU 块，但更新 DC 预测。
     /// 注：热路径已迁移至 `HotStream::discard_mcu_block`，本函数保留作语义参照（dormancy，K24）。
+    // dormancy：热路径已迁 HotStream::discard_mcu_block，本函数保留作语义参照（K24）。
     #[allow(dead_code)]
     pub fn discard_mcu_block<'a>(
         &mut self,
@@ -459,6 +461,7 @@ impl BitStream {
     /// 渐进 DC 首个 scan：解码 DC 差值并写入 `块[0]`（以 Al 位掩码缩放）。
     /// C1 起渐进热路径改用 `decode_prog_dc_first_v`（ab/bl 值返回 A′ 版），本函数保留作
     /// 位消费语义参照（dormancy，K24）；字节恒等由 parity 对两版同源守护。
+    // dormancy：C1 起渐进热路径改用 decode_prog_dc_first_v（值返回 A′ 版），本函数保留作位消费语义参照（K24）。
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn decode_prog_dc_first<'a>(
@@ -476,6 +479,7 @@ impl BitStream {
     /// 渐进 DC refine scan：读 1 位修正值并入已有 DC 系数。
     /// C1 起渐进热路径改用 `decode_prog_dc_refine_v`（ab/bl 值返回 A′ 版），本函数保留作
     /// 位消费语义参照（dormancy，K24）；字节恒等由 parity 对两版同源守护。
+    // dormancy：C1 起渐进热路径改用 decode_prog_dc_refine_v（值返回 A′ 版），本函数保留作位消费语义参照（K24）。
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn decode_prog_dc_refine<'a>(
@@ -1762,6 +1766,7 @@ impl HotStream {
     /// 注：基线热路径已迁移至 `decode_block_inner`（cs_lut 单探测），本函数保留作
     /// 语义参照（dormancy，K24），勿删。
     #[inline(always)]
+    // dormancy：基线热路径已迁 decode_block_inner（cs_lut 单探测），本函数保留作语义参照（K24）。
     #[allow(dead_code)]
     fn decode_dc<'a>(
         &mut self,
@@ -1793,6 +1798,7 @@ impl HotStream {
     /// 注：基线热路径已迁移至 `decode_block_inner`（cs_lut 单探测），本函数保留作
     /// 语义参照（dormancy，K24），勿删。
     #[inline(always)]
+    // dormancy：基线热路径已迁 decode_block_inner（cs_lut 单探测），本函数保留作语义参照（K24）。
     #[allow(dead_code)]
     fn discard_dc<'a>(
         &mut self,

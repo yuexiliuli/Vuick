@@ -10,7 +10,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::sync::{LazyLock, RwLock};
+use std::sync::{LazyLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use gpui::{
     AnyElement, App, Bounds, Hsla, IntoElement, Pixels, Rgba, Styled as _, canvas, fill,
@@ -249,6 +249,17 @@ struct MusicSkinState {
 /// 当前生效调色板缓存：`None` = 未配置 → 音乐预设缺省（零配置 = 现状逐字节）。
 static CURRENT: RwLock<Option<MusicSkinState>> = RwLock::new(None);
 
+/// 读 `CURRENT` 的容错守卫：锁中毒（panic 残留毒化）时 `into_inner` 取回 guard
+/// 继续使用，防渲染/登记路径真机崩溃。
+fn current_read() -> RwLockReadGuard<'static, Option<MusicSkinState>> {
+    CURRENT.read().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 写 `CURRENT` 的容错守卫：语义同 [`current_read`]，供 `set`/`set_preset`/`reset` 使用。
+fn current_write() -> RwLockWriteGuard<'static, Option<MusicSkinState>> {
+    CURRENT.write().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 音乐预设缺省调色板（一次构建、渲染只读；零配置基准）。
 static DEFAULT_MUSIC: LazyLock<MusicPalette> =
     LazyLock::new(|| MusicPalette::from_skin("music").expect("music 预设恒可解析"));
@@ -258,7 +269,7 @@ impl MusicSkin {
     /// `skin_id`: `"follow"`（跟随全局）/ 预设 id / 未知（→ music 预设）。
     pub fn set(skin_id: &str, cx: &mut App) {
         let palette = MusicPalette::resolve(skin_id, cx);
-        *CURRENT.write().unwrap() = Some(MusicSkinState {
+        *current_write() = Some(MusicSkinState {
             id: skin_id.to_string(),
             palette,
         });
@@ -267,7 +278,7 @@ impl MusicSkin {
     /// 仅预设登记（无 App 环境 / 测试）：`"follow"` 降级为 music 预设。
     pub fn set_preset(skin_id: &str) {
         let palette = MusicPalette::from_skin(skin_id).unwrap_or_else(MusicPalette::music);
-        *CURRENT.write().unwrap() = Some(MusicSkinState {
+        *current_write() = Some(MusicSkinState {
             id: skin_id.to_string(),
             palette,
         });
@@ -275,16 +286,14 @@ impl MusicSkin {
 
     /// 清除登记（测试隔离）：回到未配置 = 音乐预设缺省。
     pub fn reset() {
-        *CURRENT.write().unwrap() = None;
+        *current_write() = None;
     }
 
     /// 是否处于「跟随全局主题」皮肤（`"follow"`）。**渲染热路径判定专用**：read guard 内
     /// 直接比较，不克隆 owned String（`current_skin_id` 返回 owned String、每帧调用有克隆
     /// 开销，非 follow 皮肤整帧重绘也不该背上）。
     pub fn is_follow() -> bool {
-        CURRENT
-            .read()
-            .unwrap()
+        current_read()
             .as_ref()
             .is_some_and(|s| s.id == "follow")
     }
@@ -292,9 +301,7 @@ impl MusicSkin {
     /// 当前皮肤 id（未配置 → `"music"`）。供 UI/日志等**字符串消费**；渲染热路径仅需
     /// 「是否 follow」时请用 [`MusicSkin::is_follow`]（本函数返回 owned String）。
     pub fn current_skin_id() -> String {
-        CURRENT
-            .read()
-            .unwrap()
+        current_read()
             .as_ref()
             .map(|s| s.id.clone())
             .unwrap_or_else(|| "music".into())
@@ -303,9 +310,7 @@ impl MusicSkin {
 
 /// 当前生效调色板（渲染只读；未配置 → 音乐预设缺省）。
 fn current() -> MusicPalette {
-    CURRENT
-        .read()
-        .unwrap()
+    current_read()
         .as_ref()
         .map(|s| s.palette)
         .unwrap_or(*DEFAULT_MUSIC)

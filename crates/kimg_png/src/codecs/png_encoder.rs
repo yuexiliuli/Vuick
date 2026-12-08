@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! 自包含 PNG 编码器（运行时零 `png` crate 依赖）。
 //!
 //! 覆盖与 image/png 0.17 编码输出一致的非隔行 8/16 位布局：灰度/灰度+α/RGB/RGBA × 8/16 位，

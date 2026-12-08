@@ -139,9 +139,13 @@ impl AudioSink {
         self.inner.volume.store(v.to_bits(), Ordering::Relaxed);
     }
 
-    /// 待播放样本量（解码线程回压依据）。
+    /// 待播放样本量（解码线程回压依据）。锁中毒亦容错继续使用（防真机崩溃）。
     pub fn queued_len(&self) -> usize {
-        self.inner.queue.lock().unwrap().len()
+        self.inner
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
     }
 
     /// 解码线程入队一块 F32 交错样本（有界：超出上限丢弃最旧，保实时）。
@@ -156,9 +160,13 @@ impl AudioSink {
         );
     }
 
-    /// seek 时清空缓冲 + 播放位置归零。
+    /// seek 时清空缓冲 + 播放位置归零。锁中毒亦容错继续使用（防真机崩溃）。
     pub fn flush(&self) {
-        self.inner.queue.lock().unwrap().clear();
+        self.inner
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.inner.played_frames.store(0, Ordering::Relaxed);
     }
 
@@ -177,12 +185,12 @@ impl AudioSink {
     }
 
     pub fn play(&self) -> Result<()> {
-        let s = self.inner.stream.lock().unwrap();
+        let s = self.inner.stream.lock().unwrap_or_else(|e| e.into_inner()); // 中毒容错
         s.play().context("音频输出 play 失败")
     }
 
     pub fn pause(&self) {
-        let s = self.inner.stream.lock().unwrap();
+        let s = self.inner.stream.lock().unwrap_or_else(|e| e.into_inner()); // 中毒容错
         let _ = s.pause();
     }
 }
@@ -202,7 +210,8 @@ fn push_samples(
     samples: &[f32],
     cap: usize,
 ) {
-    let mut q = queue.lock().unwrap();
+    // 中毒容错：锁中毒亦继续使用（防真机崩溃）。
+    let mut q = queue.lock().unwrap_or_else(|e| e.into_inner());
     if q.len() + samples.len() > cap {
         let drop = q.len() + samples.len() - cap;
         for _ in 0..drop {

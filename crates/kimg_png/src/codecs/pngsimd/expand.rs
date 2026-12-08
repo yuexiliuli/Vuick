@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! PNG 行样本展开（移植自 SimdCodecs `PngRgba8Expander.cs`），输出语义 = png crate `Transformations::EXPAND`。
 //!
 //! 关键对齐点（字节级必须与 png crate EXPAND 完全一致）：
@@ -318,6 +319,9 @@ fn rgb8_rgba8(
     // 两者都返回「处理掉的像素数」，链式接力后再由标量尾补齐。
     #[cfg(target_arch = "x86_64")]
     if kimg_core::simd::gate("KIMG_PNG_NO_SIMD", "avx2") {
+        // SAFETY: gate 内部经 `is_x86_feature_detected!("avx2")` 确认 CPU 支持 AVX2；切片
+        // `src[3*x..]`/`dst[4*x..]` 长度恰为剩余像素的 3/4 倍，内核多读尾字节不出 `src` 界、
+        // 输出不会超过 `dst` 界（`while 3x+28<=3*width` 与返回像素数语义见 pg_simd）。
         unsafe {
             x = pg_simd::rgb8_to_rgba_avx2(&src[3 * x..], &mut dst[4 * x..], width - x);
         }
@@ -326,6 +330,8 @@ fn rgb8_rgba8(
     if x < width
         && kimg_core::simd::gate("KIMG_PNG_NO_SIMD", "ssse3")
     {
+        // SAFETY: gate 确认 CPU 支持 SSSE3；`src[3*x..]`/`dst[4*x..]` 长度满足内核
+        // `while 3x+16<=3*width` 的多读尾字节在界内、输出 ≤ 4×(width-x) 字节。
         unsafe {
             x += pg_simd::rgb8_to_rgba_ssse3(&src[3 * x..], &mut dst[4 * x..], width - x);
         }
@@ -345,6 +351,8 @@ fn clear_key_alpha8(rgba: &mut [u8], width: usize, key: [u8; 4]) {
     #[cfg(target_arch = "x86_64")]
     {
         if kimg_core::simd::gate("KIMG_PNG_NO_SIMD", "sse2") {
+            // SAFETY: gate 确认 CPU 支持 SSE2；`rgba.len()==4*width`，内核每批 4 像素 16 字节
+            // 载入/存储且 `while x+4<=width` 保证不越界，返回未处理的标量起点。
             unsafe {
                 x = pg_simd::clear_key_alpha8_sse2(rgba, width, key);
             }
@@ -433,6 +441,10 @@ mod pg_simd {
     /// 拼成 256 位一次性写出（少一半循环/存储指令；SSSE3 主径照旧仅作回退）。返回处理掉的像素数。
     #[target_feature(enable = "avx2", enable = "ssse3")]
     pub(crate) unsafe fn rgb8_to_rgba_avx2(src: &[u8], dst: &mut [u8], width: usize) -> usize {
+        // SAFETY: 本函数声明 `target_feature(avx2, ssse3)`，调用方已确认 CPU 支持（生产派发点经
+        // `kimg_core::simd::gate` 运行时检测后才进本路径）；`src.len()==3*width`、`dst.len()==4*width`，
+        // 循环 `while 3*x+28<=3*width` 保证两次 16B 载入与 32B 存储（`_mm256_storeu_si256`）全在
+        // 切片内，未对齐读写由 loadu/storeu 容忍。
         unsafe {
             let m = _mm_setr_epi8(0, 1, 2, -128, 3, 4, 5, -128, 6, 7, 8, -128, 9, 10, 11, -128);
             let alpha = _mm_setr_epi8(0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1);
@@ -456,6 +468,8 @@ mod pg_simd {
     /// `while 3x + 16 <= 3·width`。掩码 `m` 与源行字节一一对应。
     #[target_feature(enable = "ssse3")]
     pub(crate) unsafe fn rgb8_to_rgba_ssse3(src: &[u8], dst: &mut [u8], width: usize) -> usize {
+        // SAFETY: 声明 `target_feature(ssse3)` 且调用方已确认 CPU 支持；`while 3*x+16<=3*width`
+        // 保证 16B 载入/存储不越 `src`/`dst` 界（多读尾字节亦不越界），loadu/storeu 容忍未对齐。
         unsafe {
             let m = _mm_setr_epi8(0, 1, 2, -128, 3, 4, 5, -128, 6, 7, 8, -128, 9, 10, 11, -128);
             let alpha = _mm_setr_epi8(0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1, 0, 0, 0, -1);
@@ -479,6 +493,9 @@ mod pg_simd {
         width: usize,
         key: [u8; 4],
     ) -> usize {
+        // SAFETY: 声明 `target_feature(sse2)` 且调用方确认 CPU 支持；`rgba.len()==4*width`，
+        // `while x+4<=width` 使每批 16B 载入/存储不越界（loadu/storeu 容忍未对齐）；`u32::from_ne_bytes`
+        // 与 `_mm_cmpeq_epi32` 均按本机字节序逐字节比较，key 比对标量 `px == key` 语义一致。
         unsafe {
             let k = u32::from_ne_bytes(key);
             let key4 = _mm_set1_epi32(k as i32);
@@ -781,6 +798,7 @@ mod tests {
             // SSSE3 路径（主径 + 标量尾）。
             let mut ssse3 = vec![0u8; 4 * width];
             if kimg_core::simd::detect("ssse3") {
+                // SAFETY: 检测确认 SSSE3；`src.len()==3*width`、`ssse3.len()==4*width`，内核不越界。
                 let n = unsafe { super::pg_simd::rgb8_to_rgba_ssse3(&src, &mut ssse3, width) };
                 for x in n..width {
                     ssse3[4 * x..4 * x + 3].copy_from_slice(&src[3 * x..3 * x + 3]);
@@ -791,6 +809,7 @@ mod tests {
             // AVX2 路径（主径 + 标量尾）。
             let mut avx2 = vec![0u8; 4 * width];
             if kimg_core::simd::detect("avx2") {
+                // SAFETY: 检测确认 AVX2；`src.len()==3*width`、`avx2.len()==4*width`，内核不越界。
                 let n = unsafe { super::pg_simd::rgb8_to_rgba_avx2(&src, &mut avx2, width) };
                 for x in n..width {
                     avx2[4 * x..4 * x + 3].copy_from_slice(&src[3 * x..3 * x + 3]);
@@ -802,6 +821,7 @@ mod tests {
             let mut chained = vec![0u8; 4 * width];
             let mut x = 0usize;
             if kimg_core::simd::detect("avx2") {
+                // SAFETY: 检测确认 AVX2；剩余像素 slice 长度匹配（src 3×/dst 4×），内核不越界。
                 x = unsafe {
                     super::pg_simd::rgb8_to_rgba_avx2(
                         &src[3 * x..],
@@ -811,6 +831,7 @@ mod tests {
                 };
             }
             if x < width && kimg_core::simd::detect("ssse3") {
+                // SAFETY: 检测确认 SSSE3；剩余像素 slice 长度匹配（src 3×/dst 4×），内核不越界。
                 x += unsafe {
                     super::pg_simd::rgb8_to_rgba_ssse3(
                         &src[3 * x..],

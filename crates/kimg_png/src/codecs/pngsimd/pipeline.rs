@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! 双核管道解码（P-B）：生产者线程跑 fdeflate 解压为**单调整帧** `inflated`，消费者（decode
 //! 主线程）顺序逐行在上反滤波+展开，两核并行、垂直行依赖由顺序消费满足。
 //!
@@ -118,6 +119,9 @@ impl InflateShared {
     /// 消费者的只读视图（仅读 `[0, ready)` 前缀；经 `ready` Acquire 同步）。
     #[inline]
     pub(crate) unsafe fn as_slice(&self) -> &[u8] {
+        // SAFETY: 调用方只允许读 `[0, ready)` 前缀——生产者 Release 发布 `ready`（或经有界通道
+        // rx 消息），消费者在此前 Acquire 读取后才可进入前缀；前缀内的字节已被生产者整段写出。
+        // `UnsafeCell::get` 只在此处经请求**读取**（不可变）借用面使用，无写别名。
         unsafe { &*self.data.get() }
     }
 
@@ -166,7 +170,10 @@ fn inflate_producer(
 
     let mut dc = fdeflate::Decompressor::new();
     dc.ignore_adler32();
-    let out: &mut [u8] = unsafe { &mut *shared.data.get() }; // 单调整帧（生产者独占 &mut）
+    // SAFETY: 生产者线程独占整帧 `&mut`（消费者只经 `as_slice()` 读 `[0, ready)` 前缀，且本
+    // 修改先于 Release 发布 `ready`）；帧长 = `expected`，fdeflate 产出不超过该上界（下方
+    // `debug_assert!(out_pos <= expected)`），故 `&mut` 借用面与后续写入均在帧内。
+    let out: &mut [u8] = unsafe { &mut *shared.data.get() };
     let mut idat = IdatCursor::new(data, h.idat_chunks.as_slice());
     let mut out_pos = 0usize;
     let publish = |pos: usize| {
@@ -272,6 +279,8 @@ fn consume_rows(
         loop {
             while y < height && ready >= (y + 1) * stride {
                 let row_start = y * stride;
+                // SAFETY: 外层 while 已由 `ready >= (y+1)*stride` 保证行末字节可读；`as_slice()` 为
+                // 只读（生产者已 Release 发布本行），切片 `row_start+1..row_start+1+srow` 不越过 ready。
                 let f = unsafe { shared.as_slice()[row_start] };
                 let src = unsafe { &shared.as_slice()[row_start + 1..row_start + 1 + srow] };
                 let (dst, above): (&mut [u8], &[u8]) = if y == 0 {
@@ -318,6 +327,8 @@ fn consume_rows(
         loop {
             while y < height && ready >= (y + 1) * stride {
                 let row_start = y * stride;
+                // SAFETY: 同恒等路径——`ready >= (y+1)*stride` 保证行末字节可读；只读前缀不与
+                // 生产者写区间重叠（已 Release/Acquire 同步）。
                 let f = unsafe { shared.as_slice()[row_start] };
                 let src = unsafe { &shared.as_slice()[row_start + 1..row_start + 1 + srow] };
                 #[cfg(feature = "stage_profile")]

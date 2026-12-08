@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! PNG 解码器与编码器。
 //!
 //! 解码热路径 = 自研引擎 `pngsimd`（SimdCodecs 移植：SIMD 反滤波 + EXPAND 展开，字节级对齐 png crate

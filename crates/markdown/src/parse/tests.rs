@@ -846,6 +846,36 @@ mod dt {
         assert_eq!(inc.toc, prev.toc);
     }
 
+    /// 全部「同帧多处编辑 + 单编辑场景」模板：对 `base` 施加与两组增量测试完全
+    /// 一致的编辑序列，返回 `(名称, 编辑后的新文本)` 列表。
+    ///
+    /// str 版（`incremental_with_dirty_equals_full_scan`）与 rope 版
+    /// （`incremental_rope_with_dirty_equals_full_scan`）共用，消除两组
+    /// `run(...)` 编辑序列近全同的复制粘贴。
+    fn edit_scenarios(base: &str) -> Vec<(&'static str, String)> {
+        let mut cases = Vec::new();
+
+        // 同帧多处编辑（dirty 须覆盖全部变化点）
+        cases.push(("两处编辑", {
+            let mut v = String::from(base);
+            v.insert_str(v.find("| a").unwrap() + 2, "XX");
+            v.insert_str(v.find("结尾").unwrap(), "YY");
+            v
+        }));
+
+        // 单编辑场景
+        cases.push(("文末追加", { let mut v = String::from(base); v.push_str("\n尾行"); v }));
+        cases.push(("中部删字", { let mut v = String::from(base); v.remove(v.find("结尾").unwrap()); v }));
+        cases.push(("中部插字", { let mut v = String::from(base); v.insert_str(v.find("结尾").unwrap(), "XYZ"); v }));
+        cases.push(("插整段", { let mut v = String::from(base); v.insert_str(v.find("结尾").unwrap(), "\n\n新段落\n"); v }));
+        cases.push(("拆行", { let mut v = String::from(base); v.insert(v.find("结尾").unwrap(), '\n'); v }));
+        cases.push(("合并行", { let mut v = String::from(base); let at = v.rfind('\n').unwrap(); v.remove(at); v }));
+        cases.push(("表头改", { let mut v = String::from(base); let at = v.find("| a ").unwrap(); v.replace_range(at..at + 4, "| ah"); v }));
+        cases.push(("围栏内改", { let mut v = String::from(base); v.replace_range(v.find("fn f").unwrap() + 4..v.find("fn f").unwrap() + 7, "g()"); v }));
+        cases.push(("去围栏", { let mut v = String::from(base); let at = v.find("```rust").unwrap(); v.replace_range(at..at + 3, "kok"); v }));
+        cases
+    }
+
     /// dirty 侧通道路径：给 `scan_blocks_incremental` 提供「变化字节区间」时，
     /// 结果必须与全量 `scan_blocks` 逐字节一致。覆盖各种编辑 + 用真实的前后缀
     /// 定位精确 dirty，以及模拟 tabs 侧 bounding box 的「膨胀」dirty。
@@ -887,24 +917,10 @@ mod dt {
         frame2.insert_str(frame2.find("结尾").unwrap(), "XYZ");
         run("两帧累积", frame1, frame2);
 
-        // —— 同帧多处编辑（dirty 须覆盖全部变化点）——
-        run("两处编辑", base.clone(), {
-            let mut v = base.clone();
-            v.insert_str(v.find("| a").unwrap() + 2, "XX");
-            v.insert_str(v.find("结尾").unwrap(), "YY");
-            v
-        });
-
-        // —— 单编辑场景 ——
-        run("文末追加", base.clone(), { let mut v = base.clone(); v.push_str("\n尾行"); v });
-        run("中部删字", base.clone(), { let mut v = base.clone(); v.remove(v.find("结尾").unwrap()); v });
-        run("中部插字", base.clone(), { let mut v = base.clone(); v.insert_str(v.find("结尾").unwrap(), "XYZ"); v });
-        run("插整段", base.clone(), { let mut v = base.clone(); v.insert_str(v.find("结尾").unwrap(), "\n\n新段落\n"); v });
-        run("拆行", base.clone(), { let mut v = base.clone(); v.insert(v.find("结尾").unwrap(), '\n'); v });
-        run("合并行", base.clone(), { let mut v = base.clone(); let at = v.rfind('\n').unwrap(); v.remove(at); v });
-        run("表头改", base.clone(), { let mut v = base.clone(); let at = v.find("| a ").unwrap(); v.replace_range(at..at + 4, "| ah"); v });
-        run("围栏内改", base.clone(), { let mut v = base.clone(); v.replace_range(v.find("fn f").unwrap() + 4..v.find("fn f").unwrap() + 7, "g()"); v });
-        run("去围栏", base.clone(), { let mut v = base.clone(); let at = v.find("```rust").unwrap(); v.replace_range(at..at + 3, "kok"); v });
+        // —— 同帧多处编辑 + 单编辑场景（共享模板，见 `edit_scenarios`）——
+        for (name, new_src) in edit_scenarios(&base) {
+            run(name, base.clone(), new_src);
+        }
     }
 
     /// ropey `Rope` 必须 `Send + Sync`（快照交后台线程扫描的前提），且 `clone` 为
@@ -960,24 +976,10 @@ mod dt {
         frame2.insert_str(frame2.find("结尾").unwrap(), "XYZ");
         run("两帧累积", frame1, frame2);
 
-        // 同帧多处编辑（dirty 须覆盖全部变化点）
-        run("两处编辑", base.clone(), {
-            let mut v = base.clone();
-            v.insert_str(v.find("| a").unwrap() + 2, "XX");
-            v.insert_str(v.find("结尾").unwrap(), "YY");
-            v
-        });
-
-        // 单编辑场景
-        run("文末追加", base.clone(), { let mut v = base.clone(); v.push_str("\n尾行"); v });
-        run("中部删字", base.clone(), { let mut v = base.clone(); v.remove(v.find("结尾").unwrap()); v });
-        run("中部插字", base.clone(), { let mut v = base.clone(); v.insert_str(v.find("结尾").unwrap(), "XYZ"); v });
-        run("插整段", base.clone(), { let mut v = base.clone(); v.insert_str(v.find("结尾").unwrap(), "\n\n新段落\n"); v });
-        run("拆行", base.clone(), { let mut v = base.clone(); v.insert(v.find("结尾").unwrap(), '\n'); v });
-        run("合并行", base.clone(), { let mut v = base.clone(); let at = v.rfind('\n').unwrap(); v.remove(at); v });
-        run("表头改", base.clone(), { let mut v = base.clone(); let at = v.find("| a ").unwrap(); v.replace_range(at..at + 4, "| ah"); v });
-        run("围栏内改", base.clone(), { let mut v = base.clone(); v.replace_range(v.find("fn f").unwrap() + 4..v.find("fn f").unwrap() + 7, "g()"); v });
-        run("去围栏", base.clone(), { let mut v = base.clone(); let at = v.find("```rust").unwrap(); v.replace_range(at..at + 3, "kok"); v });
+        // 同帧多处编辑 + 单编辑场景（共享模板，见 `edit_scenarios`）
+        for (name, new_src) in edit_scenarios(&base) {
+            run(name, base.clone(), new_src);
+        }
     }
 
     /// rope 版 `dirty=None` 的快照 diff 兜底路径 + 「未变文本零重扫」——

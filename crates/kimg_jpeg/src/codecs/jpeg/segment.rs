@@ -32,6 +32,7 @@ pub(crate) enum Stage {
     Idct,
     #[allow(dead_code)] // C# 语义换主后不再单独计时
     Upsample,
+    // C# 语义换主后 Color 阶段默认不再单独计时（仅 KIMG_JPEG_POST_SUB=1 时恢复）。
     #[allow(dead_code)]
     Color,
     Total,
@@ -321,6 +322,7 @@ impl StageProfile {
 /// 变体名沿用 JPEG/ICC 标准缩写（RGB/RGBA/CMYK/YCCK）→ 放行。
 #[allow(clippy::upper_case_acronyms)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// 部分变体（RGBA/LumaA/MultiBand 等）仅镜像映射/match 使用、从不构造，抑制未用变体告警。
 #[allow(dead_code)]
 pub(crate) enum ColorSpace {
     YCbCr,
@@ -1391,6 +1393,7 @@ fn unsupported_scheme_desc(int: u8) -> Option<String> {
 }
 
 /// 计算按 16/8 对齐的填充宽度（C# 语义换主后仅 dormant 引用）。
+// dormancy：C# 语义换主后无调用方，仅作保留（K24），勿删。
 #[allow(dead_code)]
 pub(crate) fn calculate_padded_width(actual_width: usize, sub_sample: SampleRatios) -> usize {
     match sub_sample {

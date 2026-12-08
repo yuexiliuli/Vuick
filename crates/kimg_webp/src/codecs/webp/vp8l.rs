@@ -1309,6 +1309,35 @@ fn read_transform(reader: &mut BitReader<'_>, ty: u8, width: u32, height: u32) -
     })
 }
 
+/// 读取变换头序列（首 `1` 位循环、`0` 位终止），返回 `(transforms, encoded_width, encoded_height)`。
+/// 三处调用方（decode_image_into / stage_decode_into / perf_stage_tests）原为逐行同构，合并归此：
+/// 本函数只消费字节流与读变换（read_transform），不含插桩——计时/计数留在调用侧。
+/// 刻意只缩横不缩纵（对齐 libwebp DecodeImageStream 的「颜色索引仅缩宽」怪癖）：
+/// 这是 decode_image_into「全覆写不变式」的几何前提，勿单独改纵。
+fn read_transform_headers(
+    reader: &mut BitReader<'_>,
+    width: u32,
+    height: u32,
+) -> Result<(Vec<Transform>, u32, u32)> {
+    let mut transforms: Vec<Transform> = Vec::new();
+    let mut seen = [false; 4];
+    let mut encoded_width = width;
+    let encoded_height = height;
+    while reader.read_bit()? != 0 {
+        let ty = reader.read_bits(2)? as usize;
+        if seen[ty] {
+            return Err(Vp8LError::new("VP8L 变换序列非法（重复类型）"));
+        }
+        seen[ty] = true;
+        let transform = read_transform(reader, ty as u8, encoded_width, encoded_height)?;
+        if ty == 3 {
+            encoded_width = (encoded_width + (1 << transform.bits) - 1) >> transform.bits;
+        }
+        transforms.push(transform);
+    }
+    Ok((transforms, encoded_width, encoded_height))
+}
+
 /// 无初始化像素缓冲（跳过 `vec![0u32; n]` 的整帧清零——解码随后全量覆写 = 纯浪费）。
 /// sound：`u32` 无 Drop glue，中途 Err 时整体 Drop 仅归还分配、不读元素；解码期「读未写槽」
 /// 的唯一风险由 [`decode_image_into`] 的全覆写不变式排除。
@@ -1347,25 +1376,7 @@ fn decode_image_into(
     if pixels.len() != pixel_count {
         return Err(Vp8LError::new("VP8L 主图像输出缓冲尺寸不符"));
     }
-    let mut transforms: Vec<Transform> = Vec::new();
-    let mut seen = [false; 4];
-    let mut encoded_width = width;
-    // 刻意只缩横不缩纵（对齐 libwebp DecodeImageStream 的「颜色索引仅缩宽」怪癖）：
-    // 这是 decode_image_into「全覆写不变式」的几何前提，勿单独改纵。
-    let encoded_height = height;
-
-    while reader.read_bit()? != 0 {
-        let ty = reader.read_bits(2)? as usize;
-        if seen[ty] {
-            return Err(Vp8LError::new("VP8L 变换序列非法（重复类型）"));
-        }
-        seen[ty] = true;
-        let transform = read_transform(reader, ty as u8, encoded_width, encoded_height)?;
-        if ty == 3 {
-            encoded_width = (encoded_width + (1 << transform.bits) - 1) >> transform.bits;
-        }
-        transforms.push(transform);
-    }
+    let (transforms, encoded_width, encoded_height) = read_transform_headers(reader, width, height)?;
 
     let encoded_count = (encoded_width as usize) * (encoded_height as usize);
     decode_image_stream_into(
@@ -1493,22 +1504,8 @@ pub fn stage_decode_into(bitstream: &[u8], rgba: &mut [u8]) -> Result<Vp8lStageP
     let mut reader = BitReader::new(&bitstream[5..]);
     let t0 = Instant::now();
 
-    let mut transforms: Vec<Transform> = Vec::new();
-    let mut seen = [false; 4];
-    let mut encoded_width = width;
-    let encoded_height = height;
-    while reader.read_bit()? != 0 {
-        let ty = reader.read_bits(2)? as usize;
-        if seen[ty] {
-            return Err(Vp8LError::new("VP8L 变换序列非法（重复类型）"));
-        }
-        seen[ty] = true;
-        let transform = read_transform(&mut reader, ty as u8, encoded_width, encoded_height)?;
-        if ty == 3 {
-            encoded_width = (encoded_width + (1 << transform.bits) - 1) >> transform.bits;
-        }
-        transforms.push(transform);
-    }
+    let (transforms, encoded_width, encoded_height) =
+        read_transform_headers(&mut reader, width, height)?;
     let transforms_head_ns = t0.elapsed().as_nanos() as u64;
 
     let mut pixels = uninit_u32_vec(pixel_count);
@@ -1618,22 +1615,8 @@ mod perf_stage_tests {
         for _ in 0..3 {
             let mut reader = BitReader::new(&bs[5..]);
             let t0 = Instant::now();
-            let mut transforms: Vec<Transform> = Vec::new();
-            let mut seen = [false; 4];
-            let mut encoded_width = w;
-            let mut encoded_height = h;
-            while reader.read_bit().unwrap() != 0 {
-                let ty = reader.read_bits(2).unwrap() as usize;
-                if seen[ty] {
-                    panic!("重复变换");
-                }
-                seen[ty] = true;
-                let transform = read_transform(&mut reader, ty as u8, encoded_width, encoded_height).unwrap();
-                if ty == 3 {
-                    encoded_width = (encoded_width + (1 << transform.bits) - 1) >> transform.bits;
-                }
-                transforms.push(transform);
-            }
+            let (transforms, encoded_width, encoded_height) =
+                read_transform_headers(&mut reader, w, h).unwrap();
             eprintln!("VP8L_TRANSFORMS {:?}", transforms.iter().map(|t| (t.ty, t.bits)).collect::<Vec<_>>());
             let t1 = Instant::now();
             let pixel_count = (w as usize) * (h as usize);

@@ -56,6 +56,7 @@ impl HuffmanTable {
     }
 
     /// 由段内读到的符号切片构造（补齐至 256）。
+    // 待确认：grep 全 crate 无任何引用（仅定义处），疑似对标 zune 的便捷构造器保留，来源待复核。
     #[allow(dead_code)]
     pub(crate) fn new_unfilled(
         codes: &[u8; 17],

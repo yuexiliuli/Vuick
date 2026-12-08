@@ -1873,8 +1873,9 @@ fn audio_eof_drains_decoder_tail_real_decode() {
 //   造出能产出样本块的真实音轨；真音频夹具在场时按同款姿势红测即可。
 //   `vff_video_frame_hw`——需真实 D3D11 硬件解码器（本机/headless 不可靠），另经 `hw_external`
 //   既有 SKIP 约定。
-// 锁纪律项（decode.rs:597-605 `set_skip_nonkey` 未过 FFMPEG_LOCK）= 数据竞争无确定性失败
-// 表现，headless 不可红测，交实现侧按 K28 加锁 + 评审把关。
+// 锁纪律项（已闭）：`set_skip_nonkey` 锁已下移方法级（decode.rs 方法内自持 FFMPEG_LOCK），
+// FFI/测试/直调统一入口；数据竞争无确定性失败表现、headless 不可红测，故机制级保证 + 评审
+// 把关（K28/K26），并发真机行为待确认。
 //
 // 运行（禁裸全量）：`cargo test -p media_ffmpeg ffi_red -- --test-threads=1`
 //（修复前每个红测用 `--exact` 单独跑更清晰：崩溃即本测试进程整体终止）。

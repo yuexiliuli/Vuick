@@ -19,6 +19,7 @@ impl<'a> ByteReader<'a> {
     }
 
     /// 当前绝对位置。
+    // 待确认：实际已被 segment.rs:782（extract_header_state，生产路径）引用，当前 check 无告警，allow 疑冗余保留。
     #[allow(dead_code)]
     pub(crate) fn position(&self) -> usize {
         self.pos

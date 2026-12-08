@@ -914,6 +914,10 @@ fn apply_horizontal_predictor(buf: &mut [u8], row_bytes: usize, samples: usize) 
         if pred_fast_enabled()
             && (1..=4).contains(&samples)
             && is_x86_feature_detected!("ssse3")
+        // SAFETY: 进入本分支已由上方 `is_x86_feature_detected!("ssse3")` 保证 CPU 支持 SSSE3（且
+        // `pred_fast_enabled()` 未禁）；`samples∈{1,2,3,4}` 由 `(1..=4).contains(&samples)` 门控；
+        // `buf` 为整段可写，内核按 `buf.chunks_mut(row_bytes)` 逐行处理，`row_bytes>=samples` 由
+        // 本函数入口 `debug_assert!(samples >= 1 && samples <= row_bytes)` 保证。
         {
             return unsafe { pred_simd::predict_all(buf, row_bytes, samples) };
         }
@@ -961,12 +965,19 @@ mod pred_simd {
     /// 整体快道：逐行处理（每行独立、行首 carry=0）。
     pub(crate) unsafe fn predict_all(buf: &mut [u8], row_bytes: usize, samples: usize) {
         for row in buf.chunks_mut(row_bytes) {
+            // SAFETY: 调用方（派发点）已确认 CPU 支持 SSSE3 后进入本 unsafe 入口；`row` 来自
+            // `buf.chunks_mut(row_bytes)`（长度 == row_bytes），`samples <= row_bytes` 由派发点
+            // debug_assert 保证，故 `predict_row`（`#[target_feature(ssse3)]`）对每个 `row` 界内。
             unsafe { predict_row(row, samples) };
         }
     }
 
     #[target_feature(enable = "ssse3")]
     pub(crate) unsafe fn predict_row(row: &mut [u8], samples: usize) {
+        // SAFETY: 声明 `target_feature(ssse3)`，调用方已确认 CPU 支持（派发点 `is_x86_feature_detected`
+        // 门控）；`while i+16<=n` 保证 16B `_mm_loadu_si128`/`_mm_storeu_si128` 界内、MASK 表 16 字节
+        // 载入界内；标量尾 `*r.add(i)`（`i<n`）与 `row[i-samples]`（此时 `i>=16>=samples` 恒成立）
+        // 均界内，loadu 容忍未对齐。
         unsafe {
             let n = row.len();
             // 整行不足一块（或未知 samples>4）→ 整行走标量。
@@ -1167,6 +1178,8 @@ mod tests {
                         use std::arch::is_x86_feature_detected;
                         if is_x86_feature_detected!("ssse3") {
                             let mut leaf = data.clone();
+                            // SAFETY: `is_x86_feature_detected!("ssse3")` 已确认；`leaf` 与标量缓冲
+                            // 同长、`samples<=row_bytes` 由上循环守卫，`predict_all` 逐行界内。
                             unsafe { pred_simd::predict_all(&mut leaf, row_bytes, samples) };
                             assert_eq!(leaf, scalar, "SIMD 核不符 (samples={samples} row_bytes={row_bytes} rows={rows})");
                         }

@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! 自研 PNG 解码引擎（SimdCodecs 移植第一炮）：块解析 → IDAT 有界流式解压 → 逐行反滤波 → EXPAND 展开。
 //!
 //! 输出语义与 png crate `Transformations::EXPAND` 逐字节一致（灰度<8 扩 8、调色板扩 RGB/RGBA、tRNS 扩 alpha、
@@ -768,6 +769,9 @@ fn scatter_fast(src: &[u8], dst: &mut [u8], count: usize, step: usize) {
     debug_assert!(src.len() >= count * 4);
     debug_assert!(count == 0 || (count - 1) * stride + 4 <= dst.len());
     for i in 0..count {
+        // SAFETY: 前置 `debug_assert!(src.len() >= count*4)` 与 `(count-1)*stride+4 <= dst.len()`
+        // （见函数头 pass 几何论证）保证每次读/写不越界；`read_unaligned`/`write_unaligned` 容忍
+        // src/dst 任意对齐；u32 读写的字节序与内存顺序逐字节等价（双端平台一致）。
         unsafe {
             let v = std::ptr::read_unaligned(sp.add(i * 4) as *const u32);
             std::ptr::write_unaligned(dp.add(i * stride) as *mut u32, v);
@@ -1109,6 +1113,8 @@ mod diag_tests {
             for _ in 0..3 {
                 let t = std::time::Instant::now();
                 let mut data = Vec::with_capacity(bytes.len());
+                // SAFETY: `data` 已按 `bytes.len()` 预留容量（`bytes.len() <= capacity`），
+                // `copy_nonoverlapping` 后 `set_len(bytes.len())` 与写入字节数一致；u8 无 Drop glue。
                 unsafe {
                     std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.as_mut_ptr(), bytes.len());
                     data.set_len(bytes.len());

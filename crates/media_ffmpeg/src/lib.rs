@@ -192,11 +192,9 @@ pub unsafe extern "C" fn vff_video_is_hw(h: Handle) -> c_int {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn vff_video_set_skip_nonkey(h: Handle, nonkey: c_int) {
     catch_unwind_ffi((), || {
-        // 写解码器 skip 状态（`AVCodecContext::skip_frame`）与 seek/取帧共享 FFmpeg 串行闸：
-        // `decode::VideoReader::set_skip_nonkey` 内部不持锁（decode.rs:597 直调点也不持锁——
-        // worker 线程归属调用方、单线程），抢在此 FFI 边界补锁（对照 line:210-212 同姿势），
-        // 杜绝与并发 FFmpeg 操作的 skip_frame 数据竞争。锁随本作用域结束即释放。
-        let _g = decode::FFMPEG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 写解码器 skip 状态（`AVCodecContext::skip_frame`）与 seek/取帧共享 FFmpeg 串行闸。
+        // 锁已下移方法级：`decode::VideoReader::set_skip_nonkey` 内部自持 FFMPEG_LOCK，FFI/
+        // 测试/内部直调统一过同一把锁；此处不再显式加锁（否则方法内重复上锁 = 同线程自锁死锁）。
         reader::<VideoReader>(h).set_skip_nonkey(nonkey != 0)
     })
 }

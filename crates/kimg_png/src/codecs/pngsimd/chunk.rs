@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! PNG 块容器解析（移植自 SimdCodecs `PngReader.cs` 的 `ReadHeader` 后半）：签名、块 CRC32 校验、
 //! IHDR / PLTE / tRNS / IDAT / eXIf，pHYs 等跳读，并把 tRNS 语义化与 png crate 完全对齐。
 //!

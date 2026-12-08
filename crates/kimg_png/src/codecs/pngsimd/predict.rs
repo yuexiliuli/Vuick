@@ -1,3 +1,4 @@
+#![allow(unsafe_code)]
 //! PNG 行反滤波（移植自 SimdCodecs `PngPredictor.cs`）：None / Sub / Up / Average / Paeth。
 //!
 //! 移植要点（与 C# 一一对应）：
@@ -95,9 +96,13 @@ fn unfilter_up(row: &mut [u8], above: &[u8]) {
     #[cfg(target_arch = "x86_64")]
     {
         if kimg_core::simd::gate("KIMG_PNG_NO_SIMD", "avx2") {
+            // SAFETY: gate 已确认 CPU 支持 AVX2（运行时特性检测），进入 `#[target_feature(avx2)]`
+            // 内核才安全；`above.len() >= row.len()` 由调用方 `unfilter_row` 的 debug_assert 保证，
+            // 内核按 `row.len()` 循环读 `above`/写 `row` 均不越界（loadu/storeu 容忍未对齐）。
             return unsafe { sse::unfilter_up_avx2(row, above) };
         }
         if kimg_core::simd::gate("KIMG_PNG_NO_SIMD", "sse2") {
+            // SAFETY: gate 已确认 CPU 支持 SSE2；余同上。
             return unsafe { sse::unfilter_up_sse2(row, above) };
         }
     }
@@ -116,6 +121,8 @@ fn unfilter_sub(row: &mut [u8], bpp: usize) {
     if !cfg!(debug_assertions) && !kimg_core::simd::env_off("KIMG_PNG_NO_SIMD") {
         if bpp == 1 {
             // bpp==1 每字节一个像素，串行链用「块前缀和」向量化（16/32 字节块 + 跨块 carry 传播）。
+            // SAFETY: `detect` 已确认 CPU 支持对应指令集；`bpp==1` 时内核按 `row.len()` 整行循环
+            // （块内 + 块尾标量）读写不越界，块内 `carry` 仅源自已写入的 `row` 内。
             if kimg_core::simd::detect("avx2") {
                 return unsafe { sse::unfilter_sub_bpp1_avx2(row) };
             }
@@ -123,6 +130,8 @@ fn unfilter_sub(row: &mut [u8], bpp: usize) {
                 return unsafe { sse::unfilter_sub_bpp1_sse2(row) };
             }
         } else if (2..=8).contains(&bpp) && kimg_core::simd::detect("sse2") {
+            // SAFETY: `detect("sse2")` 已确认 CPU 支持；`bpp` 校验见上方守卫（2..=8），内核
+            // `store_pixel` 只写 bpp 字节、循环条件保证写入止于行尾不越界。
             return unsafe { sse::unfilter_sub_sse2(row, bpp) };
         }
     }
@@ -142,6 +151,8 @@ fn unfilter_average(row: &mut [u8], above: &[u8], bpp: usize) {
         && !cfg!(debug_assertions)
         && kimg_core::simd::gate("KIMG_PNG_NO_SIMD", "sse2")
     {
+        // SAFETY: gate 已确认 CPU 支持 SSE2；`bpp` 在守卫时已校验为 2..=8、`above.len() >= row.len()`，
+        // 内核按 `while i+width<=n` 逐像素（bpp 字节）读写、`store_pixel` 不提前覆盖越界字节。
         return unsafe { sse::unfilter_average_sse2(row, above, bpp) };
     }
     for i in 0..n {
@@ -163,11 +174,14 @@ fn unfilter_paeth(row: &mut [u8], above: &[u8], bpp: usize) {
     {
         if paeth_legacy_forced() {
             // 回退：旧 16 位 lane 实现（SSE2 通用）。
+            // SAFETY: `detect` 已确认 CPU 支持；`bpp` 在外部守卫已校验（2..=8）、`above.len()>=row.len()`。
             if kimg_core::simd::detect("sse2") {
                 return unsafe { sse::unfilter_paeth_sse2_16lane(row, above, bpp) };
             }
         } else {
             // 8 位 lane FPNGE 主径：AVX2 256 位 / SSE4.1 128 位，逐像素一步（bpp 字节作道）。
+            // SAFETY: 各分支 `detect` 已确认 CPU 支持对应指令集（AVX2/SSE4.1/SSE2）；`bpp` 校验与
+            // `above.len()>=row.len()` 同外守卫，`store_pixel` 只写 bpp 字节、循环不越界。
             if kimg_core::simd::detect("avx2") {
                 return unsafe { sse::unfilter_paeth_avx2(row, above, bpp) };
             }
@@ -200,9 +214,12 @@ fn unfilter_up_to(src: &[u8], dst: &mut [u8], above: &[u8]) {
     #[cfg(target_arch = "x86_64")]
     {
         if kimg_core::simd::gate("KIMG_PNG_NO_SIMD", "avx2") {
+            // SAFETY: gate 确认 CPU 支持 AVX2；`src.len()==dst.len()`（调用方 debug_assert）且
+            // `above.len()>=dst.len()`，内核按 `dst.len()` 循环读写三切片均不越界。
             return unsafe { sse::unfilter_up_to_avx2(src, dst, above) };
         }
         if kimg_core::simd::gate("KIMG_PNG_NO_SIMD", "sse2") {
+            // SAFETY: gate 确认 CPU 支持 SSE2；余同上。
             return unsafe { sse::unfilter_up_to_sse2(src, dst, above) };
         }
     }
@@ -217,6 +234,8 @@ fn unfilter_sub_to(src: &[u8], dst: &mut [u8], bpp: usize) {
     if !cfg!(debug_assertions) && !kimg_core::simd::env_off("KIMG_PNG_NO_SIMD") {
         if bpp == 1 {
             // bpp==1 每字节一个像素：块前缀和（读 src 块、跨块 carry 写 dst）。
+            // SAFETY: `detect` 确认 CPU 支持；`src.len()==dst.len()` 由调用方保证，内核按 `dst.len()`
+            // 循环读 `src`/写 `dst`（块内 + 标量尾 + 首字节照写）均不越界。
             if kimg_core::simd::detect("avx2") {
                 return unsafe { sse::unfilter_sub_to_bpp1_avx2(src, dst) };
             }
@@ -224,6 +243,8 @@ fn unfilter_sub_to(src: &[u8], dst: &mut [u8], bpp: usize) {
                 return unsafe { sse::unfilter_sub_to_bpp1_sse2(src, dst) };
             }
         } else if (2..=8).contains(&bpp) && kimg_core::simd::detect("sse2") {
+            // SAFETY: `detect("sse2")` 已确认；`bpp` 经守卫校验（2..=8）、`src.len()==dst.len()`，
+            // 内核首 `bpp` 字节 `copy_nonoverlapping` 与逐像素 `store_pixel` 均在界内。
             return unsafe { sse::unfilter_sub_to_sse2(src, dst, bpp) };
         }
     }
@@ -240,6 +261,8 @@ fn unfilter_average_to(src: &[u8], dst: &mut [u8], above: &[u8], bpp: usize) {
         && !cfg!(debug_assertions)
         && kimg_core::simd::gate("KIMG_PNG_NO_SIMD", "sse2")
     {
+        // SAFETY: gate 确认 CPU 支持 SSE2；`bpp` 守卫已校验（2..=8）、`src.len()==dst.len()`、
+        // `above.len()>=dst.len()`，内核逐像素读写三切片不越界。
         return unsafe { sse::unfilter_average_to_sse2(src, dst, above, bpp) };
     }
     for i in 0..n {
@@ -256,10 +279,14 @@ fn unfilter_paeth_to(src: &[u8], dst: &mut [u8], above: &[u8], bpp: usize) {
         && !kimg_core::simd::env_off("KIMG_PNG_NO_SIMD")
     {
         if paeth_legacy_forced() {
+            // SAFETY: `detect("sse2")` 已确认；`bpp` 守卫已校验、`src.len()==dst.len()`。
             if kimg_core::simd::detect("sse2") {
                 return unsafe { sse::unfilter_paeth_to_sse2_16lane(src, dst, above, bpp) };
             }
         } else {
+            // SAFETY: 各分支 `detect` 确认 CPU 支持对应指令集（AVX2/SSE4.1/SSE2）；`bpp` 校验与
+            // 等长不变量同外守卫（`src.len()==dst.len()`、`above.len()>=dst.len()`），内核 `store_pixel`
+            // 只写 bpp 字节、循环不越界。
             if kimg_core::simd::detect("avx2") {
                 return unsafe { sse::unfilter_paeth_to_avx2(src, dst, above, bpp) };
             }
@@ -295,6 +322,9 @@ mod sse {
     /// 行起始/跨度不保证 4 字节对齐（如 RGB 行宽是 3 的倍数），一律用 `read_unaligned`。
     #[inline(always)]
     unsafe fn load_pixel(src: *const u8, offset: usize, wide: bool) -> __m128i {
+        // SAFETY: 调用方（`mod sse` 内核主循环）保证 `offset + width(8/4) <= n`（循环条件
+        // `i+width<=n`），读取的 4/8 字节全在切片内；`read_unaligned`/`_mm_loadl_epi64` 容忍
+        // 任意对齐，读出的宽 8 字节含必要尾字节（不越界多读）。
         unsafe {
             if wide {
                 _mm_loadl_epi64(src.add(offset) as *const __m128i)
@@ -308,6 +338,9 @@ mod sse {
     /// 目标地址可能未对齐，一律 `write_unaligned`）。
     #[inline(always)]
     unsafe fn store_pixel(dst: *mut u8, offset: usize, v: __m128i, bpp: usize) {
+        // SAFETY: 调用方保证 `offset + bpp <= n`（循环 `i+width<=n` 且 `bpp<=width`），只写 bpp
+        // 字节、多出的道（`bpp..width`）不触碰（后续像素字节）；`write_unaligned`/`_mm_storel_epi64`
+        // 容忍未对齐，`*d.add(2/4/6)` 均为界内单字节写。
         unsafe {
             let d = dst.add(offset);
             let lo = _mm_cvtsi128_si32(v) as u32;
@@ -345,6 +378,8 @@ mod sse {
     /// floor((a+b)/2) 逐字节：`avg_epu8`（向上取整）减 `((a ^ b) & 1)` 还原向下取整（C# `FloorAverage`）。
     #[inline(always)]
     unsafe fn floor_average(a: __m128i, b: __m128i) -> __m128i {
+        // SAFETY: 纯寄存器 SSE2 运算（无内存访问），仅由 `#[target_feature(sse2)]/avx2` 内核调用
+        // （`unfilter_average*`），运行时特性已由派发点门控。
         unsafe {
             let avg = _mm_avg_epu8(a, b);
             _mm_sub_epi8(avg, _mm_and_si128(_mm_xor_si128(a, b), _mm_set1_epi8(1)))
@@ -354,6 +389,8 @@ mod sse {
     /// 16 位道绝对值：算术移位的教科书公式，纯 SSE2 即可（不依赖 SSSE3 的 `_mm_abs_epi16`）。
     #[inline(always)]
     unsafe fn abs_epi16(v: __m128i) -> __m128i {
+        // SAFETY: 纯寄存器 SSE2 运算（srai/sub/xor），仅由 `#[target_feature(sse2)]` 内核
+        // `unfilter_paeth_sse2_16lane*` 调用（无内存访问）。
         unsafe {
             let s = _mm_srai_epi16(v, 15);
             _mm_sub_epi16(_mm_xor_si128(v, s), s)
@@ -363,11 +400,15 @@ mod sse {
     /// 16 位道 `x <= y` → 全 1 掩码。
     #[inline(always)]
     unsafe fn le_epi16(x: __m128i, y: __m128i) -> __m128i {
+        // SAFETY: 纯寄存器 SSE2 运算（cmp/or），仅由 `#[target_feature(sse2)]` 内核调用。
         unsafe { _mm_or_si128(_mm_cmpeq_epi16(x, y), _mm_cmpgt_epi16(y, x)) }
     }
 
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn unfilter_up_avx2(row: &mut [u8], above: &[u8]) {
+        // SAFETY: 声明 `target_feature(avx2)` 且派发点已确认 CPU 支持；`above.len()>=row.len()`
+        // 由调用方 `unfilter_row` 保证；`while i+32<=n`/`i+16<=n` 使 32B/16B 载入存储全在切片内，
+        // 标量尾 `*r.add(i)` 同步 `row[i]/above[i]` 索引不越界；loadu/storeu 容忍未对齐。
         unsafe {
             let n = row.len();
             let mut i = 0;
@@ -394,6 +435,8 @@ mod sse {
 
     #[target_feature(enable = "sse2")]
     pub(crate) unsafe fn unfilter_up_sse2(row: &mut [u8], above: &[u8]) {
+        // SAFETY: 声明 `target_feature(sse2)` 且派发点确认 CPU 支持；`while i+16<=n` 保证 16B
+        // 载入/存储界内，`above[i]` 索引同 `row` 长度不越界（`above.len()>=row.len()`）。
         unsafe {
             let n = row.len();
             let mut i = 0;
@@ -414,6 +457,9 @@ mod sse {
 
     #[target_feature(enable = "sse2")]
     pub(crate) unsafe fn unfilter_sub_sse2(row: &mut [u8], bpp: usize) {
+        // SAFETY: 声明 `target_feature(sse2)` 且派发点确认 CPU 支持；`bpp` 由派发点守卫校验（2..=8）；
+        // `load_pixel`/`store_pixel` 的 `offset+bpp<=n` 由 `while i+width<=n` 保证；标量尾
+        // `get_unchecked_mut(i)` 满足 `i<n` 且 `i-bpp>=0`。
         unsafe {
             let n = row.len();
             let wide = bpp > 4;
@@ -439,6 +485,8 @@ mod sse {
     /// 取 128 位向量字节 15（作为 bpp==1 Sub 的跨块 carry）。
     #[inline(always)]
     unsafe fn byte15(v: __m128i) -> u8 {
+        // SAFETY: 纯寄存器 SSE2 运算，仅由 `#[target_feature(sse2/avx2)]` 内核 `unfilter_sub_bpp1_*`
+        // 调用；`_mm_srli_si128::<15>` 取字节 15（== 块内已写回的末字节 carry）。
         unsafe { _mm_cvtsi128_si32(_mm_srli_si128::<15>(v)) as u8 }
     }
 
@@ -446,6 +494,9 @@ mod sse {
     /// 模 256 回绕天然成立）。`_mm_slli_si128` 是整 128 位字节移位，无跨子块问题。
     #[target_feature(enable = "sse2")]
     pub(crate) unsafe fn unfilter_sub_bpp1_sse2(row: &mut [u8]) {
+        // SAFETY: 声明 `target_feature(sse2)` 且派发点确认 CPU 支持；`n==0` 提前返回，非空时
+        // `while i+16<=n` 保证 16B 载入/存储界内、`byte15(out)` 取块内已写回末字节作跨块 carry，
+        // 标量尾 `*r.add(i)`（`i<n`）与首字节 `*r` 均为界内写。
         unsafe {
             let n = row.len();
             if n == 0 {
@@ -479,6 +530,9 @@ mod sse {
     /// 故高半道需补上「低半道块内累加和」作跨道 carry：低半输出末字节 = carry+Σ低 16 过滤字节。
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn unfilter_sub_bpp1_avx2(row: &mut [u8]) {
+        // SAFETY: 声明 `target_feature(avx2)` 且派发点确认 CPU 支持；`n==0` 提前返回，`while i+32<=n`
+        // 保证 32B 载入/存储界内（`_mm256_slli_si256` 每 128 位道内移位，跨道 carry 由低半末字节补上
+        // ——阅读逻辑不变），16B 次径与标量尾同理界内（`i<n`）。
         unsafe {
             let n = row.len();
             if n == 0 {
@@ -529,6 +583,9 @@ mod sse {
 
     #[target_feature(enable = "sse2")]
     pub(crate) unsafe fn unfilter_average_sse2(row: &mut [u8], above: &[u8], bpp: usize) {
+        // SAFETY: 声明 `target_feature(sse2)` 且派发点确认 CPU 支持；`bpp` 守卫校验（2..=8）、
+        // `above.len()>=row.len()`；`load_pixel`/`store_pixel` 的 `offset+width<=n` 由循环条件保证，
+        // 标量尾 `above[i]`/`row[i-bpp]`（`i>=bpp` 分支）均界内。
         unsafe {
             let n = row.len();
             let wide = bpp > 4;
@@ -570,6 +627,8 @@ mod sse {
     /// 128 位：16 条 u8 道并行 FPNGE Paeth 预测值（高道为垃圾，不影响低道——全部运算是逐道的）。
     #[inline(always)]
     pub(crate) unsafe fn paeth_pred8_128(a: __m128i, b: __m128i, c: __m128i) -> __m128i {
+        // SAFETY: 纯寄存器 SIMD 运算（无内存访问），含 `_mm_blendv_epi8`（sse4.1）；仅由
+        // `#[target_feature(sse4.1)]` 内核 `unfilter_paeth_sse41*` 调用，CPU 特性已门控。
         unsafe {
             // 0x80 翻转保持 u8 域序 → i8 域序单调，无符号 < 即翻转后有符号 <。
             let k80 = _mm_set1_epi8(-128); // i8 -128 == u8 0x80
@@ -595,6 +654,8 @@ mod sse {
     /// 256 位：32 条 u8 道，同构于 [`paeth_pred8_128`]（AVX2）。逐像素使用时只消费低 bpp 道。
     #[inline(always)]
     pub(crate) unsafe fn paeth_pred8_256(a: __m256i, b: __m256i, c: __m256i) -> __m256i {
+        // SAFETY: 纯寄存器 AVX2 运算（无内存访问），仅由 `#[target_feature(avx2)]` 内核
+        // `unfilter_paeth_avx2*` 调用，CPU 特性已门控。
         unsafe {
             let k80 = _mm256_set1_epi8(-128);
             let pa = _mm256_sub_epi8(_mm256_max_epu8(b, c), _mm256_min_epu8(b, c));
@@ -615,6 +676,9 @@ mod sse {
 
     #[target_feature(enable = "sse4.1")]
     pub(crate) unsafe fn unfilter_paeth_sse41(row: &mut [u8], above: &[u8], bpp: usize) {
+        // SAFETY: 声明 `target_feature(sse4.1)` 且派发点确认 CPU 支持；`bpp` 守卫校验（2..=8）、
+        // `above.len()>=row.len()`；`load_pixel`/`store_pixel` 界内（`i+width<=n`），标量尾
+        // `above[i]`/`row[i-bpp]`（`i>=bpp` 分支）均界内。
         unsafe {
             let n = row.len();
             let wide = bpp > 4;
@@ -651,6 +715,9 @@ mod sse {
 
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn unfilter_paeth_avx2(row: &mut [u8], above: &[u8], bpp: usize) {
+        // SAFETY: 声明 `target_feature(avx2)` 且派发点确认 CPU 支持；`bpp`/`above.len()>=row.len()`
+        // 同外守卫；`load_pixel`/`store_pixel` 只访问低 128 位（`_mm256_castsi256_si128` 写回截断到
+        // bpp 字节），循环与标量尾均界内。
         unsafe {
             let n = row.len();
             let wide = bpp > 4;
@@ -695,6 +762,9 @@ mod sse {
         above: &[u8],
         bpp: usize,
     ) {
+        // SAFETY: 声明 `target_feature(sse4.1)` 且派发点确认 CPU 支持；`src.len()==dst.len()`、
+        // `above.len()>=dst.len()`（调用方 debug_assert），`load_pixel`/`store_pixel` 界内
+        // （`i+width<=n`），标量尾 `dst[i-bpp]`（`i>=bpp` 分支）/`above[i]` 均界内。
         unsafe {
             let n = dst.len();
             let wide = bpp > 4;
@@ -736,6 +806,8 @@ mod sse {
         above: &[u8],
         bpp: usize,
     ) {
+        // SAFETY: 声明 `target_feature(avx2)` 且派发点确认 CPU 支持；等长不变量同上，`load_pixel`
+        // 读 src/`store_pixel` 写 dst（只低 128 位、bpp 字节）均在 `n` 界内。
         unsafe {
             let n = dst.len();
             let wide = bpp > 4;
@@ -777,6 +849,9 @@ mod sse {
     /// parity 不过或无收益，`unfilter_paeth*` 派发可切回本实现（见模块头「回退保护」）。
     #[target_feature(enable = "sse2")]
     pub(crate) unsafe fn unfilter_paeth_sse2_16lane(row: &mut [u8], above: &[u8], bpp: usize) {
+        // SAFETY: 声明 `target_feature(sse2)` 且派发点确认 CPU 支持；`bpp` 守卫校验（2..=8）、
+        // `above.len()>=row.len()`；16 位道运算仅消费低 bpp 道、`_mm_packus_epi16` 写回低 bpp 字节，
+        // `load_pixel`/`store_pixel` 与标量尾均在 `n` 界内。
         unsafe {
             let n = row.len();
             let wide = bpp > 4;
@@ -838,6 +913,8 @@ mod sse {
 
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn unfilter_up_to_avx2(src: &[u8], dst: &mut [u8], above: &[u8]) {
+        // SAFETY: 声明 `target_feature(avx2)` 且派发点确认 CPU 支持；`src.len()==dst.len()`、
+        // `above.len()>=dst.len()`（调用方 debug_assert），32B/16B 循环与标量尾读写三切片均不越界。
         unsafe {
             let n = dst.len();
             let mut i = 0;
@@ -865,6 +942,8 @@ mod sse {
 
     #[target_feature(enable = "sse2")]
     pub(crate) unsafe fn unfilter_up_to_sse2(src: &[u8], dst: &mut [u8], above: &[u8]) {
+        // SAFETY: 声明 `target_feature(sse2)` 且派发点确认 CPU 支持；`while i+16<=n` 与标量尾
+        // 读写不越界（等长不变量同 `unfilter_up_to_avx2`）。
         unsafe {
             let n = dst.len();
             let mut i = 0;
@@ -886,6 +965,10 @@ mod sse {
 
     #[target_feature(enable = "sse2")]
     pub(crate) unsafe fn unfilter_sub_to_sse2(src: &[u8], dst: &mut [u8], bpp: usize) {
+        // SAFETY: 声明 `target_feature(sse2)` 且派发点确认 CPU 支持；`bpp` 守卫校验（2..=8）、
+        // `src.len()==dst.len()`；`copy_nonoverlapping(s, d, bpp.min(n))` 不越（首个 `bpp` 字节，
+        // `bpp<=n` 由 `bpp<=width<=n` 蕴含待 `width<=n` 分支），逐像素 `load_pixel`/`store_pixel`
+        // 与标量尾均在 `n` 界内。
         unsafe {
             let n = dst.len();
             let wide = bpp > 4;
@@ -913,6 +996,9 @@ mod sse {
 
     #[target_feature(enable = "sse2")]
     pub(crate) unsafe fn unfilter_sub_to_bpp1_sse2(src: &[u8], dst: &mut [u8]) {
+        // SAFETY: 声明 `target_feature(sse2)` 且派发点确认 CPU 支持；`src.len()==dst.len()`、
+        // `n==0` 提前返回；`*d=*s` 首字节、`while i+16<=n` 的 16B 载入/存储、标量尾 `*d.add(i)`
+        // （`i<n`）均在界内，`carry` 仅源自已写回字节。
         unsafe {
             let n = dst.len();
             if n == 0 {
@@ -944,6 +1030,8 @@ mod sse {
 
     #[target_feature(enable = "avx2")]
     pub(crate) unsafe fn unfilter_sub_to_bpp1_avx2(src: &[u8], dst: &mut [u8]) {
+        // SAFETY: 声明 `target_feature(avx2)` 且派发点确认 CPU 支持；`src.len()==dst.len()`、
+        // `n==0` 提前返回；32B/16B 载入存储与标量尾均在 `n` 界内，跨道 carry 由低半末字节补足。
         unsafe {
             let n = dst.len();
             if n == 0 {
@@ -997,6 +1085,9 @@ mod sse {
         above: &[u8],
         bpp: usize,
     ) {
+        // SAFETY: 声明 `target_feature(sse2)` 且派发点确认 CPU 支持；`src.len()==dst.len()`、
+        // `above.len()>=dst.len()`、`bpp` 守卫校验（2..=8）；`load_pixel`/`store_pixel` 与标量尾
+        // （`dst[i-bpp]`/`above[i]` 界内）不越界。
         unsafe {
             let n = dst.len();
             let wide = bpp > 4;
@@ -1030,6 +1121,9 @@ mod sse {
         above: &[u8],
         bpp: usize,
     ) {
+        // SAFETY: 声明 `target_feature(sse2)` 且派发点确认 CPU 支持；`src.len()==dst.len()`、
+        // `above.len()>=dst.len()`、`bpp` 守卫校验（2..=8）；16 位道运算只写低 bpp 道，循环与
+        // 标量尾均在 `n` 界内。
         unsafe {
             let n = dst.len();
             let wide = bpp > 4;
@@ -1221,6 +1315,8 @@ mod tests {
                         _ => scal_paeth(&mut scalar, &above, bpp),
                     }
                     let mut simd = filtered.clone();
+                    // SAFETY: 上方 `detect("sse2")` 已确认；`simd.len()==above.len()`（random_row 同 len）、
+                    // `bpp` 2..=8，各内核循环不越界（`.clone()` 保证 `simd` 与 `filtered` 等长）。
                     unsafe {
                         match filter {
                             1 => super::sse::unfilter_sub_sse2(&mut simd, bpp),
@@ -1257,11 +1353,13 @@ mod tests {
                 assert_eq!(scalar, raw, "标量 len={len}");
                 if kimg_core::simd::detect("sse2") {
                     let mut simd = filtered.clone();
+                    // SAFETY: `detect("sse2")` 已确认；`simd` 与 `filtered` 等长，块前缀和内核界内。
                     unsafe { super::sse::unfilter_sub_bpp1_sse2(&mut simd) };
                     assert_eq!(simd, raw, "SSE2 bpp1 Sub len={len}");
                 }
                 if kimg_core::simd::detect("avx2") {
                     let mut simd = filtered.clone();
+                    // SAFETY: `detect("avx2")` 已确认；`simd` 与 `filtered` 等长，块前缀和内核界内。
                     unsafe { super::sse::unfilter_sub_bpp1_avx2(&mut simd) };
                     assert_eq!(simd, raw, "AVX2 bpp1 Sub len={len}");
                 }
@@ -1382,6 +1480,7 @@ mod tests {
         if bpp >= 2 {
             if kimg_core::simd::detect("sse4.1") {
                 let mut simd = filtered.clone();
+                // SAFETY: `detect("sse4.1")` 已确认；`simd`/`filtered`/`above` 同长、`bpp>=2` 界内。
                 unsafe { super::sse::unfilter_paeth_sse41(&mut simd, above, bpp) };
                 assert_eq!(
                     simd, raw_dst,
@@ -1389,14 +1488,17 @@ mod tests {
                 );
                 // to 变体（读 src/写 dst）与标量一致。
                 let mut to = vec![0x5Au8; len];
+                // SAFETY: `filtered.len()==to.len()==above.len()>=len`，内核界内。
                 unsafe { super::sse::unfilter_paeth_to_sse41(&filtered, &mut to, above, bpp) };
                 assert_eq!(to, raw_dst, "SSE4.1 to 不符 {tag} bpp={bpp} len={len}");
             }
             if kimg_core::simd::detect("avx2") {
                 let mut simd = filtered.clone();
+                // SAFETY: `detect("avx2")` 已确认；同长不变量同上。
                 unsafe { super::sse::unfilter_paeth_avx2(&mut simd, above, bpp) };
                 assert_eq!(simd, raw_dst, "AVX2 8位lane不符 {tag} bpp={bpp} len={len}");
                 let mut to = vec![0x5Au8; len];
+                // SAFETY: `filtered.len()==to.len()==above.len()>=len`，内核界内。
                 unsafe { super::sse::unfilter_paeth_to_avx2(&filtered, &mut to, above, bpp) };
                 assert_eq!(to, raw_dst, "AVX2 to 不符 {tag} bpp={bpp} len={len}");
             }
@@ -1527,8 +1629,10 @@ mod tests {
                     iter += 1;
                 }
                 let aa = unsafe {
+                    // SAFETY: `detect("sse4.1")` 已确认（外层 if）；纯寄存器核，无内存访问。
                     super::sse::paeth_pred8_128(raw_into128(av), raw_into128(bv), raw_into128(cv))
                 };
+                // SAFETY: `raw_into128`/`store128_into` 均为 16 字节局部数组的 loadu/storeu，界内。
                 let preds: [u8; 16] = unsafe { store128_into(aa) };
                 for i in 0..16 {
                     let expect =
@@ -1553,8 +1657,10 @@ mod tests {
                     iter += 1;
                 }
                 let aa = unsafe {
+                    // SAFETY: `detect("avx2")` 已确认（外层 if）；纯寄存器核，无内存访问。
                     super::sse::paeth_pred8_256(raw_into256(av), raw_into256(bv), raw_into256(cv))
                 };
+                // SAFETY: `raw_into256`/`store256_into` 均为 32 字节局部数组的 loadu/storeu，界内。
                 let preds: [u8; 32] = unsafe { store256_into(aa) };
                 for i in 0..32 {
                     let expect =
@@ -1572,6 +1678,8 @@ mod tests {
 
     #[cfg(target_arch = "x86_64")]
     unsafe fn raw_into128(x: [u8; 16]) -> std::arch::x86_64::__m128i {
+        // SAFETY: `x` 为恰 16 字节的局部数组，`_mm_loadu_si128` 读取恰 16 字节不越界；SSE2 在
+        // x86_64 宿主恒可用（测试机器必支持）。
         unsafe {
             std::arch::x86_64::_mm_loadu_si128(x.as_ptr() as *const std::arch::x86_64::__m128i)
         }
@@ -1579,6 +1687,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     unsafe fn store128_into(v: std::arch::x86_64::__m128i) -> [u8; 16] {
         let mut out = [0u8; 16];
+        // SAFETY: `out` 为恰 16 字节的局部数组，`_mm_storeu_si128` 写入恰 16 字节，界内。
         unsafe {
             std::arch::x86_64::_mm_storeu_si128(
                 out.as_mut_ptr() as *mut std::arch::x86_64::__m128i,
@@ -1589,6 +1698,8 @@ mod tests {
     }
     #[cfg(target_arch = "x86_64")]
     unsafe fn raw_into256(x: [u8; 32]) -> std::arch::x86_64::__m256i {
+        // SAFETY: `x` 为恰 32 字节的局部数组，`_mm256_loadu_si256` 读取恰 32 字节不越界（AVX2
+        // 由调用处 `detect("avx2")` 门控）。
         unsafe {
             std::arch::x86_64::_mm256_loadu_si256(x.as_ptr() as *const std::arch::x86_64::__m256i)
         }
@@ -1596,6 +1707,7 @@ mod tests {
     #[cfg(target_arch = "x86_64")]
     unsafe fn store256_into(v: std::arch::x86_64::__m256i) -> [u8; 32] {
         let mut out = [0u8; 32];
+        // SAFETY: `out` 为恰 32 字节的局部数组，`_mm256_storeu_si256` 写入恰 32 字节，界内。
         unsafe {
             std::arch::x86_64::_mm256_storeu_si256(
                 out.as_mut_ptr() as *mut std::arch::x86_64::__m256i,
@@ -1666,6 +1778,8 @@ mod tests {
             let t_scalar = time(&scal);
             let mut line = format!("PRED_KERNEL_BENCH bpp={bpp} scalar={t_scalar:.2}ns/B");
             if kimg_core::simd::detect("sse2") {
+                // SAFETY: `detect("sse2")` 已确认；`work.len()==above.len()==ROWLEN`、bpp∈{3,4,6,8}，
+                // 内核循环界内（诊断基准，数据来自上方随机行）。
                 let t16 =
                     time(&|r, a, bpp| unsafe { super::sse::unfilter_paeth_sse2_16lane(r, a, bpp) });
                 line.push_str(&format!(
@@ -1674,6 +1788,7 @@ mod tests {
                 ));
             }
             if kimg_core::simd::detect("sse4.1") {
+                // SAFETY: `detect("sse4.1")` 已确认；同长不变量同上（诊断基准）。
                 let t41 = time(&|r, a, bpp| unsafe { super::sse::unfilter_paeth_sse41(r, a, bpp) });
                 line.push_str(&format!(
                     " sse41_8lane={t41:.2}ns/B (x{:.2})",
@@ -1681,6 +1796,7 @@ mod tests {
                 ));
             }
             if kimg_core::simd::detect("avx2") {
+                // SAFETY: `detect("avx2")` 已确认；同长不变量同上（诊断基准）。
                 let tavx = time(&|r, a, bpp| unsafe { super::sse::unfilter_paeth_avx2(r, a, bpp) });
                 line.push_str(&format!(
                     " avx2_8lane={tavx:.2}ns/B (x{:.2})",
