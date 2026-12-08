@@ -207,12 +207,16 @@ impl RowData {
     }
 }
 
-/// 单击/双击同词高亮的**模式**（决定聚焦色与 peer 色取哪一对主题 token）。
+/// 单击/双击同词高亮的**模式**，决定坍缩分支取得哪一对主题 token 作 focus/peer 色。
+/// **非空选区分支不随 mode**（2026-12-08 用户三连决策：统一三档模型——0 档整词基础
+/// `click_peer_bg`、1 档其它词选中片段 `click_bg`、2 档锚词选中片段选区色）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum WordHlMode {
-    /// 单击：聚焦 `#253a42`、其它 `#182d36`。
+    /// 单击：坍缩分支聚焦 `#253a42`、其它 `#182d36`。
     Single,
-    /// 双击：聚焦 `#255f78`（**压掉**淡蓝选区底）、其它 `#1e4352`。
+    /// 双击：坍缩分支聚焦 `#255f78`、其它 `#1e4352`。word 层恒渲染且**不盖过选区底**
+    /// （2026-12-08 用户多轮决策）；三档模型统一后已不再按 mode 区分颜色——enum/token
+    /// 保留（休眠引用），选中片段时以统一一套上色。
     Double,
 }
 
@@ -662,7 +666,11 @@ pub struct CodeEditor {
     pending_drag: Option<Point<Pixels>>,
     /// 同词高亮钉（`None` = 未钉/已清除）。只在 `on_mouse_down` 重算；拖选/键盘移动
     /// 不改（定格到下次点击）。渲染时 `row_word_layers` 对每个可见逻辑行**现扫**该词的
-    /// 整词 run 切成该行的 word 层（O(可见字节)/帧、与文档规模无关，无全文扫描）。
+    /// 整词 run 切成该行的 word 层（O(可见字节)/帧、与文档规模无关，无全文扫描）；
+    /// **word 层恒渲染**（2026-12-08 用户三连决策：坍缩=现状 focus/peer 整词；非空选区
+    /// =三档片段镜像——锚片段选区色 2 档、peer 片段 1 档、整词基础 0 档，统一一套不随
+    /// mode），`merge_highlights` 内 word 层不盖过选区底，见
+    /// [`super::view::rows::CodeEditor::row_highlight_override`] / render.rs。
     word_hl: Option<WordHlPin>,
     /// （仅测试）行级即时扫 memo 的**命中**计数（`row_word_layers` 每命中一次 +1）：供
     /// wrap 多段复用 / 滚动帧复用断言与探针测「memo 命中态」。

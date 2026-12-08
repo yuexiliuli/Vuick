@@ -932,8 +932,9 @@
     }
 
     /// 状态栏 PDF「显示比例」滑条交互：命中盒内按下/拖拽按 x 映射分数 → `set_zoom_abs`，
-    /// pdf.zoom 实时变化（按下 50% ≈ 4.25、拖到 75% ≈ 6.125，范围 [ZOOM_MIN, ZOOM_MAX]
-    /// = 0.5–8.0），中间区 zoom% 文本同源（均派生自 `zoom_factor`）；松手保持末值。
+    /// pdf.zoom 实时变化（两段置中映射：按下 50%→100%、拖到 75%→450%（4.5），范围
+    /// [ZOOM_MIN, ZOOM_MAX] = 0.5–8.0、滑条中点 frac 0.5 = 100%），中间区 zoom% 文本同源
+    /// （均派生自 `zoom_factor`）；松手保持末值。
     #[gpui::test]
     async fn status_bar_pdf_zoom_slider_drag_updates_zoom(cx: &mut TestAppContext) {
         if pdf::test_util::missing_pdf_fixture() {
@@ -956,7 +957,7 @@
             .expect("阅读模式应有显示比例滑条");
         let w = slider.size.width.as_f32();
         let cy = slider.center().y;
-        // 按下 50% → on_change(0.5) → set_zoom_abs(0.5+0.5×7.5=4.25)。
+        // 按下 50% → on_change(0.5) → 两段置中逆映射 set_zoom_abs=1.0（100%=滑条中点）。
         let p_half = gpui::Point::new(slider.left() + gpui::px(0.5 * w), cy);
         cx.simulate_mouse_move(p_half, None, Default::default());
         cx.simulate_mouse_down(p_half, MouseButton::Left, Default::default());
@@ -965,10 +966,11 @@
         }
         let zoom_half = cx.update(|_w, cx| pv.read(cx).zoom_factor());
         assert!(
-            (zoom_half - 4.25).abs() < 0.1,
-            "按下 50% 应 set_zoom_abs≈4.25，got {zoom_half}"
+            (zoom_half - 1.0).abs() < 0.1,
+            "按下 50%（frac 0.5）应 set_zoom_abs≈1.0（100%），got {zoom_half}"
         );
-        // 拖到 75% → on_change_during_drag(0.75) → set_zoom_abs(0.5+0.75×7.5=6.125)。
+        // 拖到 75%（frac 0.75）→ on_change_during_drag(0.75) → 两段置中逆映射
+        // set_zoom_abs=1.0+((0.75-0.5)/0.5)×7=4.5（450%）。
         let p_75 = gpui::Point::new(slider.left() + gpui::px(0.75 * w), cy);
         cx.simulate_mouse_move(p_75, Some(MouseButton::Left), Default::default());
         for _ in 0..3 {
@@ -976,8 +978,8 @@
         }
         let zoom_75 = cx.update(|_w, cx| pv.read(cx).zoom_factor());
         assert!(
-            (zoom_75 - 6.125).abs() < 0.1,
-            "拖到 75% 应 set_zoom_abs≈6.125，got {zoom_75}"
+            (zoom_75 - 4.5).abs() < 0.1,
+            "拖到 75%（frac 0.75）应 set_zoom_abs≈4.5（450%），got {zoom_75}"
         );
         // 中间区 zoom% 文本在场（同源：`{:.0}%` 由 zoom_factor 派生，与滑条双向同步）。
         assert!(
@@ -991,6 +993,61 @@
         }
         let zoom_final = cx.update(|_w, cx| pv.read(cx).zoom_factor());
         assert_eq!(zoom_final, zoom_75, "松手后 zoom 应保持拖拽末值");
+    }
+
+    /// 状态栏 PDF 缩放% 固定宽右对齐：缩放% 文本位数变化（"80%" 3 字符 vs "120%" 4 字符）不得
+    /// 推动「显示比例」滑条左缘——用户拖拽中 zoom 实时变 → 文本宽变 → 若滑条被左右推会抽搐反馈
+    /// （<100% 左移、>100% 右移）。方案 = 固定宽容器 + 右对齐（editor find-count 先例
+    /// render.rs:1358-1364），滑条左缘恒稳定。判别式（K201）：撤掉固定宽（回退 variable-width
+    /// `middle_text`）即红——headless 固定字宽 0.6em×12px≈7.2px/字符，80%→120% 差 1 字符 ≈7.2px
+    /// ≥1px 目标线；用 `debug_bounds("status-pdf-zoom-slider").left()` 测真实几何锚。极值 0.5/8.0
+    /// （"50%" / "800%"）锁满值域 [ZOOM_MIN=0.5, ZOOM_MAX=8.0]（固定宽 34px 应容得下 "800%"@12px）。
+    #[gpui::test]
+    async fn status_bar_pdf_zoom_pct_fixed_width_keeps_slider_anchored(cx: &mut TestAppContext) {
+        if pdf::test_util::missing_pdf_fixture() {
+            eprintln!("SKIP: missing target/pdf测试.pdf（夹具不入库，本机无真 PDF）");
+            return;
+        }
+        let _pdf_guard = pdf::test_util::lock().lock().unwrap();
+        init_test(cx);
+        let (app, mut cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let pv = open_pdf_loaded(&app, &mut cx);
+        for _ in 0..4 {
+            cx.run_until_parked();
+        }
+        // 连续多档（含位数变化的 3↔4 字符对与值域极值）：每档设 zoom 后取滑条左缘，与上一档断言
+        // 左缘差 <1px（固定宽右对齐 → 恒 0；未修 → 每跨一位数 ≈7.2px ≥1px → 红）。
+        let mut prev_left: Option<f32> = None;
+        let mut prev_label = "";
+        for (zoom, label) in [
+            (0.8f32, "80%"),
+            (1.2f32, "120%"),
+            (0.5f32, "50%"),
+            (8.0f32, "800%"),
+        ] {
+            cx.update(|_w, cx| pv.update(cx, |v, vcx| v.set_zoom_abs(zoom, vcx)));
+            for _ in 0..3 {
+                cx.run_until_parked();
+            }
+            let left = cx
+                .debug_bounds("status-pdf-zoom-slider")
+                .expect("阅读模式应有显示比例滑条")
+                .left()
+                .as_f32();
+            if let Some(prev) = prev_left {
+                assert!(
+                    (left - prev).abs() < 1.0,
+                    "缩放% {prev_label} → {label} 时滑条左缘应恒稳定（固定宽右对齐），实漂 {:.1}px（撤固定宽=红：位数变化跨档 ≈7.2px）",
+                    (left - prev).abs()
+                );
+            }
+            prev_left = Some(left);
+            prev_label = label;
+        }
     }
 
     /// A3 端到端：状态栏页码输入框（`status-pdf-page` 内的 `ui::Input`）跳页。

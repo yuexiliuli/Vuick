@@ -2390,12 +2390,13 @@ pub(crate) fn merge_highlights(
         if sel.as_ref().is_some_and(|s| a >= s.start && b <= s.end) {
             style.background_color = Some(sel_bg);
         }
-        // word 层：与选区同理但**后置**——覆盖本单元则底色改为 word 色（word 优先于选区，
-        // 双击聚焦词 `#255f78` 正是这样压掉淡蓝选区底）。word 层互不重叠 → 首个 end > a
-        // 者即唯一可能覆盖本单元的层。
+        // word 层：与选区同理但**后置**——覆盖本单元则底色改为 word 色；但**不盖过真实
+        // 选区**：选中单元保留选区色，词未选中部分与 peer 保留同词底色（2026-12-08 用户
+        // 决策）。word 层互不重叠 → 首个 end > a 者即唯一可能覆盖本单元的层。
         if let Some((wl, bg)) = word_layers.get(wi)
             && wl.start < b
             && wl.end > a
+            && !sel.as_ref().is_some_and(|s| a >= s.start && b <= s.end)
         {
             style.background_color = Some(*bg);
         }

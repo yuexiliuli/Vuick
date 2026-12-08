@@ -115,8 +115,9 @@ impl CodeEditor {
                     self.word_hl = None;
                     (offset, offset, offset)
                 } else {
-                    // 双击：词被选中 → 钉 Double（渲染时聚焦词被 #255f78 压掉淡蓝选区底；
-                    // 选区仍是真选区，可复制/撤销，只是底色被替换）。
+                    // 双击：词被选中 → 钉 Double（2026-12-08 用户决策：同词恒亮且不盖过
+                    // 选区底 → 双击词整体在选区内显示普通选区色、其它相同词仍 Double
+                    // peer 色；渲染侧见 render.rs `merge_highlights`）。
                     self.set_word_hl(WordHlMode::Double, word.clone());
                     (word.start, word.end, word.end)
                 }

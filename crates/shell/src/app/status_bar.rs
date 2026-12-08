@@ -39,6 +39,39 @@ fn status_pill_h() -> f32 {
     (config::layout::STATUS_BAR_H - 4.0).max(12.0)
 }
 
+/// PDF「显示比例」缩放倍数 → 滑条分数（两段线性、100% 置中）。
+///
+/// 值域：`zoom ∈ [config::pdf::ZOOM_MIN, config::pdf::ZOOM_MAX]`（= 0.5–8.0）→ `frac ∈ [0, 1]`。
+/// 映射分两段，中点为字面量 `1.0`（100%＝滑条视觉中点 frac 0.5）：
+/// - 左半段 `[ZOOM_MIN, 1.0]` → `frac ∈ [0, 0.5]`：`0.5 * (z - MIN) / (1.0 - MIN)`；
+/// - 右半段 `[1.0, ZOOM_MAX]` → `frac ∈ [0.5, 1.0]`：`0.5 + 0.5 * (z - 1.0) / (MAX - 1.0)`。
+///
+/// round-trip 契约：`slider_frac_to_zoom(zoom_to_slider_frac(z)) ≈ z`（互为精确逆），
+/// 关键样例 `1.0 ↔ 0.5`、`0.5 ↔ 0`、`8.0 ↔ 1`。与 Ctrl+滚轮共享同一 zoom 源 → 双向同步不变。
+fn zoom_to_slider_frac(zoom: f32) -> f32 {
+    let z = zoom.clamp(config::pdf::ZOOM_MIN, config::pdf::ZOOM_MAX);
+    if z <= 1.0 {
+        0.5 * (z - config::pdf::ZOOM_MIN) / (1.0 - config::pdf::ZOOM_MIN)
+    } else {
+        0.5 + 0.5 * (z - 1.0) / (config::pdf::ZOOM_MAX - 1.0)
+    }
+}
+
+/// PDF「显示比例」滑条分数 → 缩放倍数（两段线性、100% 置中的逆映射）。
+///
+/// 值域：`frac ∈ [0, 1]` → `zoom ∈ [config::pdf::ZOOM_MIN, config::pdf::ZOOM_MAX]`。
+/// 与 [`zoom_to_slider_frac`] 互为精确逆；中点 `0.5`（滑条视觉中点）＝ 100%：
+/// - 左半段 `frac ∈ [0, 0.5]` → `[ZOOM_MIN, 1.0]`：`MIN + (f / 0.5) * (1.0 - MIN)`；
+/// - 右半段 `frac ∈ (0.5, 1.0]` → `(1.0, ZOOM_MAX]`：`1.0 + ((f - 0.5) / 0.5) * (MAX - 1.0)`。
+fn slider_frac_to_zoom(f: f32) -> f32 {
+    let f = f.clamp(0.0, 1.0);
+    if f <= 0.5 {
+        config::pdf::ZOOM_MIN + (f / 0.5) * (1.0 - config::pdf::ZOOM_MIN)
+    } else {
+        1.0 + ((f - 0.5) / 0.5) * (config::pdf::ZOOM_MAX - 1.0)
+    }
+}
+
 impl EditorApp {
     pub(super) fn render_status_bar(
         &mut self,
@@ -282,11 +315,24 @@ impl EditorApp {
                 format!("/ {total} 页"),
                 cx,
             ));
-            m = m.child(self.middle_text(
-                "status-pdf-zoom-pct",
-                format!("{:.0}%", pdf_zoom * 100.0),
-                cx,
-            ));
+            // 缩放% 文本固定宽 + 右对齐（editor find-count 先例 render.rs:1358-1364）：缩放% 位数变化
+            // （"80%" 3 字符 vs "120%" 4 字符，值域 [ZOOM_MIN=0.5, ZOOM_MAX=8.0] → 最大 "800%" 4 字符）
+            // 不得推动紧邻右侧的「显示比例」滑条——用户拖拽中 zoom 实时变 → 文本宽变 → 滑条左缘被
+            // 左右推 → 鼠标 x 在新几何下重映射 → 抽搐反馈（<100% 左移、>100% 右移）。固定宽（34px 容
+            // 得下 "800%"@12px + 两侧 px(2.) 内边距）右对齐 → 滑条左缘恒稳定。
+            m = m.child(
+                div()
+                    .debug_selector(|| "status-pdf-zoom-pct".into())
+                    .w(px(34.))
+                    .px(px(2.))
+                    .flex_shrink_0()
+                    .text_size(px(12.))
+                    .text_color(self.chip_text(cx))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(format!("{:.0}%", pdf_zoom * 100.0)),
+            );
             if !pdf_grid_on {
                 m = m.child(self.status_pdf_zoom_slider(pdf_zoom, cx));
             }
@@ -786,16 +832,14 @@ impl EditorApp {
         )
     }
 
-    /// 状态栏左侧「显示比例」滑条（PDF 阅读模式，`ui::Slider`，2026-11-20 从右区移入左区）：以
-    /// `[config::pdf::ZOOM_MIN, ZOOM_MAX]` 把当前缩放 `zoom` 归一化为显示值（与
-    /// Ctrl+滚轮共享同一 zoom 源 → 天然双向同步、中间区 zoom% 同源），`Immediate`
-    /// 每档 `set_zoom_abs`（viewer worker 防抖自担）。仅阅读模式挂载（网格总览隐藏：
+    /// 状态栏左侧「显示比例」滑条（PDF 阅读模式，`ui::Slider`，2026-11-20 从右区移入左区）：经
+    /// [`zoom_to_slider_frac`] 两段置中映射把当前缩放 `zoom` 归一化为显示值（**100% 落滑条视觉
+    /// 中点 frac 0.5**；与 Ctrl+滚轮共享同一 zoom 源 → 天然双向同步、中间区 zoom% 同源），
+    /// `Immediate` 每档 `set_zoom_abs`（viewer worker 防抖自担）。仅阅读模式挂载（网格总览隐藏：
     /// 网格有独立 grid_zoom，滑条只控单列阅读缩放）。颜色一律走 `ui::theme`（Slider
     /// 默认轨道 border / 填充 accent，禁硬编码）。
     fn status_pdf_zoom_slider(&self, zoom: f32, cx: &mut Context<Self>) -> gpui::Div {
-        let frac = ((zoom - config::pdf::ZOOM_MIN)
-            / (config::pdf::ZOOM_MAX - config::pdf::ZOOM_MIN))
-            .clamp(0.0, 1.0);
+        let frac = zoom_to_slider_frac(zoom);
         let owned = "status-pdf-zoom-slider".to_string();
         div()
             .debug_selector(move || owned.clone())
@@ -811,8 +855,9 @@ impl EditorApp {
             )
     }
 
-    /// 「显示比例」滑条值变更闭包：滑条分数 → `[ZOOM_MIN, ZOOM_MAX]` 绝对缩放并
-    /// `set_zoom_abs`（同目标早退由 viewer 内部兜底）。经 `cx.entity()` 捕获宿主实体，
+    /// 「显示比例」滑条值变更闭包：滑条分数 → [`slider_frac_to_zoom`] 两段置中逆映射
+    /// `[ZOOM_MIN, ZOOM_MAX]` 绝对缩放（frac 0.5 → 100%）并 `set_zoom_abs`（同目标早退由
+    /// viewer 内部兜底）。经 `cx.entity()` 捕获宿主实体，
     /// 每次取值从激活选项卡现取 PdfViewer（随选项卡搬迁即随动）。
     fn status_pdf_zoom_setter(
         &self,
@@ -823,8 +868,92 @@ impl EditorApp {
             let Some(viewer) = entity.read(app).active_pdf() else {
                 return;
             };
-            let zoom = config::pdf::ZOOM_MIN + f * (config::pdf::ZOOM_MAX - config::pdf::ZOOM_MIN);
+            let zoom = slider_frac_to_zoom(f);
             viewer.update(app, |v, cx| v.set_zoom_abs(zoom, cx));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{slider_frac_to_zoom, zoom_to_slider_frac};
+
+    const EPS: f32 = 1e-4;
+
+    /// 两端 → 滑动分数的两段线性映射表（0.5→0、1.0→0.5、8.0→1，并覆盖两段内采样 0.75/4.5）。
+    #[test]
+    fn zoom_to_frac_endpoints_and_midpoints() {
+        let cases = [
+            (0.5f32, 0.0f32),
+            (0.75f32, 0.25f32),
+            (1.0f32, 0.5f32),
+            (4.5f32, 0.75f32),
+            (8.0f32, 1.0f32),
+        ];
+        for (z, expect) in cases {
+            let got = zoom_to_slider_frac(z);
+            assert!(
+                (got - expect).abs() < EPS,
+                "zoom_to_slider_frac({z}) 应 ≈ {expect}，got {got}"
+            );
+        }
+    }
+
+    /// **判别式（K201）**：100% 必须落滑条视觉中点 frac 0.5。回旧整体线性 ⇒
+    /// `(1.0-0.5)/(8.0-0.5)≈0.0667 ≠ 0.5` → 红（贴最左，恰好是本批要修的回归）。
+    #[test]
+    fn zoom_100_percent_sits_at_slider_midpoint() {
+        let got = zoom_to_slider_frac(1.0);
+        assert!(
+            (got - 0.5).abs() < EPS,
+            "zoom 1.0（100%）应落滑条中点 frac≈0.5，got {got}（旧整体线性会得 ≈0.0667）"
+        );
+    }
+
+    /// 滑动分数 → 缩放的逆映射表（0→0.5、0.5→1.0、1→8.0，并覆盖两段内采样 0.25/0.75）。
+    #[test]
+    fn frac_to_zoom_endpoints_and_midpoints() {
+        let cases = [
+            (0.0f32, 0.5f32),
+            (0.25f32, 0.75f32),
+            (0.5f32, 1.0f32),
+            (0.75f32, 4.5f32),
+            (1.0f32, 8.0f32),
+        ];
+        for (f, expect) in cases {
+            let got = slider_frac_to_zoom(f);
+            assert!(
+                (got - expect).abs() < EPS,
+                "slider_frac_to_zoom({f}) 应 ≈ {expect}，got {got}"
+            );
+        }
+    }
+
+    /// round-trip 契约：两函数互为精确逆（zoom→frac→zoom / frac→zoom→frac）。
+    #[test]
+    fn round_trip_is_exact_inverse() {
+        for z in [0.5f32, 0.8, 1.0, 2.0, 8.0] {
+            let back = slider_frac_to_zoom(zoom_to_slider_frac(z));
+            assert!(
+                (back - z).abs() < EPS,
+                "frac→zoom(zoom→frac({z})) 应 ≈ {z}，got {back}"
+            );
+        }
+        for f in [0.0f32, 0.25, 0.5, 0.75, 1.0] {
+            let back = zoom_to_slider_frac(slider_frac_to_zoom(f));
+            assert!(
+                (back - f).abs() < EPS,
+                "zoom→frac(frac→zoom({f})) 应 ≈ {f}，got {back}"
+            );
+        }
+    }
+
+    /// 越界 clamp：zoom / frac 出值域分别收敛到端点。
+    #[test]
+    fn out_of_range_clamps_to_endpoints() {
+        assert_eq!(zoom_to_slider_frac(0.1), 0.0);
+        assert_eq!(zoom_to_slider_frac(9.0), 1.0);
+        assert_eq!(slider_frac_to_zoom(-0.2), 0.5);
+        assert_eq!(slider_frac_to_zoom(1.3), 8.0);
     }
 }

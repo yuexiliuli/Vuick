@@ -292,7 +292,13 @@ impl CodeEditor {
 
     /// 同词高亮（word highlight）的**行内层**：对**当前可见逻辑行**（`row`）现扫该词的
     /// 整词 run，再切成落在本行 `[rel_start, rel_end)` 窗口（0 = 行首；wrap 的段窗口）内的
-    /// 片段，聚焦 range（== pin 的 focus）用「聚焦色」、其余相同词用「peer 色」。
+    /// 片段。**两分支**（2026-12-08 用户三连决策）：
+    /// - 选区坍缩 = **完全现状**：聚焦 range（== pin 的 focus）用「聚焦色」、其余相同词用
+    ///   「peer 色」（都按 `mode` 取色对）。
+    /// - 非空选区 = **三档片段镜像**：片段定位 = 锚词词内相对字节镜像到每个相同词同相对
+    ///   位置；三档颜色统一一套、不随 mode——0 档整词基础 `click_peer_bg`（暗）、1 档
+    ///   其它词选中片段 `click_bg`（亮）、2 档锚词选中片段 = 选区色（`merge_highlights`
+    ///   选区路径上色，此处跳过该片段）。
     ///
     /// 改型（2026-12-07 用户性能裁定）：**无全文扫描**。数据来源 = 「本行即时扫」，不再是
     /// 「全文缓存 ranges → 行切片」——每帧 O(可见逻辑行字节总和)、与文档规模无关。按**逻辑
@@ -344,6 +350,53 @@ impl CodeEditor {
             WordHlMode::Single => (self.word_hl_click_bg, self.word_hl_click_peer_bg),
             WordHlMode::Double => (self.word_hl_dbl_bg, self.word_hl_dbl_peer_bg),
         };
+        // —— 非空选区：三档片段镜像（2026-12-08 用户三连决策）——
+        // 片段定位 = **词内相对位置镜像**：锚词里选中 x..y 字节，其它相同词亮各自 x..y
+        // 字节。三档颜色统一一套、**不随 mode**：0 档整词基础 `click_peer_bg`（暗
+        // #182D36）、1 档其它词选中片段 `click_bg`（亮 #253A42）、2 档锚词选中片段 =
+        // 选区色（`merge_highlights` 的选区路径上色，word 层跳过该片段）。坍缩分支（下方
+        // 现有循环）原样保留 = 完全现状（focus/peer 整词按 mode）。
+        let sel = self.selection.range();
+        if sel.start != sel.end {
+            let flen = wh.focus.end - wh.focus.start;
+            // 锚词词内相对片段（clamp 到词长内）。
+            let rs = sel.start.saturating_sub(wh.focus.start).min(flen);
+            let re = sel.end.saturating_sub(wh.focus.start).min(flen);
+            let base_c = self.word_hl_click_peer_bg;
+            let slice_c = self.word_hl_click_bg;
+            let mut layers: Vec<(Range<usize>, Hsla)> = Vec::new();
+            for r in matches.iter() {
+                // 行/段窗口裁剪（行内相对 → 窗口相对），与坍缩分支同一口径。
+                let s0 = r.start.max(rel_start);
+                let e0 = r.end.min(rel_end);
+                if e0 <= s0 {
+                    continue;
+                }
+                // 本 occurrence 的镜像片段区间（词内相对 rs/re 平移、clamp 到词界）。
+                let rs_a = (r.start + rs).min(r.end);
+                let re_a = (r.start + re).min(r.end);
+                let is_anchor = Some(r) == focus_rel.as_ref();
+                // 前段 [s0, rs_a) → 0 档整词基础。
+                let lo = s0;
+                let hi = rs_a.min(e0);
+                if hi > lo {
+                    layers.push((lo - rel_start..hi - rel_start, base_c));
+                }
+                // 中段 [rs_a, re_a) → 1 档（仅其它词产层；锚词片段由选区色 2 档接管，跳过）。
+                let lo = rs_a.max(s0);
+                let hi = re_a.min(e0);
+                if hi > lo && !is_anchor {
+                    layers.push((lo - rel_start..hi - rel_start, slice_c));
+                }
+                // 后段 [re_a, e0) → 0 档整词基础。
+                let lo = re_a.max(s0);
+                let hi = e0;
+                if hi > lo {
+                    layers.push((lo - rel_start..hi - rel_start, base_c));
+                }
+            }
+            return layers;
+        }
         let mut layers: Vec<(Range<usize>, Hsla)> = Vec::new();
         for r in matches.iter() {
             // 段/行窗口裁剪（行内相对 → 窗口相对）。
@@ -361,8 +414,10 @@ impl CodeEditor {
     /// 选区合并层（动态，不入缓存）：选区坍缩且**本行无同词层**返回 `None`（直接用缓存
     /// 的无选区合并结果，滚动帧零分配零合并）；选区活动 / 有同词层返回本帧动态合并——
     /// `merge_highlights` 输入用缓存的 raw runs，主题底色 `sel_bg` 用当前值。选区/IME
-    /// 组合变化绝不被旧缓存吞掉。**同词层盖过选区底**（双击聚焦词 `#255f78` 压掉淡蓝
-    /// 选区底的机制，见 `merge_highlights` 的 word 层后置覆盖）。
+    /// 组合变化绝不被旧缓存吞掉。**word 层恒渲染**（2026-12-08 用户三连决策：坍缩=现状
+    /// focus/peer 整词；非空选区=三档片段镜像——锚片段选区色 2 档、peer 片段 1 档、整词
+    /// 基础 0 档，`row_word_layers` 按分支产出）；`merge_highlights` 内 word 层不盖过
+    /// 选区底，见 render.rs。
     fn row_highlight_override(
         &mut self,
         row: usize,
@@ -371,6 +426,9 @@ impl CodeEditor {
         let line_start = self.buffer.line_start(row);
         let line_end = self.buffer.line_end(row);
         let line_len = line_end.saturating_sub(line_start);
+        // 2026-12-08 用户三连决策：word 层恒渲染——坍缩走现状 focus/peer 整词、非空选区
+        // 走三档片段镜像（`row_word_layers` 内分支）；`merge_highlights` 内 word 层不盖过
+        // 选区底（拖选局部显示选区色、词未选中部分与别处同词保留同词底色）。
         let word_layers = self.row_word_layers(row, line_start, line_end, 0, line_len);
         if self.selection.is_collapsed() && word_layers.is_empty() {
             return None;
@@ -403,6 +461,7 @@ impl CodeEditor {
     ) -> Option<Vec<(Range<usize>, HighlightStyle)>> {
         let line_start = self.buffer.line_start(logical);
         let line_end = self.buffer.line_end(logical);
+        // 2026-12-08 用户三连决策：word 层恒渲染（同 [`Self::row_highlight_override`]）。
         let word_layers = self.row_word_layers(logical, line_start, line_end, seg.start, seg.end);
         if self.selection.is_collapsed() && word_layers.is_empty() {
             return None;

@@ -2814,7 +2814,9 @@ fn mouse_drag_selects_across_rows_rust_vs_plain(cx: &mut TestAppContext) {
 
 // ---------------------------------------------------------------------------
 // 单击/双击同词高亮（word highlight，2026-12-07）：单击词 → 该词与可见区其它相同词
-// 一起高亮并定格；双击词 → 聚焦词 #255f78 取代淡蓝选区底；点空白/标点/三击 → 清除。
+// 一起高亮并定格；双击词 → 钉 Double（2026-12-08 二轮决策终态：同词高亮**恒亮且不盖过
+// 选区底**——选词整体在选区内显示普通选区色、词未选中部分与同行其它相同词保留同词
+// 底色）；点空白/标点/三击 → 清除。
 // 按用户性能裁定改型：**只对当前可见逻辑行逐行即时扫**（O(可见字节)/帧、与文档规模
 // 无关，无全文扫描、无 200k 行门限；详见 `row_word_layers`）。
 // ---------------------------------------------------------------------------
@@ -2877,8 +2879,13 @@ fn word_hl_single_click_paints_focus_and_peers(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn word_hl_double_click_replaces_selection_bg(cx: &mut TestAppContext) {
-    // 双击词 → 聚焦词底色 = #255f78（**取代**淡蓝选区底）、其它相同词 = #1e4352。
+fn word_hl_double_click_selection_visible_peers_remain(cx: &mut TestAppContext) {
+    // 2026-12-08 用户三连决策：双击 = 选整词 → 片段=整词 → 锚词整词选区色（2 档，merge
+    // 选区路径上色，word 层跳过该片段）、其它相同词整词 1 档 #253a42（片段=整词）。pin
+    // （Double）仍钉住，选区仍是真选区 [0,3)（可复制/撤销语义不变）。统一三档模型下
+    // 颜色**不随 mode**——Double 变休眠引用但 enum/token 保留。
+    // 判别式（K201/K173）：回本轮前实现（非空选区恒渲染、peer 整词 Double peer #1e4352）
+    // → [4,7) 非 #253a42 → 红；回更早「非空选区隐藏 word 层」→ [4,7) 无段 → 红。
     let text = "foo foo";
     let (host, cx) = open(cx, text);
     focus(&host, cx);
@@ -2890,27 +2897,91 @@ fn word_hl_double_click_replaces_selection_bg(cx: &mut TestAppContext) {
     });
     simulate_multi_click(&mut *cx, point(x, y), 2);
     settle(cx);
-    let rows = word_hl_rows(&host, cx, 0, 0);
-    let focus_c: gpui::Hsla = gpui::rgb(0x255f78).into();
-    let peer_c: gpui::Hsla = gpui::rgb(0x1e4352).into();
-    let r0 = &rows[0].1;
-    assert!(
-        r0.iter().any(|(r, s)| r.start == 0 && r.end == 3 && s.background_color == Some(focus_c)),
-        "双击聚焦词应 #255f78（取代选区底）: {r0:?}"
+    // pin 仍在（模式 = Double），选区仍是 [0,3)。
+    let mode = cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_mode());
+    assert_eq!(
+        mode,
+        Some(crate::editor::view::WordHlMode::Double),
+        "双击仍钉 Double"
     );
-    assert!(
-        r0.iter().any(|(r, s)| r.start == 4 && r.end == 7 && s.background_color == Some(peer_c)),
-        "双击同词 peer 应 #1e4352: {r0:?}"
-    );
-    // 判别：聚焦词底色是 word 色而非主题选区底色（选区色 = 半透明蓝译 Hsla）。
-    let sel_bg: gpui::Hsla = cx.update(|_, cx| host.read(cx).ed.read(cx).test_sel_and_fold_bg().0);
-    assert!(
-        !r0.iter().any(|(r, s)| r.start == 0 && r.end == 3 && s.background_color == Some(sel_bg)),
-        "聚焦词底色应是 word 色而非选区色（取代语义）: {r0:?}"
-    );
-    // 选区仍是真选区（可复制/撤销的既有语义不被波及）。
     let sel = editor_selection(&host, cx);
     assert_eq!(sel.range(), 0..3, "双击选区仍是 [0,3)");
+    // 渲染三档（双击=选整词 → 片段=整词）：[0,3) = 主题选区色（2 档，merge 选区路径
+    // 上色，word 层跳过锚词整词）；同行其它相同词 [4,7) = 1 档 #253a42（片段=整词）。
+    let rows = word_hl_rows(&host, cx, 0, 0);
+    let sel_bg: gpui::Hsla = cx.update(|_, cx| host.read(cx).ed.read(cx).test_sel_and_fold_bg().0);
+    let t1_c: gpui::Hsla = gpui::rgb(0x253a42).into();
+    let r0 = &rows[0].1;
+    assert!(
+        r0.iter().any(|(r, s)| r.start == 0 && r.end == 3 && s.background_color == Some(sel_bg)),
+        "[0,3) 应带选区色（2 档整词）：{r0:?}"
+    );
+    assert!(
+        r0.iter().any(|(r, s)| r.start == 4 && r.end == 7 && s.background_color == Some(t1_c)),
+        "同行其它相同词 [4,7) 应带 1 档 #253a42（整词=片段整词）: {r0:?}"
+    );
+}
+
+#[gpui::test]
+fn word_hl_drag_partial_selection_keeps_partial_highlight(cx: &mut TestAppContext) {
+    // 2026-12-08 用户三连决策：**片段定位 = 词内相对位置镜像**——锚词里选中 x..y 字节，
+    // 其它相同词亮各自 x..y 字节；**三档颜色统一一套** = 0 档整词基础 click_peer #182D36、
+    // 1 档其它词选中片段 click #253A42、2 档锚词选中片段选区色（merge 选区路径上色，
+    // word 层跳过该片段）；单击/双击不再细分。拖选首 foo [1,3) 的行 0 期望段：
+    // [0,1)==#182D36（0 档锚前缀）、[1,3)==选区色（2 档）、[4,5)==#182D36（0 档 peer
+    // 前缀）、[5,7)==#253A42（1 档 peer 片段「oo」）、bar [8,11) 无段。
+    // 判别式（K201/K173）：回本轮前实现（无选区三档分支，锚词整词 #253a42 / peer 整词
+    // #182d36）→ [0,1) 非 #182d36 / 无独立 [5,7) #253a42 → 红；回更早「word 后置盖
+    // 选区底」→ [1,3) 被 #253a42 盖住 → sel_bg 断言红。
+    let text = "foo foo bar";
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    // 首个「foo」内部拖选 [1,3)（mousedown 于字节 1 界、拖到字节 3 界、up）。
+    let x1 = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, 1))
+    });
+    let x2 = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, 3))
+    });
+    let y = px(lh * 0.5);
+    let mods = Modifiers::default();
+    cx.simulate_mouse_move(point(x1, y), MouseButton::Left, mods);
+    cx.simulate_mouse_down(point(x1, y), MouseButton::Left, mods);
+    cx.simulate_mouse_move(point(x2, y), MouseButton::Left, mods);
+    cx.simulate_mouse_up(point(x2, y), MouseButton::Left, mods);
+    settle(cx);
+    // 选区应是**局部** [1,3)（逐字符，无词吸附）。
+    let sel = editor_selection(&host, cx);
+    assert_eq!(sel.range(), 1..3, "拖选一局部应呈 [1,3)，非整词 [0,3): sel={sel:?}");
+    // 渲染三档（用户三连决策）：行 0 段——[0,1)=0 档锚前缀、[1,3)=2 档选区色、[4,5)=
+    // 0 档 peer 前缀、[5,7)=1 档 peer 片段（词内相对镜像）；bar [8,11) 无任何段。
+    let rows = word_hl_rows(&host, cx, 0, 0);
+    let t0_c: gpui::Hsla = gpui::rgb(0x182d36).into();
+    let t1_c: gpui::Hsla = gpui::rgb(0x253a42).into();
+    let r0 = &rows[0].1;
+    let sel_bg: gpui::Hsla = cx.update(|_, cx| host.read(cx).ed.read(cx).test_sel_and_fold_bg().0);
+    assert!(
+        r0.iter().any(|(r, s)| r.start == 1 && r.end == 3 && s.background_color == Some(sel_bg)),
+        "锚词选中片段 [1,3) 应带选区色（2 档）: {r0:?}"
+    );
+    assert!(
+        r0.iter().any(|(r, s)| r.start == 0 && r.end == 1 && s.background_color == Some(t0_c)),
+        "锚词未选中前缀 [0,1) 应带 0 档基础 #182d36: {r0:?}"
+    );
+    assert!(
+        r0.iter().any(|(r, s)| r.start == 4 && r.end == 5 && s.background_color == Some(t0_c)),
+        "peer 词未选中前缀 [4,5) 应带 0 档基础 #182d36: {r0:?}"
+    );
+    assert!(
+        r0.iter().any(|(r, s)| r.start == 5 && r.end == 7 && s.background_color == Some(t1_c)),
+        "peer 词镜像片段 [5,7) 应带 1 档 #253a42: {r0:?}"
+    );
+    assert!(
+        !r0.iter().any(|(r, _)| r.start == 8 && r.end == 11),
+        "非该词（bar）不应产生任何段: {r0:?}"
+    );
 }
 
 #[gpui::test]

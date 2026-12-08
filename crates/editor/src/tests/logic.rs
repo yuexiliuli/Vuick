@@ -1117,11 +1117,11 @@ fn merge_highlights_keeps_selection_within_line_and_non_overlapping() {
     assert!(!plain.is_empty(), "无选区也应有语法段");
 }
 
-/// 同词高亮（word highlight）合并层纯函数判别式：`merge_highlights` 新增的 word 层
-/// **盖过选区底**（双击聚焦词 `#255f78` 压掉淡蓝选区底机制）、peer 层独立染色，且
-/// 空层 = 旧行为（无色）。
+/// 同词高亮（word highlight）合并层纯函数判别式：`merge_highlights` 的 word 层**不盖过
+/// 选区底**（2026-12-08 用户决策：选中单元保留选区色、词未选中部分与 peer 保留同词底色）、
+/// peer 层独立染色，且空层 = 旧行为（无色）。
 #[test]
-fn merge_highlights_word_layers_override_selection_and_paint_peers() {
+fn merge_highlights_word_layers_keep_selection_color_paint_peers() {
     use gpui::HighlightStyle;
 
     // 无语法段（runs 空）→ 输出纯 = 选区/word 层合并，便于精确断言区间→色映射。
@@ -1134,24 +1134,25 @@ fn merge_highlights_word_layers_override_selection_and_paint_peers() {
     let layers = [(0..3, focus_bg), (8..11, peer_bg)];
     let merged = crate::editor::view::merge_highlights(&runs, Some(sel.clone()), sel_bg, &layers);
 
-    // 聚焦层 [0,3) 整段 = word 聚焦色（word 盖过选区的 [2,3) 部分）。
+    // 聚焦层 [0,3) 仅 [0,2) 段染 word 聚焦色（与选区 [2,6) 交叠的 [2,3) 被选区色接管，
+    // word 层不盖过选区底）。
     let focus_covered: usize = merged
         .iter()
         .filter(|(_, s)| s.background_color == Some(focus_bg))
         .map(|(r, _)| r.end.saturating_sub(r.start))
         .sum();
     assert_eq!(
-        focus_covered, 3,
-        "聚焦层 0..3 整段 word 色（盖过选区）: {merged:?}"
+        focus_covered, 2,
+        "聚焦层仅 [0,2)（选区 [2,6) 内选中部分被选区色接管）: {merged:?}"
     );
 
-    // 选区 [3,6) 未被 word 覆盖部分 = 原选区底色（word 层后置、只覆盖其区间）。
+    // 选区 [2,6) **整段** = 原选区底色（word 层不盖选区底，含与聚焦层交叠的 [2,3)）。
     let sel_covered: usize = merged
         .iter()
         .filter(|(_, s)| s.background_color == Some(sel_bg))
         .map(|(r, _)| r.end.saturating_sub(r.start))
         .sum();
-    assert_eq!(sel_covered, 3, "选区 3..6 未覆盖段保持选区色: {merged:?}");
+    assert_eq!(sel_covered, 4, "选区 2..6 整段保持选区色: {merged:?}");
 
     // peer 层 [8,11) = peer 色。
     let peer_covered: usize = merged
