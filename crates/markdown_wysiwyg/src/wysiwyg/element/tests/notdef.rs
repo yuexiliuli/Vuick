@@ -106,6 +106,7 @@ fn layout_has_notdef_flags_missing_glyph() {
                 })
                 .collect(),
         }],
+        ..Default::default()
     };
     assert!(!layout_has_notdef(&mk(&[])));
     assert!(!layout_has_notdef(&mk(&[1, 2, 3])));

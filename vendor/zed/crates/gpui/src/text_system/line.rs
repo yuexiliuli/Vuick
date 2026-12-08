@@ -102,6 +102,8 @@ impl ShapedLine {
             descent: layout.descent,
             runs: layout.runs.clone(),
             len,
+            // 机械编译占位：len 覆盖不传递 tab 盒（tab 命中语义不在本改动范围）。
+            tab_stops: Vec::new(),
         });
         self
     }
@@ -369,6 +371,8 @@ impl<'a> ShapedLineCursor<'a> {
                 descent: self.line.layout.descent,
                 runs,
                 len: byte_index - previous_index,
+                // 机械编译占位：切片不传递 tab 盒（tab 命中语义不在本改动范围）。
+                tab_stops: Vec::new(),
             }),
             text: SharedString::new(&self.line.text[previous_index..byte_index]),
             decoration_runs: decorations,
@@ -790,6 +794,61 @@ fn paint_line(
     })
 }
 
+/// fork: tab 制表位可视盒事件（用户授权延续，2026-12-08）。
+///
+/// 背景高亮绘制（`paint_line_background`）只按「有 glyph 的字符」推进样式段：tab 无
+/// glyph，若某装饰段的起点是 tab（或整段是 tab），该段背景永远画不出来——复制的 tab
+/// 文本选中后不高亮。把每个 tab 盒起点也当作一个绘制事件（x=盒左缘、index=tab 字节
+/// 下标、glyph=None）混入 glyph 事件流，绘制 walk 照旧推进样式/背景。
+#[derive(Clone, Copy, Debug)]
+struct LineDrawEvent {
+    x: Pixels,
+    index: usize,
+    glyph: Option<(usize, usize)>,
+}
+
+/// 行内「绘制事件」流：glyph 起点 ∪ tab 盒起点，按字节下标（等价按 x）升序。
+/// glyph 跨多 run 仍按文本序；tab 盒仅发起点（盒右缘由后续事件/行尾承接背景）。
+/// tabless 行产出与旧 glyph 流完全相同的序列（零行为变化），含 tab 行则在两 glyph
+/// 间插入盒起点事件。
+/// 用内联 SmallVec（典型行事件数 < 48）→ 逐帧逐行绘制不产生堆分配（热路径）。
+fn line_draw_events(layout: &LineLayout) -> SmallVec<[LineDrawEvent; 48]> {
+    let mut events = SmallVec::with_capacity(
+        layout.runs.iter().map(|r| r.glyphs.len()).sum::<usize>() + layout.tab_stops.len(),
+    );
+    let mut tab_iter = layout.tab_stops.iter().peekable();
+    for (run_ix, run) in layout.runs.iter().enumerate() {
+        for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
+            // 先落「该 glyph 之前、字节下标小于它」的 tab 盒（两序列都已升序）。
+            while let Some(tab) = tab_iter.peek() {
+                if tab.index >= glyph.index {
+                    break;
+                }
+                events.push(LineDrawEvent {
+                    x: tab.start,
+                    index: tab.index,
+                    glyph: None,
+                });
+                tab_iter.next();
+            }
+            events.push(LineDrawEvent {
+                x: glyph.position.x,
+                index: glyph.index,
+                glyph: Some((run_ix, glyph_ix)),
+            });
+        }
+    }
+    // 行尾 tab（无后继 glyph）补在末尾。
+    for tab in tab_iter {
+        events.push(LineDrawEvent {
+            x: tab.start,
+            index: tab.index,
+            glyph: None,
+        });
+    }
+    events
+}
+
 fn paint_line_background(
     origin: Point<Pixels>,
     layout: &LineLayout,
@@ -828,15 +887,27 @@ fn paint_line_background(
         );
         let mut prev_glyph_position = Point::default();
         let mut max_glyph_size = size(px(0.), px(0.));
-        for (run_ix, run) in layout.runs.iter().enumerate() {
-            max_glyph_size = text_system.bounding_box(run.font_id, layout.font_size).size;
+        let mut last_run_ix = None as Option<usize>;
+        // fork: 统一遍历「glyph ∪ tab 盒起点」事件流（see line_draw_events）。tabless
+        // 行事件序列与旧 glyph 流逐项一致 → 行为不变；tab 事件让「段起点在 tab 的
+        // 背景装饰」得以起止（选中 tab 的高亮可见）。
+        for event in line_draw_events(layout) {
+            let event_x = event.x;
+            let event_index = event.index;
+            glyph_origin.x += event_x - prev_glyph_position.x;
 
-            for (glyph_ix, glyph) in run.glyphs.iter().enumerate() {
-                glyph_origin.x += glyph.position.x - prev_glyph_position.x;
+            if let Some((run_ix, glyph_ix)) = event.glyph {
+                if last_run_ix != Some(run_ix) {
+                    max_glyph_size =
+                        text_system.bounding_box(layout.runs[run_ix].font_id, layout.font_size)
+                            .size;
+                    last_run_ix = Some(run_ix);
+                }
 
                 if wraps.peek() == Some(&&WrapBoundary { run_ix, glyph_ix }) {
                     wraps.next();
-                    if let Some((background_origin, background_color)) = current_background.as_mut()
+                    if let Some((background_origin, background_color)) =
+                        current_background.as_mut()
                     {
                         if glyph_origin.x == background_origin.x {
                             background_origin.x -= max_glyph_size.width.half()
@@ -848,7 +919,7 @@ fn paint_line_background(
                             },
                             *background_color,
                         ));
-                        if glyph.index < run_end {
+                        if event_index < run_end {
                             background_origin.x = origin.x;
                             background_origin.y += line_height;
                         } else {
@@ -859,60 +930,60 @@ fn paint_line_background(
                     glyph_origin.x = aligned_origin_x(
                         origin,
                         align_width.unwrap_or(layout.width),
-                        glyph.position.x,
+                        event_x,
                         &align,
                         layout,
                         wraps.peek(),
                     );
                     glyph_origin.y += line_height;
                 }
-                prev_glyph_position = glyph.position;
+            }
+            prev_glyph_position = point(event_x, prev_glyph_position.y);
 
-                let mut finished_background: Option<(Point<Pixels>, Hsla)> = None;
-                if glyph.index >= run_end {
-                    let mut style_run = decoration_runs.next();
+            let mut finished_background: Option<(Point<Pixels>, Hsla)> = None;
+            if event_index >= run_end {
+                let mut style_run = decoration_runs.next();
 
-                    // ignore style runs that apply to a partial glyph
-                    while let Some(run) = style_run {
-                        if glyph.index < run_end + (run.len as usize) {
-                            break;
-                        }
-                        run_end += run.len as usize;
-                        style_run = decoration_runs.next();
+                // ignore style runs that apply to a partial glyph
+                while let Some(run) = style_run {
+                    if event_index < run_end + (run.len as usize) {
+                        break;
                     }
+                    run_end += run.len as usize;
+                    style_run = decoration_runs.next();
+                }
 
-                    if let Some(style_run) = style_run {
-                        if let Some((_, background_color)) = &mut current_background
-                            && style_run.background_color.as_ref() != Some(background_color)
-                        {
-                            finished_background = current_background.take();
-                        }
-                        if let Some(run_background) = style_run.background_color {
-                            current_background.get_or_insert((
-                                point(glyph_origin.x, glyph_origin.y),
-                                run_background,
-                            ));
-                        }
-                        run_end += style_run.len as usize;
-                    } else {
-                        run_end = layout.len;
+                if let Some(style_run) = style_run {
+                    if let Some((_, background_color)) = &mut current_background
+                        && style_run.background_color.as_ref() != Some(background_color)
+                    {
                         finished_background = current_background.take();
                     }
+                    if let Some(run_background) = style_run.background_color {
+                        current_background.get_or_insert((
+                            point(glyph_origin.x, glyph_origin.y),
+                            run_background,
+                        ));
+                    }
+                    run_end += style_run.len as usize;
+                } else {
+                    run_end = layout.len;
+                    finished_background = current_background.take();
                 }
+            }
 
-                if let Some((mut background_origin, background_color)) = finished_background {
-                    let mut width = glyph_origin.x - background_origin.x;
-                    if background_origin.x == glyph_origin.x {
-                        background_origin.x -= max_glyph_size.width.half();
-                    };
-                    window.paint_quad(fill(
-                        Bounds {
-                            origin: background_origin,
-                            size: size(width, line_height),
-                        },
-                        background_color,
-                    ));
-                }
+            if let Some((mut background_origin, background_color)) = finished_background {
+                let mut width = glyph_origin.x - background_origin.x;
+                if background_origin.x == glyph_origin.x {
+                    background_origin.x -= max_glyph_size.width.half();
+                };
+                window.paint_quad(fill(
+                    Bounds {
+                        origin: background_origin,
+                        size: size(width, line_height),
+                    },
+                    background_color,
+                ));
             }
         }
 
@@ -1013,7 +1084,7 @@ mod tests {
     use super::*;
     use crate::{
         AppContext as _, Context, FontId, GlyphId, IntoElement, Render, ShapedGlyph, ShapedRun,
-        Styled, TestAppContext, TextRun, Underline, canvas, font, hsla,
+        Styled, TabStop, TestAppContext, TextRun, Underline, canvas, font, hsla,
     };
     use std::rc::Rc;
 
@@ -1046,10 +1117,85 @@ mod tests {
                     glyphs: shaped_glyphs,
                 }],
                 len: text.len(),
+                // 测试夹具：无 tab，占位空。
+                tab_stops: Vec::new(),
             }),
             text: SharedString::new(text),
             decoration_runs: SmallVec::from(decorations.to_vec()),
         }
+    }
+
+    #[test]
+    fn test_line_draw_events_merges_tab_boxes() {
+        let glyph = |i: usize, x: f32| ShapedGlyph {
+            id: GlyphId(0),
+            position: point(px(x), px(0.)),
+            index: i,
+            is_emoji: false,
+        };
+        let layout = LineLayout {
+            font_size: px(16.),
+            width: px(44.0),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: vec![glyph(0, 0.0), glyph(2, 35.2)],
+            }],
+            len: 3,
+            tab_stops: vec![TabStop {
+                index: 1,
+                start: px(8.8),
+                end: px(35.2),
+            }],
+        };
+
+        let events = line_draw_events(&layout);
+        assert_eq!(events.len(), 3);
+        // a（glyph，run0/glyph0）
+        assert_eq!(events[0].index, 0);
+        assert_eq!(events[0].x, px(0.));
+        assert_eq!(events[0].glyph, Some((0, 0)));
+        // tab 盒起点（无 glyph）：index=1、x=盒左缘 8.8
+        assert_eq!(events[1].index, 1);
+        assert_eq!(events[1].x, px(8.8));
+        assert_eq!(events[1].glyph, None);
+        // b（glyph，run0/glyph1）
+        assert_eq!(events[2].index, 2);
+        assert_eq!(events[2].x, px(35.2));
+        assert_eq!(events[2].glyph, Some((0, 1)));
+
+        // tabless 行：事件序列与旧 glyph 流逐项一致（a→b 各一事件）。
+        let plain = make_shaped_line("ab", &[(0, 0.), (1, 8.8)], 17.6, &[]);
+        let events = line_draw_events(&plain.layout);
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0].glyph, Some((0, 0)));
+        assert_eq!(events[1].glyph, Some((0, 1)));
+
+        // 行尾 tab（盒起点排在末尾，其后仍按文本序的 glyph）。
+        let tab_tail = LineLayout {
+            font_size: px(16.),
+            width: px(35.2),
+            ascent: px(12.),
+            descent: px(4.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: vec![glyph(0, 0.0), glyph(2, 8.8), glyph(3, 17.6)],
+            }],
+            len: 4,
+            tab_stops: vec![TabStop {
+                index: 1,
+                start: px(8.8),
+                end: px(35.2),
+            }],
+        };
+        let events = line_draw_events(&tab_tail);
+        assert_eq!(events.len(), 4);
+        assert_eq!(events[0].glyph, Some((0, 0)));
+        assert_eq!(events[1].glyph, None);
+        assert_eq!(events[1].index, 1);
+        assert_eq!(events[2].glyph, Some((0, 1)));
+        assert_eq!(events[3].glyph, Some((0, 2)));
     }
 
     #[test]
@@ -1536,6 +1682,8 @@ mod tests {
                     },
                 ],
                 len: 6,
+                // 测试夹具：无 tab，占位空。
+                tab_stops: Vec::new(),
             }),
             text: "abcdef".into(),
             decoration_runs: SmallVec::new(),
@@ -1708,6 +1856,8 @@ mod tests {
             descent: layout.descent,
             runs,
             len: layout.len,
+            // 测试夹具：零/非零前移统一无 tab，占位空。
+            tab_stops: Vec::new(),
         });
         line
     }
@@ -1776,6 +1926,8 @@ mod tests {
                     },
                 ],
                 len: 10,
+                // 测试夹具：无 tab，占位空。
+                tab_stops: Vec::new(),
             }),
             text: "a😀bcdef".into(),
             decoration_runs: SmallVec::new(),

@@ -1,5 +1,12 @@
 #![allow(clippy::needless_borrow)] // vendored zed 上游原样，压 style 告警，不改逻辑
 
+// fork: tab 制表位展开（用户授权，2026-12-08）。
+// Windows 生产字形 DirectWrite 对 `\t` 给出 0 advance，且自写 TextRenderer 的
+// DrawGlyphRun 只累加 glyph advance、忽略 DirectWrite 传入的 baselineoriginx →
+// 整形返回后按真实制表位（tab_size × 空格宽）重排 glyph.x 并扩展行宽，一处修复
+// 编辑器/预览/状态栏所有文本面。实现见 expand_tab_stops_in_layout 与
+// DirectWriteTextSystem::layout_line（字段 DirectWriteTextSystem::tab_size）。
+
 use std::{
     borrow::Cow,
     ffi::{c_uint, c_void},
@@ -40,6 +47,10 @@ struct FontInfo {
 pub(crate) struct DirectWriteTextSystem {
     components: DirectWriteComponents,
     state: RwLock<DirectWriteState>,
+    // fork: tab 制表位展开（用户授权，2026-12-08）。
+    // 每档制表位宽度 = tab_size × 空格宽；默认 4（对齐编辑器 Tab→4 空格的语义）。
+    // pub(crate) 供测试/上层读取（当前不做可配置 UI 管线，只留内部字段）。
+    pub(crate) tab_size: u32,
 }
 
 struct DirectWriteComponents {
@@ -211,6 +222,8 @@ impl DirectWriteTextSystem {
 
         Ok(Self {
             components,
+            // fork: tab 制表位展开（用户授权，2026-12-08），默认 4 列。
+            tab_size: 4,
             state: RwLock::new(DirectWriteState {
                 gpu_state,
                 system_font_collection,
@@ -289,14 +302,39 @@ impl PlatformTextSystem for DirectWriteTextSystem {
     }
 
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
-        self.state
+        let mut layout = self
+            .state
             .write()
             .layout_line(&self.components, text, font_size, runs)
             .log_err()
             .unwrap_or(LineLayout {
                 font_size,
                 ..Default::default()
-            })
+            });
+
+        // fork: tab 制表位展开（用户授权，2026-12-08）。DirectWrite 对 `\t` 给 0
+        // advance 且 TextRenderer_Impl 不补笔，整形后按真实制表位重排整行 glyph。
+        if !runs.is_empty() && text.contains('\t') {
+            // 空格宽复用同一内层 DirectWriteState::layout_line（同为真 DirectWrite
+            // 整形路径，含权重/字号缩放），并取首 run 字体——与行首字形同度量体系；
+            // 失败时按 0.0 处理=跳过展开，回到现状，安全。
+            // 注意这里与 add_fonts 同款「state 与 &self.components 分字段借用」姿势。
+            let space_advance = self
+                .state
+                .write()
+                .layout_line(&self.components, " ", font_size, &[FontRun {
+                    len: 1,
+                    font_id: runs[0].font_id,
+                }])
+                .map(|l| l.width.as_f32())
+                .unwrap_or(0.0);
+            if space_advance > 0.0 {
+                let tab_advance = self.tab_size as f32 * space_advance;
+                expand_tab_stops_in_layout(&mut layout, text, tab_advance);
+            }
+        }
+
+        layout
     }
 
     fn recommended_rendering_mode(
@@ -310,6 +348,92 @@ impl PlatformTextSystem for DirectWriteTextSystem {
             TextRenderingMode::Grayscale
         }
     }
+}
+
+/// 制表位展开纯函数（可单测，禁 unsafe）。
+///
+/// DirectWrite 对 `\t` 给 0 advance，glyph 全挤在 tab 的 0 宽位置；这里按“当前 x
+/// 进位到下一个 tab stop（tab_advance 整数倍）”的标准制表位语义重排整行 glyph 的
+/// x，并把行宽扩展对应的总量（末尾一行末尾同样进位——行尾 tab 也要占满一档）。
+///
+/// 实现要点：
+/// - `layout.runs[].glyphs[].index` 是 utf-8 字节下标，`\t` 的字节下标可直接与之比较
+///   （组合标记与基字同 index 属正常，二者一起平移，不受影响）；`\t` 本身无 glyph。
+/// - 每个 tab 的 push 基准 = 该 tab 之后第一个 glyph 的原始 x（若无后继 glyph 则用
+///   原始行宽）+ 已累计 push；push = 下一档 - 基准。已恰在档位（push ≤ 1e-3）仍强制
+///   前进一整档（标准制表位语义）。
+fn expand_tab_stops_in_layout(layout: &mut LineLayout, text: &str, tab_advance: f32) {
+    if tab_advance <= 0.0 || !text.contains('\t') {
+        return;
+    }
+
+    // 收集 text 中所有 tab 的字节下标（升序）。
+    let tabs: Vec<usize> = text.match_indices('\t').map(|(i, _)| i).collect();
+    if tabs.is_empty() {
+        return;
+    }
+
+    // 把全部 glyph 压平为 (run_idx, glyph_idx, byte_index, orig_x)，按 text 顺序。
+    //（runs 按文本先后排列、各 run glyphs 本身升序，故平铺即全文序。）
+    let mut flat: Vec<(usize, usize, usize, f32)> = Vec::new();
+    for (ri, run) in layout.runs.iter().enumerate() {
+        for (gi, g) in run.glyphs.iter().enumerate() {
+            flat.push((ri, gi, g.index, g.position.x.as_f32()));
+        }
+    }
+    let orig_width = layout.width.as_f32();
+
+    // 逐 tab 计算 push（基准含该 tab 之前已累计的 push，故 tabs 必须按升序处理）。
+    // 同时保存每个 tab 的「起点显示 x」（base）——上批只用了 push 重排 glyph，
+    // 本批补记 base 用于落地 tab 可视盒（见末尾 layout.tab_stops）。
+    let mut total_push = 0.0f32;
+    let mut pushes = vec![0.0f32; tabs.len()];
+    let mut bases = vec![0.0f32; tabs.len()];
+    for (ti, tab_byte) in tabs.iter().enumerate() {
+        let base = match flat.iter().find(|&&(_, _, gb, _)| gb > *tab_byte) {
+            // 该 tab 后的第一个字形：它的原始 x 就是 tab 这一点的列位置。
+            Some(&(_, _, _, orig_x)) => orig_x + total_push,
+            // 行尾 tab：以整行原始宽度为列位置，把一行尾推进到下一档。
+            None => orig_width + total_push,
+        };
+        bases[ti] = base;
+        let next_stop = (base / tab_advance).ceil() * tab_advance;
+        let mut push = next_stop - base;
+        if push <= 1e-3 {
+            // 已恰在制表位（含 base==0 的 `\t` 打头）：标准语义仍前进一整档。
+            push = tab_advance;
+        }
+        total_push += push;
+        pushes[ti] = push;
+    }
+
+    // 第二趟：按 glyph 顺序累加已越过各 tab 的 push，把每个 glyph 的 x 加上对应偏移。
+    let mut ti = 0usize;
+    let mut acc = 0.0f32;
+    for &(ri, gi, gb, orig_x) in &flat {
+        while ti < tabs.len() && tabs[ti] < gb {
+            acc += pushes[ti];
+            ti += 1;
+        }
+        if acc != 0.0 {
+            layout.runs[ri].glyphs[gi].position.x = px(orig_x + acc);
+        }
+    }
+    // 整行宽度扩展 total_push（glyph 偏移总量）。
+    layout.width = px(orig_width + total_push);
+
+    // 落地每个 tab 的可视盒 [bases[ti], bases[ti]+pushes[ti])：glyph 重排只解决
+    // 绘制，点击/拖选/光标按 x 命中 tab 还需要「tab 无 glyph 却可命中其字节下标」
+    // 的盒（上游 closest_index_for_x / x_for_index / index_for_x 据此落 index）。
+    layout.tab_stops = tabs
+        .iter()
+        .enumerate()
+        .map(|(ti, &tb)| TabStop {
+            index: tb,
+            start: px(bases[ti]),
+            end: px(bases[ti] + pushes[ti]),
+        })
+        .collect();
 }
 
 impl DirectWriteState {
@@ -644,6 +768,9 @@ impl DirectWriteState {
                 descent,
                 runs,
                 len: text.len(),
+                // tab 盒在 layout_line 出口统一由 expand_tab_stops_in_layout 填充
+                // （本函数是内层整形，不含 tab 展开；占位空即可）。
+                tab_stops: Vec::new(),
             })
         }
     }
@@ -1966,7 +2093,10 @@ const DEFAULT_LOCALE_NAME: PCWSTR = windows::core::w!("en-US");
 
 #[cfg(test)]
 mod tests {
-    use super::{DirectWriteState, DirectWriteTextSystem, GPUState, GlyphLayerTexture};
+    use super::{
+        DirectWriteState, DirectWriteTextSystem, GPUState, GlyphLayerTexture,
+        expand_tab_stops_in_layout,
+    };
     use crate::direct_write::ClusterAnalyzer;
     use crate::directx_devices::DirectXDevices;
     use anyhow::Result;
@@ -2079,6 +2209,114 @@ mod tests {
             "color glyph rasterization changed between batches; \
              render target contents are leaking into the glyph bitmaps"
         );
+        Ok(())
+    }
+
+    /// 制表位展开回归测试（先红后绿）。
+    /// 真机 DirectWrite 对 `\t` 给 0 advance（"a\tb" 宽度 == "ab" 宽度、b 贴 a 后），
+    /// 且自写 TextRenderer 不补 baselineoriginx —— 落在本 fork 的
+    /// `expand_tab_stops_in_layout` 补真实制表位。真实测量（Consolas 16px，
+    /// 空格宽≈8.8，tab_advance = 4×8.8 ≈ 35.2）：
+    ///   "ab"    宽 17.59（无 tab 保序基准）
+    ///   "a\tb"  展开后 b@35.2、行宽≈44.0（8.8 + 26.4 + 8.8）
+    ///   "\tkilo" 展开后 k@35.2、行宽≈70.4（35.2 + 35.19）
+    ///   "a\t\tb" 展开后 b@70.4、行宽≈79.2
+    ///   "abc\t" 行尾 tab → 行宽≈35.2
+    /// 断言用 ±0.6px 容差，勿写死长尾。
+    #[test]
+    fn tab_expansion_uses_real_tab_stops() -> Result<()> {
+        let text_system = DirectWriteTextSystem::new(None)?;
+        let font = Font {
+            family: "Consolas".into(),
+            ..Default::default()
+        };
+        let fid = text_system.font_id(&font)?;
+
+        let run_for = |s: &str| FontRun {
+            len: s.len(),
+            font_id: fid,
+        };
+        let layout = |s: &str| text_system.layout_line(s, px(16.), std::slice::from_ref(&run_for(s)));
+        let glyph_x = |l: &gpui::LineLayout, byte_idx: usize| -> Option<f32> {
+            l.runs
+                .iter()
+                .flat_map(|r| r.glyphs.iter())
+                .find(|g| g.index == byte_idx)
+                .map(|g| g.position.x.as_f32())
+        };
+        let close = |actual: f32, expected: f32, label: &str| {
+            assert!(
+                (actual - expected).abs() <= 0.6,
+                "{label}: expected {expected:.2} ± 0.6, got {actual:.2}"
+            );
+        };
+
+        // 1) 无 tab：宽度与展开前一致（保序基准）。
+        let ab_raw = layout("ab"); // LineLayout 未实现 Clone，两次 layout 各测一次
+        close(ab_raw.width.as_f32(), 17.6, "\"ab\" width");
+        // 纯函数对无 tab 输入逐字段不变。
+        let mut ab_after = layout("ab");
+        expand_tab_stops_in_layout(&mut ab_after, "ab", 35.2);
+        assert_eq!(
+            ab_after.width.as_f32(),
+            ab_raw.width.as_f32(),
+            "\"ab\" no-tab width changed"
+        );
+        assert_eq!(
+            glyph_x(&ab_after, 1),
+            glyph_x(&ab_raw, 1),
+            "\"ab\" no-tab glyph x changed"
+        );
+
+        // 2) "a\tb" → b（index 2）x≈35.2，行宽≈44.0。
+        let l = layout("a\tb");
+        close(glyph_x(&l, 2).unwrap(), 35.2, "\"a\\tb\" b x");
+        close(l.width.as_f32(), 44.0, "\"a\\tb\" width");
+        // tab 可视盒：expand 后 layout.tab_stops 记录该 tab（index 1，盒 [8.8, 35.2)，
+        // start=空格宽、end=下一档）——命中/光标定位靠它落 tab 字节下标。
+        assert_eq!(l.tab_stops.len(), 1, "\"a\\tb\" expected 1 tab stop");
+        let ts = &l.tab_stops[0];
+        assert_eq!(ts.index, 1, "\"a\\tb\" tab byte index");
+        close(ts.start.as_f32(), 8.8, "\"a\\tb\" tab start");
+        close(ts.end.as_f32(), 35.2, "\"a\\tb\" tab end");
+        // 命中/光标 hit-test 走 tab 可见盒：点击盒内左半 → 落 tab 字节下标（1），
+        // 右半 → 2，越过最后字形 → 行尾 3；x_for_index 把光标停在盒边界上。
+        //（这是「鼠标可选择 tab」的判别点：撤掉 tab_stops 感知即分别回落 0/2。）
+        assert_eq!(l.closest_index_for_x(px(5.)), 1, "click near 'a' → boundary 1");
+        assert_eq!(l.closest_index_for_x(px(30.)), 2, "click in tab gap right → 2");
+        assert_eq!(l.closest_index_for_x(px(40.)), 3, "click past last glyph → EOL");
+        close(l.x_for_index(1).as_f32(), 8.8, "\"a\\tb\" x_for_index(1)");
+        close(l.x_for_index(2).as_f32(), 35.2, "\"a\\tb\" x_for_index(2)");
+        assert_eq!(l.index_for_x(px(20.)), Some(1), "inside tab box → tab index");
+        assert_eq!(l.index_for_x(px(5.)), Some(0), "left of tab → 'a'");
+        assert_eq!(l.index_for_x(px(40.)), Some(2), "after tab, on 'b' → 2");
+        assert_eq!(l.index_for_x(px(50.)), None, "past EOL width → None");
+
+        // 3) "\tkilo" → k（index 1）x≈35.2，行宽≈70.4。
+        let l = layout("\tkilo");
+        close(glyph_x(&l, 1).unwrap(), 35.2, "\"\\tkilo\" k x");
+        close(l.width.as_f32(), 70.4, "\"\\tkilo\" width");
+
+        // 4) "a\t\tb" → b（index 3）x≈70.4，行宽≈79.2。
+        let l = layout("a\t\tb");
+        close(glyph_x(&l, 3).unwrap(), 70.4, "\"a\\t\\tb\" b x");
+        close(l.width.as_f32(), 79.2, "\"a\\t\\tb\" width");
+
+        // 5) "abc\t"（行尾 tab）→ 行宽推至下一档 ≈35.2。
+        let l = layout("abc\t");
+        close(l.width.as_f32(), 35.2, "\"abc\\t\" width");
+
+        // 6) 字段生效：tab_size=2 时 "a\tb" → b x≈17.6（2×8.8，证明非硬编码 4）。
+        let mut small = DirectWriteTextSystem::new(None)?;
+        small.tab_size = 2;
+        let fid = small.font_id(&font)?;
+        let run = FontRun {
+            len: "a\tb".len(),
+            font_id: fid,
+        };
+        let l = small.layout_line("a\tb", px(16.), std::slice::from_ref(&run));
+        close(glyph_x(&l, 2).unwrap(), 17.6, "\"a\\tb\" tab_size=2 b x");
+
         Ok(())
     }
 
