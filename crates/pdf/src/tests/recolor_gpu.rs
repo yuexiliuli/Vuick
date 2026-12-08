@@ -562,11 +562,7 @@
         // 「毒页」：先滚到第 3 页停稳、再滚回第 0 页停稳——让 worker raw 缓存覆盖多页
         // （滚动路过的页码），而 view 只显示回滚后的近窗口页 → 制造「全缓存 ≠ 可见集」。
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                     v.scroll_to_page(3);
                     cx.notify();
                 });
@@ -589,11 +585,7 @@
             }
         }
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                     v.scroll_to_page(0);
                     cx.notify();
                 });
@@ -625,11 +617,7 @@
 
         // 切夜间 → 泵/帧推进到重着色刷新收完。
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                     v.set_recolor(
                         Some(RecolorParams {
                             bg: [0x20, 0x20, 0x20],
@@ -890,11 +878,7 @@
 
         // 切夜间（CPU 通道 → RecolorRefresh）→ 泵/帧推进到重着色刷新收完。
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                     v.set_recolor(
                         Some(RecolorParams {
                             bg: [0x20, 0x20, 0x20],

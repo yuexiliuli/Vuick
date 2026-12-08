@@ -92,11 +92,7 @@
         let mut first_fail = String::new();
         for target in targets {
             cx.update(|_w, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .update(cx, |v, cx| {
+                holder.borrowv().update(cx, |v, cx| {
                         v.scroll_to_page(target);
                         cx.notify();
                     });
@@ -243,11 +239,7 @@
 
         // 一次性大跳（模拟滚轮骤停的那批事件）→ 速度飙高 → 进入快速态
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                     v.scroll_to_page(20);
                     cx.notify();
                 });
@@ -819,11 +811,7 @@
         // 可见工作集 ~30 格 ≈30MB 即贴近旧固定 32MB；钉住不逐出 + 1.25 余量 → 预算升至 ~37MB。
         // 「瓦片占用 ≤ 动态预算、且预算 ≤ 硬顶、远非满额」即本变更后稳态内存不变式。
         let budget = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .tile_budget_state
                 .as_ref()
                 .map(|s| s.budget)
@@ -957,11 +945,7 @@
         let (tile_bytes2, covers2, mids2, thumbs2, double_hold2, total_est2) =
             full_scroll_memory(&holder, cx, &targets);
         let budget2 = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .tile_budget_state
                 .as_ref()
                 .map(|s| s.budget)
@@ -1156,11 +1140,7 @@
         let (tile_bytes, covers, mids, thumbs, double_hold, total_est) =
             full_scroll_memory(&holder, cx, &targets);
         let budget = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .tile_budget_state
                 .as_ref()
                 .map(|s| s.budget)
@@ -1313,11 +1293,7 @@
         };
         let jump = |cx: &mut gpui::VisualTestContext, page: usize| {
             cx.update(|_w, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .update(cx, |v, cx| {
+                holder.borrowv().update(cx, |v, cx| {
                         v.scroll_to_page(page);
                         cx.notify();
                     });
@@ -1500,11 +1476,7 @@
         };
         let jump = |cx: &mut gpui::VisualTestContext, page: usize| {
             cx.update(|_w, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .update(cx, |v, cx| {
+                holder.borrowv().update(cx, |v, cx| {
                         v.scroll_to_page(page);
                         cx.notify();
                     });
@@ -1758,11 +1730,7 @@
 
         // 长跳到第 12 页（目的地页无任何既有底图）→ 停稳
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                     v.scroll_to_page(12);
                     cx.notify();
                 });
@@ -1844,11 +1812,7 @@
         };
         let jump = |cx: &mut gpui::VisualTestContext, page: usize| {
             cx.update(|_w, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .update(cx, |v, cx| {
+                holder.borrowv().update(cx, |v, cx| {
                         v.scroll_to_page(page);
                         cx.notify();
                     });
@@ -2097,11 +2061,7 @@
 
         // 一次性 30 页大跳（模拟滚动条拖到终点：单帧位移 ≫ JUMP_PAGES_THRESHOLD）
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                     v.scroll_to_page(30);
                     cx.notify();
                 });
@@ -2641,11 +2601,7 @@
 
         // 一次性 30 页大跳
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                     v.scroll_to_page(30);
                     cx.notify();
                 });

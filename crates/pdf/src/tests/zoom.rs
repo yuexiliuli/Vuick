@@ -231,11 +231,7 @@
         let holder = zoom_holder();
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                     v.scroll_to_page(5);
                     cx.notify();
                 });
@@ -433,11 +429,7 @@
         let holder = zoom_holder();
         let (_root, cx) = zoom_add_window(cx, &holder, "pdf测试2.pdf");
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                     v.scroll_to_page(5);
                     cx.notify();
                 });
@@ -3840,11 +3832,7 @@
         let mut degraded = false;
         let mut tiles_drained = true;
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |_v, cx| cx.notify());
+            holder.borrowv().update(cx, |_v, cx| cx.notify());
         });
         for _ in 0..40 {
             cx.executor().advance_clock(Duration::from_millis(16));
@@ -3896,11 +3884,7 @@
         // 同 ②：高倍收口自愈后收敛干净、泵自停，恢复重派同样需补一次 spin 让新几何帧
         // 落一次常态调度（生产里 resize 恒由平台帧驱动，此帧在测试里由 notify 补上）。
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |_v, cx| cx.notify());
+            holder.borrowv().update(cx, |_v, cx| cx.notify());
         });
         let mut recovered = false;
         for _ in 0..1200 {

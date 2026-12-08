@@ -767,11 +767,7 @@
         // 页淘汰并反复重请求 → 换页风暴（worker 被封面重渲占满、滚动变慢变糊）。
         for target in [30usize, 10, 50, 20] {
             cx.update(|_w, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .update(cx, |v, cx| {
+                holder.borrowv().update(cx, |v, cx| {
                         v.scroll_to_page(target);
                         cx.notify();
                     });

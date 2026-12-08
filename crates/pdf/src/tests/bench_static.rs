@@ -164,11 +164,7 @@
             .update(|_w, cx| holder.borrowv().read(cx).obs.idle_gate_skips);
         for _ in 0..20 {
             cx.update(|_w, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .update(cx, |_v, cx| cx.notify());
+                holder.borrowv().update(cx, |_v, cx| cx.notify());
             });
             cx.executor().advance_clock(Duration::from_millis(16));
             cx.run_until_parked();
@@ -188,11 +184,7 @@
 
         // 4) 跳页（变化帧）→ 立即恢复调度：帧内出现在途瓦片或封面（贴图不迟滞）
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, cx| {
+            holder.borrowv().update(cx, |v, cx| {
                     v.scroll_to_page(n - 5);
                     cx.notify();
                 });
@@ -336,11 +328,7 @@
         let mut total_iters = 0usize;
         for &target in &targets {
             cx.update(|_w, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .update(cx, |v, cx| {
+                holder.borrowv().update(cx, |v, cx| {
                         v.scroll_to_page(target);
                         cx.notify();
                     });
@@ -450,11 +438,7 @@
         cx.simulate_resize(gpui::size(gpui::px(1500.), gpui::px(900.)));
         // 立即进入 Facing：状态仅一次 notify，加载完成前安全（set_page_mode 无 worker 依赖）。
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
+            holder.borrowv().update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
         });
         for _ in 0..3 {
             cx.run_until_parked();

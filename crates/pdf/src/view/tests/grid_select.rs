@@ -35,11 +35,7 @@ async fn grid_checkbox_toggles_selection_with_visual(cx: &mut TestAppContext) {
     enter_grid(&holder, cx);
     // 进入网格应清空选中集（一次会话语义）
     assert_eq!(
-        cx.update(|_w, cx| holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        cx.update(|_w, cx| holder.borrowv().read(cx)
             .grid_selected_count()),
         0,
         "进入网格应清空选中集"
@@ -189,11 +185,7 @@ async fn grid_shift_click_selects_closed_range(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     assert_eq!(
-        cx.update(|_w, cx| holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        cx.update(|_w, cx| holder.borrowv().read(cx)
             .grid_selection_anchor()),
         Some(0),
         "Ctrl+单击后锚点应为页 0"
@@ -267,11 +259,7 @@ async fn grid_toolbar_select_all_and_clear(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let count = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .grid_selected_count()
     });
     assert_eq!(count, n, "全选应选中全部页 N={n}");
@@ -286,11 +274,7 @@ async fn grid_toolbar_select_all_and_clear(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let count = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .grid_selected_count()
     });
     assert_eq!(count, 0, "清空选择后应为 0");
@@ -426,11 +410,7 @@ async fn grid_click_card_exit_clears_selection(cx: &mut TestAppContext) {
     // 再进入网格：仍为空（一次会话语义）
     enter_grid(&holder, cx);
     let count = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .grid_selected_count()
     });
     assert_eq!(count, 0, "再进入网格应从头开始（选中集空）");
@@ -698,11 +678,7 @@ async fn grid_drag_drop_reorders_page_order(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     assert_eq!(
-        cx.update(|_w, cx| holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        cx.update(|_w, cx| holder.borrowv().read(cx)
             .grid_selected_count()),
         1,
         "前置：应选择页 0"
@@ -728,11 +704,7 @@ async fn grid_drag_drop_reorders_page_order(cx: &mut TestAppContext) {
         "拖拽中 ghost 应在场"
     );
     let dragging = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .grid_drag
             .as_ref()
             .map(|d| d.dragging.clone())
@@ -753,11 +725,7 @@ async fn grid_drag_drop_reorders_page_order(cx: &mut TestAppContext) {
         "指针进入网格（insert 已算）后插入指示线应在场"
     );
     let insert = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .grid_drag
             .as_ref()
             .and_then(|d| d.insert)
@@ -902,11 +870,7 @@ async fn grid_drag_drop_outside_abandons_keeping_selection(cx: &mut TestAppConte
         cx.run_until_parked();
     }
     let insert = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .grid_drag
             .as_ref()
             .and_then(|d| d.insert)
@@ -1433,11 +1397,7 @@ fn grid_fingerprint_dims_hash_matches_legacy_fnv() {
 async fn grid_layout_cache_hit_shares_arc_and_geometry_identical(cx: &mut TestAppContext) {
     let (holder, vcx) = open_paged_host_pages(cx, vec![(612.0, 792.0); 6]);
     vcx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_grid_mode(true, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_grid_mode(true, cx));
     });
     for _ in 0..5 {
         let _ = vcx.refresh();
@@ -2140,11 +2100,7 @@ async fn grid_thumb_recolor_params_night_gpu(cx: &mut TestAppContext) {
     // K153 防镜像 getter：渲染层观测布尔（两 img 分支真实挂参记录）应 true。
     assert!(
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .obs
                 .last_grid_thumb_recolor
                 .get()
@@ -2166,11 +2122,7 @@ async fn grid_thumb_recolor_params_night_gpu(cx: &mut TestAppContext) {
     }
     assert!(
         !cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .obs
                 .last_grid_thumb_recolor
                 .get()
@@ -2197,11 +2149,7 @@ async fn grid_thumb_recolor_params_night_gpu(cx: &mut TestAppContext) {
     }
     assert!(
         !cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .obs
                 .last_grid_thumb_recolor
                 .get()
@@ -2455,11 +2403,7 @@ async fn grid_rotation_anim_state_machine(cx: &mut TestAppContext) {
     // 同帧」顺序）。拨 0ms 泵一次取 t≈0 首帧。
     let pump = |cx: &mut VisualTestContext| {
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, vcx| v.pump_grid_rotate_anim(vcx));
+            holder.borrowv().update(cx, |v, vcx| v.pump_grid_rotate_anim(vcx));
         });
     };
     pump(&mut cx);
@@ -2633,11 +2577,7 @@ async fn grid_rotate_quantized_applied_terminal(cx: &mut TestAppContext) {
     });
     let pump = |cx: &mut VisualTestContext| {
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, vcx| v.pump_grid_rotate_anim(vcx));
+            holder.borrowv().update(cx, |v, vcx| v.pump_grid_rotate_anim(vcx));
         });
     };
     pump(&mut cx); // t≈0 首帧
@@ -2715,11 +2655,7 @@ async fn grid_rotate_ccw_signed_arc_mid(cx: &mut TestAppContext) {
     });
     let pump = |cx: &mut VisualTestContext| {
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, vcx| v.pump_grid_rotate_anim(vcx));
+            holder.borrowv().update(cx, |v, vcx| v.pump_grid_rotate_anim(vcx));
         });
     };
     pump(&mut cx); // t=0 首帧

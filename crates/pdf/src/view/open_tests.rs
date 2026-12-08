@@ -155,11 +155,7 @@
         assert_eq!(dims2.len(), n, "重排后页数不变");
         assert_eq!(dims2, expect, "重排后页面模型页尺寸序列应为原逆序");
         assert!(
-            vcx.update(|_w, cx| holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            vcx.update(|_w, cx| holder.borrowv().read(cx)
                 .last_modify_error()
                 .is_none()),
             "重排成功不应有错误"
@@ -236,11 +232,7 @@
         // 页面模型不变（越界被预先拒，不起异步加载）。
         assert_eq!(dims_of(&mut vcx, &holder).len(), n, "越界批删后页数不变");
         let err = vcx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .last_modify_error()
                 .map(String::from)
         });
@@ -279,11 +271,7 @@
             "长度不匹配重排后页数不变"
         );
         let has_err = vcx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .last_modify_error()
                 .is_some()
         });
@@ -341,22 +329,14 @@
             "导出后当前模型不变（副本语义）"
         );
         assert!(
-            vcx.update(|_w, cx| holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            vcx.update(|_w, cx| holder.borrowv().read(cx)
                 .last_modify_error()
                 .is_none()),
             "导出成功不应有错误"
         );
         // 成功信号可被 `take` 一次消费。
         let msg = vcx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, _| v.take_last_extract_success())
+            holder.borrowv().update(cx, |v, _| v.take_last_extract_success())
         });
         assert!(
             msg.is_some() && msg.unwrap().contains("已导出"),
@@ -405,11 +385,7 @@
         );
         // 拆分写文件 → 成功 toast 信号置位。
         assert!(
-            vcx.update(|_w, cx| holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            vcx.update(|_w, cx| holder.borrowv().read(cx)
                 .last_extract_success
                 .is_some()),
             "拆分成功应置成功信号"
@@ -461,11 +437,7 @@
         // 期望（算式）：合并后总页数 = n + m。
         wait_until(&mut vcx, &holder, |v| v.page_count() == n + m);
         assert!(
-            vcx.update(|_w, cx| holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            vcx.update(|_w, cx| holder.borrowv().read(cx)
                 .last_modify_error()
                 .is_none()),
             "合并成功不应有错误"
@@ -509,11 +481,7 @@
         }
         assert_eq!(dims_of(&mut vcx, &holder).len(), n, "越界拆分后页数不变");
         let err = vcx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .last_modify_error()
                 .map(String::from)
         });
@@ -590,11 +558,7 @@
         });
         wait_until(&mut vcx, &holder, |v| v.last_modify_error().is_some());
         let msg = vcx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .last_modify_error()
                 .map(String::from)
         });
@@ -645,11 +609,7 @@
             vcx.run_until_parked();
         }
         let err = vcx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .last_modify_error()
                 .map(String::from)
         });

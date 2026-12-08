@@ -167,11 +167,7 @@ async fn zoom_base_nonempty_no_single_never_falls_to_loading_paper(cx: &mut Test
         });
     });
     let hits0 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .loading_placeholder_hits
             .get()
@@ -197,11 +193,7 @@ async fn zoom_base_nonempty_no_single_never_falls_to_loading_paper(cx: &mut Test
         });
     }
     let hits1 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .loading_placeholder_hits
             .get()
@@ -1236,11 +1228,7 @@ async fn settle_prevents_mixed_density_tiles_on_stale_cover(cx: &mut TestAppCont
         ent.read(cx).obs.loading_placeholder_hits.get()
     });
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |_v, cx| cx.notify());
+        holder.borrowv().update(cx, |_v, cx| cx.notify());
     });
     for _ in 0..3 {
         cx.run_until_parked();
@@ -1622,11 +1610,7 @@ async fn release_stops_fast_state_pump(cx: &mut TestAppContext) {
     }
     // 前提 1：视口已布局（>0），加载分支不把 pump_still_needed 永久拉真。
     let vh = cx.update(|_, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .scroll
             .bounds()
             .size
@@ -1645,31 +1629,19 @@ async fn release_stops_fast_state_pump(cx: &mut TestAppContext) {
     });
     // 前提 2：release 前泵应仍需运行（快速滚动中持续出帧清尾）。
     let before = cx.update(|_, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .pump_still_needed()
     });
     assert!(before, "快速滚动中 pump_still_needed 应为 true");
 
     // 关闭标签页等价路径：release()
     cx.update(|window, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, c| v.release(window, c));
+        holder.borrowv().update(cx, |v, c| v.release(window, c));
     });
     // 断言：release 后 pump_still_needed() 必须为 false（泵应停）。
     // 修复前 release 未复位 prev_fast、pump_still_needed 又未防「已 release 视图」→ 仍 true → 红。
     let after = cx.update(|_, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .pump_still_needed()
     });
     assert!(

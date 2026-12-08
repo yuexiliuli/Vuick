@@ -813,11 +813,7 @@ fn storm_scroll_frames(
     });
     let mut last = (
         f32::from(-cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .grid_scroll
                 .offset()
                 .y
@@ -1561,17 +1557,9 @@ fn c9_char_window(
     page: usize,
     ci: usize,
 ) -> gpui::Point<gpui::Pixels> {
-    let _ = holder
-        .borrow()
-        .as_ref()
-        .unwrap()
-        .update(cx, |v, _| v.load_text_for_test(page));
+    let _ = holder.borrowv().update(cx, |v, _| v.load_text_for_test(page));
     cx.update(|w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .char_window_pos(w, page, ci)
     })
     .expect("命中字符应可定位窗口坐标")
@@ -1593,9 +1581,7 @@ async fn restore_scroll_y_matches_legacy_inline(cx: &mut TestAppContext) {
     }
     // ① 连续态对拍（total_height 夹）。
     vcx.update(|_w, cx| {
-        let binding = holder.borrow();
-        let v = binding.as_ref().unwrap();
-        v.update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             assert!(!v.paged_mode_active(), "合成 viewer 默认连续");
             for &page in &[0usize, 3, 5] {
                 for &frac in &[0.0f32, 0.5, 1.0] {
@@ -1613,9 +1599,7 @@ async fn restore_scroll_y_matches_legacy_inline(cx: &mut TestAppContext) {
     // ② Facing 态对拍：注入 PagedLayout（cell_h 封顶注入离纯宽高比；末页 frac=1 → sy 超
     // page_max 触发 `paged_max_scroll` 夹；zoom=2 认证换档）。
     vcx.update(|_w, cx| {
-        let binding = holder.borrow();
-        let v = binding.as_ref().unwrap();
-        v.update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             v.page_mode = PageMode::Facing;
             v.zoom = 2.0;
             *v.paged_layout_cell.borrow_mut() = Some(std::sync::Arc::new(PagedLayout {
@@ -1635,9 +1619,7 @@ async fn restore_scroll_y_matches_legacy_inline(cx: &mut TestAppContext) {
         });
     });
     vcx.update(|_w, cx| {
-        let binding = holder.borrow();
-        let v = binding.as_ref().unwrap();
-        v.update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
             assert!(v.paged_mode_active(), "注入 Facing 布局后应处于分页态");
             for &page in &[0usize, 1, 3, 5] {
                 for &frac in &[0.0f32, 0.5, 1.0] {

@@ -752,11 +752,7 @@ async fn grid_storm_prewarm_no_scrolled_away_render(cx: &mut TestAppContext) {
     // ①「窗外 0 渲」集合级对拍基准：风暴前已就绪卡（首屏清尾 + 进入网格 idle 铺满）——集合证
     // 断只锁「风暴**期间新增**缩略图页 ⊆ 窗 union」，不把预热既有卡误算成窗外。
     let thumbs0: std::collections::HashSet<usize> = vcx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .grid_thumbs
             .keys()
             .copied()

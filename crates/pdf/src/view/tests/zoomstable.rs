@@ -110,11 +110,7 @@ async fn zoomstable_visible_base_whole_page_every_armed_frame(cx: &mut TestAppCo
         });
     });
     let hits0 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .loading_placeholder_hits
             .get()
@@ -157,11 +153,7 @@ async fn zoomstable_visible_base_whole_page_every_armed_frame(cx: &mut TestAppCo
         all_ok &= ok && overlay_ok;
     }
     let hits1 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .loading_placeholder_hits
             .get()
@@ -227,11 +219,7 @@ async fn zoomstable_settle_swap_no_white_frame(cx: &mut TestAppContext) {
         });
     });
     let hits0 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .loading_placeholder_hits
             .get()
@@ -241,11 +229,7 @@ async fn zoomstable_settle_swap_no_white_frame(cx: &mut TestAppContext) {
         let _ = cx.refresh();
         cx.run_until_parked();
         let td = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .obs
                 .last_frame_tiles_drawn
                 .get()
@@ -253,11 +237,7 @@ async fn zoomstable_settle_swap_no_white_frame(cx: &mut TestAppContext) {
         tiles_drawn = tiles_drawn.max(td);
     }
     let hits1 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .loading_placeholder_hits
             .get()
@@ -397,11 +377,7 @@ async fn zoomgt4_armed_arc_base_nonempty_hits_zero(cx: &mut TestAppContext) {
         (card_w, dim, scale)
     });
     let hits0 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .loading_placeholder_hits
             .get()
@@ -435,11 +411,7 @@ async fn zoomgt4_armed_arc_base_nonempty_hits_zero(cx: &mut TestAppContext) {
         all_ok &= ok;
     }
     let hits1 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .loading_placeholder_hits
             .get()
@@ -472,11 +444,7 @@ async fn zoomgt4_zoomout_from_high_settle_no_paper(cx: &mut TestAppContext) {
     });
     assert!(scale0 > 5.2, "前置：初始档须>5.2（scale0={scale0:.2}）");
     let hits0 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .loading_placeholder_hits
             .get()
@@ -516,11 +484,7 @@ async fn zoomgt4_zoomout_from_high_settle_no_paper(cx: &mut TestAppContext) {
         }
     }
     let hits1 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .loading_placeholder_hits
             .get()
@@ -549,11 +513,7 @@ async fn zoomgt4_high_zoom_scroll_new_rows_base_ok(cx: &mut TestAppContext) {
         let _ = zoomgt4_preroll_s5(&holder, cx, p);
     }
     let hits0 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .loading_placeholder_hits
             .get()

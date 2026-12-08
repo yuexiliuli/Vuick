@@ -15,11 +15,7 @@ async fn double_click_selects_word(cx: &mut TestAppContext) {
 
     // 页 0（标题页）取第一个干净词（≥3 字），期望词文本从真实字符数据推导（K177）。
     let (word_lo, word_hi, expected) = cx.update(|_w, cx| {
-        let _ = holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, _| v.load_text_for_test(0));
+        let _ = holder.borrowv().update(cx, |v, _| v.load_text_for_test(0));
         let v = holder.borrowv().read(cx);
         let t = v.text_pages.get(&0).expect("页 0 文本应已缓存");
         let words = clean_words(t);
@@ -67,11 +63,7 @@ async fn triple_click_selects_full_line(cx: &mut TestAppContext) {
 
     // 页 0 找一个「行 span 严格大于词 span」的干净词（标签/值对行才有）。
     let (word_lo, word_hi, rlo, rhi, expected_line) = cx.update(|_w, cx| {
-        let _ = holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, _| v.load_text_for_test(0));
+        let _ = holder.borrowv().update(cx, |v, _| v.load_text_for_test(0));
         let v = holder.borrowv().read(cx);
         let t = v.text_pages.get(&0).expect("页 0 文本应已缓存");
         let (lo, hi) = clean_words(t)
@@ -127,9 +119,7 @@ async fn geom_eval_probe_budget_call(cx: &mut TestAppContext) {
     }
     for _ in 0..3 {
         vcx.update(|window, cx| {
-            let binding = holder.borrow();
-            let v = binding.as_ref().unwrap();
-            v.update(cx, |v, _cx| {
+            holder.borrowv().update(cx, |v, _cx| {
                 let vh = f32::from(v.scroll.bounds().size.height);
                 let sy = f32::from(-v.scroll.offset().y);
                 let pw = v.page_width();
@@ -170,9 +160,7 @@ async fn budget_geom_reuse_skips_geometry_and_output_identical(cx: &mut TestAppC
     }
     for _ in 0..3 {
         vcx.update(|window, cx| {
-            let binding = holder.borrow();
-            let v = binding.as_ref().unwrap();
-            v.update(cx, |v, _cx| {
+            holder.borrowv().update(cx, |v, _cx| {
                 let vh = f32::from(v.scroll.bounds().size.height);
                 let sy = f32::from(-v.scroll.offset().y);
                 let pw = v.page_width();

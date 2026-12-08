@@ -22,18 +22,10 @@ async fn switch_overlay_shows_image_not_paper_and_auto_removes(cx: &mut TestAppC
     });
     // 真实翻转（Continuous→Facing）：应先建轻过渡覆盖层会话。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     let active = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_overlay_active()
     });
     assert!(
@@ -41,11 +33,7 @@ async fn switch_overlay_shows_image_not_paper_and_auto_removes(cx: &mut TestAppC
         "连续→双页真实翻转应建轻过渡覆盖层（撤 begin_switch_overlay = 红）"
     );
     let p0_img = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_overlay_page_image(0)
     });
     assert!(
@@ -80,11 +68,7 @@ async fn switch_overlay_shows_image_not_paper_and_auto_removes(cx: &mut TestAppC
         let _ = cx.refresh();
         cx.run_until_parked();
         removed = !cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .switch_overlay_active()
         });
         if removed {
@@ -114,11 +98,7 @@ async fn switch_reduce_motion_skips_overlay(cx: &mut TestAppContext) {
         });
     });
     let active = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_overlay_active()
     });
     assert!(
@@ -146,11 +126,7 @@ async fn switch_ready_requires_new_density_cover(cx: &mut TestAppContext) {
     });
     // 真实翻转 Continuous→Facing：建轻过渡覆盖层。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     // 等若干帧让 Facing 布局装配（switch_visible_band 帧 2+ 才 Some）——期间无任何 cover，
     // 就绪恒 false（时序陷阱：Facing 首帧 band None 靠 cap，A1 不加额外帧）。
@@ -173,11 +149,7 @@ async fn switch_ready_requires_new_density_cover(cx: &mut TestAppContext) {
         let _ = cx.refresh();
         cx.run_until_parked();
         let active = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .switch_overlay_active()
         });
         assert!(
@@ -217,11 +189,7 @@ async fn switch_ready_requires_new_density_cover(cx: &mut TestAppContext) {
         let _ = cx.refresh();
         cx.run_until_parked();
         removed = !cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .switch_overlay_active()
         });
         if removed {
@@ -254,11 +222,7 @@ async fn switch_ready_thumb_only_holds_to_cap(cx: &mut TestAppContext) {
         });
     });
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     for _ in 0..3 {
         let _ = cx.refresh();
@@ -290,11 +254,7 @@ async fn switch_hold_cap_extends_beyond_96ms(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(1200.0, 1200.0); 4]);
     cx.update(|w, _w| w.set_scale_factor(1.0));
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     for _ in 0..3 {
         let _ = cx.refresh();
@@ -315,11 +275,7 @@ async fn switch_hold_cap_extends_beyond_96ms(cx: &mut TestAppContext) {
     let _ = cx.refresh();
     cx.run_until_parked();
     let active_at_100 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_overlay_active()
     });
     assert!(
@@ -334,11 +290,7 @@ async fn switch_hold_cap_extends_beyond_96ms(cx: &mut TestAppContext) {
         let _ = cx.refresh();
         cx.run_until_parked();
         removed = !cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .switch_overlay_active()
         });
         if removed {
@@ -363,32 +315,20 @@ async fn switch_overlay_covers_new_band_pages(cx: &mut TestAppContext) {
     cx.update(|w, _w| w.set_scale_factor(1.0));
     // 先进 Facing、pump 使布局装配，捕获 from（Facing）带。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     for _ in 0..4 {
         let _ = cx.refresh();
         cx.run_until_parked();
     }
     let old_band = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_visible_band_for_test(PageMode::Facing)
     });
     let (os, oe) = old_band.expect("Facing 布局装配后带应可算");
     // Facing→Continuous 翻转：建 overlay（from 带 = Facing），pump 帧 2+ 触发 A3 merge。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
     });
     for _ in 0..4 {
         let _ = cx.refresh();
@@ -439,22 +379,14 @@ async fn facing_to_continuous_no_flash_frames(cx: &mut TestAppContext) {
     cx.update(|w, _w| w.set_scale_factor(1.0));
     // 进 Facing、装配布局、滚到第 20 页（中间页）。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     for _ in 0..4 {
         let _ = cx.refresh();
         cx.run_until_parked();
     }
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, _cx| v.scroll_to_page(20));
+        holder.borrowv().update(cx, |v, _cx| v.scroll_to_page(20));
     });
     for _ in 0..3 {
         let _ = cx.refresh();
@@ -478,11 +410,7 @@ async fn facing_to_continuous_no_flash_frames(cx: &mut TestAppContext) {
     // 注入 Facing 密度 cover：带 + 邻近 ±6 页（模拟双页态真实调度窗已缓存）。
     let fimg = render_image_from_bgra(vec![0x41; 4 * 8 * 8], 8, 8).expect("Facing 封面");
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
                 let lo = fs.saturating_sub(6);
                 let hi = (fe + 6).min(v.dims.len());
                 for p in lo..hi {
@@ -493,11 +421,7 @@ async fn facing_to_continuous_no_flash_frames(cx: &mut TestAppContext) {
     });
     // 真实翻转 Facing→Continuous：建轻过渡覆盖层。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
     });
     // DIAG：翻转后立即读 restore_pending / reading_progress（验证 restore 是否被设置）。
     cx.update(|_w, cx| {
@@ -528,11 +452,7 @@ async fn facing_to_continuous_no_flash_frames(cx: &mut TestAppContext) {
             let cimg =
                 render_image_from_bgra(vec![0x51; 4 * 8 * 8], 8, 8).expect("Continuous 封面");
             cx.update(|_w, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .update(cx, |v, _cx| {
+                holder.borrowv().update(cx, |v, _cx| {
                         if let Some((bs, be)) =
                             v.switch_visible_band_for_test(PageMode::Continuous)
                         {
@@ -686,11 +606,7 @@ async fn facing_to_continuous_position_jitter_diag(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(793.0, 1123.0); 40]);
     cx.update(|w, _w| w.set_scale_factor(1.0));
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     for _ in 0..4 {
         let _ = cx.refresh();
@@ -698,11 +614,7 @@ async fn facing_to_continuous_position_jitter_diag(cx: &mut TestAppContext) {
     }
     // 滚到中间页（第 20 页 = index 19）顶对齐。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, _cx| v.scroll_to_page(20));
+        holder.borrowv().update(cx, |v, _cx| v.scroll_to_page(20));
     });
     for _ in 0..3 {
         let _ = cx.refresh();
@@ -727,19 +639,11 @@ async fn facing_to_continuous_position_jitter_diag(cx: &mut TestAppContext) {
     );
     // 真实翻转 Facing→Continuous（建 overlay + `set_page_mode` 置 restore_pending）。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
     });
     {
         let pending = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .restore_pending
                 .is_some()
         });
@@ -877,22 +781,14 @@ async fn facing_to_continuous_zoom_base_residue_degrade_white(cx: &mut TestAppCo
     let (holder, cx) = open_paged_host_pages(cx, vec![(793.0, 1123.0); 40]);
     cx.update(|w, _w| w.set_scale_factor(1.0));
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     for _ in 0..4 {
         let _ = cx.refresh();
         cx.run_until_parked();
     }
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, _cx| v.scroll_to_page(20));
+        holder.borrowv().update(cx, |v, _cx| v.scroll_to_page(20));
     });
     for _ in 0..3 {
         let _ = cx.refresh();
@@ -902,11 +798,7 @@ async fn facing_to_continuous_zoom_base_residue_degrade_white(cx: &mut TestAppCo
         render_image_from_bgra(vec![0x61; 4 * 4 * 4], 4, 4).expect("zoom_base 瓦片");
     let mid_img = render_image_from_bgra(vec![0x71; 4 * 8 * 8], 8, 8).expect("中清图");
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, _cx| {
+        holder.borrowv().update(cx, |v, _cx| {
                 // 模拟：缩放残留 zoom_base（马赛克）+ 中清底图，但无当前密度整页 cover。
                 for p in [18usize, 19, 20, 21, 22, 23] {
                     let s = &mut v.slots[p];
@@ -926,11 +818,7 @@ async fn facing_to_continuous_zoom_base_residue_degrade_white(cx: &mut TestAppCo
     });
     // 翻转 Facing→Continuous，翻转后立即取样 overlay 页 20 的 img。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
     });
     let _ = cx.refresh();
     cx.run_until_parked();
@@ -964,22 +852,14 @@ async fn switch_overlay_cancelled_on_wheel_and_click(cx: &mut TestAppContext) {
                 cx: &mut VisualTestContext,
                 mode: PageMode| {
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, vcx| v.set_page_mode(mode, vcx));
+            holder.borrowv().update(cx, |v, vcx| v.set_page_mode(mode, vcx));
         });
         for _ in 0..3 {
             let _ = cx.refresh();
             cx.run_until_parked();
         }
         let active = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .switch_overlay_active()
         });
         assert!(active, "真实翻转应立即有成覆盖层（前置）");
@@ -997,11 +877,7 @@ async fn switch_overlay_cancelled_on_wheel_and_click(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let active_after_wheel = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_overlay_active()
     });
     assert!(
@@ -1016,11 +892,7 @@ async fn switch_overlay_cancelled_on_wheel_and_click(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let active_after_click = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_overlay_active()
     });
     assert!(
@@ -1040,11 +912,7 @@ async fn switch_slide_interpolates_and_completes(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(1200.0, 1200.0); 4]);
     cx.update(|w, _w| w.set_scale_factor(1.0));
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     // 等布局装配（帧 2+ Facing band 才 Some；pump 的 to 走活求）。
     for _ in 0..3 {
@@ -1095,11 +963,7 @@ async fn switch_slide_interpolates_and_completes(cx: &mut TestAppContext) {
         let _ = cx.refresh();
         cx.run_until_parked();
         removed = !cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .switch_overlay_active()
         });
         if removed {
@@ -1132,11 +996,7 @@ async fn switch_slide_lifts_only_at_ready_or_grace(cx: &mut TestAppContext) {
                 cx: &mut VisualTestContext,
                 mode: PageMode| {
         cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, vcx| v.set_page_mode(mode, vcx));
+            holder.borrowv().update(cx, |v, vcx| v.set_page_mode(mode, vcx));
         });
         for _ in 0..3 {
             let _ = cx.refresh();
@@ -1148,11 +1008,7 @@ async fn switch_slide_lifts_only_at_ready_or_grace(cx: &mut TestAppContext) {
     flip(&holder, cx, PageMode::Facing);
     advance_pump(cx, 220, 4); // 420ms：progress 满
     let active_420 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_overlay_active()
     });
     assert!(
@@ -1165,11 +1021,7 @@ async fn switch_slide_lifts_only_at_ready_or_grace(cx: &mut TestAppContext) {
         let _ = cx.refresh();
         cx.run_until_parked();
         removed = !cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .switch_overlay_active()
         });
         if removed {
@@ -1202,11 +1054,7 @@ async fn switch_slide_lifts_only_at_ready_or_grace(cx: &mut TestAppContext) {
     let _ = cx.refresh();
     cx.run_until_parked();
     let active_pre_full = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_overlay_active()
     });
     assert!(
@@ -1219,11 +1067,7 @@ async fn switch_slide_lifts_only_at_ready_or_grace(cx: &mut TestAppContext) {
         let _ = cx.refresh();
         cx.run_until_parked();
         removed2 = !cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .switch_overlay_active()
         });
         if removed2 {
@@ -1250,11 +1094,7 @@ async fn switch_overlay_upgrades_image_in_place(cx: &mut TestAppContext) {
         });
     });
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     for _ in 0..3 {
         let _ = cx.refresh();
@@ -1324,11 +1164,7 @@ async fn switch_interrupted_by_reflip_resumes_from_mix(cx: &mut TestAppContext) 
     let (holder, cx) = open_paged_host_pages(cx, vec![(1200.0, 1200.0); 4]);
     cx.update(|w, _w| w.set_scale_factor(1.0));
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     for _ in 0..3 {
         let _ = cx.refresh();
@@ -1351,22 +1187,14 @@ async fn switch_interrupted_by_reflip_resumes_from_mix(cx: &mut TestAppContext) 
     assert!(active, "t=200ms 覆盖层应仍活跃（progress<1）");
     // 再翻转回 Continuous → 中断续跑：shared 页 from_rect == 旧 cur（= mix 0.5）。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Continuous, vcx));
     });
     for _ in 0..2 {
         let _ = cx.refresh();
         cx.run_until_parked();
     }
     let new_from = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_overlay_page_from_rect(0)
             .expect("重切后页 0 from")
     });
@@ -1401,22 +1229,14 @@ async fn switch_frame_source_completes_without_input(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(1200.0, 1200.0); 4]);
     cx.update(|w, _w| w.set_scale_factor(1.0));
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     for _ in 0..3 {
         let _ = cx.refresh();
         cx.run_until_parked();
     }
     let active0 = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_overlay_active()
     });
     assert!(active0, "翻转后覆盖层应活跃（无输入也由帧泵续拍）");
@@ -1427,11 +1247,7 @@ async fn switch_frame_source_completes_without_input(cx: &mut TestAppContext) {
         let _ = cx.refresh();
         cx.run_until_parked();
         removed = !cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .switch_overlay_active()
         });
         if removed {
@@ -1453,22 +1269,14 @@ async fn switch_cold_pages_show_paper_not_white(cx: &mut TestAppContext) {
     cx.update(|w, _w| w.set_scale_factor(1.0));
     // 不注入任何底图 → 全部冷页。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_page_mode(PageMode::Facing, vcx));
     });
     for _ in 0..3 {
         let _ = cx.refresh();
         cx.run_until_parked();
     }
     let p0_img = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_overlay_page_image(0)
     });
     assert!(
@@ -1482,11 +1290,7 @@ async fn switch_cold_pages_show_paper_not_white(cx: &mut TestAppContext) {
         "冷页覆盖层应渲染纸白占位元素 pdf-switch-ph-0"
     );
     let ph = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .last_placeholder_paper
             .get()
@@ -1572,11 +1376,7 @@ async fn grid_enter_exit_keeps_thumb_cache(cx: &mut TestAppContext) {
     );
     // 退出网格 → 紧凑（保留）。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_grid_mode(false, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_grid_mode(false, vcx));
     });
     for _ in 0..7 {
         let _ = cx.refresh();
@@ -1593,11 +1393,7 @@ async fn grid_enter_exit_keeps_thumb_cache(cx: &mut TestAppContext) {
     assert_eq!(pending, 0, "退出网格应清空在途网格请求");
     // 重入网格：退出保留的 FULL 卡不得重派。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_grid_mode(true, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_grid_mode(true, vcx));
     });
     // 推进若干帧让重入的正常调度发生（观测 dispatch_order 是否重派缓存页）。
     for _ in 0..7 {
@@ -1729,11 +1525,7 @@ async fn grid_scroll_or_click_cancels_transition(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let active_after_wheel = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_overlay_active()
     });
     assert!(
@@ -1742,22 +1534,14 @@ async fn grid_scroll_or_click_cancels_transition(cx: &mut TestAppContext) {
     );
     // 场景 2：退网格再进网格建新覆盖层 → 点卡 → 取消（B7 render/grid.rs on_mouse_down）。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_grid_mode(false, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_grid_mode(false, vcx));
     });
     for _ in 0..3 {
         let _ = cx.refresh();
         cx.run_until_parked();
     }
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_grid_mode(true, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_grid_mode(true, vcx));
     });
     for _ in 0..3 {
         let _ = cx.refresh();
@@ -1781,11 +1565,7 @@ async fn grid_scroll_or_click_cancels_transition(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let active_after_click = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_overlay_active()
     });
     assert!(
@@ -1819,21 +1599,13 @@ async fn grid_exit_toggle_slides_to_reading_rect(cx: &mut TestAppContext) {
         "前置：应在网格"
     );
     let entry_done = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .switch_overlay_active()
     });
     assert!(!entry_done, "前置：入场过渡应已摘罩（静置 850ms）");
     // toggle 退出（等效 toggle_grid 的 set_grid_mode(false)）。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, vcx| v.set_grid_mode(false, vcx));
+        holder.borrowv().update(cx, |v, vcx| v.set_grid_mode(false, vcx));
     });
     // 退出过渡应建立：页 0 from=网格卡 rect、to=阅读旧位 rect。用**实时阅读 rect**
     // （`switch_page_rect_for_test`，与 pump 同式）作目标判定 + 泵帧兜底 headless 延迟；
@@ -1923,11 +1695,7 @@ async fn grid_exit_toggle_slides_to_reading_rect(cx: &mut TestAppContext) {
         let _ = cx.refresh();
         cx.run_until_parked();
         removed = !cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .switch_overlay_active()
         });
         if removed {
@@ -2049,11 +1817,7 @@ async fn grid_exit_double_click_slides_to_target_page(cx: &mut TestAppContext) {
         let _ = cx.refresh();
         cx.run_until_parked();
         removed = !cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .switch_overlay_active()
         });
         if removed {
@@ -2183,11 +1947,7 @@ async fn grid_entry_current_page_visible_from_start(cx: &mut TestAppContext) {
         let _ = cx.refresh();
         cx.run_until_parked();
         removed = !cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .switch_overlay_active()
         });
         if removed {
@@ -2306,11 +2066,7 @@ async fn rotated_hit_char_aligned(cx: &mut TestAppContext) {
     let mut page = None;
     for cand in 0..n.min(12) {
         let ok = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, _| v.load_text_for_test(cand))
+            holder.borrowv().update(cx, |v, _| v.load_text_for_test(cand))
         });
         if !ok {
             continue;
@@ -2345,11 +2101,7 @@ async fn rotated_hit_char_aligned(cx: &mut TestAppContext) {
     // 重载后文本层已清（open_from_bytes 失效渲染派生缓存）→ 重载文本 + 取旋转后
     // 显示空间字符盒中心。
     let loaded = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, _| v.load_text_for_test(page))
+        holder.borrowv().update(cx, |v, _| v.load_text_for_test(page))
     });
     assert!(loaded, "旋转页文本应可重载");
     let (ci, cxp, cyp) = cx.update(|_w, cx| {
@@ -2365,11 +2117,7 @@ async fn rotated_hit_char_aligned(cx: &mut TestAppContext) {
     });
     // 逆映射：PDF 点 → 窗口坐标（pt_to_window 与 window_to_pt 同源互逆）→ 正映射命中。
     let wpos = cx.update(|w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .pt_to_window(w, page, cxp, cyp)
     });
     let hit = cx.update(|w, cx| holder.borrowv().read(cx).hit_test(w, wpos));
@@ -2402,11 +2150,7 @@ async fn rotate_pending_annot_quads_follow_content(cx: &mut TestAppContext) {
     let mut target = None;
     for cand in 0..n.min(12) {
         let ok = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .update(cx, |v, _| v.load_text_for_test(cand))
+            holder.borrowv().update(cx, |v, _| v.load_text_for_test(cand))
         });
         if !ok {
             continue;
@@ -2461,11 +2205,7 @@ async fn rotate_pending_annot_quads_follow_content(cx: &mut TestAppContext) {
     });
     // 重载后文本层已清 → 重载旋转后文本，取同一选区 R 的新显示空间 spans 作期望值。
     let loaded = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, _| v.load_text_for_test(page))
+        holder.borrowv().update(cx, |v, _| v.load_text_for_test(page))
     });
     assert!(loaded, "旋转页文本应可重载");
     let new_spans = cx.update(|_w, cx| {
@@ -2505,19 +2245,11 @@ async fn rotate_pending_annot_quads_follow_content(cx: &mut TestAppContext) {
         (new_spans[0].1 + new_spans[0].3) * 0.5,
     );
     let wpos = cx.update(|w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .pt_to_window(w, page, pcx, pcy)
     });
     let hit = cx.update(|w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.focus_annot_at_window_pos(w, wpos, cx))
+        holder.borrowv().update(cx, |v, cx| v.focus_annot_at_window_pos(w, wpos, cx))
     });
     assert_eq!(hit, Some(id), "旋转后命中应落在该注释新 quads 内");
     // 撤销：RestoreMemory 恢复旧字节 + 旋转前快照 → quads 还原（不间断旋转后的变换改造）。

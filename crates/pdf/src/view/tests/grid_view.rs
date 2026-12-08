@@ -259,11 +259,7 @@ async fn grid_zoom_resizes_cards_and_refetches_thumbnails(cx: &mut TestAppContex
         let _ = cx.refresh();
         cx.run_until_parked();
         let band = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .obs
                 .grid_last_range
                 .get()
@@ -312,11 +308,7 @@ async fn grid_zoom_resizes_cards_and_refetches_thumbnails(cx: &mut TestAppContex
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         got = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .grid_thumbs
                 .values()
                 .any(|t| t.bucket == bucket_new)
@@ -608,11 +600,7 @@ async fn grid_viewport_shrink_normalizes_zoom_to_new_column_bounds(cx: &mut Test
     let (_root, cx) = open_grid_host_fixture(&holder, cx, 1);
     // 前置：宽视口（≈1500）下把 grid_zoom 推到列数钳上限 z_max(wide)=2.6。
     let vw_wide = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .grid_scroll
             .bounds()
             .size
@@ -804,11 +792,7 @@ async fn grid_ctrl_wheel_same_bucket_reuses_thumbs_cross_bucket_keeps_bridge(
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         primed = cx.update(|_w, cx| {
-            !holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            !holder.borrowv().read(cx)
                 .grid_thumbs
                 .is_empty()
         });
@@ -881,11 +865,7 @@ async fn grid_ctrl_wheel_same_bucket_reuses_thumbs_cross_bucket_keeps_bridge(
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         replaced = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .grid_thumbs
                 .values()
                 .any(|t| t.bucket == bucket_after)
@@ -939,11 +919,7 @@ async fn grid_ctrl_wheel_cross_bucket_no_placeholder_growth(cx: &mut TestAppCont
     );
     // 跨桶缩放基线：跨桶事件前最后一次渲染已把带内页就位图渲染为图/桥，计数已稳定。
     let baseline = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .grid_placeholder_hits
             .get()
@@ -1197,11 +1173,7 @@ async fn grid_scroll_small_round_trip_keeps_thumbs_no_reload(cx: &mut TestAppCon
         "下行后新可视带全部页应有缩略图（{b1_start}..={b1_end}）"
     );
     let hits_down = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .grid_placeholder_hits
             .get()
@@ -1873,11 +1845,7 @@ async fn t_grid_entry_focuses_reading_page(cx: &mut TestAppContext) {
         cx.run_until_parked();
     }
     let rp = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .reading_progress()
             .map(|p| p.0)
             .expect("滚动后应有阅读进度")
@@ -1900,11 +1868,7 @@ async fn t_grid_entry_focuses_reading_page(cx: &mut TestAppContext) {
         let _ = cx.refresh();
         cx.run_until_parked();
         consumed = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .grid_pending_entry_page
                 .is_none()
         });
@@ -1983,11 +1947,7 @@ async fn t_grid_dispatch_fills_ascending_page_order(cx: &mut TestAppContext) {
         let _ = cx.refresh();
         cx.run_until_parked();
         consumed = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .grid_pending_entry_page
                 .is_none()
         });
@@ -2023,11 +1983,7 @@ async fn t_grid_dispatch_fills_ascending_page_order(cx: &mut TestAppContext) {
             });
         });
         let order = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .obs
                 .grid_dispatch_order
                 .clone()
@@ -2261,11 +2217,7 @@ async fn grid_storm_placeholder_delta_bounded(cx: &mut TestAppContext) {
     let (_, band_count_0, _) = expected_grid_band(&holder, cx, 0.0);
     let band_count = band_count_0 as u64;
     let hits_before = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .grid_placeholder_hits
             .get()
@@ -2278,11 +2230,7 @@ async fn grid_storm_placeholder_delta_bounded(cx: &mut TestAppContext) {
         "快滚风暴应置 grid_storm=true（低清分支生效）"
     );
     let hits_after = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .grid_placeholder_hits
             .get()
@@ -2345,11 +2293,7 @@ async fn grid_storm_placeholder_delta_bounded(cx: &mut TestAppContext) {
         "停滚 idle（连续 ≥GRID_STORM_IDLE_FRAMES 帧几乎静止）后 grid_storm 应复位 false"
     );
     let hits_conv = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .grid_placeholder_hits
             .get()
@@ -2362,11 +2306,7 @@ async fn grid_storm_placeholder_delta_bounded(cx: &mut TestAppContext) {
         std::thread::sleep(std::time::Duration::from_millis(2));
     }
     let hits_tail = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .grid_placeholder_hits
             .get()
@@ -2525,11 +2465,7 @@ async fn grid_fast_scroll_flash_bound_diagnostic(cx: &mut TestAppContext) {
         return;
     }
     let hits_base = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .grid_placeholder_hits
             .get()
@@ -2663,11 +2599,7 @@ async fn grid_fast_scroll_flash_bound_diagnostic(cx: &mut TestAppContext) {
     }
     let settle_wall = settle_t0.elapsed();
     let hits_after = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .grid_placeholder_hits
             .get()
@@ -2851,11 +2783,7 @@ async fn diag_scroll_flow(
         t
     });
     let hits_base = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .grid_placeholder_hits
             .get()
@@ -2997,11 +2925,7 @@ async fn diag_scroll_flow(
     }
     let settle_wall = settle_t0.elapsed();
     let hits_after = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .grid_placeholder_hits
             .get()
@@ -3330,11 +3254,7 @@ async fn grid_keep_all_no_reevap_on_far_return(cx: &mut TestAppContext) {
     }
     assert!(settled, "窗口内前滚落点可见带应有纹理");
     let hits_before = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .grid_placeholder_hits
             .get()
@@ -3372,11 +3292,7 @@ async fn grid_keep_all_no_reevap_on_far_return(cx: &mut TestAppContext) {
     }
     assert!(back_settled, "回程后顶部可见带应全有纹理");
     let hits_after = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .grid_placeholder_hits
             .get()
@@ -3540,11 +3456,7 @@ async fn grid_scroll_recenters_band_cached_rollback(cx: &mut TestAppContext) {
     }
     assert!(settled, "窗口内前滚落点可见带应有纹理");
     let hits_before = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .grid_placeholder_hits
             .get()
@@ -3582,11 +3494,7 @@ async fn grid_scroll_recenters_band_cached_rollback(cx: &mut TestAppContext) {
     }
     assert!(back_settled, "滚回原中段可见带应全有纹理");
     let hits_after = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .grid_placeholder_hits
             .get()
@@ -3780,11 +3688,7 @@ async fn grid_thumbnails_fetched_into_slots(cx: &mut TestAppContext) {
         cx.run_until_parked();
         std::thread::sleep(std::time::Duration::from_millis(2));
         got = cx.update(|_w, cx| {
-            !holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            !holder.borrowv().read(cx)
                 .grid_thumbs
                 .is_empty()
         });

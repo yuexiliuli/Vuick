@@ -184,11 +184,7 @@ async fn paged_layout_rebuilds_only_on_fingerprint_change(cx: &mut TestAppContex
         cx.run_until_parked();
     }
     let settled = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .paged_layout_rebuilds
     });
@@ -202,11 +198,7 @@ async fn paged_layout_rebuilds_only_on_fingerprint_change(cx: &mut TestAppContex
         cx.run_until_parked();
     }
     let still = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .obs
             .paged_layout_rebuilds
     });
@@ -307,11 +299,7 @@ async fn paged_mode_off_uses_continuous_layout(cx: &mut TestAppContext) {
 async fn paged_facing_wheel_free_scroll_no_page_jump(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host(cx);
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
@@ -359,11 +347,7 @@ async fn paged_facing_wheel_free_scroll_no_page_jump(cx: &mut TestAppContext) {
 async fn paged_facing_mid_row_persists_no_snap(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host(cx);
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
@@ -396,11 +380,7 @@ async fn paged_facing_mid_row_persists_no_snap(cx: &mut TestAppContext) {
 async fn paged_scroll_to_page_jumps_to_row(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host(cx);
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
@@ -425,11 +405,7 @@ async fn paged_scroll_to_page_jumps_to_row(cx: &mut TestAppContext) {
     });
     let want = want_unclamped.min(max_scroll);
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, _| v.scroll_to_page(2));
+        holder.borrowv().update(cx, |v, _| v.scroll_to_page(2));
     });
     let t = paged_content_top(&holder, cx);
     assert!(
@@ -526,11 +502,7 @@ async fn scroll_to_page_centered_geometry(cx: &mut TestAppContext) {
 async fn paged_hit_clicks_facing_right_page(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host(cx);
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
@@ -545,27 +517,15 @@ async fn paged_hit_clicks_facing_right_page(cx: &mut TestAppContext) {
     let cgap = paged_window_pos(&holder, cx, r0.0 + r0.2 / 2.0, gap_y);
 
     let hit0 = cx.update(|w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .window_to_pt(w, c0)
     });
     let hit1 = cx.update(|w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .window_to_pt(w, c1)
     });
     let hitgap = cx.update(|w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .window_to_pt(w, cgap)
     });
     assert_eq!(hit0.map(|(p, _, _)| p), Some(0), "点左页中心应命中页 0");
@@ -583,11 +543,7 @@ async fn paged_hit_clicks_facing_right_page(cx: &mut TestAppContext) {
 async fn paged_zoom_keeps_anchored_row_on_screen(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host_pages(cx, vec![(793.0, 1123.0); 5]);
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
@@ -619,11 +575,7 @@ async fn paged_zoom_keeps_anchored_row_on_screen(cx: &mut TestAppContext) {
     assert_eq!(r0_before, 1, "缩放前首可见行应为 1");
     // zoom → 2.0（精确锚重锚）。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_zoom_abs(2.0, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_zoom_abs(2.0, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
@@ -660,11 +612,7 @@ async fn paged_reading_progress_restore_roundtrip(cx: &mut TestAppContext) {
     const COLS: usize = 2;
     let (holder, cx) = open_paged_host(cx);
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
@@ -687,11 +635,7 @@ async fn paged_reading_progress_restore_roundtrip(cx: &mut TestAppContext) {
     }
     // 读阅读进度（分页分支）。
     let (page, frac_read, zoom) = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .reading_progress()
             .expect("应读到进度")
     });
@@ -715,11 +659,7 @@ async fn paged_reading_progress_restore_roundtrip(cx: &mut TestAppContext) {
     }
     // 重新读 → 应 ≈ 原值（往返误差小）。
     let (page2, frac2, _) = cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .read(cx)
+        holder.borrowv().read(cx)
             .reading_progress()
             .expect("恢复后应读到进度")
     });
@@ -751,11 +691,7 @@ async fn grid_roundtrip_from_facing_preserves_reading_page(cx: &mut TestAppConte
     let (holder, cx) = open_paged_host_pages(cx, vec![(793.0, 1123.0); 80]);
     // 步骤 1：Continuous（默认）定位到索引 39（第 40 页）顶对齐。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, _cx| v.scroll_to_page(39));
+        holder.borrowv().update(cx, |v, _cx| v.scroll_to_page(39));
     });
     for _ in 0..4 {
         let _ = cx.refresh();
@@ -779,22 +715,14 @@ async fn grid_roundtrip_from_facing_preserves_reading_page(cx: &mut TestAppConte
     // 步骤 2：切 Facing + 分页布局落位 → 用 scroll_to_page(39) 复现真实 restore 落点
     //（r=39/2=19、sticky col=1、行顶对齐）→ 记下 facing reading 页。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
         cx.run_until_parked();
     }
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, _cx| v.scroll_to_page(39));
+        holder.borrowv().update(cx, |v, _cx| v.scroll_to_page(39));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
@@ -821,11 +749,7 @@ async fn grid_roundtrip_from_facing_preserves_reading_page(cx: &mut TestAppConte
     // 步骤 3：进入网格（翻转前捕获阅读锚）。
     // `grid_pending_entry_page` 会被 `ensure_window_grid` 首帧消费清空 → 刷新前先读。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_grid_mode(true, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_grid_mode(true, cx));
     });
     let pending_before = cx.update(|_w, cx| {
         let v = holder.borrowv().read(cx);
@@ -868,11 +792,7 @@ async fn grid_roundtrip_from_facing_preserves_reading_page(cx: &mut TestAppConte
     // **之前**用 reading_progress 捕获的 `restore_pending` 锚必须 = 网格入场锚 (39, ~0)——
     // 这正是真实 app 决定「切回单列落哪页」的机制（`apply_restore_pending` 按此锚落位）。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_page_mode(PageMode::Continuous, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_page_mode(PageMode::Continuous, cx));
     });
     let pending_after = cx.update(|_w, cx| {
         let v = holder.borrowv().read(cx);
@@ -892,11 +812,7 @@ async fn grid_roundtrip_from_facing_preserves_reading_page(cx: &mut TestAppConte
     //（连续：sy = tops[k] + frac·disp_h，frac≈0 → scroll_to_page(39) 顶对齐精确等效）手动
     // 落地，断言**可见症状** current_page 回 40。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, _cx| v.scroll_to_page(39));
+        holder.borrowv().update(cx, |v, _cx| v.scroll_to_page(39));
     });
     for _ in 0..4 {
         let _ = cx.refresh();
@@ -1074,11 +990,7 @@ async fn zoom_nonoverflow_center_anchor_recenters(cx: &mut TestAppContext) {
 async fn paged_window_sig_changes_on_cell_width(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host(cx);
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
@@ -1092,11 +1004,7 @@ async fn paged_window_sig_changes_on_cell_width(cx: &mut TestAppContext) {
     });
     // 缩放 → cell_w 变 → sig 变。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_zoom_abs(2.0, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_zoom_abs(2.0, cx));
     });
     for _ in 0..3 {
         let _ = cx.refresh();
@@ -1128,22 +1036,14 @@ async fn paged_window_sig_changes_on_cell_width(cx: &mut TestAppContext) {
 async fn paged_facing_free_scroll_materializes_both_rows(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host(cx);
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
         cx.run_until_parked();
     }
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_zoom_abs(0.5, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_zoom_abs(0.5, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
@@ -1169,22 +1069,14 @@ async fn paged_facing_free_scroll_materializes_both_rows(cx: &mut TestAppContext
 async fn paged_facing_zoom_out_centered(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host(cx);
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
         cx.run_until_parked();
     }
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_zoom_abs(0.5, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_zoom_abs(0.5, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
@@ -1192,11 +1084,7 @@ async fn paged_facing_zoom_out_centered(cx: &mut TestAppContext) {
     }
     let vw = cx.update(|_w, cx| {
         f32::from(
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .scroll
                 .bounds()
                 .size
@@ -1227,11 +1115,7 @@ async fn paged_facing_zoom_out_centered(cx: &mut TestAppContext) {
 async fn paged_display_rect_matches_render_and_hit(cx: &mut TestAppContext) {
     let (holder, cx) = open_paged_host(cx);
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_page_mode(PageMode::Facing, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
@@ -1239,11 +1123,7 @@ async fn paged_display_rect_matches_render_and_hit(cx: &mut TestAppContext) {
     }
     // 缩小到 0.5 使几何与 zoom=1 明显不同（封口非平凡）。
     cx.update(|_w, cx| {
-        holder
-            .borrow()
-            .as_ref()
-            .unwrap()
-            .update(cx, |v, cx| v.set_zoom_abs(0.5, cx));
+        holder.borrowv().update(cx, |v, cx| v.set_zoom_abs(0.5, cx));
     });
     for _ in 0..6 {
         let _ = cx.refresh();
@@ -1274,11 +1154,7 @@ async fn paged_display_rect_matches_render_and_hit(cx: &mut TestAppContext) {
         });
         let click = gpui::point(px(bl + center_cx + offx), px(bt + center_cy + offy));
         let hit = cx.update(|w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .window_to_pt(w, click)
         });
         assert_eq!(

@@ -97,11 +97,7 @@
         }
         let center = cx
             .update(|window, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .read(cx)
+                holder.borrowv().read(cx)
                     .image_pos(window, page, obj)
             })
             .expect("滚到该页后应可定位图中心");
@@ -298,11 +294,7 @@
         // 故以停稳后为基线）。
         let read_hits = |cx: &mut gpui::VisualTestContext| {
             cx.update(|_w, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .read(cx)
+                holder.borrowv().read(cx)
                     .obs.loading_placeholder_hits
                     .get()
             })
@@ -407,11 +399,7 @@
         // 观测量：最近一帧任一占位分支实际使用的占位底色（None = 从未渲染过占位）。
         let read_ph = |cx: &mut gpui::VisualTestContext| -> Option<gpui::Hsla> {
             cx.update(|_w, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .read(cx)
+                holder.borrowv().read(cx)
                     .obs
                     .last_placeholder_paper
                     .get()
@@ -419,11 +407,7 @@
         };
         let read_hits = |cx: &mut gpui::VisualTestContext| -> u64 {
             cx.update(|_w, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .read(cx)
+                holder.borrowv().read(cx)
                     .obs
                     .loading_placeholder_hits
                     .get()
@@ -468,11 +452,7 @@
                 let _ = cx.refresh();
                 cx.run_until_parked();
                 latched = cx.update(|_w, cx| {
-                    holder
-                        .borrow()
-                        .as_ref()
-                        .unwrap()
-                        .read(cx)
+                    holder.borrowv().read(cx)
                         .obs
                         .loading_placeholder_hits
                         .get()
@@ -666,11 +646,7 @@
         };
         let read_hits = |cx: &mut gpui::VisualTestContext| {
             cx.update(|_w, cx| {
-                holder
-                    .borrow()
-                    .as_ref()
-                    .unwrap()
-                    .read(cx)
+                holder.borrowv().read(cx)
                     .obs.loading_placeholder_hits
                     .get()
             })
@@ -1402,11 +1378,7 @@
         });
         zoom_wait_frames(cx, 10);
         let (p0, f0) = cx.update(|_w, cx| {
-            holder
-                .borrow()
-                .as_ref()
-                .unwrap()
-                .read(cx)
+            holder.borrowv().read(cx)
                 .reading_progress()
                 .map(|(p, f, _)| (p, f))
                 .expect("应读到进度")
