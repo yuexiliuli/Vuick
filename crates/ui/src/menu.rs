@@ -17,11 +17,12 @@
 //! 提供单层 + 真悬浮二级（[`PopupMenuItem::flyout`]）菜单能力；`ElementItem` 自定义元素 +
 //! `Separator`。滚动、kbd 绑定等 gpui-component 的重交互能力不迁移（App 未使用）。
 
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gpui::{
     Anchor, AnyElement, AnimationExt, App, AppContext as _, Bounds, ClickEvent, Context,
-    DismissEvent, Edges, ElementId, Entity, EventEmitter, FocusHandle, Focusable, Hsla,
+    DismissEvent, Edges, ElementId, Entity, EntityId, EventEmitter, FocusHandle, Focusable, Hsla,
     InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ParentElement,
     Pixels, Point, Render, RenderOnce, SharedString, Size, StatefulInteractiveElement, Styled,
     Subscription, Window, accesskit, anchored, deferred, div, point, prelude::FluentBuilder as _,
@@ -299,12 +300,18 @@ fn panel_width() -> Pixels {
 /// 父菜单面板窗口矩形（自算夹持，镜像 shell `anchored` 的`snap_to_window_with_margin`：
 /// 先压底/右、再压顶/左，均以常量与窗口尺寸计算、**逐帧恒定**，不回流不读上一帧）。
 /// flyout 相对此矩形做方向与锚定，二者同源 → 帧级一致、无振荡。
+/// `panel_w` 为父面板**实际宽**（默认 [`panel_width`] = `PANEL_MIN_W`；面板被超长项撑宽
+/// 时经 [`PopupMenu`] 的实测槽位传入，使 flyout 横向对齐到真实面板右缘）。
+/// `bottom_limit` 为面板**底边允许的最大窗口 y**（默认 = `win.height - MENU_EDGE_MARGIN`，
+/// 菜单栏模式可收窄到「状态栏之上」，见 [`PopupMenu::set_fit_bottom`]）。
 fn parent_panel_rect(
     parent_pos: Point<Pixels>,
     win: Size<Pixels>,
     parent_rows: &[PopupMenuItem],
+    panel_w: Pixels,
+    bottom_limit: Pixels,
 ) -> Bounds<Pixels> {
-    let w = panel_width();
+    let w = panel_w;
     let h = panel_height(parent_rows);
     let margin = MENU_EDGE_MARGIN;
     let mut left = parent_pos.x;
@@ -315,8 +322,8 @@ fn parent_panel_rect(
     if left < margin {
         left = margin;
     }
-    if top + h > win.height - margin {
-        top = win.height - margin - h;
+    if top + h > bottom_limit {
+        top = bottom_limit - h;
     }
     if top < margin {
         top = margin;
@@ -326,7 +333,7 @@ fn parent_panel_rect(
 
 /// flyout 方向决策（纯函数）：**仅**依据输入判定，无任何测量回写 → 确定性、逐帧恒定
 /// （中部 → Right/Down，与现状输出一致）。给 win 尺寸、父面板已夹持矩形、根项行顶、
-/// 次级宽高、边缘留白。
+/// 次级宽高、边缘留白、垂直可放区底界（默认 = `win.height - margin`）。
 pub fn flyout_direction(
     win: Size<Pixels>,
     panel: Bounds<Pixels>,
@@ -334,13 +341,14 @@ pub fn flyout_direction(
     sub_w: Pixels,
     sub_h: Pixels,
     margin: Pixels,
+    bottom_limit: Pixels,
 ) -> (FlyoutH, FlyoutV) {
     let h = if panel.right() + sub_w <= win.width - margin {
         FlyoutH::Right
     } else {
         FlyoutH::Left
     };
-    let v = if panel.top() + row_top + sub_h <= win.height - margin {
+    let v = if panel.top() + row_top + sub_h <= bottom_limit {
         FlyoutV::Down
     } else {
         FlyoutV::Up
@@ -350,6 +358,8 @@ pub fn flyout_direction(
 
 /// flyout 窗口矩形（由 [`flyout_direction`] 定方向 → 计算候选 → 自夹持进窗口边缘）。
 /// 返回 `(方向, 左上角窗口坐标)`。
+/// `bottom_limit` = 次级菜单**底边允许的最大窗口 y**（默认 `win.height - margin`；
+/// 菜单栏模式收窄到状态栏之上，见 [`PopupMenu::set_fit_bottom`]）。
 pub fn flyout_rect(
     win: Size<Pixels>,
     panel: Bounds<Pixels>,
@@ -357,11 +367,13 @@ pub fn flyout_rect(
     sub_w: Pixels,
     sub_h: Pixels,
     margin: Pixels,
+    bottom_limit: Pixels,
 ) -> (FlyoutH, FlyoutV, Point<Pixels>) {
-    let (h, v) = flyout_direction(win, panel, row_top, sub_w, sub_h, margin);
+    let (h, v) = flyout_direction(win, panel, row_top, sub_w, sub_h, margin, bottom_limit);
     let row_bottom = row_top + ITEM_HEIGHT;
     let mut left = match h {
-        FlyoutH::Right => panel.left() + panel_width(),
+        // 右邻：贴**实际**父面板右缘（`panel.right()`；父面板由调用方按实测宽构造）。
+        FlyoutH::Right => panel.right(),
         FlyoutH::Left => panel.left() - sub_w,
     };
     let mut top = match v {
@@ -375,8 +387,8 @@ pub fn flyout_rect(
     if left < margin {
         left = margin;
     }
-    if top + sub_h > win.height - margin {
-        top = win.height - margin - sub_h;
+    if top + sub_h > bottom_limit {
+        top = bottom_limit - sub_h;
     }
     if top < margin {
         top = margin;
@@ -413,6 +425,13 @@ pub struct PopupMenu {
     /// 做方向决策与自夹持（逐帧恒定，杜绝「snap 把 union 大盒回摆 → hover 抖动」振荡源）。
     /// `None` = 未设明确锚点（如 Dropdown 本地锚）→ flyout 走流式兄弟 fallback。
     parent_pos: Option<Point<Pixels>>,
+    /// 垂直可放区**底界**（窗口 y）：父面板 / 次级菜单底边不越过该值（夹持进「状态栏
+    /// 之上」等被遮挡区以外的可用区）。`None` = 窗口底缘 `MENU_EDGE_MARGIN` 兜底。
+    fit_bottom: Option<Pixels>,
+    /// 父面板**实际宽**槽位（prepaint 写入上一帧 laid-out 宽度；被超长项撑宽时供 flyout
+    /// 横向精确贴父面板右缘——面板宽 ≠ `PANEL_MIN_W` 时按估计宽会重叠/离缝）。缺省
+    /// `0` = 用 `PANEL_MIN_W` 估计（PDF 等短项菜单实际 == 该值，行为逐字节不变）。
+    real_panel_w: Rc<Cell<Pixels>>,
 }
 
 impl PopupMenu {
@@ -427,6 +446,8 @@ impl PopupMenu {
             flyout_selected: None,
             flyout_panel_hover: false,
             parent_pos: None,
+            fit_bottom: None,
+            real_panel_w: Rc::new(Cell::new(px(0.))),
         }
     }
 
@@ -469,6 +490,14 @@ impl PopupMenu {
     /// 均经 `deferred(anchored(Window)).position(pos)` 挂载）；启用 flyout 的窗口边缘适配。
     pub fn set_parent_pos(&mut self, pos: Point<Pixels>) {
         self.parent_pos = Some(pos);
+    }
+
+    /// 写入垂直可放区底界（窗口 y）：父面板 / 次级底边不越过该值（如状态栏之上）。
+    /// `None` = 窗口底缘 `MENU_EDGE_MARGIN` 兜底（右键菜单默认）。
+    /// 与 [`Self::set_parent_pos`] 配套：菜单栏顶层菜单经 Window 锚定 + 该底界夹持，
+    /// 使主菜单面板定位只由自身高度决定、与次级开/关无关，且不压进状态栏。
+    pub fn set_fit_bottom(&mut self, bottom_limit: Option<Pixels>) {
+        self.fit_bottom = bottom_limit;
     }
 
     /// 测试/诊断：返回 `(总条目数, 分割线数)`——总条目**含**分割线（项数 = 减分割线数），
@@ -1015,7 +1044,17 @@ impl Render for PopupMenu {
                 // 定位不参与父根盒布局 → 无 union 增长、无 snap 反馈振荡。
                 Some(pos) => {
                     let win = window.viewport_size();
-                    let panel_rect = parent_panel_rect(pos, win, &self.menu_items);
+                    // 垂直可放区底界：默认窗口底缘 - margin；菜单栏模式收窄到状态栏之上。
+                    let bottom_limit = self.fit_bottom.unwrap_or(win.height - MENU_EDGE_MARGIN);
+                    // 父面板实际宽（被超长项撑宽时横向精确贴右缘；0 = 用 PANEL_MIN_W 估计）。
+                    let real_w = self.real_panel_w.get();
+                    let panel_w = if real_w > px(0.) {
+                        real_w
+                    } else {
+                        panel_width()
+                    };
+                    let panel_rect =
+                        parent_panel_rect(pos, win, &self.menu_items, panel_w, bottom_limit);
                     let (_h, _v, fly_top_left) = flyout_rect(
                         win,
                         panel_rect,
@@ -1023,6 +1062,7 @@ impl Render for PopupMenu {
                         panel_width(),
                         panel_height(&sub),
                         MENU_EDGE_MARGIN,
+                        bottom_limit,
                     );
                     let rel = point(
                         fly_top_left.x - panel_rect.left(),
@@ -1064,7 +1104,10 @@ impl Render for PopupMenu {
             .role(accesskit::Role::Menu)
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .child(items_column)
+            .child(PanelWidthRecorder {
+                width: self.real_panel_w.clone(),
+                child: items_column.into_any_element(),
+            })
             .when_some(flyout_body, |this, fb| this.child(fb))
     }
 }
@@ -1163,18 +1206,218 @@ where
 /// 菜单加载器：给定空菜单 + 宿主窗口，返回装配好的菜单。
 type MenuBuilder = Rc<dyn Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu>;
 
-/// 触发宿主：把按钮 + 按下即开/关的菜单包成一个元素。
+/// 菜单栏互斥「当前打开菜单」共享状态：同组 [`Dropdown`] 共享一份，任一时刻至多一个
+/// 顶层菜单展开（标准菜单栏行为）。跨元素以 `Rc<RefCell<..>>` 共享（单线程元素树）。
+#[derive(Clone)]
+pub struct MenubarSelection(Rc<RefCell<MenubarSelectionInner>>);
+
+#[derive(Default)]
+struct MenubarSelectionInner {
+    /// 当前展开菜单的主按钮 id（`None` = 全关）。
+    open_id: Option<ElementId>,
+    /// 当前展开的菜单实体（同组共享：切换时先关闭旧的再建新的）。
+    menu: Option<Entity<PopupMenu>>,
+    /// 当前展开菜单的关闭订阅（Esc/选择/点击外 → 清 `open_id`/`menu`）。
+    sub: Option<Subscription>,
+}
+
+impl Default for MenubarSelection {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MenubarSelection {
+    /// 新建一个空的菜单栏选择状态。
+    pub fn new() -> Self {
+        Self(Rc::new(RefCell::new(MenubarSelectionInner::default())))
+    }
+}
+
+/// 菜单栏模式配置：把 [`Dropdown`] 装入一组「要么开一个、要么全关」+ hover 切换 +
+/// 主按钮高亮 + 底部夹持的顶层菜单栏。**默认关闭**——非菜单栏 Dropdown 行为零变化。
+#[derive(Clone)]
+pub struct MenubarOptions {
+    /// 同组共享的「当前打开菜单」状态。
+    pub selection: MenubarSelection,
+    /// 底部保留区（窗口底起算，如状态栏高 + 间隙）：菜单/次级底边不越过
+    /// `win.height - bottom_inset`。`None` = 窗口底缘 `MENU_EDGE_MARGIN` 兜底。
+    pub bottom_inset: Option<Pixels>,
+}
+
+impl MenubarOptions {
+    pub fn new(selection: MenubarSelection, bottom_inset: Option<Pixels>) -> Self {
+        Self {
+            selection,
+            bottom_inset,
+        }
+    }
+}
+
+/// 按钮窗口边界记录器：包住菜单栏主按钮元素，每帧把 laid-out 边界写入调用方持有的
+/// 槽位。prepaint 坐标 = 窗口内容坐标（无滚动/覆盖层偏移的主树），供主菜单锚定换算。
+struct AnchorBoundsRecorder {
+    bounds: Rc<Cell<Bounds<Pixels>>>,
+    child: AnyElement,
+}
+
+impl IntoElement for AnchorBoundsRecorder {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for AnchorBoundsRecorder {
+    type RequestLayoutState = gpui::LayoutId;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let id = self.child.request_layout(window, cx);
+        (id, id)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        // 用 window 坐标的 laid-out 边界（`layout_bounds` 相对窗口；按钮无覆盖层偏移）。
+        let b = window.layout_bounds(*request_layout);
+        if b.size.width > px(0.) && b.size.height > px(0.) {
+            self.bounds.set(b);
+        }
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
+
+/// 面板宽度记录器：包住父面板（`items_column`），每帧把 laid-out **实际宽**写入调用方
+/// 槽位。父面板被超长项撑宽（> `PANEL_MIN_W`）时，flyout 横向须按真实宽贴右缘；
+/// `PANEL_MIN_W` 只是下界、不是实际宽（recent：文件菜单长项把面板撑到 ~188px）。
+struct PanelWidthRecorder {
+    width: Rc<Cell<Pixels>>,
+    child: AnyElement,
+}
+
+impl IntoElement for PanelWidthRecorder {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl gpui::Element for PanelWidthRecorder {
+    type RequestLayoutState = gpui::LayoutId;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let id = self.child.request_layout(window, cx);
+        (id, id)
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let b = window.layout_bounds(*request_layout);
+        if b.size.width > px(0.) {
+            self.width.set(b.size.width);
+        }
+        self.child.prepaint(window, cx);
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.child.paint(window, cx);
+    }
+}
 pub struct Dropdown {
     id: ElementId,
     trigger: crate::ui::button::Button,
     menu_builder: MenuBuilder,
+    /// 可选菜单栏互斥模式（shell 主菜单栏启用）：共享打开态 + hover 切换 + 高亮 + 夹持。
+    /// `None` = 既有每按钮独立 keyed 态（行为零变化）。
+    menubar: Option<MenubarOptions>,
 }
 
 /// 元素级跨帧状态（按宿主 id 隔离）。
-#[derive(Default)]
 struct DropdownState {
     open: bool,
     menu: Option<Entity<PopupMenu>>,
+    /// 本按钮**窗口边界**槽位（prepaint 写入上一帧 laid-out 边界；主菜单锚点 = 按钮左下）。
+    /// 入 `DropdownState` 随 keyed 态跨帧持久（标题栏每帧重建按钮组，放渲染期新建会每帧
+    /// 清零 → 锚点丢失）。
+    anchor_bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
+impl Default for DropdownState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            menu: None,
+            anchor_bounds: Rc::new(Cell::new(Bounds::default())),
+        }
+    }
 }
 
 impl Dropdown {
@@ -1183,6 +1426,7 @@ impl Dropdown {
             id: id.into(),
             trigger,
             menu_builder: Rc::new(|menu, _, _| menu),
+            menubar: None,
         }
     }
 
@@ -1193,6 +1437,68 @@ impl Dropdown {
         self.menu_builder = Rc::new(f);
         self
     }
+
+    /// 菜单栏互斥模式：本按钮与同组其它按钮共享「当前打开菜单」状态（hover 切换、主按钮
+    /// 高亮跟随、底部夹持）。默认关闭——普通 Dropdown 行为不变。
+    pub fn menubar(mut self, opts: MenubarOptions) -> Self {
+        self.menubar = Some(opts);
+        self
+    }
+}
+
+/// 打开（或切换到）菜单栏 `id` 按钮的菜单：先关闭组内旧菜单（dismiss 归还焦点给开菜单
+/// 前的句柄），再新建本按钮菜单（聚焦 + 订阅 DismissEvent）并写入共享组态。事件处理器
+/// （hover 切换 / 点击）调用。
+fn open_menubar_menu(
+    mb: &MenubarOptions,
+    id: ElementId,
+    builder: &MenuBuilder,
+    window: &mut Window,
+    cx: &mut App,
+    view_id: EntityId,
+) {
+    // 关闭旧的（若有）：归还焦点 → 再建新菜单，焦点链保持指向开菜单前的原始宿主。
+    let old = {
+        let mut inner = mb.selection.0.borrow_mut();
+        let old = inner.menu.take();
+        inner.sub = None;
+        old
+    };
+    if let Some(old) = old {
+        old.update(cx, |m, cx| m.dismiss(window, cx));
+    }
+
+    // 建新菜单：previous_focus = 此刻焦点（旧菜单已归还后的原始句柄）。
+    let builder = builder.clone();
+    let menu = PopupMenu::build(window, cx, move |pm, window, cx| (builder)(pm, window, cx));
+    let previous_focus = window.focused(cx);
+    menu.update(cx, |m, _| m.previous_focus = previous_focus);
+    menu.read(cx).focus_handle(cx).focus(window, cx);
+
+    // 订阅 dismiss（Esc/选择/点击外）：身份校验后清共享组态（本按钮恢复非高亮、菜单消失）。
+    let sel = mb.selection.clone();
+    let menu_for_id = menu.clone();
+    let sub = window.subscribe(&menu, cx, move |_, _: &DismissEvent, _window, cx| {
+        let is_current = sel
+            .0
+            .borrow()
+            .menu
+            .as_ref()
+            .is_some_and(|m| m.entity_id() == menu_for_id.entity_id());
+        if is_current {
+            let mut inner = sel.0.borrow_mut();
+            inner.open_id = None;
+            inner.menu = None;
+            inner.sub = None;
+            cx.notify(view_id);
+        }
+    });
+
+    let mut inner = mb.selection.0.borrow_mut();
+    inner.open_id = Some(id);
+    inner.menu = Some(menu);
+    inner.sub = Some(sub);
+    cx.notify(view_id);
 }
 
 impl RenderOnce for Dropdown {
@@ -1200,15 +1506,26 @@ impl RenderOnce for Dropdown {
         let state =
             window.use_keyed_state((self.id.clone(), "dropdown"), cx, |_, _| DropdownState::default());
         let view_id = window.current_view();
-        let open = state.read(cx).open;
+        let menubar = self.menubar.clone();
+        let id = self.id.clone();
+        let builder = self.menu_builder;
+        // 本按钮窗口边界槽位（跨帧持久；主菜单锚定用）。
+        let anchor_bounds = state.read(cx).anchor_bounds.clone();
+        // 打开态来源：菜单栏模式 = 共享组态（`open_id == 本按钮`）；普通模式 = 每按钮 keyed。
+        let open = match &menubar {
+            Some(mb) => mb.selection.0.borrow().open_id == Some(id.clone()),
+            None => state.read(cx).open,
+        };
 
-        // 打开时确保已有菜单实体：惰性构建 + 聚焦 + 订阅 DismissEvent（关闭时收敛状态）。
-        if open
+        // 普通模式：打开时惰性构建 + 聚焦 + 订阅 DismissEvent（菜单栏模式由事件处理器
+        // 显式经 `open_menubar_menu` 构建并写入 shared，此处直接渲染共享菜单）。
+        if menubar.is_none()
+            && open
             && let Some(menu) = {
                 match state.read(cx).menu.clone() {
                     Some(menu) => Some(menu),
                     None => {
-                        let builder = self.menu_builder.clone();
+                        let builder = builder.clone();
                         let menu = PopupMenu::build(window, cx, move |pm, window, cx| {
                             (builder)(pm, window, cx)
                         });
@@ -1237,33 +1554,143 @@ impl RenderOnce for Dropdown {
             let _ = &menu; // 借住实体生命周期（已存入 state）
         }
 
-        let menu_view = state.read(cx).menu.clone();
+        let menu_view = match &menubar {
+            Some(mb) => {
+                let inner = mb.selection.0.borrow();
+                if inner.open_id == Some(id.clone()) {
+                    inner.menu.clone()
+                } else {
+                    None
+                }
+            }
+            None => state.read(cx).menu.clone(),
+        };
 
-        let trigger = self.trigger;
-        div()
-            .id(self.id.clone())
+        let trigger = if menubar.is_some() {
+            // 主按钮高亮 = 自身 hover **或** 本按钮打开着菜单（selected 恒亮，离开不消失）。
+            self.trigger.selected(open)
+        } else {
+            self.trigger
+        };
+
+        // 打开（或切换）本按钮菜单（菜单栏模式）：hover 其它主按钮 / 点击都用。
+        let mb_down = menubar.clone();
+        let id_down = id.clone();
+        let builder_down = builder.clone();
+        let st_down = state.clone();
+        let on_mouse_down = move |_: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+            match &mb_down {
+                // 菜单栏模式：点开着的按钮 → 关闭；点其它/首次 → 打开（切换）。
+                Some(mb) => {
+                    let currently_open =
+                        mb.selection.0.borrow().open_id == Some(id_down.clone());
+                    if currently_open {
+                        // 关闭：dismiss 旧菜单（归还焦点）+ 清组态。
+                        let old = {
+                            let mut inner = mb.selection.0.borrow_mut();
+                            let old = inner.menu.take();
+                            inner.sub = None;
+                            old
+                        };
+                        if let Some(old) = old {
+                            old.update(cx, |m, cx| m.dismiss(window, cx));
+                        }
+                        let mut inner = mb.selection.0.borrow_mut();
+                        inner.open_id = None;
+                        cx.notify(view_id);
+                    } else {
+                        open_menubar_menu(
+                            mb,
+                            id_down.clone(),
+                            &builder_down,
+                            window,
+                            cx,
+                            view_id,
+                        );
+                    }
+                }
+                None => {
+                    let was_open = st_down.read(cx).open;
+                    st_down.update(cx, |s, _| {
+                        s.open = !was_open;
+                        if was_open {
+                            s.menu = None;
+                        }
+                    });
+                    cx.notify(view_id);
+                }
+            }
+        };
+
+        let mb_hover = menubar.clone();
+        let id_hover = id.clone();
+        let builder_hover = builder.clone();
+        let on_hover = move |hovered: &bool, window: &mut Window, cx: &mut App| {
+            // 状态开启（任一菜单已开）下 hover 本按钮（非当前打开者）→ 切换菜单。
+            if !*hovered {
+                return;
+            }
+            let Some(mb) = &mb_hover else {
+                return;
+            };
+            let currently = mb.selection.0.borrow().open_id.clone();
+            if currently.is_some() && currently != Some(id_hover.clone()) {
+                open_menubar_menu(mb, id_hover.clone(), &builder_hover, window, cx, view_id);
+            }
+        };
+
+        let wrapper = div()
+            .on_mouse_down(MouseButton::Left, on_mouse_down)
+            .child(trigger);
+
+        let mut root = div()
+            .id(id.clone())
             .relative()
+            .when(menubar.is_some(), |this| this.on_hover(on_hover))
             // 触发开关放在「包着按钮的包装层」上（与菜单是兄弟，菜单内按下不会冒泡到这，
             // 不误切换）；菜单自己处理选择/Esc/点击外关闭。
-            .child(
-                div()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                move |_, _window, cx| {
-                                    let was_open = state.read(cx).open;
-                                    state.update(cx, |s, _| {
-                                        s.open = !was_open;
-                                        if was_open {
-                                            s.menu = None;
-                                        }
-                                    });
-                                    cx.notify(view_id);
-                                },
-                            )
-                    .child(trigger),
-            )
-            .when_some(menu_view, |this, menu| {
-                this.child(
+            .child(wrapper);
+
+        // 菜单浮层：
+        match menu_view {
+            // 菜单栏模式：顶层菜单 Window 锚定在「按钮左下」+ 自夹持（底部预留状态栏），
+            // 并写 `parent_pos`/`fit_bottom` 使 flyout 走「父面板自夹持 + 方向翻转 + 次级
+            // 自夹持」路径（镜像 PDF 右键）——主菜单面板定位只由自身高度决定、与次级开/关
+            // 无关（不抽搐），次级下方放不下向上翻、且不压进状态栏。
+            Some(menu) if menubar.is_some() => {
+                let mb = menubar.as_ref().unwrap();
+                let win = window.viewport_size();
+                let b = anchor_bounds.get();
+                let pos = point(b.left(), b.bottom());
+                let limit = match mb.bottom_inset {
+                    Some(inset) => (win.height - inset).max(px(0.)),
+                    None => win.height - MENU_EDGE_MARGIN,
+                };
+                menu.update(cx, |m, _| {
+                    m.set_parent_pos(pos);
+                    m.set_fit_bottom(mb.bottom_inset.map(|inset| (win.height - inset).max(px(0.))));
+                });
+                let bottom_margin = (win.height - limit).max(px(0.));
+                root = root.child(
+                    deferred(
+                        anchored()
+                            .position_mode(gpui::AnchoredPositionMode::Window)
+                            .anchor(Anchor::TopLeft)
+                            .position(pos)
+                            .snap_to_window_with_margin(Edges {
+                                top: MENU_EDGE_MARGIN,
+                                right: MENU_EDGE_MARGIN,
+                                bottom: bottom_margin,
+                                left: MENU_EDGE_MARGIN,
+                            })
+                            .child(menu),
+                    )
+                    .with_priority(100),
+                );
+            }
+            // 普通模式：Local 锚定在按钮左下 + 8px 边缘兜底（既有行为零变化）。
+            Some(menu) => {
+                root = root.child(
                     deferred(
                         anchored()
                             .position_mode(gpui::AnchoredPositionMode::Local)
@@ -1272,8 +1699,20 @@ impl RenderOnce for Dropdown {
                             .child(menu),
                     )
                     .with_priority(100),
-                )
-            })
+                );
+            }
+            None => {}
+        }
+
+        // 菜单栏模式：包上窗口边界记录器（prepaint 写按钮 laid-out 边界，主菜单锚点用）。
+        match &menubar {
+            Some(_) => AnchorBoundsRecorder {
+                bounds: anchor_bounds.clone(),
+                child: root.into_any_element(),
+            }
+            .into_any_element(),
+            None => root.into_any_element(),
+        }
     }
 }
 
@@ -2430,33 +2869,33 @@ mod tests {
         let panel = |x: f32, y: f32| {
             gpui::Bounds::new(gpui::point(px(x), px(y)), gpui::size(px(160.), px(96.)))
         };
-        // 中部：左右/上下都够 → Right/Down（回归现状）。
+        // 中部：左右/上下都够 → Right/Down（回归现状；bottom_limit = win.height - margin）。
         assert_eq!(
-            flyout_direction(win, panel(300., 200.), row_top, sub_w, sub_h, margin),
+            flyout_direction(win, panel(300., 200.), row_top, sub_w, sub_h, margin, win.height - margin),
             (FlyoutH::Right, FlyoutV::Down)
         );
         // 近底部（y 大）：垂直向上翻、水平仍右。
         assert_eq!(
-            flyout_direction(win, panel(300., 500.), row_top, sub_w, sub_h, margin),
+            flyout_direction(win, panel(300., 500.), row_top, sub_w, sub_h, margin, win.height - margin),
             (FlyoutH::Right, FlyoutV::Up)
         );
         // 近右缘（x 大）：水平向左翻、垂直仍下。
         assert_eq!(
-            flyout_direction(win, panel(620., 200.), row_top, sub_w, sub_h, margin),
+            flyout_direction(win, panel(620., 200.), row_top, sub_w, sub_h, margin, win.height - margin),
             (FlyoutH::Left, FlyoutV::Down)
         );
         // 右下角：双翻。
         assert_eq!(
-            flyout_direction(win, panel(620., 500.), row_top, sub_w, sub_h, margin),
+            flyout_direction(win, panel(620., 500.), row_top, sub_w, sub_h, margin, win.height - margin),
             (FlyoutH::Left, FlyoutV::Up)
         );
         // 边界「恰好放得下」= 不翻转（≤ 判定）。
         assert_eq!(
-            flyout_direction(win, panel(800. - 8. - 160. - 160. - 1., 200.), row_top, sub_w, sub_h, margin),
+            flyout_direction(win, panel(800. - 8. - 160. - 160. - 1., 200.), row_top, sub_w, sub_h, margin, win.height - margin),
             (FlyoutH::Right, FlyoutV::Down)
         );
         assert_eq!(
-            flyout_direction(win, panel(300., 600. - 8. - 66. - 35. - 1.), row_top, sub_w, sub_h, margin),
+            flyout_direction(win, panel(300., 600. - 8. - 66. - 35. - 1.), row_top, sub_w, sub_h, margin, win.height - margin),
             (FlyoutH::Right, FlyoutV::Down)
         );
     }
@@ -2468,7 +2907,8 @@ mod tests {
         // 近右缘且右侧放不下 → Left；左缘不够再 clamp 到留白。
         let win = gpui::size(px(300.), px(200.));
         let panel = gpui::Bounds::new(gpui::point(px(16.), px(120.)), gpui::size(px(160.), px(96.)));
-        let (h, v, pos) = flyout_rect(win, panel, px(35.), px(160.), px(66.), px(8.));
+        let (h, v, pos) =
+            flyout_rect(win, panel, px(35.), px(160.), px(66.), px(8.), px(192.));
         assert_eq!((h, v), (FlyoutH::Left, FlyoutV::Up));
         assert_eq!(pos.x, px(8.), "Left 候选越左缘应 clamp 到留白");
         assert!(pos.y >= px(8.) && pos.y + px(66.) <= px(200.) - px(8.), "垂直应完整在窗内");

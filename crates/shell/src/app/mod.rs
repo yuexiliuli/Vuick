@@ -320,6 +320,10 @@ pub struct EditorApp {
     /// （实体在 shell_sidebar，宿主留薄兼容镜像）。
     #[doc(hidden)]
     pub file_tree_menu_entity: Option<gpui::Entity<PopupMenu>>,
+    /// 主菜单栏「文件/编辑/查看/帮助」共享的「当前打开顶层菜单」互斥状态
+    /// （`ui::menu::MenubarSelection`）：构建期**一次创建、宿主长期持有**——标题栏每帧
+    /// 重建按钮组，若在 `render_menu_buttons` 内新建会每帧换新状态、菜单开不了。
+    menu_bar_selection: ui::menu::MenubarSelection,
     /// 文件树「新建/重命名」输入弹层**测试兼容镜像**：实体（`shell_sidebar::files_ops`）
     /// 自持弹层实体/订阅，宿主只镜像弹层实体供 `app::tests` 直接字段断言/驱动输入
     /// （实体在 shell_sidebar，宿主留薄兼容镜像）。

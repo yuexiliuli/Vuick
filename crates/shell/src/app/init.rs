@@ -143,6 +143,7 @@ impl EditorApp {
             model,
             sidebar_view,
             tab_bar_view,
+            menu_bar_selection: ui::menu::MenubarSelection::new(),
             tab_bar_hscroll: TableScrollState::new(),
             tab_hscroll_delay: SeqAfter::default(),
             notifications: Vec::new(),

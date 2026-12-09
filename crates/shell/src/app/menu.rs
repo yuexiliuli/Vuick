@@ -923,9 +923,18 @@ impl EditorApp {
     }
 
     /// 菜单按钮组（文件/编辑/查看/帮助），并入自绘标题栏使用。
+    ///
+    /// 菜单栏互斥模式（bug①/②③）：四个主按钮共享「当前打开菜单」状态 → 悬停其它主按钮
+    /// 即切换菜单（关闭旧的、打开新的）、按钮高亮跟随「自身 hover ∪ 本按钮打开」、顶层菜单
+    /// Window 锚定 + 次级翻转/自夹持 + 底部预留状态栏。非菜单栏 Dropdown 行为零变化。
     pub(super) fn render_menu_buttons(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let weak = cx.weak_entity();
         let text_primary = self.text_primary(cx);
+        // 同组共享「当前打开的顶层菜单」（文件/编辑/查看/帮助 四钮一选；宿主构建期一次
+        // 创建、长期持有，见 `EditorApp::menu_bar_selection`）。
+        let selection = self.menu_bar_selection.clone();
+        // 底部夹持：菜单/次级底不越过状态栏（状态栏高 23 + 4px 间隙）。
+        let bottom_inset = Some(px(config::layout::STATUS_BAR_H + 4.0));
         let make = |id: &'static str,
                     label: &'static str,
                     items: fn(
@@ -935,6 +944,8 @@ impl EditorApp {
                         &mut Context<PopupMenu>,
                     ) -> PopupMenu,
                     weak: gpui::WeakEntity<Self>| {
+            let menubar =
+                ui::menu::MenubarOptions::new(selection.clone(), bottom_inset);
             Button::new(id)
                 .label(label)
                 .ghost()
@@ -947,6 +958,7 @@ impl EditorApp {
                 .text_size(px(13.))
                 .text_color(text_primary)
                 .dropdown_menu(move |menu, window, cx| items(menu, weak.clone(), window, cx))
+                .menubar(menubar)
         };
 
         div()
