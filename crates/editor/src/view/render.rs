@@ -831,12 +831,16 @@ impl CodeEditor {
         // 导致量程坍缩；横向量程 = `h_handle.max_offset().x`——本容器按真实
         // `content_w_px` 布局后的**实测**值，滚动条/滚轮夹紧同读它，随内容实时精确。
         let raw_max_w = self.buffer.max_line_units() as f32 * cw_max;
-        // 尾部留白（`hscroll_tail_gap`，默认 0 = 无）：仅当最宽行**溢出**可视区时追加
-        // ——滚到底后末尾字符与右裁切缘之间留该空隙（数学编辑卡长公式用），内容变短
-        // 不产生幻影量程（不溢出时 <0 语义不与 P7 的「无浮余」冲突：显式 if 而非
-        // `.max()`，空档行不出现多余滚动条）。
+        // 过滚带（呼吸余量）：行溢出可视区（有横向滚动）即给 content_w_px 追加一段过滚余量，
+        // 让横向滚动条能滚到行尾真实像素之外（用户工作区「滚远点」需求）。短内容不加
+        // （沿用显式 if）不产生幻影滚动条；与 `hscroll_tail_gap`（数学编辑卡显式设置）正交。
+        let overscroll = if raw_max_w > harea_w {
+            (harea_w * 0.2).max(12.0 * cw_max) // 可视宽 20%，至少 12 列
+        } else {
+            0.0
+        };
         let content_w_px = if raw_max_w > harea_w {
-            raw_max_w + self.hscroll_tail_gap
+            raw_max_w + self.hscroll_tail_gap + overscroll
         } else {
             harea_w
         };

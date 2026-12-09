@@ -3644,8 +3644,9 @@ fn hscroll_range_is_exact_not_quantized_and_reaches_content_end(cx: &mut TestApp
     // 最多比真实内容宽多 63px → 滚到“真底”后内容右缘停在可视区末端左侧一段空白，
     // 且最宽行末尾输入要依赖「64px 量化 + 120ms 冷却」量程才不坍缩。
     // 现状：量程 = 容器**实测** `h_handle.max_offset().x` =（Buffer O(1) 精确的最宽行
-    // 宽 − 文本区可视宽），不量化、无浮余：滚到最右恰好露出内容右缘（不缺内容），
-    // 量程随最宽行逐字符精确变化（无 64px 一档突跳、不闪烁）。
+    // 宽 − 文本区可视宽）+ **固定过滚带**（行溢出即给：可视宽 20%、至少 12 列，用户工作
+    // 区「滚远点」需求），不量化：滚到最右可越过行尾露出过滚余量（不缺内容），量程随
+    // 最宽行逐字符精确变化（无 64px 一档突跳、不闪烁）。
     let text = "x".repeat(400) + "\n短行";
     let (host, cx) = open(cx, &text);
     focus(&host, cx);
@@ -3662,13 +3663,15 @@ fn hscroll_range_is_exact_not_quantized_and_reaches_content_end(cx: &mut TestApp
         .as_f32();
     let expected_exact = (400.0 * cw).max(harea_w) - harea_w;
     assert!(expected_exact > 0., "超宽行应撑起横向量程（expected={expected_exact:.1}）");
+    let overscroll = (harea_w * 0.2).max(12.0 * cw); // 行溢出即给固定过滚余量（与 render.rs 同式）
     let max_x = cx.update(|_, cx| ed.read(cx).test_hscroll_max_px());
     assert!(
-        (max_x - expected_exact).abs() < 2.0,
-        "横向量程应等于真实内容宽−可视宽（无 64px 量化上浮）：max={max_x:.1} 精确={expected_exact:.1}"
+        (max_x - (expected_exact + overscroll)).abs() < 2.0,
+        "横向量程 = 真实宽−可视宽+过滚带（无 64px 量化上浮）：max={max_x:.1} 精确={:.1} 过滚带={overscroll:.1}",
+        expected_exact + overscroll
     );
-    // 滚到最右（真实轮齿距事件）→ 应停在量程末端：内容右缘恰好落在可视区右缘
-    // （旧量化会留下一段空白：right=可视−63px）。
+    // 滚到最右（真实轮齿距事件）→ 应停在量程末端：行尾内容距可视区右缘 = 过滚带
+    // （有意「滚远点」，非旧量化那种不可控空白：right=可视−63px）。
     let ed_b = cx.debug_bounds("code-editor").expect("编辑器应渲染");
     let pos = point(
         px(ed_b.origin.x.as_f32() + 200.),
@@ -3686,10 +3689,11 @@ fn hscroll_range_is_exact_not_quantized_and_reaches_content_end(cx: &mut TestApp
         (h - max_x).abs() < 4.0,
         "滚到最右应停在量程末端（h={h:.1} max={max_x:.1}）"
     );
-    let right = 400.0 * cw - h;
+    let right = 400.0 * cw - h; // 行内最右字符距可视区左缘
     assert!(
-        (right - harea_w).abs() < 8.0,
-        "滚到底后内容右缘应恰好落在可视区右缘（right={right:.1} harea_w={harea_w:.1}）；旧 64px 量化会留下大段空白"
+        (right - (harea_w - overscroll)).abs() < 8.0,
+        "滚到底后行尾内容距可视右缘应=过滚带（right={right:.1} 期望={:.1} harea_w={harea_w:.1}）",
+        harea_w - overscroll
     );
     // 最宽行末尾继续输入：量程应逐字符精确增长（= 10×格宽），不是 64px 一档突跳。
     ed.update(cx, |ed, _| ed.set_caret_to(400));
@@ -3698,7 +3702,7 @@ fn hscroll_range_is_exact_not_quantized_and_reaches_content_end(cx: &mut TestApp
     }
     settle(cx);
     let max2 = cx.update(|_, cx| ed.read(cx).test_hscroll_max_px());
-    let grown_exact = expected_exact + 10.0 * cw;
+    let grown_exact = expected_exact + overscroll + 10.0 * cw;
     assert!(
         (max2 - grown_exact).abs() < 3.0,
         "最宽行末尾打字量程应逐字符精确增长（max2={max2:.1} expected={grown_exact:.1}）"
@@ -3807,6 +3811,43 @@ fn hscroll_bar_max_tracks_content_growth(cx: &mut TestAppContext) {
     assert!(
         max2 > max1 + 1.0,
         "更宽内容应让量程继续增长（{max1} → {max2}）"
+    );
+}
+
+#[gpui::test]
+fn hscroll_tail_reachable_after_real_width_grows(cx: &mut TestAppContext) {
+    // 回归（用户实测）：第 16 行长注释真实整形宽 > 估算 `max_line_units×char_width`，
+    // 只靠估算 `content_w_px` 会低估 → 行元素在 content_w_px 处硬裁，横向滚动到最右仍
+    // 看不到结尾（`...8124` 被裁成 `81`）。处置：过滚带——行溢出可视区即给估算 floor
+    // 追加固定过滚余量（`+ overscroll`），尾部必然可滚达。判别式（纯过滚带通道，无注入、
+    // 无真实宽捕获）：内容宽 > 估算宽（撤掉 render.rs `+ overscroll` 即红），且量程最右端
+    // = 估算宽 + 过滚带（行尾可滚达、还有一段额外滚动行程，字面「滚远点」）。
+    let (host, cx) = open(cx, &"x".repeat(400));
+    focus(&host, cx);
+    settle(cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let cw = cx.update(|_, cx| ed.read(cx).test_metrics().0).max(1.0);
+    // 估算 floor = 400 字符 × 格宽（`max_line_units` 与 `test_metrics` 同口径）。
+    let raw_est = 400.0 * cw;
+    // 内容宽 = 估算 + 过滚带（行溢出即给）；量程 = 内容宽 − 文本区可视宽 → 反推 harea。
+    let content_w = cx.update(|_, cx| ed.read(cx).test_content_w_px());
+    let max = cx.update(|_, cx| ed.read(cx).test_hscroll_max_px());
+    let harea = content_w - max;
+    assert!(max > 0., "长内容应产生横向量程（max={max}）");
+    // 判别 1：过滚带让内容宽超出估算 floor（撤掉 render.rs `+ overscroll` → content_w ==
+    // raw_est → 本断言红）。短内容（不溢出）不加过滚带 → 不产生幻影量程。
+    assert!(
+        content_w > raw_est,
+        "过滚带应使内容宽 > 估算宽（content_w={content_w:.1} raw_est={raw_est:.1}，撤 `+ overscroll` 即红）"
+    );
+    // 判别 2：量程最右端（`max_offset + 视口` = 用户实际能滚到的最远像素）应等于
+    // 估算宽 + 过滚带——行尾可滚达且留出额外滚动行程。
+    let overscroll = (harea * 0.2).max(12.0 * cw); // 与 render.rs 同式
+    assert!(
+        (max + harea - (raw_est + overscroll)).abs() < 3.0,
+        "量程最右端应 = 估算宽 + 过滚带（max+harea={:.1} 期望={:.1}）",
+        max + harea,
+        raw_est + overscroll
     );
 }
 

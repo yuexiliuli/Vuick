@@ -1621,16 +1621,18 @@ fn math_edit_long_formula_tail_reachable_by_hscroll(cx: &mut TestAppContext) {
     let editor_w = f32::from(eb.size.width);
     let harea = (editor_w - gutter).max(0.);
     let raw_w = units * cw;
+    let overscroll = (harea * 0.2).max(12.0 * cw); // render.rs 过滚带同式（行溢出即给固定余量）
     assert!(
         max_scroll > 8.,
         "长公式编辑卡应存在横向量程：content_w={content_w:.1} harea={harea:.1} max_scroll={max_scroll:.1}"
     );
-    // 内容宽 = 真实文本行宽 + 尾部显示 gap（`MATH_EDIT_TAIL_GAP_PX`；修复前 max(行宽,
-    // 窗口宽) → 虚高到窗口宽 FAIL；修复后不再回退窗口宽，只在真实行宽上追加尾部留白）。
+    // 内容宽 = 真实文本行宽 + 尾部 gap + 过滚带（`MATH_EDIT_TAIL_GAP_PX` 显式尾部留白 +
+    // render.rs 行溢出即给固定过滚余量 `overscroll`；修复前 max(行宽, 窗口宽) → 虚高到
+    // 窗口宽 FAIL；修复后不再回退窗口宽，只在真实行宽上追加尾部留白 + 过滚余量）。
     assert!(
-        (content_w - (raw_w + super::MATH_EDIT_TAIL_GAP_PX)).abs() < 3.,
-        "内容宽应 = 真实行宽 + 尾部 gap（不是窗口宽）：content_w={content_w:.1} raw+gap={:.1}",
-        raw_w + super::MATH_EDIT_TAIL_GAP_PX
+        (content_w - (raw_w + super::MATH_EDIT_TAIL_GAP_PX + overscroll)).abs() < 3.,
+        "内容宽应 = 真实行宽 + 尾部 gap + 过滚带（不是窗口宽）：content_w={content_w:.1} raw+gap+over={:.1}",
+        raw_w + super::MATH_EDIT_TAIL_GAP_PX + overscroll
     );
     // 可视字符数 = 卡片内编辑器宽（修复前 = 窗口宽 → 虚高到 ~249，FAIL；修复后 = 卡片
     // 宽推导值，`visible_chars_from_width` 有 `.max(80)` 下限 → ≤ 80）。
@@ -1680,14 +1682,14 @@ fn math_edit_long_formula_tail_reachable_by_hscroll(cx: &mut TestAppContext) {
         "滚到底末尾字符应在可视区内（否则被 overflow_hidden 裁掉、看不到也点不中）：\
          tail_on_screen={tail_on_screen:.1}（可视 [0, {harea:.1}]）hscroll={hscroll:.1}",
     );
-    // 尾部 gap（本次 workaround 的验收点）：滚到底后末尾字符应停在可视右缘**左侧**
-    // ≈`MATH_EDIT_TAIL_GAP_PX` 处——末尾字符右侧留出可辨空隙，不再贴裁切缘（可看清、
-    // 可点中；若 gap 未加成，tail_to_edge≈0 → FAIL）。
+    // 尾部留白（本次 workaround 的验收点）：滚到底后末尾字符应停在可视右缘**左侧**
+    // ≈`MATH_EDIT_TAIL_GAP_PX` + 过滚带 `overscroll` 处——末尾字符右侧留出可辨空隙，
+    // 不再贴裁切缘（可看清、可点中；若 gap 未加成，tail_to_edge≈0 → FAIL）。
     let tail_to_edge = harea - tail_on_screen;
     assert!(
-        tail_to_edge > 20. && tail_to_edge <= super::MATH_EDIT_TAIL_GAP_PX + 12.,
-        "滚到底末尾字符右侧应留出尾部 gap（不贴缘）：tail_to_edge={tail_to_edge:.1}，目标 {}",
-        super::MATH_EDIT_TAIL_GAP_PX
+        tail_to_edge > 20. && tail_to_edge <= super::MATH_EDIT_TAIL_GAP_PX + overscroll + 12.,
+        "滚到底末尾字符右侧应留出尾部 gap + 过滚带（不贴缘）：tail_to_edge={tail_to_edge:.1}，目标 {}",
+        super::MATH_EDIT_TAIL_GAP_PX + overscroll
     );
 }
 
