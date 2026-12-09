@@ -12,7 +12,7 @@
 跳过视频功能可 `cargo build --workspace --no-default-features --exclude media_ffmpeg`（不编译
 `src/video/`，也不构建 `media_ffmpeg` cdylib——否则默认 workspace 构建仍需要 FFmpeg 环境）。
 
-PDF 预览依赖 pdfium 动态库（**不再内嵌进 exe**）：运行时按磁盘候选路径加载，分发布局优先 exe 的 `bin\pdf\pdfium-154.0.8035.0.dll`，开发树可放 `resources/pdfium/pdfium-154.0.8035.0.dll`（候选顺序与加载逻辑见 `crates/pdf_core/src/parser/pdfium.rs`）。打包时 `scripts/package.ps1` 会自动拷入 `dist\bin\pdf\`（缺则先拷 `resources\pdfium\` 同名 dll，仍缺则从 https://github.com/bblanchon/pdfium-binaries/releases 自动下载）。
+PDF 预览依赖 pdfium 动态库（**不再内嵌进 exe**）：运行时按磁盘候选路径加载，分发布局优先 exe 的 `bin\pdf\pdfium-154.0.8035.0.dll`，开发树可放 `resources/pdfium/pdfium-154.0.8035.0.dll`（候选顺序与加载逻辑见 `crates/pdf_core/src/parser/pdfium.rs`）。打包时 `scripts/package.ps1` 会自动拷入 `dist\bin\pdf\`（缺则先拷 `resources\pdfium\` 同名 dll，再依次从自有 bins 仓库 / bblanchon/pdfium-binaries 下载，见下节）。
 
 ```bash
 # 运行（开发）
@@ -55,11 +55,37 @@ PDF / EPUB / 图片 / 大文档测试的 fixture **已提交至仓库**（`fixtu
 
 ```bash
 # 构建 release 并导出「exe + bin\ffmpeg\（media_ffmpeg.dll + FFmpeg 运行库）+ bin\pdf\（pdfium）」到 dist\
-# 自动供给默认开：FFMPEG_DIR 缺/不完整时用 scripts/build-slim-ffmpeg.sh 自建 B1 瘦包（需 MSYS2 UCRT64 bash）；
-#   bin\pdf\ 缺 pdfium 时先拷 resources\pdfium\、仍缺则从 bblanchon/pdfium-binaries 下载。可
-#   -SkipFfmpegProvision / -SkipPdfiumProvision 关闭，-PdfiumUrl / -FfmpegPrefix 覆盖供给参数。
+# 自动供给默认开：FFMPEG_DIR 缺/不完整时从「运行时二进制仓库」下载预编译瘦包
+#   （ffmpeg-slim-win64.tar.gz，见下节；下载失败才回退 scripts/build-slim-ffmpeg.sh 源码自建）；
+#   bin\pdf\ 缺 pdfium 时先拷 resources\pdfium\、再依次 bins 仓库 / bblanchon/pdfium-binaries 下载。可
+#   -SkipFfmpegProvision / -SkipPdfiumProvision / -SkipRuntimeDownload / -FfmpegFromSource 控制，
+#   -PdfiumUrl / -FfmpegPrefix / -RuntimeRepo / -RuntimeTag 覆盖供给参数（VUICK_RUNTIME_REPO 环境变量同效）。
 pwsh scripts/package.ps1
 ```
+
+## 运行时二进制仓库（Vuick-bins，免每次发布重编译 FFmpeg）
+
+FFmpeg 瘦包与 pdfium **不再每次从源码编译 / 从三方源拉取**：发布流水线（CI `release.yml` 或本地
+`package.ps1`）默认从独立的「运行时二进制仓库」的 `assets/` 目录**直接下载**（`raw.githubusercontent.com/<repo>/<branch>/assets/<name>`，
+等价于 clone 仓库后取该文件）。仓库根存两个归档（字节约 6.5MB 总量）：
+
+```
+assets\ffmpeg-slim-win64.tar.gz    = build-slim-ffmpeg.sh 的完整 PREFIX（include/lib/bin 三层，二进制+头+导入库存一体）
+assets\pdfium-win64.tgz            = 解压根含 pdfium-154.0.8035.0.dll
+```
+
+- **播种 / 更新**：库本体是普通 git 仓库，把两个归档放进 `assets\` 提交并 push 即可（main 分支）。
+  生成归档：`tar -czf ffmpeg-slim-win64.tar.gz -C <FFmpeg 编译树PREFIX> .`、
+  `tar -czf pdfium-win64.tgz -C <目录> pdfium-*.dll`。升级 FFmpeg / pdfium 版本 = 重生成同名归档再
+  commit + push；文件名不变，消费方无需改配置。
+- **消费**：`package.ps1` 的 FFmpeg 供给 = ① bins 仓库下载 → ② 失败回退源码自建；pdfium = ①
+  `resources\pdfium\` → ② bins 仓库 → ③ bblanchon。仓库/分支用 `-RuntimeRepo` / `-RuntimeBranch`
+  （或 `VUICK_RUNTIME_REPO` 环境变量；CI 里用仓库变量 `VUICK_BINS_REPO`）指定，缺省
+  `yuexiliuli/Vuick-bins` + `main`；`-RuntimeBaseUrl` 可完全覆盖下载基址。
+- **职责边界**：只缓存**外部第三方**运行库。`media_ffmpeg.dll`（视频/音乐解码内核）是 Vuick 源码产物，
+  发布时仍由 `package.ps1` 从源码构建（须与主 exe 同版本 ABI 同步），不在本仓库预编译。
+- **合规不变**：资产仍是 LGPL 瘦化 FFmpeg / 三方 pdfium，分发包照旧随带 `THIRD_PARTY_NOTICES.md`
+  与 `third_party\` 许可原文；因不再每次编译，可退出 MSYS2 工具链依赖（本地非要源码自建时才需要）。
 
 ## 分发布局与 DLL 清单
 

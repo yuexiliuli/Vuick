@@ -2,7 +2,11 @@ name: release
 
 # Windows release 自动构建 + 发布。
 # 触发：push `v*` tag（自动建 GitHub Release 并附 zip）、或手动 workflow_dispatch。
-# 复用 scripts/package.ps1（自带 FFmpeg 瘦包自动供给 / pdfium 自动下载 / 无 .lib 断言 / 导入表校验）。
+# 复用 scripts/package.ps1（FFmpeg 瘦包 + pdfium 默认从「运行时二进制仓库」BINS_REPO 的
+#   assets/ 目录 raw 下载预编译件，不再每次编译 FFmpeg / 不再从 bblanchon 拉 pdfium；
+#   含无 .lib 断言 / 导入表校验）。
+# BINS_REPO = GitHub 仓库变量 VUICK_BINS_REPO（缺省 yuexiliuli/Vuick-bins，main 分支 assets/），
+#   播种/更新见 docs/build-packaging.md「运行时二进制仓库」节。
 # 范围：Windows-only（Linux/macOS 完善后再扩矩阵）。
 
 on:
@@ -34,34 +38,14 @@ jobs:
         run: choco install llvm -y --no-progress
         shell: pwsh
 
-      - name: 安装 MSYS2 UCRT64 工具链（FFmpeg 瘦包构建依赖）
-        id: msys
-        uses: msys2/setup-msys2@v2
-        with:
-          msystem: UCRT64
-          update: false
-          install: >-
-            base-devel
-            mingw-w64-ucrt-x86_64-toolchain
-            mingw-w64-ucrt-x86_64-nasm
-
-      - name: 准备 FFmpeg n9.0.2 源码
-        shell: pwsh
-        run: |
-          $src = Join-Path $env:RUNNER_TEMP 'ffmpeg-src'
-          git clone --depth 1 --branch n9.0.2 https://github.com/FFmpeg/FFmpeg.git $src
-          Write-Output "FFMPEG_SRC=$src"
-          Write-Output "FFMPEG_DIR_DEFAULT=$env:RUNNER_TEMP"
-
-      - name: 打包（package.ps1 自动供给 FFmpeg 瘦包 + pdfium）
+      - name: 打包（package.ps1 从 bins 仓库供给 FFmpeg + pdfium，本地无 MSYS2/FFmpeg 源码依赖）
         shell: pwsh
         env:
           LIBCLANG_PATH: C:\Program Files\LLVM\bin
-          MSYS2_ROOT: ${{ steps.msys.outputs.msys2-location }}
+          VUICK_RUNTIME_REPO: ${{ vars.VUICK_BINS_REPO || 'yuexiliuli/Vuick-bins' }}
         run: |
-          $src = Join-Path $env:RUNNER_TEMP 'ffmpeg-src'
           $ffmpegPrefix = Join-Path $env:RUNNER_TEMP 'ffmpeg-slim'
-          pwsh ./scripts/package.ps1 -FfmpegSrc $src -FfmpegPrefix $ffmpegPrefix
+          pwsh ./scripts/package.ps1 -FfmpegPrefix $ffmpegPrefix
 
       - name: 收集产物（exe + bin + third_party；不含 docs-archive 等开发档案）
         shell: pwsh

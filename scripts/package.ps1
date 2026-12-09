@@ -29,12 +29,17 @@ media_ffmpeg Cargo.toml 已剪 device/filter feature → 只带 avcodec/avformat
     media_ffmpeg.dll 已静态链入 FFmpeg、导入表无 av/sw → bin\ffmpeg\ 只放 media_ffmpeg.dll 一件。
 
 自动供给（默认开，可 -SkipFfmpegProvision / -SkipPdfiumProvision 关闭）：
-  - FFMPEG_DIR 未设置或结构不完整（缺 lib\pkgconfig 或 bin\avcodec-63.dll）→ 调
-    scripts/build-slim-ffmpeg.sh（需 MSYS2 UCRT64 bash 环境）自建 B1 瘦包（LGPL，~6MB），
+  - FFMPEG_DIR 未设置或结构不完整 → 默认从「运行时二进制仓库」下载预编译瘦包
+    ffmpeg-slim-win64.tar.gz（含 include/lib/bin 三层，免各机器/每次发布重编译 FFmpeg）。
+    仓库文件直链 = raw.githubusercontent.com/<RuntimeRepo>/<RuntimeBranch>/assets/<name>，
+    仓库/分支用 -RuntimeRepo / -RuntimeBranch（或环境变量 VUICK_RUNTIME_REPO）指定，
+    播种/更新见 docs/build-packaging.md「运行时二进制仓库」节；下载失败、或
+    -FfmpegFromSource / -SkipRuntimeDownload 时才回退 scripts/build-slim-ffmpeg.sh
+    （需 MSYS2 UCRT64 bash 环境）源码自建 B1 瘦包（LGPL，~6MB）；
     成功后其 dll 进 bin\ffmpeg\（B2 静态目录有 lib\* 静态归档、无 bin\ 属常态，不触发供给）；
   - bin\pdf\ 缺 pdfium-154.0.8035.0.dll → 先拷 resources\pdfium\ 同名 dll（开发树常有），
-    仍缺则从 bblanchon/pdfium-binaries 下载（GitHub API 匹配 x64 release，-PdfiumUrl 可覆盖），
-    解压取 pdfium.dll 改名后放 bin\pdf\。
+    仍缺依次试 bins 仓库 pdfium-win64.tgz → bblanchon/pdfium-binaries（-PdfiumUrl 可覆盖，
+    显式给了就直接用它，不再走 bins/bblanchon 探测），解压取 pdfium*.dll 改名后放 bin\pdf\。
 
 其余依赖（VCRUNTIME140.dll / api-ms-win-crt-* / d3dcompiler_47.dll / icuuc.dll 等）都是
 Windows 10/11 系统自带，无需打包；若目标机是精简版 / 旧版 Win10，建议先在本机安装
@@ -42,6 +47,7 @@ Windows 10/11 系统自带，无需打包；若目标机是精简版 / 旧版 Wi
 
 用法：pwsh scripts/package.ps1 [可选输出目录]
       pwsh scripts/package.ps1 -SkipFfmpegProvision -SkipPdfiumProvision   # 只用现成 FFMPEG_DIR / 不自动供给
+      pwsh scripts/package.ps1 -RuntimeRepo owner/Vuick-bins -RuntimeBranch main   # 从自有 bins 仓库下载预编译 FFmpeg+pdfium（默认）
 诊断：pwsh scripts/package.ps1 -Simulate [-KernelDll <media_ffmpeg.dll 路径>]  # 只判三态，不构建不复制
 #>
 param(
@@ -52,12 +58,43 @@ param(
     [string]$KernelDll,           # -Simulate 被测 media_ffmpeg.dll（缺省 target\release\media_ffmpeg.dll）
     [switch]$SkipFfmpegProvision, # 关闭 FFmpeg 自动供给（FFMPEG_DIR 缺失/不完整时直接报错）
     [switch]$SkipPdfiumProvision, # 关闭 pdfium 自动供给（bin\pdf\ 缺失时仅警告不下载）
-    [string]$PdfiumUrl,           # 覆盖 pdfium 下载地址（bblanchon 资产直链或任意 .tgz 直链）
+    [string]$PdfiumUrl,           # 覆盖 pdfium 下载地址（直链或任意 .tgz 直链；给了就不走 bins/bblanchon 探测）
+    [string]$RuntimeRepo,         # 运行时二进制仓库（owner/repo；缺省 $env:VUICK_RUNTIME_REPO，再缺省 yuexiliuli/Vuick-bins）
+    [string]$RuntimeBranch,       # bins 仓库分支（缺省 main）
+    [string]$RuntimeBaseUrl,      # 完全覆盖下载基址（缺省 raw.githubusercontent.com/$RuntimeRepo/$RuntimeBranch/assets）
+    [switch]$FfmpegFromSource,    # 强制用源码自建 FFmpeg 瘦包，跳过 bins 仓库下载（播种 bins / 排查下载用）
+    [switch]$SkipRuntimeDownload, # 全面跳过 bins 仓库下载（FFmpeg 与 pdfium 都回退旧供给链）
     [string]$FfmpegPrefix,        # 覆盖 build-slim-ffmpeg.sh 的 PREFIX（缺省 $VUICK_DEV_DIR/ffmpeg-slim；未设时 %USERPROFILE%\.vuick-dev\ffmpeg-slim）
     [string]$FfmpegSrc            # 覆盖 build-slim-ffmpeg.sh 的 SRC（FFmpeg 源码树；缺省 $VUICK_DEV_DIR/ffmpeg；未设时 %USERPROFILE%\.vuick-dev\ffmpeg）
 )
 
 $ErrorActionPreference = 'Stop'
+
+$runtimeRepo = if ($RuntimeRepo) { $RuntimeRepo } elseif ($env:VUICK_RUNTIME_REPO) { $env:VUICK_RUNTIME_REPO } else { 'yuexiliuli/Vuick-bins' }
+$runtimeBranch = if ($RuntimeBranch) { $RuntimeBranch } else { 'main' }
+$runtimeBase  = if ($RuntimeBaseUrl) { $RuntimeBaseUrl } else { "https://raw.githubusercontent.com/$runtimeRepo/$runtimeBranch/assets" }
+
+# 从运行时二进制仓库的 raw 直链下载单个归档（等价「clone 仓库后取 assets/<name>」，只拉该文件更轻）
+function Get-RuntimeArchive {
+    param([string]$Name, [string]$OutFile)
+    $url = "$runtimeBase/$Name"
+    Write-Verbose "GET $url"
+    Invoke-WebRequest -Uri $url -OutFile $OutFile
+}
+
+# 解压 .tar.gz（Windows 自带 bsdtar）到临时目录，返回该目录；失败自动清理
+function Expand-RuntimeTgz {
+    param([string]$Tgz, [string]$DestRoot)
+    $tmp = Join-Path $DestRoot ('_x_' + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $tmp | Out-Null
+    try {
+        tar -xzf $Tgz -C $tmp
+        return $tmp
+    } catch {
+        Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        throw
+    }
+}
 
 function ConvertTo-MsysPath {
     # Windows 绝对路径 → MSYS 风格（E:\a\b → /e/a/b），供 msys2 bash 传参
@@ -82,22 +119,53 @@ if ($ffDir -and (Test-Path $ffDir)) {
 }
 $needFfmpegProvision = (-not $ffDirOk) -and (-not $Simulate) -and (-not $SkipFfmpegProvision)
 if ($needFfmpegProvision) {
-    Write-Host '[FFmpeg 自动供给] FFMPEG_DIR 缺或结构不完整，调 scripts/build-slim-ffmpeg.sh 自建 B1 瘦包（需 MSYS2 UCRT64 bash）...'
+    Write-Host '[FFmpeg 自动供给] FFMPEG_DIR 缺或结构不完整…'
     $scriptPath = Join-Path $PSScriptRoot 'build-slim-ffmpeg.sh'
     $devDir  = if ($env:VUICK_DEV_DIR) { $env:VUICK_DEV_DIR } else { Join-Path $env:USERPROFILE '.vuick-dev' }
     $prefix  = if ($FfmpegPrefix) { $FfmpegPrefix } else { Join-Path $devDir 'ffmpeg-slim' }
     $srcDir  = if ($FfmpegSrc) { $FfmpegSrc } else { Join-Path $devDir 'ffmpeg' }   # build-slim-ffmpeg.sh 默认 SRC（FFmpeg 源码树）
-    $msys2 = $null
-    # 注意：不要在数组字面量里写 (Join-Path $env:MSYS2_ROOT ...) —— MSYS2_ROOT 未设时
-    # Join-Path 抛「Path 为 null」；先拼候选清单再判断，保持空值安全（CI runner 常无此变量）。
-    $cands = @('C:\msys64\msys2_shell.cmd', 'C:\Program Files\MSYS2\msys2_shell.cmd')
-    if ($env:MSYS2_ROOT) { $cands = @((Join-Path $env:MSYS2_ROOT 'msys2_shell.cmd')) + $cands }
-    foreach ($cand in $cands) {
-        if ($cand -and (Test-Path $cand)) { $msys2 = $cand; break }
+
+    # ① 优先从「运行时二进制仓库」下载预编译瘦包（免各机器/每次发布重编译 FFmpeg）
+    if (-not $FfmpegFromSource -and -not $SkipRuntimeDownload) {
+        Write-Host "[FFmpeg 自动供给] 从 $runtimeBase/ffmpeg-slim-win64.tar.gz 下载预编译瘦包并解压到 $prefix ..."
+        $tmpTgz = $null
+        try {
+            $tmpTgz = Join-Path $env:TEMP ('vuick-ffmpeg-' + [guid]::NewGuid().ToString('N') + '.tar.gz')
+            Get-RuntimeArchive -Name 'ffmpeg-slim-win64.tar.gz' -OutFile $tmpTgz
+            $tmpX = Expand-RuntimeTgz -Tgz $tmpTgz -DestRoot $env:TEMP
+            try {
+                New-Item -ItemType Directory -Force -Path $prefix | Out-Null
+                Get-ChildItem -Force $tmpX | Move-Item -Destination $prefix -Force
+            } finally {
+                Remove-Item $tmpX -Recurse -Force -ErrorAction SilentlyContinue
+            }
+            $dlOk = (Test-Path (Join-Path $prefix 'lib\pkgconfig')) -and (Test-Path (Join-Path $prefix 'bin\avcodec-63.dll'))
+            if (-not $dlOk) {
+                throw "下载包结构不完整（缺 lib\pkgconfig 或 bin\avcodec-63.dll）——bins 资产应是 build-slim-ffmpeg.sh 的完整 PREFIX（include/lib/bin 三层），重新播种见 docs/build-packaging.md。"
+            }
+            $env:FFMPEG_DIR = $prefix
+            $ffDir = $prefix
+            $ffDirOk = $true
+            Write-Host "   FFmpeg 运行时 bins 供给完成：$prefix（assets/ffmpeg-slim-win64.tar.gz，约 $([math]::Round((Get-Item $tmpTgz).Length / 1MB, 1))MB）"
+        } catch {
+            Write-Host "[警告] 运行时 bins 下载失败，回退源码自建：$($_.Exception.Message)"
+            if ($tmpTgz) { Remove-Item $tmpTgz -Force -ErrorAction SilentlyContinue }
+        }
     }
-    $msys2BashExists = Test-Path 'C:\msys64\usr\bin\bash.exe'
-    if (-not ($msys2 -or $msys2BashExists)) {
-        Write-Host @"
+
+    # ② 回退：源码自建 B1 瘦包（需 MSYS2 UCRT64 bash 环境）
+    if (-not $ffDirOk) {
+        $msys2 = $null
+        # 注意：不要在数组字面量里写 (Join-Path $env:MSYS2_ROOT ...) —— MSYS2_ROOT 未设时
+        # Join-Path 抛「Path 为 null」；先拼候选清单再判断，保持空值安全（CI runner 常无此变量）。
+        $cands = @('C:\msys64\msys2_shell.cmd', 'C:\Program Files\MSYS2\msys2_shell.cmd')
+        if ($env:MSYS2_ROOT) { $cands = @((Join-Path $env:MSYS2_ROOT 'msys2_shell.cmd')) + $cands }
+        foreach ($cand in $cands) {
+            if ($cand -and (Test-Path $cand)) { $msys2 = $cand; break }
+        }
+        $msys2BashExists = Test-Path 'C:\msys64\usr\bin\bash.exe'
+        if (-not ($msys2 -or $msys2BashExists)) {
+            Write-Host @"
 
 [错误] 找不到 MSYS2 bash，无法自动构建 FFmpeg 瘦包。安装指引：
   1. 从 https://www.msys2.org 安装 MSYS2（默认装到 C:\msys64）；
@@ -106,27 +174,28 @@ if ($needFfmpegProvision) {
      或直接设好 FFMPEG_DIR 指向已有共享/静态构建后重跑本脚本。
   也可用 -SkipFfmpegProvision 跳过自动供给（此时 FFMPEG_DIR 必须已正确设置）。
 "@
-        exit 1
-    }
-    $msysScript = ConvertTo-MsysPath $scriptPath
-    $msysPrefix = ConvertTo-MsysPath $prefix
-    $msysSrc    = ConvertTo-MsysPath $srcDir
-    if ($msys2) {
-        Write-Host "   运行 msys2_shell.cmd -ucrt64 -defterm -no-start ... bash $msysScript（SRC=$msysSrc PREFIX=$msysPrefix，耗时较长）"
-        & $msys2 -ucrt64 -defterm -no-start -c "bash `"$msysScript`" `"$msysSrc`" `"$msysPrefix`"" 2>&1 | ForEach-Object { Write-Host $_ }
-    } else {
-        # 仅 bash.exe 兜底（调用方需已处在 UCRT64 环境，正常不走到这里）
-        & 'C:\msys64\usr\bin\bash.exe' -c "bash `"$msysScript`" `"$msysSrc`" `"$msysPrefix`"" 2>&1 | ForEach-Object { Write-Host $_ }
-    }
-    $provisionOk = (Test-Path (Join-Path $prefix 'bin\avcodec-63.dll')) -and (Test-Path (Join-Path $prefix 'lib\pkgconfig'))
-    if (-not $provisionOk) {
-        Write-Host "[错误] FFmpeg 瘦包自建失败/未产出（缺 bin\avcodec-63.dll 或 lib\pkgconfig）：$prefix"
-        Write-Host "       请检查 MSYS2 UCRT64 工具链与 FFmpeg 源码（默认 SRC=$srcDir），或设好 FFMPEG_DIR 后用 -SkipFfmpegProvision 重跑。"
-        exit 1
-    }
-    $env:FFMPEG_DIR = $prefix
-    $ffDir = $prefix
-    Write-Host "   FFmpeg 供给完成：$prefix"
+            exit 1
+        }
+        $msysScript = ConvertTo-MsysPath $scriptPath
+        $msysPrefix = ConvertTo-MsysPath $prefix
+        $msysSrc    = ConvertTo-MsysPath $srcDir
+        if ($msys2) {
+            Write-Host "   运行 msys2_shell.cmd -ucrt64 -defterm -no-start ... bash $msysScript（SRC=$msysSrc PREFIX=$msysPrefix，耗时较长）"
+            & $msys2 -ucrt64 -defterm -no-start -c "bash `"$msysScript`" `"$msysSrc`" `"$msysPrefix`"" 2>&1 | ForEach-Object { Write-Host $_ }
+        } else {
+            # 仅 bash.exe 兜底（调用方需已处在 UCRT64 环境，正常不走到这里）
+            & 'C:\msys64\usr\bin\bash.exe' -c "bash `"$msysScript`" `"$msysSrc`" `"$msysPrefix`"" 2>&1 | ForEach-Object { Write-Host $_ }
+        }
+        $provisionOk = (Test-Path (Join-Path $prefix 'bin\avcodec-63.dll')) -and (Test-Path (Join-Path $prefix 'lib\pkgconfig'))
+        if (-not $provisionOk) {
+            Write-Host "[错误] FFmpeg 瘦包自建失败/未产出（缺 bin\avcodec-63.dll 或 lib\pkgconfig）：$prefix"
+            Write-Host "       请检查 MSYS2 UCRT64 工具链与 FFmpeg 源码（默认 SRC=$srcDir），或设好 FFMPEG_DIR 后用 -SkipFfmpegProvision 重跑。"
+            exit 1
+        }
+        $env:FFMPEG_DIR = $prefix
+        $ffDir = $prefix
+        Write-Host "   FFmpeg 供给完成：$prefix"
+        }
 }
 
 if (-not $ffDir) {
@@ -306,24 +375,32 @@ if (Test-Path $pdfiumTarget) {
         Copy-Item $resPdf $pdfiumTarget -Force
         Write-Host "   pdfium：从 resources\pdfium\ 拷贝（$pdfiumName）"
     } else {
-        # ② bblanchon/pdfium-binaries 下载（-PdfiumUrl 可覆盖；下载的可能是更新的 rev，改名复用版本名）
-        Write-Host '   pdfium：resources\pdfium\ 缺同名 dll，改从 bblanchon/pdfium-binaries 下载...'
+        # ② 自动供给下载：依次尝试 bins 仓库（默认）→ bblanchon/pdfium-binaries（回退）
+        Write-Host '   pdfium：resources\pdfium\ 缺同名 dll，开始下载...'
         $tmpTgz = Join-Path $env:TEMP ('vuick-pdfium-' + [guid]::NewGuid().ToString('N') + '.tgz')
         $tmpX = Join-Path $env:TEMP ('vuick-pdfium-x-' + [guid]::NewGuid().ToString('N'))
         try {
             $assetUrl = $PdfiumUrl
             $actualRev = if ($PdfiumUrl) { '（-PdfiumUrl 覆盖）' } else { $null }
             if (-not $assetUrl) {
-                $headers = @{ 'User-Agent' = 'vuick-package.ps1'; 'Accept' = 'application/vnd.github+json' }
-                $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/bblanchon/pdfium-binaries/releases?per_page=20' -Headers $headers
-                # 本仓 pdfium 版本（154.0.8035.0）与 bblanchon chromium/NNNN 无稳定公开映射 →
-                # 保守取最新 chromium release 的 x64 资产，打印实际 rev（CDN「latest」语义）。
-                $rel = $rels | Where-Object { $_.tag_name -match '^chromium/\d+$' } | Select-Object -First 1
-                if (-not $rel) { throw 'GitHub API 未返回 chromium 形 release（网络/限流？）' }
-                $asset = $rel.assets | Where-Object { $_.name -like 'pdfium-win-x64*.tgz' } | Select-Object -First 1
-                if (-not $asset) { throw "release $($rel.tag_name) 无 pdfium-win-x64*.tgz 资产" }
-                $assetUrl = $asset.browser_download_url
-                $actualRev = $rel.tag_name
+                # ②a 先试运行时二进制仓库（缺省 yuexiliuli/Vuick-bins 的 assets/pdfium-win64.tgz）
+                if (-not $SkipRuntimeDownload) {
+                    $assetUrl = "$runtimeBase/pdfium-win64.tgz"
+                    $actualRev = 'bins: assets/pdfium-win64.tgz'
+                }
+                # ②b bblanchon 回退（-PdfiumUrl 或 bins 均无时；下载的可能是更新的 rev，改名复用版本名）
+                if (-not $assetUrl) {
+                    $headers = @{ 'User-Agent' = 'vuick-package.ps1'; 'Accept' = 'application/vnd.github+json' }
+                    $rels = Invoke-RestMethod -Uri 'https://api.github.com/repos/bblanchon/pdfium-binaries/releases?per_page=20' -Headers $headers
+                    # 本仓 pdfium 版本（154.0.8035.0）与 bblanchon chromium/NNNN 无稳定公开映射 →
+                    # 保守取最新 chromium release 的 x64 资产，打印实际 rev（CDN「latest」语义）。
+                    $rel = $rels | Where-Object { $_.tag_name -match '^chromium/\d+$' } | Select-Object -First 1
+                    if (-not $rel) { throw 'GitHub API 未返回 chromium 形 release（网络/限流？）' }
+                    $asset = $rel.assets | Where-Object { $_.name -like 'pdfium-win-x64*.tgz' } | Select-Object -First 1
+                    if (-not $asset) { throw "release $($rel.tag_name) 无 pdfium-win-x64*.tgz 资产" }
+                    $assetUrl = $asset.browser_download_url
+                    $actualRev = $rel.tag_name
+                }
             }
             Write-Host "   下载 $actualRev：$assetUrl"
             Invoke-WebRequest -Uri $assetUrl -OutFile $tmpTgz
