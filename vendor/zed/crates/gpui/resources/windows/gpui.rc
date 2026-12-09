@@ -4,3 +4,8 @@
 
 #define RT_MANIFEST 24
 1 RT_MANIFEST "resources/windows/gpui.manifest.xml"
+// 应用图标（EXE 文件图标 / 窗口类 hIcon → 任务栏 / Alt+Tab，ID=1 供
+// gpui_windows `load_icon()` 的 LoadImageW(MAKEINTRESOURCE(1), IMAGE_ICON) 加载）：
+// 由 crates/ui/assets/app-icon-228x228.png 生成的多样尺寸 ICO（见
+// crates/ui/assets/generate_app_icon_ico.py，与托盘/标题栏共用变色龙图源）。
+1 ICON "resources/windows/app-icon.ico"

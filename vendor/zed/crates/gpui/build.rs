@@ -29,8 +29,10 @@ fn embed_resource() {
     let resource_dir = std::path::Path::new("resources/windows");
     let manifest = resource_dir.join("gpui.manifest.xml");
     let rc_file = resource_dir.join("gpui.rc");
+    let icon_file = resource_dir.join("app-icon.ico");
     println!("cargo:rerun-if-changed={}", manifest.display());
     println!("cargo:rerun-if-changed={}", rc_file.display());
+    println!("cargo:rerun-if-changed={}", icon_file.display());
     embed_resource::compile(rc_file, embed_resource::ParamsIncludeDirs([resource_dir]))
         .manifest_required()
         .unwrap();
