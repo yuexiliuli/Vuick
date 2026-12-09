@@ -97,6 +97,10 @@ impl shell_sidebar::SidebarHost for EditorApp {
         cx.notify();
     }
 
+    fn sidebar_toggle_music(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.toggle_music_player(window, cx);
+    }
+
     fn sidebar_set_resize_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
         self.sidebar.resize_hovered = hovered;
         cx.notify();

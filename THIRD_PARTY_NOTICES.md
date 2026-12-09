@@ -54,6 +54,18 @@
 - **义务履行**：MIT 宽松许可（保留上游版权与许可文本即可）；夹具 golden 数据来源与
   许可记录见 `crates/kimg_webp/tests/fixtures/webp/ATTRIBUTION.md`。
 
+## VS Code Codicons（`settings-gear` 图标）—— CC BY 4.0
+
+- **形态**：`crates/ui/src/icon.rs` 的 `IconName::SettingsCog` 采用
+  [microsoft/vscode-codicons](https://github.com/microsoft/vscode-codicons)（© Microsoft
+  Corporation，**Creative Commons Attribution 4.0 International**）的 `settings-gear` glyph
+  路径，用于音乐播放器「设置」按钮。glyph 路径**原样使用、未改动**；仅按本仓「填充图标」
+  姿势补外层 svg 属性（`fill=currentColor` / `stroke=none` / `viewBox`）以用既有渲染器显示
+  （同 `IconName::Disc`），适配说明见 `crates/ui/src/icon.rs` 对应注释。
+- **义务履行（CC BY 4.0）**：保留署名（Microsoft Corporation）、注明许可与出处链接（本文件
+  本节 + 源码注释）、注明对整合层的技术性调整，并不附加额外使用限制。
+- **许可原文**：https://creativecommons.org/licenses/by/4.0/（随包/分发时保留本声明）。
+
 ## 其余
 
 - 所有未在此列出的 crates / 代码均为本仓库独立编写，随本体整体以 GPL-3.0-or-later 授权（Apache-2.0 声明仅存于部分仓库内模块的历史注释，不作为分发许可）。

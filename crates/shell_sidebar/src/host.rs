@@ -43,6 +43,12 @@ pub trait SidebarHost: 'static {
     where
         Self: Sized;
 
+    /// 活动栏「音乐」按钮点击：切换整窗音乐播放器模式（宿主 `toggle_music_player`，
+    /// 同 Ctrl+M 语义：开/关 `music_mode`）。
+    fn sidebar_toggle_music(&mut self, window: &mut Window, cx: &mut Context<Self>)
+    where
+        Self: Sized;
+
     /// 调宽手柄 hover：置 `resize_hovered` 高亮态（state 纯变换 + notify）。
     fn sidebar_set_resize_hovered(&mut self, hovered: bool, cx: &mut Context<Self>)
     where

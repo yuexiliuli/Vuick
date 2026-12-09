@@ -373,6 +373,65 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
                 hover_bg_fade(btn, format!("{id}-bg"), hover_fill, btn_hovered).into_any_element(),
             );
         }
+        // 音乐播放器入口（第 4 个按钮，Note 音符）：完全复用既有按钮写法/样式/hover/tooltip。
+        // flex_grow 占位把它压到活动栏底部；点击 → 宿主 `sidebar_toggle_music`（= Ctrl+M 语义）。
+        let music_id = "sidebar-btn-music";
+        let is_music_active = self.model.borrow().music_mode;
+        let col = if is_music_active { fg } else { muted };
+        let id_owned = music_id.to_string();
+        // P2-10：hover 状态跨帧记录 → 背景淡入。
+        let music_hover = window.use_keyed_state(format!("{music_id}-hover"), cx, |_, _| false);
+        let music_hovered = *music_hover.read(cx);
+        // P2-9：tooltip 状态（同按钮 id 键控：延迟出现 300ms / 移出消失）。
+        let tip = ui::tooltip::tooltip_state(music_id, window, cx);
+        let tip_on = ui::tooltip::tooltip_visible(&tip, cx);
+        let view_id = window.current_view();
+        let music_btn = div()
+            .id(SharedString::from(music_id))
+            .debug_selector(move || id_owned.clone())
+            .relative()
+            .w(px(40.))
+            .h(px(38.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .mx(px(3.))
+            .my(px(1.))
+            .rounded_sm()
+            .text_color(col)
+            .cursor(CursorStyle::PointingHand)
+            .active(|style| style.bg(pressed_fill))
+            .child(
+                div()
+                    .absolute()
+                    .top(px(5.))
+                    .bottom(px(5.))
+                    .left(px(2.))
+                    .w(px(2.))
+                    .rounded_full()
+                    .bg(accent)
+                    .opacity(if is_music_active { 1.0 } else { 0.0 }),
+            )
+            .on_click(cx.listener(move |this: &mut Self, _ev, window, cx| {
+                let weak = this.host_weak();
+                let _ = weak.update(cx, |app, cx| app.sidebar_toggle_music(window, cx));
+            }))
+            .on_hover({
+                let st = music_hover.clone();
+                let tip = tip.clone();
+                move |hovered, _w, cx| {
+                    st.update(cx, |v, _| *v = *hovered);
+                    ui::tooltip::tooltip_hover(&tip, *hovered, cx);
+                    cx.notify(view_id);
+                }
+            })
+            .child(Icon::new(IconName::MusicNote).size(px(22.)).text_color(col))
+            // P2-9：tooltip 浮层（贴活动栏按钮右缘垂直居中；按钮 40×38）。
+            .child(ui::tooltip::tooltip_layer(music_id, "音乐", tip_on, 40.0, 38.0, cx));
+        let music_btn =
+            hover_bg_fade(music_btn, format!("{music_id}-bg"), hover_fill, music_hovered)
+                .into_any_element();
+
         div()
             .id("sidebar-activity-bar")
             .debug_selector(|| "sidebar-activity-bar".into())
@@ -385,5 +444,7 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
             .border_r_1()
             .border_color(border)
             .children(btns)
+            .child(div().flex_grow(1.0))
+            .child(music_btn)
     }
 }

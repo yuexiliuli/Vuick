@@ -118,6 +118,62 @@
         );
     }
 
+    /// 活动栏新增「音乐」入口（第 4 个按钮，Note 音符 + toggle）：按钮存在；点击 → 音乐模式
+    /// 开（music_mode true）；退出（Ctrl+M 同款 toggle，音乐整窗不含侧栏故非按钮点击）→ 侧栏
+    /// 回归 → 再点音乐按钮 → 又开（按钮往返可用）。判别式：撤掉按钮 on_click → 点击后
+    /// music_mode 保持 false → 红。
+    #[gpui::test]
+    async fn sidebar_music_button_toggles_music_mode(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let initially_off = cx.update(|_w, cx| app.read(cx).model.borrow().music_mode);
+        assert!(!initially_off, "前置：初始不在音乐模式");
+
+        // 点音乐按钮 → 开
+        let btn = cx
+            .debug_bounds("sidebar-btn-music")
+            .expect("活动栏应渲染音乐按钮 sidebar-btn-music");
+        cx.simulate_click(btn.center(), Default::default());
+        for _ in 0..6 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+        }
+        let on = cx.update(|_w, cx| app.read(cx).model.borrow().music_mode);
+        assert!(on, "点击音乐按钮应打开音乐模式");
+        assert!(
+            cx.debug_bounds("music-root-shell").is_some(),
+            "进入音乐模式应渲染 music-root-shell"
+        );
+
+        // 音乐整窗不含侧栏（layout.rs 音乐模式短路）→ 退出用 Ctrl+M 同款 toggle，
+        // 侧栏回归后再验证按钮往返可用。
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_music_player(window, cx));
+        });
+        for _ in 0..6 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+        }
+        let off = cx.update(|_w, cx| app.read(cx).model.borrow().music_mode);
+        assert!(!off, "toggle 退出音乐模式");
+        let btn = cx
+            .debug_bounds("sidebar-btn-music")
+            .expect("退出音乐模式后音乐按钮应回归");
+
+        // 再点 → 又开（往返可用）
+        cx.simulate_click(btn.center(), Default::default());
+        for _ in 0..6 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+        }
+        let on2 = cx.update(|_w, cx| app.read(cx).model.borrow().music_mode);
+        assert!(on2, "再次点击音乐按钮应再次打开音乐模式");
+    }
+
     /// 搜索输入框左右留白**对称**：右侧不得贴搜索面板右缘（=侧边栏与正文的分隔线）。
     /// 回归：`w_full() + mx_2()` 在 flex 列下宽度=100%+margin → 右缘 2px 溢出被面板
     /// `overflow_hidden` 裁掉 → 右侧贴边、左侧有缝（K138：锁真实对位量左右间隙，非趋势）。
