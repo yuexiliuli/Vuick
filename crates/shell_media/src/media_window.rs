@@ -59,11 +59,13 @@ pub const MIN_MEDIA_WIN_W: f32 = 200.0;
 pub const MIN_MEDIA_WIN_H: f32 = 160.0;
 
 /// 该路径是否触发媒体打开重定向（音频/视频；PDF/图片/文本/EPUB 恒 false）。视频半边与
-/// shell 侧 `is_video_path`（`classify == PathKind::Video`）同源——`video::is_video_extension`
-/// 是「是否存在该媒体」的唯一来源，两者一致，不受本开关影响。
+/// shell 侧就地打开 `is_video_path` **共用同一打开决策** `video::is_open_video_path`——
+/// `.ts` 默认按 TypeScript 代码（不重定向、就地代码打开），仅当内容嗅探确为 MPEG-TS
+/// 视频才重定向，保证两入口决策一致；其余视频扩展名仍是 `video::is_video_extension`
+/// 扩展名白名单（`VIDEO_EXTENSIONS` 是「是否存在该媒体」的唯一来源）。不受本开关影响。
 #[cfg(feature = "video")]
 pub fn is_media_path(p: &Path) -> bool {
-    music::is_audio_extension(p) || video::is_video_extension(p)
+    music::is_audio_extension(p) || video::is_open_video_path(p)
 }
 
 /// 该路径是否触发媒体打开重定向（--no-default-features：视频整链关闭，仅音频）。
@@ -463,6 +465,22 @@ mod tests {
         assert!(is_media_path(Path::new("e.mp4")), "视频触发重定向（video feature）");
         #[cfg(feature = "video")]
         assert!(!is_media_path(Path::new("f.pdf")), "PDF 不重定向");
+    }
+
+    /// `.ts` 重定向门内容感知：TypeScript 源码不触发、真实 MPEG-TS 触发；`.tsx` 不触发。
+    #[cfg(feature = "video")]
+    #[test]
+    fn is_media_path_ts_content_sniff() {
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let code = base.join("ts代码.ts");
+        let video = base.join("ts视频.ts");
+        if !code.exists() || !video.exists() {
+            eprintln!("SKIP: missing target/ts代码.ts / ts视频.ts");
+            return;
+        }
+        assert!(!is_media_path(&code), "TypeScript 源码 .ts 不重定向（代码就地打开）");
+        assert!(is_media_path(&video), "真实 MPEG-TS .ts 重定向（媒体窗口）");
+        assert!(!is_media_path(&base.join("x.tsx")), ".tsx 不重定向");
     }
 
     /// `record_media_window_size` 模型段：非媒体窗口不记录；音乐角色写音乐槽 + 护栏 +

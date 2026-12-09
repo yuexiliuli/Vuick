@@ -47,6 +47,10 @@ impl PathKind {
 /// 按扩展名分类文件（大小写不敏感）。图片/视频检测委托各自查看器白名单
 /// （`image_viewer::IMAGE_EXTENSIONS` / `video::VIDEO_EXTENSIONS`，那里仍是是否存在
 /// 该媒体的唯一来源；本表只依据结果给 [`PathKind`] 与 label）。
+///
+/// `.ts` 与 `.tsx` 一律归 [`PathKind::Code`]（TypeScript）——扩展名语义「有 TypeScript
+/// 源码即代码」；真实 MPEG-TS 视频（`.ts` 重名）由**打开决策层**（`video::is_open_video_path`
+/// 内容嗅探，见 [`is_video_path`]）按文件头 override 为视频，本纯函数不做文件 IO。
 pub fn classify(p: &Path) -> PathKind {
     let ext = p
         .extension()
@@ -59,6 +63,7 @@ pub fn classify(p: &Path) -> PathKind {
         "pdf" => PathKind::Pdf,
         "txt" => PathKind::Text,
         _ if image_viewer::is_image_extension(p) => PathKind::Image,
+        "ts" | "tsx" => PathKind::Code { language_id: "typescript", language_label: "JavaScript" },
         #[cfg(feature = "video")]
         _ if video::is_video_extension(p) => PathKind::Video,
         "rs" => PathKind::Code { language_id: "rust", language_label: "Rust" },
@@ -66,7 +71,6 @@ pub fn classify(p: &Path) -> PathKind {
         "json" => PathKind::Code { language_id: "json", language_label: "JSON" },
         "py" => PathKind::Code { language_id: "python", language_label: "Python" },
         "js" | "jsx" => PathKind::Code { language_id: "javascript", language_label: "JavaScript" },
-        "ts" | "tsx" => PathKind::Code { language_id: "typescript", language_label: "JavaScript" },
         "html" | "htm" => PathKind::Code { language_id: "html", language_label: "HTML" },
         "css" | "scss" => PathKind::Code { language_id: "css", language_label: "CSS" },
         "c" | "h" => PathKind::Code { language_id: "c", language_label: "C" },
@@ -101,10 +105,13 @@ pub fn is_image_path(p: &Path) -> bool {
     classify(p) == PathKind::Image
 }
 
-/// 是否视频文件（按扩展名识别；清单见 [`video::VIDEO_EXTENSIONS`]）。
+/// 是否视频文件（打开语义，内容感知）：`.ts` 按扩展名归 [`PathKind::Code`]，真实
+/// MPEG-TS 视频由 `video::is_open_video_path` 内容嗅探判定（与 `shell_media` 的
+/// `is_media_path` 共用同一决策，保证重定向/就地两入口一致）；其余视频扩展名仍按
+/// 扩展名白名单判定（清单见 [`video::VIDEO_EXTENSIONS`]）。
 #[cfg(feature = "video")]
 pub fn is_video_path(p: &Path) -> bool {
-    classify(p) == PathKind::Video
+    video::is_open_video_path(p)
 }
 
 /// 按扩展名推断 gpui-component 语法高亮的语言名（未知扩展名回退 "text"）。
@@ -128,4 +135,39 @@ pub fn is_epub_tab(m: &shell_core::AppModel, idx: usize) -> bool {
         .and_then(|t| t.payload.file_path.as_ref())
         .map(|p| is_epub_path(p))
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `.ts` 归 Code{typescript}（大小写不敏感，含 `.d.ts`；`.tsx` 不变；
+    /// 其余视频扩展名仍 Video——`classify` 保持纯扩展名语义）。
+    #[test]
+    fn classify_ts_is_code_typescript() {
+        let ts = PathKind::Code { language_id: "typescript", language_label: "JavaScript" };
+        assert_eq!(classify(Path::new("a.ts")), ts);
+        assert_eq!(classify(Path::new("a.TS")), ts, "大小写不敏感");
+        assert_eq!(classify(Path::new("a.d.ts")), ts, ".d.ts 的 extension() 为 ts");
+        assert_eq!(classify(Path::new("a.tsx")), ts, ".tsx 不变");
+        #[cfg(feature = "video")]
+        assert_eq!(classify(Path::new("a.mp4")), PathKind::Video, "其余视频扩展名仍 Video");
+    }
+
+    /// 打开语义的内容感知：TypeScript 源码 `.ts` 非视频；真实 MPEG-TS 是视频。
+    #[cfg(feature = "video")]
+    #[test]
+    fn is_video_path_ts_content_aware() {
+        let base = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        let code = base.join("ts代码.ts");
+        let video = base.join("ts视频.ts");
+        if !code.exists() || !video.exists() {
+            eprintln!("SKIP: missing target/ts代码.ts / ts视频.ts");
+            return;
+        }
+        assert!(!is_video_path(&code), "TypeScript 源码 .ts 非视频");
+        assert!(is_video_path(&video), "真实 MPEG-TS .ts 为视频");
+        assert!(is_video_path(Path::new("x.mp4")));
+        assert!(!is_video_path(Path::new("x.tsx")), ".tsx 非视频");
+    }
 }
