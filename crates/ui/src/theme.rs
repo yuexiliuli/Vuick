@@ -1334,6 +1334,63 @@ pub static PRESETS: &[PresetSkin] = &[
             (ColorToken::Favorite, "#a05f7f"),
         ],
     },
+    PresetSkin {
+        id: "netease",
+        name: "红色",
+        // 暗档：品牌红 accent（#EC4141）+ 近黑中性灰坡（网易云暗色观感）。
+        // 比既有预设多覆盖 text/favorite：text 系近白、红心随品牌红。
+        dark: &[
+            (ColorToken::Accent, "#ec4141"),
+            (ColorToken::AccentLight, "#f25f5f"),
+            (ColorToken::SrfDeep, "#141414"),
+            (ColorToken::SrfPrimary, "#1a1a1a"),
+            (ColorToken::SrfSecondary, "#262626"),
+            (ColorToken::SrfCard, "#2e2e2e"),
+            (ColorToken::SrfHover, "#3a3a3a"),
+            (ColorToken::SrfBorder, "#ffffff0f"),
+            // ── 全量换肤带（同既有预设口径）：主体表面 + 外壳 chrome 7 键 ──
+            (ColorToken::Bg, "#161616"),
+            (ColorToken::Surface, "#1c1c1c"),
+            (ColorToken::WindowBg, "#101010"),
+            (ColorToken::ChromeBg, "#191919"),
+            (ColorToken::BarBg, "#191919"),
+            (ColorToken::EditorBg, "#121212"),
+            (ColorToken::Hairline, "#2c2c2c"),
+            (ColorToken::MaterialTop, "#1b1b1b"),
+            (ColorToken::MaterialBottom, "#0e0e0e"),
+            // ── text/pink 扩展带（2026-12-09）：仅本预设覆盖，供音乐 `from_skin` 换肤 ──
+            (ColorToken::Fg, "#f5f5f5"),
+            (ColorToken::FgMuted, "#b3b3b3"),
+            (ColorToken::FgDisabled, "#7a7a7a"),
+            (ColorToken::Favorite, "#ec4141"),
+        ],
+        // 亮档：浅中性近白坡 + 品牌红深一档 accent（#D43C33）保白底对比。
+        light: &[
+            (ColorToken::Accent, "#d43c33"),
+            (ColorToken::AccentLight, "#e0483f"),
+            (ColorToken::SrfDeep, "#fbfbfb"),
+            (ColorToken::SrfPrimary, "#f5f5f5"),
+            (ColorToken::SrfSecondary, "#eeeeee"),
+            (ColorToken::SrfCard, "#e7e7e7"),
+            (ColorToken::SrfHover, "#e0e0e0"),
+            (ColorToken::SrfBorder, "#0000000f"),
+            // ── 全量换肤带（2026-12-09）──
+            (ColorToken::Bg, "#f7f7f7"),
+            (ColorToken::Surface, "#f2f2f2"),
+            (ColorToken::WindowBg, "#ffffff"),
+            (ColorToken::ChromeBg, "#f5f5f5"),
+            (ColorToken::BarBg, "#f5f5f5"),
+            (ColorToken::EditorBg, "#fefefe"),
+            (ColorToken::Hairline, "#e3e3e3"),
+            (ColorToken::MaterialTop, "#fafafa"),
+            (ColorToken::MaterialBottom, "#efefef"),
+            // ── text/pink 扩展带（2026-12-09）──
+            (ColorToken::Fg, "#262626"),
+            (ColorToken::FgMuted, "#6b6b6b"),
+            (ColorToken::FgDisabled, "#9a9a9a"),
+            (ColorToken::Favorite, "#d43c33"),
+        ],
+    },
 ];
 
 /// 主题规格（纯数据，不依赖 config）：config 只传 `id`/`hex` 字符串，ui 内解析。

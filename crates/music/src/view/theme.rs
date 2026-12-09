@@ -731,6 +731,25 @@ mod tests {
     }
 
     #[test]
+    fn from_skin_netease_overrides_personality_and_text_tokens() {
+        // netease 预设暗档：accent=#ec4141 品牌红 / bg 坡近黑 / Favorite 红 / Fg 系近白。
+        // 判别式：撤掉 netease 预设 → from_skin 回落 music 紫底，以下断言全红。
+        let p = MusicPalette::from_skin("netease").expect("netease 预设存在");
+        assert_eq!(p.accent, c(0xec4141), "netease 品牌红 accent");
+        assert_eq!(p.accent_light, c(0xf25f5f));
+        assert_eq!(p.bg_deep, c(0x141414), "bg 坡近黑");
+        assert_eq!(p.bg_primary, c(0x1a1a1a));
+        assert_eq!(p.bg_secondary, c(0x262626));
+        assert_eq!(p.bg_card, c(0x2e2e2e));
+        assert_eq!(p.bg_hover, c(0x3a3a3a));
+        // netease 合法扩展：比既有预设多覆盖 text/pink（ocean 用例只锁「非人格 token 保持 base」）。
+        assert_eq!(p.text, c(0xf5f5f5), "text 近白（Fg 覆盖）");
+        assert_eq!(p.pink, c(0xec4141), "Favorite → 品牌红");
+        // srf_border=#ffffff0f（8 位带 alpha，parse_hex 诚实解析）→ 映射 p.border == 音乐 base BORDER。
+        assert_eq!(p.border, c_a(BORDER));
+    }
+
+    #[test]
     fn from_skin_follow_is_none_and_unknown_falls_back_to_music() {
         // "follow" 不属预设：from_skin 返回 None（跟随走 follow_global）。
         assert!(MusicPalette::from_skin("follow").is_none());

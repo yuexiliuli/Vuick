@@ -163,7 +163,7 @@
             app.update(cx, |_a, cx| {
                 let weak = cx.weak_entity();
                 let items = EditorApp::theme_flyout_items(&weak);
-                let expected = ui::theme::PRESETS.len() + 3; // 6 预设 + 分隔线 + 自定义 + 还原
+                let expected = ui::theme::PRESETS.len() + 3; // 全部预设 + 分隔线 + 自定义 + 还原
                 assert_eq!(
                     items.len(),
                     expected,
