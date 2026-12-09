@@ -4742,6 +4742,74 @@ fn hscrollbar_overlay_container_flush_to_editor_bottom(cx: &mut TestAppContext) 
     );
 }
 
+/// 横向滚动条 thumb **拖动实时跟随**（复现/回归，先红后绿）：从中间横滚位置把 thumb
+/// 拖到最左（开头）时，**未松手**编辑区画面就应实时跟随（编辑器最近一次以新
+/// `h_handle.offset()` 重绘）。根因：thumb 拖动只记 `pending_target`、由 `ui::Scrollbar`
+/// prepaint 每帧 `set_offset` 落地——落地在绘制树 prepaint，已晚于本帧 `render()` 读偏移；
+/// 且 prepaint 内的 `cx.notify(view_id)` 在 draw 相位被 gpui 吞掉（`invalidate_view` 仅
+/// `draw_phase == None` 生效）→ 编辑器不重绘、画面停在旧横滚位置，直到下一次 notify
+/// （下一 mousemove / 松手）才跳到新位置（表现为「松开才跳」）。
+/// 判别式：撤掉 `ui::scrollbar.rs` mousemove 的同步 `set_offset` → 本测试红
+/// （`test_hscroll_cols` 仍是中间值，画面未跟随）。
+#[gpui::test]
+fn hscrollbar_thumb_drag_follows_content_live(cx: &mut TestAppContext) {
+    // 400 个 x ≈ 3200px 远超视口 → 横向滚动条产生。
+    let text = "x".repeat(400);
+    let (host, cx) = open(cx, &text);
+    // 从中间横滚位置起拖（贴近真实：用户滚动到中段后把 thumb 拖回开头）。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.test_set_hscroll(60));
+    });
+    settle(cx);
+
+    let overlay = cx
+        .debug_bounds("ce-hscrollbar-overlay")
+        .expect("横向滚动条叠层应渲染");
+    let container = overlay.size.width.as_f32();
+    let (off0, max_off) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        (
+            ed.read(cx).test_hscroll_px(),
+            ed.read(cx).test_hscroll_max_px(),
+        )
+    });
+    assert!(max_off > 0.0, "宽行应有横向量程");
+    assert!(off0 > 0.0, "已横滚到中段");
+
+    // 按 `ui::Scrollbar::geom` 公式反算 thumb 命中盒中心（水平条：底缘 16px 轨道，
+    // 长轴左端缩进 inset 4，起点 = thumb_start；命中长 = thumb_len − 2×inset）。
+    let scroll_area = container + max_off;
+    let thumb_len = (container / scroll_area * container).max(48.0);
+    let travel = (container - thumb_len).max(0.0);
+    let frac = (off0 / max_off).clamp(0.0, 1.0);
+    let start = travel * frac;
+    let hit_len = (thumb_len - 8.0).max(0.0);
+    let grab_x = overlay.left() + px(4.0 + start + hit_len / 2.0);
+    let grab_y = overlay.bottom() - px(8.0);
+    let mods = Modifiers::default();
+
+    // 按在 thumb 上 → 起拖拽（offset 原地不变）。
+    cx.simulate_mouse_down(point(grab_x, grab_y), MouseButton::Left, mods);
+    // 未松手：拖到轨道最左 → 目标 = 开头（offset.x → 0）。
+    let far_left = overlay.left() + px(1.0);
+    cx.simulate_mouse_move(point(far_left, grab_y), MouseButton::Left, mods);
+    // 只依赖事件触发的测试模式自动 draw（`simulate_event` 内部已 run_until_parked）；
+    // 不模拟松手——验证「拖动中」就跟随。
+
+    // 断言：拖动中编辑器最近一次 render 就应以「开头」的偏移重绘（实时跟随）。
+    let cols = cx.update(|_, cx| host.read(cx).ed.read(cx).test_hscroll_cols());
+    assert_eq!(
+        cols, 0,
+        "拖动中内容应实时跟随到开头（未松手 test_hscroll_cols 应=0），不能等松开才跳：got {cols}"
+    );
+    let px_now = cx.update(|_, cx| host.read(cx).ed.read(cx).test_hscroll_px());
+    assert!(
+        px_now < 1.0,
+        "句柄偏移在拖动中应已落到开头：px_now={px_now}"
+    );
+}
+
 /// guidefix 1-16 是**故意错乱**夹具（K150/K152）：禁逐行期望对齐，只做不变式断言。
 /// 块体模型不变式（2026-11-14 用户实测口径）：逐 0idx 行断言引擎
 /// `test_active_guide_group` == 独立侧 `block_active_guide_port`（同算法；「任一行关联 P

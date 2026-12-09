@@ -27,10 +27,13 @@
 //!
 //! # 交互（对齐 gpui-component 的优化）
 //! 拖动提交带双重门控：>1px 差值门控（拖到轨道尽头被 clamp 住时不空转重建）＋**帧级
-//! 合并节流**（`MouseMoveEvent` 只把最新目标记进 `pending_target`，`prepaint` 每帧落地
-//! 一次——重视图慢帧下也不丢"最后一次在底部"的移动，来回拖不卡滞）。不用
-//! `event.dragging()` 门控：平台逐事件上报 `pressed_button` 在部分设备/驱动上偶发
-//! `None`，高频拖拽会因此偶尔跳过提交、显得不跟手；以元素自身 `drag_grab`
+//! 合并节流**（`MouseMoveEvent` 把最新目标同步 `set_offset` 到句柄（实时跟随，见下）+
+//! 记进 `pending_target`，`prepaint` 每帧兜底落地一次——重视图慢帧下也不丢"最后一次
+//! 在底部"的移动，来回拖不卡滞）。事件里**同步写句柄**是拖动中内容实时跟随的关键：
+//! 若只等 prepaint 落地，偏移写入晚于本帧 `render()` 读值、且 prepaint 内 `notify`
+//! 在 draw 相位被吞（`invalidate_view` 仅 `draw_phase == None` 生效），内容要拖到下一次
+//! notify 才跳。不用 `event.dragging()` 门控：平台逐事件上报 `pressed_button` 在部分
+//! 设备/驱动上偶发 `None`，高频拖拽会因此偶尔跳过提交、显得不跟手；以元素自身 `drag_grab`
 //! （mousedown 设 / mouseup 清）为「按住中」的权威信号。
 //!
 //! # 生命周期（gpui 约束）
@@ -853,10 +856,23 @@ impl<H: ScrollbarHandle + Clone + 'static> PrepaintState<H> {
                         offset.x.as_f32()
                     };
                     // >1px 门控：未真正移动（如拖到轨道尽头被 clamp 住）就跳过。
-                    // 通过后**只记最新目标**（不直接提交）：事件可能比帧快得多，若按
-                    // max_fps 扔未到期事件，快速来回拖时最后位置会被丢弃、thumb 停在
-                    // 旧位。prepaint 每帧把 pending_target 落地一次（帧率合并、不丢）。
                     if (target - cur).abs() > 1.0 {
+                        // **实时落地（关键）**：事件里先**同步**把句柄偏移写到目标，再记
+                        // pending_target。只记 pending_target 时，偏移要等到本帧 prepaint
+                        // 才 `set_offset`——落地发生在编辑器 `render()` 读偏移**之后**，且
+                        // prepaint 里的 `cx.notify` 在 draw 相位被 gpui 吞掉（`invalidate_view`
+                        // 仅 `draw_phase == None` 生效）→ 本帧编辑器不重绘、画面停在旧位置，
+                        // 直到下一次 notify（下一 mousemove / 松手）才跳到新位置（横条拖动
+                        // 「只有松开才跳」根因）。事件里先写句柄 → 本事件触发的下一帧
+                        // `render()` 直接以新偏移重绘 → 拖动中内容实时跟随（与滚轮路径
+                        // [`set_hscroll`] 同口径）。下方 prepaint 的 `pending_target` 落地
+                        // 保留为帧率合并兜底（幂等：值相等即跳过），不丢最后位置。
+                        let cur_off = offset;
+                        if is_v {
+                            handle.set_offset(point(cur_off.x, px(target)));
+                        } else {
+                            handle.set_offset(point(px(target), cur_off.y));
+                        }
                         state.update(cx, |s, _| s.pending_target = Some(target));
                         notify = true;
                     }
@@ -1012,10 +1028,11 @@ impl<H: ScrollbarHandle + Clone + 'static> Element for Scrollbar<H> {
             s.last_frame = Some(now);
         });
 
-        // 拖拽目标**帧级落地**：mousemove 只把最新目标记进 `pending_target`（事件可能比
-        // 帧快得多，尤其预览这类重视图），prepaint 这里每帧落地一次——帧率合并、绝不丢
-        // 最后位置（旧 max_fps 节流会在快速来回拖时丢掉"在底部"的最后一单 → thumb 停在
-        // 旧位、要晃几下才跟上）。落地后约下一帧，让内容在新滚动位置重绘。
+        // 拖拽目标**帧级兜底落地**：mousemove 已把最新目标**同步 `set_offset`**（实时跟
+        // 随的要点，见 mousemove 处注释）并记进 `pending_target`（事件可能比帧快得多，
+        // 尤其预览这类重视图），prepaint 这里**幂等**兜底落地一次——帧率合并、绝不丢最后
+        // 位置（旧 max_fps 节流会在快速来回拖时丢掉"在底部"的最后一单 → thumb 停在
+        // 旧位、要晃几下才跟上）。值已一致时跳过（不空转重建），也用作量程夹紧后的修正。
         let mut flushed = false;
         if let Some(target) = state.read(cx).pending_target {
             let cur_off = self.handle.offset();

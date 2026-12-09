@@ -1509,6 +1509,13 @@ impl CodeEditor {
         self.hscroll_px()
     }
 
+    /// 测试用：**本次 render 捕获**的横向滚动列数（`sync_render_state` 从 `h_handle.offset()`
+    /// 回读；行文本起点随它）。与 `test_hscroll_px`（读句柄实时值）不同——本值反映「编辑器
+    /// 最近一次以哪种偏移渲染」，用于断言拖动中内容是否实时跟随（句柄已更新 ≠ 画面已重绘）。
+    pub fn test_hscroll_cols(&self) -> usize {
+        self.hscroll_cols
+    }
+
     /// 测试用：当前横向内容宽度（px）。断言行宽估算不低估真实字形宽 → 不折行。
     pub fn test_content_w_px(&self) -> f32 {
         self.content_w_px
