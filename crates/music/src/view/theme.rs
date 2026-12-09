@@ -426,10 +426,11 @@ pub fn danger_close_icon() -> Hsla {
     gpui::hsla(5., 0.7, 0.7, 1.)
 }
 
-/// 深紫玻璃遮罩（toast 底）：原型 `.toast { background: rgba(20,17,50,0.92) }`
-/// → 0.92×255≈235=0xeb，编码 `0x141132eb`。
+/// 玻璃底色（toast / tooltip 底）：原型 `.toast { background: rgba(20,17,50,0.92) }`——底源自
+/// `bg_primary`（音乐皮肤面坡），保留 0.92 玻璃透明度，故**随换肤**（ocean/solar/netease 各面坡
+/// 各异），不再写死深紫。默认（music 紫）基座 ≈ 原型值（0x13112a ≈ 20,17,50）零观感变化。
 pub fn glass() -> Hsla {
-    c_a(0x141132eb)
+    current().bg_primary.opacity(0.92)
 }
 
 // ---- Windows 风格标题栏窗口控制钮取色（对齐项目 shell 标题栏 `ui::theme::ChromeColors`） ----
@@ -805,8 +806,8 @@ mod tests {
         assert_eq!(green(), c(GREEN));
         assert_eq!(orange(), c(ORANGE));
         assert_eq!(blue(), c(BLUE));
-        // 局部常量钉值保持（不受皮肤影响）+ 回退当前强调色。
-        assert_eq!(glass(), c_a(0x141132eb));
+        // 玻璃底色随当前皮肤 bg_primary（0.92 alpha）——不再写死深紫（判别式：换肤后变）。
+        assert_eq!(glass(), c(BG_PRIMARY).opacity(0.92));
         assert_eq!(from_hex_str("not-hex"), accent());
         assert_eq!(MusicSkin::current_skin_id(), "music");
     }
@@ -818,6 +819,13 @@ mod tests {
         assert_eq!(accent(), c(0x2dd4bf), "ocean 强调色生效");
         assert_eq!(bg_deep(), c(0x0b111c), "ocean 面坡生效");
         assert_eq!(text(), c(TEXT), "text 非人格令牌保持音乐 base");
+        // 判别式：玻璃底色随皮肤——ocean 下不再等于写死深紫 0x141132eb，而是 bg_primary·0.92。
+        assert_eq!(
+            glass(),
+            bg_primary().opacity(0.92),
+            "玻璃底色随皮肤 bg_primary（ocean），不再写死深紫"
+        );
+        assert_ne!(glass(), c_a(0x141132eb), "ocean 玻璃底不再等于默认深紫");
         assert_eq!(from_hex_str("not-hex"), accent(), "回退当前强调色随皮肤走");
         assert_eq!(MusicSkin::current_skin_id(), "ocean");
         // 未知 id：set 回落 music，无参取色复原。

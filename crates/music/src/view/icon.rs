@@ -32,6 +32,8 @@ pub enum MusicIcon {
     Maximize,
     /// 窗口向下还原（双错位方块）。
     Restore,
+    /// 返回（左箭头；标题栏「← 返回」按钮）。
+    Back,
 }
 
 impl MusicIcon {
@@ -66,6 +68,10 @@ impl MusicIcon {
             // 还原 = 两个错位方块（右下前景 + 左上背景上边/左边），对齐原型 restore-group。
             MusicIcon::Restore => {
                 "<rect x=\"9\" y=\"9\" width=\"13\" height=\"13\" rx=\"1.5\"/><path d=\"M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1\"/>"
+            }
+            // 返回 = 左箭头（Feather arrow-left 路径），标题栏「← 返回」按钮用。
+            MusicIcon::Back => {
+                "<line x1=\"19\" y1=\"12\" x2=\"5\" y2=\"12\"/><polyline points=\"12 19 5 12 12 5\"/>"
             }
         };
         format!("{H}{inner}{T}")
@@ -189,6 +195,7 @@ mod tests {
             MusicIcon::Minimize,
             MusicIcon::Maximize,
             MusicIcon::Restore,
+            MusicIcon::Back,
         ];
         for name in names {
             let m = name.svg_markup();

@@ -421,6 +421,38 @@ fn escape_emits_exit_requested_when_not_fullscreen(cx: &mut TestAppContext) {
     assert_eq!(exits.get(), 1, "全屏下 Esc 不应再发 ExitRequested");
 }
 
+/// 标题栏「← 返回」按钮：点击 → 触发 `MusicEvent::ExitRequested`（与 Esc 同链路退出音乐模式；
+/// shell 订阅者据此关闭音乐模式并还原前视图）。判别式：撤掉按钮 `on_click`/改 id → 点击后
+/// 事件计数恒 0 → 红。
+#[gpui::test]
+fn titlebar_back_button_emits_exit_requested(cx: &mut TestAppContext) {
+    let player = player_with_library(cx);
+    let exits = Rc::new(Cell::new(0usize));
+    let (view, wcx) = cx.add_window_view(|_window, cx| MusicView::new(player, cx));
+    wcx.update(|window, app| {
+        let e = exits.clone();
+        window
+            .subscribe(&view, app, move |_, _: &MusicEvent, _, _| {
+                e.set(e.get() + 1);
+            })
+            .detach();
+        window.draw(app).clear(app);
+    });
+    wcx.run_until_parked();
+    // 前置：返回按钮已渲染，位于标题栏最左侧（2026-12 起 logo/标题已隐藏，按钮即首元素）。
+    let b = wcx
+        .debug_bounds("music-title-back")
+        .expect("标题栏应渲染「← 返回」按钮");
+    assert!(
+        b.origin.x.as_f32() < 2.0,
+        "返回按钮应在标题栏最左侧（无 logo/标题后为首元素），实得 back.x={}",
+        b.origin.x.as_f32()
+    );
+    assert_eq!(exits.get(), 0, "前置：未点击不应发 ExitRequested");
+    click_at(wcx, at_frac(&b, 0.5));
+    assert_eq!(exits.get(), 1, "点击「返回」应发 ExitRequested 一次");
+}
+
 #[gpui::test]
 fn f_key_toggles_fullscreen(cx: &mut TestAppContext) {
     let player = player_with_library(cx);
@@ -3547,7 +3579,7 @@ async fn title_bar_controls_layout_within_window(cx: &mut TestAppContext) {
     let min = wcx.debug_bounds("title-minimize").expect("最小化钮应有 debug 盒");
     let maxb = wcx.debug_bounds("title-maximize").expect("最大化钮应有 debug 盒");
     let close = wcx.debug_bounds("title-close").expect("关闭钮应有 debug 盒");
-    let text = wcx.debug_bounds("music-title-text").expect("标题文字应有 debug 盒");
+    let back = wcx.debug_bounds("music-title-back").expect("返回钮应有 debug 盒");
     let drag = wcx.debug_bounds("music-title-drag").expect("空白拖动区应有 debug 盒");
 
     // 三钮在窗宽内、从左到右 min<max<close、不重叠；钮高=标题栏高（整条可点）。
@@ -3556,9 +3588,10 @@ async fn title_bar_controls_layout_within_window(cx: &mut TestAppContext) {
     assert!(right(&maxb) <= close.origin.x.as_f32() + 0.01, "最大化应在关闭左侧");
     assert_eq!(min.size.height.as_f32(), TITLE_BAR_H, "钮高应=标题栏高");
     assert_eq!(close.size.height.as_f32(), TITLE_BAR_H);
-    // 标题文字在最小化钮左侧；空白拖动区夹在标题右与最小化钮左之间。
-    assert!(right(&text) <= min.origin.x.as_f32(), "标题文字应在钮左");
-    assert!(drag.origin.x.as_f32() >= right(&text), "拖动区应在标题文字右侧");
+    // 返回钮在最小化钮左侧；空白拖动区夹在返回钮右与最小化钮左之间（logo/标题已隐藏）。
+    assert!(right(&back) <= min.origin.x.as_f32(), "返回钮应在钮左");
+    assert!(back.origin.x.as_f32() < drag.origin.x.as_f32(), "返回钮应在拖动区左侧");
+    assert!(drag.origin.x.as_f32() >= right(&back), "拖动区应在返回钮右侧");
     assert!(right(&drag) <= min.origin.x.as_f32() + 0.01, "拖动区应在最小化钮左侧");
 }
 
@@ -3604,7 +3637,6 @@ async fn logo_and_avatar_foreground_overlay_fills_gradient_box(cx: &mut TestAppC
     for (box_sel, fg_sel, _exp) in [
         ("music-logo", "music-logo-fg", 36.0),
         ("music-user-avatar", "music-user-avatar-fg", 32.0),
-        ("music-title-logo", "music-title-logo-fg", 16.0),
     ] {
         let b = wcx.debug_bounds(box_sel).expect("盒应渲染");
         let fg = wcx.debug_bounds(fg_sel).expect("前景居中覆盖层应渲染");
@@ -4727,6 +4759,124 @@ fn music_skin_persists_through_user_prefs() {
         "follow",
         "跟随全局（follow）应原样落盘"
     );
+}
+
+// ---- 音乐库目录设置（设置弹层 + 选目录 → apply_music_dir 立即生效 + 持久化） ----
+
+/// 打开设置弹层并返回 (view, wcx)：绘制一帧（设置钮盒 → tip_boxes["music-settings-menu"]）
+/// 后点「设置」钮。
+fn open_settings_menu<'a>(
+    cx: &'a mut TestAppContext,
+) -> (Entity<MusicView>, &'a mut VisualTestContext) {
+    let player = player_with_library(cx);
+    let (view, wcx) = cx.add_window_view(|_w, cx| MusicView::new(player, cx));
+    // 一帧：设置钮盒写入 tip_boxes["music-settings-menu"]（设置弹层锚点）。
+    wcx.update(|window, app| window.draw(app).clear(app));
+    wcx.run_until_parked();
+    let b = wcx
+        .cx
+        .read(|app| view.read(app).tip_boxes.get("music-settings-menu").expect("设置钮盒已记录").get());
+    assert!(b.size.width > px(0.), "设置钮盒应已布局，实得 {b:?}");
+    click_at(wcx, b.center());
+    (view, wcx)
+}
+
+/// 红测 1：新增「设置」按钮（id `music-settings-menu`）在换肤按钮 `music-settings` 的
+/// **右侧**（最右），样式同簇内（盒非零宽）。
+#[gpui::test]
+fn settings_menu_button_present_right_of_skin_button(cx: &mut TestAppContext) {
+    let (view, wcx, _) = open_skin_view(cx);
+    let (skin_b, set_b) = wcx.cx.read(|app| {
+        let v = view.read(app);
+        (
+            v.tip_boxes.get("music-settings").map(|c| c.get()),
+            v.tip_boxes.get("music-settings-menu").map(|c| c.get()),
+        )
+    });
+    let skin_b = skin_b.expect("换肤按钮盒应已记录");
+    assert!(skin_b.size.width > px(0.), "换肤按钮应已布局");
+    let set_b = set_b.expect("设置按钮盒应已记录（未实现 → 红）");
+    assert!(set_b.size.width > px(0.), "设置按钮应已布局");
+    assert!(
+        set_b.origin.x > skin_b.origin.x,
+        "设置按钮应在换肤按钮右侧（最右）：skin.x={} set.x={}",
+        skin_b.origin.x.as_f32(),
+        set_b.origin.x.as_f32()
+    );
+}
+
+/// 红测 2：点「设置」钮 → 设置弹层出现（含分组标题/当前目录行/「选择目录…」项，结构
+/// `layout_probe == (4, 1)`：3 项 + 1 分隔线）；换肤弹层不受影响（skin_menu 保持关闭）。
+/// 判别式：把 `settings_menu_items` 任一项删掉 → 结构计数红。
+#[gpui::test]
+fn settings_button_opens_settings_menu_and_leaves_skin_menu_alone(cx: &mut TestAppContext) {
+    let (view, wcx) = open_settings_menu(cx);
+    assert!(
+        wcx.cx.read(|app| view.read(app).settings_menu_open),
+        "点设置钮应打开设置弹层（未实现 → 红）"
+    );
+    assert!(
+        wcx.cx.read(|app| view.read(app).settings_menu.is_open()),
+        "设置菜单槽应持有实体"
+    );
+    assert!(
+        !wcx.cx.read(|app| view.read(app).skin_menu_open),
+        "换肤弹层应保持关闭（两弹层独立）"
+    );
+    let probe = wcx.cx.read(|app| {
+        let menu = view.read(app).settings_menu.entity.as_ref().expect("设置菜单实体");
+        menu.read(app).layout_probe()
+    });
+    assert_eq!(probe, (4, 1), "设置弹层应为 3 项 + 1 分隔线（组标题/当前目录/选择目录…）");
+    // 当前目录行 + 「选择目录…」项各自渲染（debug_selector 盒）。
+    wcx.update(|window, app| window.draw(app).clear(app));
+    wcx.run_until_parked();
+    assert!(
+        wcx.debug_bounds("music-settings-dir").is_some(),
+        "设置弹层应渲染当前目录只读行"
+    );
+    assert!(
+        wcx.debug_bounds("music-settings-pick-dir").is_some(),
+        "设置弹层应渲染「选择目录…」项"
+    );
+}
+
+/// 红测 3：`apply_music_dir`（测试直喂 PathBuf，绕开原生对话框）→ `player.dir() == new_dir`
+/// 立即生效；偏好 `UserPrefs::load().music_dir == Some(new_dir)` 持久化（config test-mode
+/// 落 %TEMP% 隔离，K8）。
+#[gpui::test]
+fn apply_music_dir_switches_library_and_persists(cx: &mut TestAppContext) {
+    let player = player_with_library(cx); // 已装配目录 A
+    let dir_a = cx.read(|app| player.read(app).dir().expect("初始库已装配").to_path_buf());
+    let (dir_b, _extra) = n_library_dir(cx, 2); // 新目录（含 2 曲）
+    let (view, wcx) = open_view(cx, player.clone());
+    // 测试直喂 PathBuf（绕开原生文件夹对话框）。
+    wcx.update(|_w, app| {
+        view.update(app, |v, cx| v.apply_music_dir(dir_b.clone(), cx));
+    });
+    // 排空新目录扫描（持窗口借下经 VisualTestContext 的 background executor，不能再借 cx）。
+    for _ in 0..3 {
+        wcx.background_executor.run_until_parked();
+    }
+    let (cur_dir, scanning) = wcx.cx.read(|app| {
+        let p = player.read(app);
+        (p.dir().map(|d| d.to_path_buf()), p.scanning())
+    });
+    assert_eq!(
+        cur_dir.as_deref(),
+        Some(dir_b.as_path()),
+        "apply_music_dir 后 player.dir() 应为新目录（旧={} 实得={:?}）",
+        dir_a.display(),
+        cur_dir
+    );
+    assert!(!scanning, "新目录扫库应已提交");
+    let persisted = config::user::UserPrefs::load().music_dir;
+    assert_eq!(
+        persisted.as_deref(),
+        Some(dir_b.to_string_lossy().as_ref()),
+        "音乐库目录应持久化（当前未写入 → 红）"
+    );
+    let _ = std::fs::remove_dir_all(&dir_b);
 }
 
 // ---- 阶段③-2：换肤取色渲染接线 + 封口测试（K153：渲染路径输出 == 主题 token） ----

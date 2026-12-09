@@ -15,6 +15,9 @@ ui = { path = "../ui" }
 # 共享媒体 IO（FFmpeg FFI 桥 + CPAL 音频 sink）：本 crate 已全量迁至 media_io，不再直接
 # 依赖 libloading 与 cpal（media_io transitively 提供；cpal 仅在测试里直接引用 → dev 依赖）。
 media_io = { path = "../media_io" }
+# 原生文件夹对话框（音乐库目录设置选目录用；K167：`AsyncFileDialog` 后台异步弹框，
+# 禁同步阻塞）。shell/pdf 同款 workspace 依赖。
+rfd = { workspace = true }
 
 [dev-dependencies]
 # zed 同款：dev 下给同一 gpui 叠加 test-support feature（不能用 gpui-test-support 别名，见根 Cargo.toml 注释）。

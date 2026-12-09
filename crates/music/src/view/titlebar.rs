@@ -1,4 +1,5 @@
-//! 音乐播放器主界面 Windows 风格标题栏：左侧 logo + 标题，右侧窗口控制三钮。
+//! 音乐播放器主界面 Windows 风格标题栏：左侧「← 返回」按钮，中空白拖动区，右侧窗口控制
+//! 三钮（返回按钮右侧不再渲染 logo 与「Vuick Music」标题，见 [`back_button`]）。
 //!
 //! 三钮走 `gpui::WindowControlArea`（Min/Max/Close）——与 shell 标题栏
 //! （`crates/shell/src/app/chrome.rs`）同款**原生**机制：GPUI 在 WM_NCHITTEST 返回
@@ -16,13 +17,14 @@
 //! hover_fill 8% 白 / pressed_fill 14% 白，见 [`super::theme`]）。
 
 use gpui::{
-    AnyElement, App, ElementId, InteractiveElement as _, IntoElement, MouseButton,
+    AnyElement, App, Context, ElementId, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
     div, px,
 };
 
 use super::icon::{IconView, MusicIcon};
 use super::theme;
+use super::MusicView;
 use ui::icon::{Icon, IconName};
 
 /// 标题栏高度（px）：原型 32 / shell 32，取 36（规格 36–40 下沿，容纳 46×36 三钮）。
@@ -165,58 +167,63 @@ fn ctrl_button(window: &mut Window, cx: &mut App, kind: Ctl) -> AnyElement {
         .into_any_element()
 }
 
-/// 主界面 Windows 风格标题栏（`MusicView::render` 顶层第一条）：左 logo+标题、中空白
-/// 拖动区、右三钮。全屏 overlay（fs）由 render 末尾追加、absolute 覆盖整窗——标题栏在
-/// fs 时不新增（与三栏/底栏一样被覆盖）。
-pub fn render(window: &mut Window, cx: &mut App) -> AnyElement {
-    // 左侧 title-bar-left：logo（accent→pink 渐变小方块 + 白 disc）+ 标题文字；整体即
-    // HTCAPTION 拖动区（原型双击标题栏空白切换最大化，点三钮不触发——钮是独立命中区）。
-    let left = div()
-        .id("music-title-left")
-        .debug_selector(|| "music-title-left".into())
+/// 「← 返回」按钮：标题栏最左侧，点击退出音乐模式（发
+/// `MusicEvent::ExitRequested`，与 Esc 同链路；shell 订阅者据此还原前视图）。
+/// 独立 non-Drag 命中区——标题栏空白区是 HTCAPTION 拖动区，按钮兼作拖动区会让点击被
+/// 原生拖动吞掉（见本文件头注释「拖动区与按钮必须是互不重叠的兄弟元素」）。
+/// 标题栏自 2026-12 起不再渲染 logo 与「Vuick Music」标题（用户需求：隐藏返回右侧
+/// 图标与标题），全条余白即拖动区。
+/// 交互/取色走既有按钮姿势：`use_keyed_state` hover 瞬时态（同 `ctrl_button`/侧栏导航项）
+/// + hover 淡底、图标/文字次要灰→主前景。
+fn back_button(window: &mut Window, cx: &mut Context<MusicView>) -> AnyElement {
+    let view_id = window.current_view();
+    let key: ElementId = "music-title-back-hover".into();
+    let hovered_s = window.use_keyed_state(key, cx, |_, _| false);
+    let hovered = *hovered_s.read(cx);
+    // 图标/文字前色：空闲次要灰 → hover 主前景（同 `ctrl_button` 图标注入色逻辑）。
+    let fg = if hovered { theme::text() } else { theme::text2() };
+    let bg = if hovered { theme::ctrl_hover_fill() } else { gpui::transparent_black() };
+    div()
+        .id("music-title-back")
+        .debug_selector(|| "music-title-back".into())
         .h(px(TITLE_BAR_H))
         .flex()
         .items_center()
-        .gap(px(8.))
-        .pl_2()
-        .window_control_area(WindowControlArea::Drag)
+        .justify_center()
+        .gap(px(4.))
+        .px_2()
+        .cursor_pointer()
+        .bg(bg)
+        .child(IconView::new(MusicIcon::Back).size(px(14.)).text_color(fg))
         .child(
             div()
-                .size(px(16.))
-                .relative()
-                .rounded(px(3.))
-                .overflow_hidden()
-                .debug_selector(|| "music-title-logo".into())
-                // 背景渐变 absolute-inset-0 铺满（135deg accent→pink，对齐原型 `.title-bar-icon`；
-                // gradient_cover 的 (light,dark) = dark 停 0% / light 停 100%）。
-                .child(theme::gradient_cover((theme::pink(), theme::accent()), 3.0))
-                // 前景白 disc 居中叠在渐变上（不作文本流兄弟，避免被挤到角落）。
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .debug_selector(|| "music-title-logo-fg".into())
-                        .child(
-                            Icon::new(IconName::Disc)
-                                .size(px(10.))
-                                .text_color(theme::text()),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .id("music-title-text")
-                .debug_selector(|| "music-title-text".into())
+                .id("music-title-back-label")
+                .debug_selector(|| "music-title-back-label".into())
                 .text_size(px(12.))
                 .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme::text2())
-                .child("Vuick Music"),
-        );
+                .text_color(fg)
+                .child("返回"),
+        )
+        .on_hover({
+            let st = hovered_s.clone();
+            move |hovered, _w, cx| {
+                st.update(cx, |h, _| *h = *hovered);
+                cx.notify(view_id);
+            }
+        })
+        .on_click(cx.listener(MusicView::on_back))
+        .into_any_element()
+}
 
-    // 中间空白拖动区：flex_1 吸满剩余宽度，与左块同为兄弟级 Drag 命中区（不覆盖按钮）。
+/// 主界面 Windows 风格标题栏（`MusicView::render` 顶层第一条）：左「← 返回」、
+/// 中空白拖动区、右三钮（返回右侧不再渲染 logo 与标题，见 [`back_button`]）。全屏
+/// overlay（fs）由 render 末尾追加、absolute 覆盖整窗——标题栏在 fs 时不新增（与三栏/
+/// 底栏一样被覆盖）。
+pub fn render(window: &mut Window, cx: &mut Context<MusicView>) -> AnyElement {
+    // 最左侧「返回」按钮（独立 non-Drag 命中区，见 [`back_button`]）。
+    let back = back_button(window, cx);
+
+    // 中间空白拖动区：flex_1 吸满剩余宽度，为 Drag 命中区（不覆盖按钮）。
     let drag_spacer = div()
         .id("music-title-drag")
         .debug_selector(|| "music-title-drag".into())
@@ -244,7 +251,7 @@ pub fn render(window: &mut Window, cx: &mut App) -> AnyElement {
         .bg(theme::bg_primary())
         .border_b_1()
         .border_color(theme::border())
-        .child(left)
+        .child(back)
         .child(drag_spacer)
         .child(buttons)
         .into_any_element()

@@ -42,7 +42,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Anchor, App, AnyElement, Bounds, Context, Edges,
+    Anchor, App, AnyElement, Bounds, ClickEvent, Context, Edges,
     Entity, EventEmitter, Focusable, FocusHandle, InteractiveElement as _,
     IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit,
     ParentElement as _, Pixels, Render, RenderImage, ScrollHandle, SharedString, Styled as _,
@@ -50,6 +50,10 @@ use gpui::{
     anchored, deferred, div, img, point, px,
 };
 use gpui::AppContext as _;
+// 原生文件夹对话框异步回主线程落地（`update_window_entity`）只存在于非测试构建的
+// `cfg(not(test))` 块 → 门控导入防测试构建 unused_import 告警。
+#[cfg(not(test))]
+use gpui::VisualContext as _;
 
 use crate::model::{RepeatMode, Track};
 use crate::player::MusicPlayer;
@@ -285,6 +289,10 @@ pub struct MusicView {
     skin_menu_open: bool,
     /// 换肤子菜单槽位（`ui::menu::PopupMenu` 实体 + 关闭订阅 + 窗口锚点）。
     skin_menu: ui::menu::MenuSlot,
+    /// 独立「设置」弹层是否展开（与换肤 `skin_menu` 分开；含音乐库目录设置）。
+    settings_menu_open: bool,
+    /// 独立「设置」弹层槽位（`ui::menu::PopupMenu` 实体 + 关闭订阅 + 窗口锚点）。
+    settings_menu: ui::menu::MenuSlot,
     /// 当前音乐皮肤 id（`ui::theme::PRESETS` 预设或 [`MUSIC_SKIN_FOLLOW`]，默认 "music"）。
     /// 换肤菜单 ✓ 的本地事实源：启动读 `UserPrefs::music_skin`；选择时更新并随
     /// [`MusicEvent::MusicSkinChanged`] 通知 shell 写 AppModel + persist（阶段③取色据此）。
@@ -374,6 +382,8 @@ impl MusicView {
             music_skin,
             skin_menu_open: false,
             skin_menu: ui::menu::MenuSlot::default(),
+            settings_menu_open: false,
+            settings_menu: ui::menu::MenuSlot::default(),
             bottom_bar: cx.new(|cx| {
                 bottom::BottomBarView::new(player_for_views.clone(), parent_weak.clone(), cx)
             }),
@@ -665,9 +675,9 @@ impl MusicView {
     /// 换肤菜单展开期间**不抢焦**——菜单内 mousedown 由 `ui::menu` 消费，root 若抢焦会让
     /// 菜单失焦（键盘导航/ Esc 关闭失效）；菜单关闭时 dismiss 会把焦点归还 root）。
     fn on_root_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        // 换肤菜单展开期间不抢焦：菜单内 mousedown 由 `ui::menu` 消费，root 若抢焦会让
+        // 换肤/设置弹层展开期间不抢焦：菜单内 mousedown 由 `ui::menu` 消费，root 若抢焦会让
         // 菜单失焦（键盘导航/ Esc 关闭失效）；菜单关闭时 dismiss 会把焦点归还 root。
-        if ev.button == MouseButton::Left && !self.skin_menu_open {
+        if ev.button == MouseButton::Left && !self.skin_menu_open && !self.settings_menu_open {
             self.focus_handle.focus(window, cx);
         }
     }
@@ -690,6 +700,9 @@ impl MusicView {
                 if self.skin_menu_open {
                     // 换肤菜单展开：Esc 只关菜单（不退出音乐模式——即便焦点落回 root）。
                     self.close_skin_menu(cx);
+                } else if self.settings_menu_open {
+                    // 设置弹层展开：Esc 只关弹层（不退出音乐模式）。
+                    self.close_settings_menu(cx);
                 } else if self.state.fs_open {
                     self.exit_fullscreen(cx);
                 } else {
@@ -706,6 +719,19 @@ impl MusicView {
             _ => return,
         }
         cx.stop_propagation();
+    }
+
+    /// 标题栏「← 返回」按钮：退出音乐模式（与 Esc 同链路——保存当前播放位置并 flush +
+    /// 发 `MusicEvent::ExitRequested`，shell 订阅者据此关闭音乐模式并还原前视图）。
+    /// 与根 `on_key` 的 Esc 分支共用同一退出语义，保证两条入口行为一致。
+    pub(super) fn on_back(
+        &mut self,
+        _: &ClickEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.player.update(cx, |p, _| p.save_progress_and_flush());
+        cx.emit(MusicEvent::ExitRequested);
     }
 
     // ---- 对外访问器 ----
@@ -749,7 +775,7 @@ impl MusicView {
         }
     }
 
-    /// 打开换肤子菜单：设置按钮左下锚定 `ui::menu` 列表（跟随全局 + 分隔 + 6 预设，当前 ✓）。
+    /// 打开换肤子菜单：设置按钮左下锚定 `ui::menu` 列表（跟随全局 + 分隔 + 全部预设，当前 ✓）。
     fn open_skin_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // 设置按钮窗口盒（`theme::bounds_canvas` prepaint 写入）；尚未记录 → 本拍不开
         //（首帧渲染后盒已写，再点即开）。
@@ -816,7 +842,7 @@ impl MusicView {
         }
     }
 
-    /// 换肤菜单条目：跟随全局 + 分隔线 + 6 预设（`ui::theme::PRESETS`，当前 `music_skin` ✓）。
+    /// 换肤菜单条目：跟随全局 + 分隔线 + 全部预设（`ui::theme::PRESETS`，当前 `music_skin` ✓）。
     fn skin_menu_items(&self, weak: &gpui::WeakEntity<Self>) -> Vec<ui::menu::PopupMenuItem> {
         let mut items = Vec::with_capacity(ui::theme::PRESETS.len() + 2);
         items.push(Self::skin_choice_item(weak.clone(), MUSIC_SKIN_FOLLOW, "跟随全局"));
@@ -854,6 +880,176 @@ impl MusicView {
         .on_click(move |_, _window, cx| {
             let _ = weak2.update(cx, |this, cx| this.choose_music_skin(id, cx));
         })
+    }
+
+    // ---- 独立「设置」弹层（音乐库目录设置；与换肤 `skin_menu` 分开） ----
+
+    /// 设置按钮 toggle（同换肤 `toggle_skin_menu` 的 mousedown toggle 姿势）。
+    pub(super) fn toggle_settings_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_menu_open {
+            self.close_settings_menu(cx);
+        } else {
+            self.open_settings_menu(window, cx);
+        }
+    }
+
+    /// 打开设置弹层：设置按钮左下锚定 `ui::menu` 列表（镜像 [`Self::open_skin_menu`] 姿势）。
+    fn open_settings_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(b) = self
+            .tip_boxes
+            .get("music-settings-menu")
+            .map(|c| c.get())
+            .filter(|b| b.size.width > px(0.))
+        else {
+            return;
+        };
+        let pos = point(b.origin.x, b.origin.y + b.size.height);
+        let weak = cx.weak_entity();
+        let items = self.settings_menu_items(&weak);
+        let (menu, sub) = ui::menu::spawn_context_menu(
+            window,
+            cx,
+            move |menu, _window, _cx| {
+                let mut menu = menu;
+                for item in items {
+                    menu = menu.item(item);
+                }
+                menu
+            },
+            |this, emitter, cx| {
+                if this.settings_menu.entity.as_ref() == Some(emitter) {
+                    this.settings_menu_open = false;
+                    this.settings_menu.clear();
+                    cx.notify();
+                }
+            },
+        );
+        let weak_menu = menu.downgrade();
+        self.settings_menu.pos = Some(pos);
+        self.settings_menu.entity = Some(menu);
+        self.settings_menu.sub = Some(sub);
+        self.settings_menu_open = true;
+        let win = window.window_handle();
+        cx.spawn(async move |_, cx| {
+            if let Some(menu) = weak_menu.upgrade() {
+                let _ = cx.update(|app| {
+                    app.update_window(win, |_view, window, app| {
+                        window.focus(&menu.read(app).focus_handle(app), app);
+                    })
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// 关闭设置弹层（root Esc 分支 / 设置钮 toggle 共用；幂等）。
+    fn close_settings_menu(&mut self, cx: &mut Context<Self>) {
+        if self.settings_menu_open {
+            self.settings_menu_open = false;
+            self.settings_menu.clear();
+            cx.notify();
+        }
+    }
+
+    /// 设置弹层条目：组标题「音乐库目录」+ 分隔线 + 当前目录只读行 + 「选择目录…」。
+    fn settings_menu_items(&self, weak: &gpui::WeakEntity<Self>) -> Vec<ui::menu::PopupMenuItem> {
+        let mut items = Vec::with_capacity(4);
+        items.push(ui::menu::PopupMenuItem::element(|_, _cx| {
+            div()
+                .px(px(2.))
+                .text_color(theme::text3())
+                .child("音乐库目录")
+                .debug_selector(|| "music-settings-title".into())
+                .into_any_element()
+        }));
+        items.push(ui::menu::PopupMenuItem::separator());
+        items.push(Self::settings_dir_row_item(weak.clone()));
+        items.push(Self::pick_music_dir_item(weak.clone()));
+        items
+    }
+
+    /// 当前音乐库目录只读行：显示 `player.dir()`（已提交扫描目录；尚未装载 → 占位文案）。
+    fn settings_dir_row_item(weak: gpui::WeakEntity<Self>) -> ui::menu::PopupMenuItem {
+        ui::menu::PopupMenuItem::element(move |_, cx| {
+            let dir = weak
+                .upgrade()
+                .and_then(|e| {
+                    let e = e.read(cx);
+                    e.player.read(cx).dir().map(|d| d.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| "（未载入）".to_string());
+            div()
+                .px(px(2.))
+                .max_w(px(320.))
+                .text_color(theme::text2())
+                .child(SharedString::from(dir))
+                .debug_selector(|| "music-settings-dir".into())
+                .into_any_element()
+        })
+    }
+
+    /// 「选择目录…」项：非 keep_open（点击后菜单关闭）；handler 内 `#[cfg(not(test))]` 弹
+    /// 原生文件夹对话框（K167：`rfd::AsyncFileDialog` 后台异步 + `window.spawn` 回主线程
+    /// 落地，禁同步阻塞）。测试构建不弹框（弱柄参数不消费，无副作用）——测试直喂 PathBuf
+    /// 调 [`Self::apply_music_dir`]。
+    fn pick_music_dir_item(_weak: gpui::WeakEntity<Self>) -> ui::menu::PopupMenuItem {
+        ui::menu::PopupMenuItem::element(move |_, _cx| {
+            div()
+                .px(px(2.))
+                .text_color(theme::text())
+                .child("选择目录…")
+                .debug_selector(|| "music-settings-pick-dir".into())
+                .into_any_element()
+        })
+        .on_click(move |_, _window, _app| {
+            #[cfg(not(test))]
+            {
+                let weak = _weak.clone();
+                _window
+                    .spawn(_app, async move |cx| {
+                        let Some(dir) = rfd::AsyncFileDialog::new()
+                            .set_title("选择音乐库目录")
+                            .pick_folder()
+                            .await
+                        else {
+                            return; // 取消：无操作
+                        };
+                        let path = dir.path().to_path_buf();
+                        if let Some(view) = weak.upgrade() {
+                            let _ = cx.update_window_entity(&view, |this, _window, cx| {
+                                this.apply_music_dir(path, cx);
+                            });
+                        }
+                    })
+                    .detach();
+            }
+        })
+    }
+
+    /// 应用新音乐库目录（设置弹层「选择目录…」选定后 / 测试直喂 PathBuf 调用）：立即
+    /// 重扫替换音乐库（不打断播放、`scan_gen` 防竞态）+ 持久化偏好（`flush_prefs` 即时
+    /// 落盘，下次启动读回）+ notify。原生对话框只负责拿 PathBuf（K167），纯落地逻辑在
+    /// 本函数、可 headless 测试。
+    pub fn apply_music_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
+        self.player.update(cx, |p, cx| {
+            p.set_music_dir(dir.clone());
+            p.flush_prefs();
+            p.load_dir(&dir, cx);
+        });
+        self.toast_msg(format!("音乐库目录已切换：{}", dir.display()), cx);
+        cx.notify();
+    }
+
+    /// 设置弹层（root 末尾子元素 → deferred 独立层，绘制在内容最上；同换肤弹层姿势）。
+    fn render_settings_menu(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> AnyElement {
+        let Some(menu) = self.settings_menu.entity.clone() else {
+            return div().into_any_element();
+        };
+        let Some(pos) = self.settings_menu.pos else {
+            return div().into_any_element();
+        };
+        ui::menu::popup_overlay(pos, menu, ui::menu::MENU_EDGE_MARGIN).into_any_element()
     }
 
     /// 换肤子菜单弹层（root 末尾子元素 → deferred 独立层，绘制在内容最上）。
@@ -1204,8 +1400,9 @@ impl Render for MusicView {
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_root_mouse_down));
-        // 主界面顶层：Windows 风格标题栏（左 logo+标题、中拖动区、右三钮），真实作用于
-        // 应用窗口（`window_control_area` 原生最小化/最大化/关闭 + 拖动/双击切换）。
+        // 主界面顶层：Windows 风格标题栏（左「← 返回」、中拖动区、右三钮；返回右侧已不渲染
+        // logo 与标题），真实作用于应用窗口（`window_control_area` 原生最小化/最大化/关闭 +
+        // 拖动/双击切换）。
         root = root
             .child(titlebar::render(window, cx))
             .child(
@@ -1228,6 +1425,8 @@ impl Render for MusicView {
         root = root.child(self.render_tooltip(window, cx));
         // 换肤子菜单（独立 deferred 层，priority 100）—在 tooltip(120) 之下、内容之上。
         root = root.child(self.render_skin_menu(window, cx));
+        // 独立「设置」弹层（音乐库目录设置；与换肤在同一 deferred 层语义）。
+        root = root.child(self.render_settings_menu(window, cx));
         root
     }
 }

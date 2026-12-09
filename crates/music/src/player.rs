@@ -137,6 +137,11 @@ pub struct MusicPlayer {
     /// 最近先、同一曲去重后置顶。`new`/`apply_saved_prefs` 从 `music_recent` 恢复、
     /// `flush_prefs` 统一落盘；`load_dir` 换库不再清空（旧库路径按当前库解析不显示、无污染）。
     recent: Vec<String>,
+    /// 用户选择的音乐库目录偏好（`UserPrefs::music_dir` 的内存镜像）：`new` 从既有偏好
+    /// 恢复、设置弹层经 [`Self::set_music_dir`] 更新并置脏、`flush_prefs` 统一落盘。
+    /// 与 `self.dir`（**已提交扫描**目录）分离——选目录后扫描尚未提交时 `self.dir` 仍是
+    /// 旧值，偏好记录的是「用户意图」而非扫描中间态。
+    pref_music_dir: Option<PathBuf>,
 }
 
 impl MusicPlayer {
@@ -190,6 +195,13 @@ impl MusicPlayer {
             scan_gen: 0,
             pending_path: None,
             recent: prefs.music_recent,
+            // 恢复已持久化的音乐目录偏好：若非本次会话设置、首进用默认目录（未设 None），
+            // 也须原样保持——否则后续任意 flush 会把 music_dir 覆写回 None、丢跨重启恢复。
+            pref_music_dir: prefs
+                .music_dir
+                .clone()
+                .filter(|d| !d.is_empty())
+                .map(std::path::PathBuf::from),
         }
     }
 
@@ -485,9 +497,10 @@ impl MusicPlayer {
 
     /// 统一落盘入口（K10）：脏才写。先 [`Self::prefs`] 合并既有偏好（防丢 theme/font_size
     /// 等其它字段），仅覆写音乐字段再 `save()`；成功后清脏。每次「应写盘」即自增
-    /// `prefs_flush_count`（测试探针）。music 自身测试构建下 `config` 是依赖编译、其自身
-    /// `cfg!(test)` 门控不生效 → 这里按本 crate 测试态跳过真实写盘（防污染 `%APPDATA%`，
-    /// K8），只数探针；生产/其它构建真写。写失败静默回退（保持内存态，与 config 一致）。
+    /// `prefs_flush_count`（测试探针）。`prefs.save()` 无条件执行——config 测试构建经
+    /// `test-mode` feature 落 `%TEMP%` 隔离目录（K8，2026-10 根治），music 自身测试态
+    /// 也真往返，持久化断言才可复跑；生产路径不变。写失败静默回退（保持内存态，与
+    /// config 一致）。
     pub fn flush_prefs(&mut self) {
         if !self.prefs_dirty {
             return;
@@ -499,10 +512,21 @@ impl MusicPlayer {
         prefs.music_progress_secs = self.progress_pref;
         prefs.music_liked = self.liked_order.clone();
         prefs.music_recent = self.recent.clone();
-        if !cfg!(test) {
-            prefs.save();
-        }
+        prefs.music_dir = self
+            .pref_music_dir
+            .as_ref()
+            .map(|d| d.to_string_lossy().into_owned());
+        prefs.save();
         self.prefs_dirty = false;
+    }
+
+    /// 记录用户选择的音乐库目录偏好（设置弹层「选择目录…」落地）：只更新偏好镜像 + 置脏，
+    /// 目录重扫由 [`Self::load_dir`] 负责（不打断播放、`scan_gen` 防竞态）。下次统一
+    /// [`Self::flush_prefs`] 时把 `music_dir` 写进 `UserPrefs`——跨重启由 `load_default_dir`
+    /// 读回生效。
+    pub fn set_music_dir(&mut self, dir: PathBuf) {
+        self.pref_music_dir = Some(dir);
+        self.prefs_dirty = true;
     }
 
     /// 把当前播放位置写入进度偏好并 flush（暂停/停止/退出音乐模式等事件驱动点）：

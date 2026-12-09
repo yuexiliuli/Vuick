@@ -377,7 +377,8 @@ impl super::MusicView {
                 div().flex().items_center().gap_x(px(12.))
                     .child(self.render_search_box(window, cx))
                     .child(self.round_icon_button("music-notify", IconName::Bell, "通知中心", cx))
-                    .child(self.settings_icon_button(window, cx)),
+                    .child(self.settings_icon_button(window, cx))
+                    .child(self.settings_menu_button(window, cx)),
             )
             .into_any_element()
     }
@@ -439,6 +440,7 @@ impl super::MusicView {
         } else {
             theme::border()
         };
+        let tip_writer = self.hover_tip_listener(cx, "music-search", "搜索");
         div()
             .id("music-search")
             .debug_selector(|| "music-search".into())
@@ -452,6 +454,7 @@ impl super::MusicView {
             .border_1()
             .border_color(border)
             .rounded(px(18.))
+            .on_hover(tip_writer)
             // 整颗 pill 可点（含图标/留白区）聚焦搜索框；输入区点按摆光标由 InputState
             // 自处理（事件先到深层输入元素再冒泡到本层，重复聚焦同一句柄无害）。
             .on_mouse_down(
@@ -471,6 +474,8 @@ impl super::MusicView {
                     .min_w(px(0.))
                     .child(UiInput::new(&input)),
             )
+            // hover 提示锚点盒（absolute inset-0，不占布局）。
+            .child(theme::bounds_canvas(self.tip_box_cell("music-search")))
             .into_any_element()
     }
 
@@ -480,6 +485,7 @@ impl super::MusicView {
         let cl = cx.listener(|this: &mut MusicView, _ev, window, cx| {
             this.toggle_skin_menu(window, cx);
         });
+        let tip_writer = self.hover_tip_listener(cx, "music-settings", "换肤");
         div()
             .id("music-settings")
             .debug_selector(|| "music-settings".into())
@@ -493,10 +499,43 @@ impl super::MusicView {
             .border_1()
             .border_color(theme::border())
             .cursor(CursorStyle::PointingHand)
+            .on_hover(tip_writer)
             .on_mouse_down(gpui::MouseButton::Left, cl)
             .child(theme::bounds_canvas(self.tip_box_cell("music-settings")))
             .child(
                 Icon::new(IconName::Settings)
+                    .size(px(theme::ROUND_ICON_BTN_ICON))
+                    .text_color(theme::text2()),
+            )
+            .into_any_element()
+    }
+
+    /// 独立「设置」按钮（簇最右）：样式与换肤/通知钮同款；mousedown toggle 独立设置弹层
+    /// （音乐库目录设置）。id 与既有 `music-settings`（换肤）区分；tooltip「设置」。
+    /// `theme::bounds_canvas` 记录按钮窗口盒（prepaint）→ 设置弹层锚定按钮左下。
+    fn settings_menu_button(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let cl = cx.listener(|this: &mut MusicView, _ev, window, cx| {
+            this.toggle_settings_menu(window, cx);
+        });
+        let tip_writer = self.hover_tip_listener(cx, "music-settings-menu", "设置");
+        div()
+            .id("music-settings-menu")
+            .debug_selector(|| "music-settings-menu".into())
+            .w(px(theme::ROUND_ICON_BTN_SIZE))
+            .h(px(theme::ROUND_ICON_BTN_SIZE))
+            .rounded(px(theme::ROUND_ICON_BTN_RADIUS))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(theme::bg_secondary())
+            .border_1()
+            .border_color(theme::border())
+            .cursor(CursorStyle::PointingHand)
+            .on_hover(tip_writer)
+            .on_mouse_down(gpui::MouseButton::Left, cl)
+            .child(theme::bounds_canvas(self.tip_box_cell("music-settings-menu")))
+            .child(
+                Icon::new(IconName::SettingsCog)
                     .size(px(theme::ROUND_ICON_BTN_ICON))
                     .text_color(theme::text2()),
             )
@@ -514,6 +553,7 @@ impl super::MusicView {
         let cl = cx.listener(move |this: &mut MusicView, _ev, _w, cx| {
             this.toast_msg(label, cx);
         });
+        let tip_writer = self.hover_tip_listener(cx, id, label);
         div()
             .id(id)
             .w(px(theme::ROUND_ICON_BTN_SIZE))
@@ -526,12 +566,15 @@ impl super::MusicView {
             .border_1()
             .border_color(theme::border())
             .cursor(CursorStyle::PointingHand)
+            .on_hover(tip_writer)
             .on_click(cl)
             .child(
                 Icon::new(icon)
                     .size(px(theme::ROUND_ICON_BTN_ICON))
                     .text_color(theme::text2()),
             )
+            // hover 提示锚点盒（absolute inset-0，不占布局）。
+            .child(theme::bounds_canvas(self.tip_box_cell(id)))
             .into_any_element()
     }
 

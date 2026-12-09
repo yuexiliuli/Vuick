@@ -1129,3 +1129,46 @@ use common::*;
         assert!(!mode, "ExitRequested 应退出音乐模式");
         music_restore_config(&cfg);
     }
+
+    /// 标题栏「← 返回」按钮（真实点击）→ `MusicEvent::ExitRequested` → 订阅者关闭音乐模式。
+    /// 与 Esc 同链路：shell 侧只订阅事件、不区分来源，点按钮与按 Esc 走同一退出路径。
+    /// 判别式：撤掉按钮 on_click → 点击后 music_mode 保持 true → 红。
+    #[gpui::test]
+    async fn back_button_turns_off_mode(cx: &mut TestAppContext) {
+        let cfg = music_isolate_config();
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+        }
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_music_player(window, cx));
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+        }
+        assert!(
+            cx.update(|_w, cx| app.read(cx).model.borrow().music_mode),
+            "前置：应先进入音乐模式"
+        );
+        // 点击标题栏最左侧「返回」按钮中心 → 应与按 Esc 等价退出音乐模式。
+        let b = cx
+            .debug_bounds("music-title-back")
+            .expect("音乐模式应渲染标题栏「返回」按钮");
+        let p = gpui::Point::new(
+            px(b.origin.x.as_f32() + b.size.width.as_f32() * 0.5),
+            px(b.origin.y.as_f32() + b.size.height.as_f32() * 0.5),
+        );
+        cx.simulate_mouse_down(p, MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(p, MouseButton::Left, Default::default());
+        for _ in 0..5 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+        }
+        let mode = cx.update(|_w, cx| app.read(cx).model.borrow().music_mode);
+        assert!(!mode, "点击「返回」应退出音乐模式");
+        music_restore_config(&cfg);
+    }
