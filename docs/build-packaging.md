@@ -128,3 +128,51 @@ B2 静态链形态仅 `bin\ffmpeg\media_ffmpeg.dll` 一件），手工分发请�
 ## 许可证与分发合规
 
 本体代码许可、FFmpeg / zstd / pdfium 等第三方组件许可与专利口径的完整明细，详见 `docs/licensing.md`；分发包（`scripts/package.ps1` 产出）内随包附 `THIRD_PARTY_NOTICES.md` 与 `third_party/` 许可原文，分发时请随包原样保留。
+
+## 本地开发供给 = 执行 `scripts/run.ps1`（唯一入口）
+
+本地开发（`cargo run` / `cargo build`）**不再附带任何自动下载/复制**（根 build.rs 已移除）——
+FFmpeg/pdfium 运行库只由 `scripts/run.ps1` 显式装配；**首次 / `cargo clean` 后先跑一次**：
+
+```powershell
+pwsh scripts/run.ps1                  # 编译期供给 + cargo build（default-members）+ 运行库就位（默认装配 debug+release 两 profile）+ 就绪提示（不自动运行）
+pwsh scripts/run.ps1 -Build           # 同默认（保留兼容）
+pwsh scripts/run.ps1 --release        # 只装配 release（显式单 profile；--profile X 同理），build 也走 release
+pwsh scripts/run.ps1 -SkipCargo       # 只做供给与 env 检查打印，不跑 cargo（测试/排查）
+```
+
+run.ps1 做什么：
+
+- **编译期供给**：`FFMPEG_DIR`（ffmpeg-sys-next 编译期头/库，指向 `resources/ffmpeg/` 三层；
+  缺失下载失败**报错 exit 1**，编译没它过不了）、`LIBCLANG_PATH`（bindgen 的 libclang.dll；
+  探测常见路径仍无 → 打印 `winget install LLVM.LLVM` 指引报错）、pdfium 首次下载到
+  `resources/pdfium/pdfium-154.0.8035.0.dll`（失败**只警告**，PDF 功能缺库提示）。
+  **恒确保 `resources\ffmpeg` + `resources\pdfium` 两缓存都在**：即便本机已设 `FFMPEG_DIR`
+  （编译/运行走它），run.ps1 也 best-effort 补下 `resources\ffmpeg\` 缓存（失败仅警告）——
+  对齐 release 的 `bin\ffmpeg` + `bin\pdf`，且缓存可供全新机器复用。
+- **构建**：`cargo build`（default-members，vuick.exe **和** media_ffmpeg.dll 都产出）。
+- **运行库就位**（Add-RuntimeLayout）：**根工作集（可运行）**——av* 复制到 `target\<profile>\` 根
+  （用户随后自行 `cargo run` 时 cargo 把 media_ffmpeg.dll 放根、根配 av*，bridge.find_lib 候选①
+  直接可用）；**bin\ 发行镜像**——av*/media_ffmpeg.dll → `bin\ffmpeg\`、pdfium → `bin\pdf\`
+  （release 布局展示）。media_ffmpeg.dll 留在根（cargo 产物原位不挪），仅镜像进 bin\ffmpeg。
+- **不自动运行**：装配后打印就绪提示即退出，应用由用户自行 `cargo run` / `cargo run --release`
+  （默认装配 debug + release 两 profile，提示两条命令；显式 `--release`/`--profile X` 只装配
+  单个并只提示对应命令）。默认不 `cargo build --release`——release 未构建时其 `bin\ffmpeg` 的
+  media 镜像缺失（根工作集 av* 已就位、功能不受影响），跑 `cargo build --release` 后重跑本脚本可补齐。
+
+运行库从 **gitee** 下载（`https://gitee.com/yuexiliuli/Vuick-bins/raw/main/assets` 的
+`ffmpeg-slim-win64.tar.gz` / `pdfium-win64.tgz`），与 `scripts/package.ps1` 的 release 打包同源
+（package.ps1 默认仍走 github raw 供 release CI；本地 supply 走 gitee）。下载三链 = 直连 curl
+（`-fL --ssl-no-revoke`，跟随 302）→ 自动复用 `git config --get http.proxy` 的 curl（`-x`）→
+pwsh `Invoke-WebRequest` 兜底；本机直连 gitee 不通时靠第二条链。`VUICK_RUNTIME_BASE_URL` 全量
+覆盖基址（另有 `VUICK_RUNTIME_REPO`/`VUICK_RUNTIME_BRANCH` 覆盖仓库/分支）。
+
+幂等：**`FFMPEG_DIR` 默认 = `resources/ffmpeg`**（slim 三层包，编译/运行同源；在即用、缺则下载），
+并**自动把用户级 `FFMPEG_DIR` 持久化指向它**（新起的 terminal/进程裸 cargo 也同源；User 作用域、
+勿需管理员）；`VUICK_USE_ENV_FFMPEG_DIR=1` 且全局 `FFMPEG_DIR` 有效 → 逃生口尊重全局 env
+（不覆盖、不改持久化值）；`resources/pdfium/*.dll`
+已存在 → 不下载；`LIBCLANG_PATH` 已设且有效 → 不动；装配缺才拷、根工作集与 bin\ 镜像缺才拷，重复跑不重复搬。
+
+纯 `cargo run`/`cargo build`（不经 run.ps1）**不会自动补任何 dll**——缺库时 exe 照常启动、
+打开相应文件在窗口内提示缺库，与 release 的「缺库启动、功能内报缺库」哲学一致。
+

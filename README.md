@@ -61,22 +61,30 @@
 
 ## 🚀 获取与安装
 
-> 已发布版本可直接从 [GitHub Releases](https://github.com/yuexiliuli/Vuick/releases/latest) 下载（`vuick-win64` 打包产物随包内置 FFmpeg / pdfium，免配置即可运行）；从源码构建 / 自行打包见下：
-
+> 已发布版本可直接从 [GitHub Releases](https://github.com/yuexiliuli/Vuick/releases/latest) 下载（`vuick-win64` 打包产物随包内置 FFmpeg / pdfium，免配置即可运行）。从源码构建见下：
+> **前置依赖（需用户自行安装）**：Rust 工具链、MSVC Build Tools，以及 **LLVM**（run.ps1 自动探测已装实例 / `LIBCLANG_PATH`，未安装时提示并退出：`winget install -e --id LLVM.LLVM`）。FFmpeg 与 pdfium 则由 `run.ps1` 自动从 gitee 下载，无需手动。
 ```bash
-# 开发运行（需先配 FFmpeg 环境）
-pwsh scripts/setup-ffmpeg.ps1
-cargo run
+# 一键开发准备（自动从 Gitee 供给运行库，无需手动配置 FFmpeg / pdfium）
+pwsh scripts/run.ps1
+#   → 下载 FFmpeg(libav slim)/pdfium 到 resources\（FFMPEG_DIR 自动持久化为 resources\ffmpeg，新终端生效）
+#   → 装配 target\debug\ 与 target\release\ 的发行布局（bin\ffmpeg、bin\pdf）
+#   → 打印就绪提示（不自动运行，也不要求显式传 --release：默认装配 debug + release 两个 profile）
+cargo run                # 自行运行；发布版用 cargo run --release
 
-# 跳过视频功能的最小跑通路径（无需 FFmpeg）
+# 跳过视频功能的最小跑通路径（仅文档/代码编辑，无需 FFmpeg）
 cargo build --workspace --no-default-features --exclude media_ffmpeg
 ```
+
+> 运行库供给源默认 gitee（`gitee.com/yuexiliuli/vuick-bins`），可用 `VUICK_RUNTIME_BASE_URL` 换镜像/代理；`cargo clean` 后先跑一次 `run.ps1` 即可恢复 dll。
+>
+
 
 <details>
 <summary>完整构建、打包与分发（FFmpeg / pdfium / 发布 artifact）</summary>
 
-- 发布构建已配 `opt-level=z` + LTO + `strip` + `panic=abort`；`pwsh scripts/package.ps1` 产出 `dist\vuick-win64\`
-- PDF 依赖 pdfium 动态库；release 探测到 dll 时可内嵌进 exe
+- 发布构建已配 `opt-level=z` + LTO + `strip` + `panic=abort`；`pwsh scripts/package.ps1` 产出 `dist\`
+- 运行库自动供给：开发用 `scripts/run.ps1`（FFmpeg slim + pdfium + `FFMPEG_DIR`/`LIBCLANG_PATH` 全自动）；打包用 `scripts/package.ps1`（从 gitee 运行时二进制仓库拉预编译 FFmpeg slim + pdfium）
+- PDF 依赖 pdfium 动态库（磁盘分发 `bin\pdf\`，不再内嵌 exe）；开发态由 run.ps1 供给到 `resources\pdfium\`
 - 测试：`cargo test` 全量绿，fixtures 已入库（shell 全量 ≈80s / 271 passed）
 - 完整环境配置、测试 fixture、DLL 清单与打包细节见 [构建、打包与分发](docs/build-packaging.md)
 
