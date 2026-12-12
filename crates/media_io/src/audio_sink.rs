@@ -76,8 +76,19 @@ impl AudioSink {
         let mut config: cpal::StreamConfig = supported.into();
         config.channels = 2; // 与解码输出（立体声交错）一致；绝大多数设备支持 2ch
         // 显式给足设备缓冲（约 2048 帧 ≈ 40ms+）：默认值在某些 WASAPI 端点上极小，
-        // 一旦欠载即整块静音 → 滋滋/碎裂
-        config.buffer_size = cpal::BufferSize::Fixed(2048);
+        // 一旦欠载即整块静音 → 滋滋/碎裂。非 Linux（Windows/macOS/其它）保持固定 2048。
+        #[cfg(not(target_os = "linux"))]
+        {
+            config.buffer_size = cpal::BufferSize::Fixed(2048);
+        }
+        // Linux（ALSA/PipeWire）：设备 period 范围常远小于 WASAPI（本机 1024..=1024），而
+        // `SupportedStreamConfig::buffer_size()` 报的是 2×period 的 buffer 范围（≈2048..=2048）——
+        // 按它夹取 2048 仍会当 period 建流越界（cpal alsa: `DEFAULT_PERIODS=2`）。直接交
+        // Default 由设备自选，必然落在支持范围内；本类固定 period 设备 Default=1024，无碎裂。
+        #[cfg(target_os = "linux")]
+        {
+            config.buffer_size = cpal::BufferSize::Default;
+        }
 
         let queue = Arc::new(Mutex::new(VecDeque::<f32>::new()));
         let played = Arc::new(AtomicU64::new(0));

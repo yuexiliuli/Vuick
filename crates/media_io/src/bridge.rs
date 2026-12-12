@@ -185,14 +185,16 @@ const MEDIA_FFMPEG_LIB_NAME: &str = "libmedia_ffmpeg.dylib";
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 const MEDIA_FFMPEG_LIB_NAME: &str = "libmedia_ffmpeg.so"; // 其它 Unix 兜底（cdylib 通用产物名）
 
-/// find_lib 的路径候选取出（**可纯测**）。分发布局 = exe 在 dist 根、ffmpeg dll 组
-/// （`media_ffmpeg.dll` + `av*.dll`）在 `dist\bin\ffmpeg\`；开发态 = dll 旁置 exe 目录。
-/// 顺序（先新后旧）：`exe_dir/name`（开发/就地旁置）→ `exe_dir/bin/ffmpeg/name`（dist 布局）
+/// find_lib 的路径候选取出（**可纯测**）。分发布局 = exe 在 dist 根、ffmpeg 运行库组
+/// （`libmedia_ffmpeg.so` / `media_ffmpeg.dll` + `av*.so` / `av*.dll`）在 `bin/ffmpeg/`；
+/// 开发态 = 运行库旁置 exe 目录（run.sh 装配前兜底）。
+/// 顺序（bin/ffmpeg 优先）：`exe_dir/bin/ffmpeg/name`（自含 libmedia 与 av*.so——Linux 靠
+/// RUNPATH=$ORIGIN 自解析、Windows dist 靠 altered-search）→ `exe_dir/name`（开发/就地旁置）
 /// → `exe_dir/../name`（旧「exe 上一级」布局兜底）。
 fn candidate_paths(exe_dir: &Path) -> [std::path::PathBuf; 3] {
     [
-        exe_dir.join(MEDIA_FFMPEG_LIB_NAME),
         exe_dir.join("bin").join("ffmpeg").join(MEDIA_FFMPEG_LIB_NAME),
+        exe_dir.join(MEDIA_FFMPEG_LIB_NAME),
         exe_dir.join("..").join(MEDIA_FFMPEG_LIB_NAME),
     ]
 }
@@ -216,7 +218,8 @@ fn is_ffmpeg_subdir_absolute(path: &Path) -> bool {
 /// `LoadLibraryExW` + `LOAD_WITH_ALTERED_SEARCH_PATH`（经 libloading `load_with_flags` 封装，
 /// 零新 FFI/依赖）：该标志让**库自身所在目录**进入依赖搜索路径，`media_ffmpeg.dll` 的
 /// `avcodec-*.dll` 等从 `bin\ffmpeg` 解析；否则普通加载（exe 旁/系统路径），依赖走默认搜索。
-/// 非 Windows（Linux/dlopen）路径保持现状：`av*.so` 依赖走 `LD_LIBRARY_PATH`/rpath，无搜索目录处理。
+/// 非 Windows（Linux/dlopen）路径保持现状：`av*.so` 依赖靠 RUNPATH=$ORIGIN 从库自身所在
+/// 目录（`bin/ffmpeg/`，crates/media_ffmpeg/build.rs 注入）自解析，无 altered-search 类处理。
 #[cfg(windows)]
 fn load_media_ffmpeg(path: &Path) -> Option<libloading::Library> {
     use libloading::os::windows::LOAD_WITH_ALTERED_SEARCH_PATH;
@@ -361,17 +364,18 @@ pub fn utf8_cstr(path: &Path) -> Result<std::ffi::CString> {
 mod tests {
     use super::*;
 
-    /// find_lib 路径候选取出（纯函数，不触及文件系统加载）：分发布局含 `bin\ffmpeg\`
-    /// 中间层——`[exe_dir/name, exe_dir/bin/ffmpeg/name, exe_dir/../name]`。
+    /// find_lib 路径候选取出（纯函数，不触及文件系统加载）：`bin\ffmpeg\` 优先（自含
+    /// media 与 av*.so，Linux 由 RUNPATH=$ORIGIN 自解析）——
+    /// `[exe_dir/bin/ffmpeg/name, exe_dir/name, exe_dir/../name]`。
     #[test]
-    fn candidate_paths_yields_exe_dir_ffmpeg_dir_and_parent() {
+    fn candidate_paths_prefers_ffmpeg_dir_then_exe_dir_and_parent() {
         let dir = Path::new("C:/some/app/dist");
         let cands = candidate_paths(dir);
-        assert_eq!(cands[0], dir.join(MEDIA_FFMPEG_LIB_NAME));
         assert_eq!(
-            cands[1],
+            cands[0],
             dir.join("bin").join("ffmpeg").join(MEDIA_FFMPEG_LIB_NAME)
         );
+        assert_eq!(cands[1], dir.join(MEDIA_FFMPEG_LIB_NAME));
         assert_eq!(cands[2], dir.join("..").join(MEDIA_FFMPEG_LIB_NAME));
     }
 

@@ -6,7 +6,7 @@
 因此：
   - exe 缺 FFmpeg 也能正常启动，只在用视频时于窗口内报「缺少视频运行库」；
   - 要让视频功能可用，分发时 exe 必须能在 bin\ffmpeg\ 子目录找到 media_ffmpeg.dll 及其 FFmpeg 运行库
-    （运行时候选顺序 = exe 旁 → exe\bin\ffmpeg\，见 crates/media_io/src/bridge.rs）。
+    （运行时候选顺序 = exe\bin\ffmpeg\ → exe 旁，见 crates/media_io/src/bridge.rs）。
 
 分发布局（2026-11-22 起，成品在 dist 根，不再 vuick-win64 子目录）：
   dist\

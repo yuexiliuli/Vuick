@@ -1,5 +1,9 @@
 #![allow(clippy::collapsible_if)] // vendored zed 上游原样，压 style 告警，不改逻辑
 
+// [vuick fork] 2026-12-08：本文件为 upstream rev 93d7456 拷贝 + 本仓 tab_stops 补丁适配——
+// 在 LineLayout 新增 tab_stops 字段与 TabStop 可见盒（DirectWrite `\t` 展开后无 glyph，
+// upstream 按 x 命中查询遍历不到 tab 字节下标，盒用于归位，详见下文 TabStop 文档）。
+
 use crate::{FontId, GlyphId, Pixels, PlatformTextSystem, Point, SharedString, Size, point, px};
 use collections::FxHashMap;
 use parking_lot::{Mutex, RwLock, RwLockUpgradableReadGuard};

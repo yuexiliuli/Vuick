@@ -12,7 +12,12 @@ build = "build.rs"
 # anyhow 为错误面；config::pdf 是布局/密度/预算常量的单一来源。
 # sha2：内嵌 pdfium 临时 dll 复用的 sha256 校验（防 DLL 种植，同长不同内容 → 重解压覆盖）。
 gpui = { workspace = true }
-pdfium-render = { workspace = true, features = ["pdfium_use_win32"] }
+# pdfium_use_win32（原生 GDI 打印绑定）只在 Windows 目标启用：pdfium-render 0.9.3 开启该特
+# 性会编译引用 windows::Win32::Graphics::Gdi::HDC 的代码，但其 windows 依赖声明在它的
+# [target.'cfg(target_os = "windows")'.dependencies]（target-gated）——非 Windows 目标上 feature
+# 被开启而 crate 不在依赖树 → E0433。故基依赖不带该 feature，由下方 [target.'cfg(windows)'.dependencies]
+# 按 target 叠加（workspace 继承的 features 为加性并集，Windows 上特性集与修复前完全一致）。
+pdfium-render = { workspace = true }
 kimg = { workspace = true }
 anyhow = { workspace = true }
 zstd = { workspace = true }
@@ -24,6 +29,7 @@ config = { path = "../config" }
 # 故此处用同版 0.57 以保证 HDC 类型与 pdfium-render 一致（0.57 已在依赖树，非新外部 crate）。
 # 仅 windows 目标启用。
 [target.'cfg(windows)'.dependencies]
+pdfium-render = { workspace = true, features = ["pdfium_use_win32"] }
 windows = { version = "0.57", features = ["Win32_Graphics_Gdi", "Win32_Foundation"] }
 
 [build-dependencies]

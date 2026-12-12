@@ -18,22 +18,23 @@
 #   3. pdfium 首次下载到 resources/pdfium/libpdfium.so（失败**只警告**，PDF 缺库提示，不 exit）。
 #   4. cargo build（default-members：vuick 与 libmedia_ffmpeg.so 都产出）。
 #   5. 运行库就位（add_runtime_layout）：对每个 target/<profile> 建 bin/pdf（镜像 libpdfium.so）
-#      与 bin/ffmpeg（发行镜像，放 libmedia_ffmpeg.so 一份）；**不拷贝 av*.so 到 target 根 /
-#      bin/ffmpeg** —— Linux 无 altered-search（crates/media_io/src/bridge.rs:219），
-#      libmedia_ffmpeg.so 的 av*.so 依赖只能由 LD_LIBRARY_PATH 解析（须持久化 + 当前进程 export）。
+#      与 bin/ffmpeg（发行镜像，放 libmedia_ffmpeg.so 一份并装入 av*.so 运行库族）；
+#      av*.so 与 libmedia_ffmpeg.so 同目录，由 RUNPATH=$ORIGIN 自解析（crates/media_ffmpeg/
+#      build.rs 注入）——开发态与分发布局完全一致，不再需要 LD_LIBRARY_PATH。
 #   6. 不自动运行：装配完成打印就绪提示后退出，应用由用户自行 cargo run。
 #
 # Linux 平台差异（相对 run.ps1）：
-#   ① 无 altered-search → 不拷 av*.so，必须 export/persist LD_LIBRARY_PATH；
+#   ① 无 altered-search → av*.so 随 bin/ffmpeg 进包、由 libmedia_ffmpeg.so 的 RUNPATH=$ORIGIN
+#      自解析（与 Windows altered-search 等位），不再 export/persist LD_LIBRARY_PATH；
 #   ② FFMPEG_DIR 编译期消费（ffmpeg-sys-next 的 FFMPEG_DIR 分支含 include+lib，不用 .pc；
-#      未设才走 pkg-config），仍同时 export 三 env（FFMPEG_DIR/PKG_CONFIG_PATH/LD_LIBRARY_PATH）；
+#      未设才走 pkg-config），仍同时 export 两 env（FFMPEG_DIR/PKG_CONFIG_PATH）；
 #   ③ pdfium 命名 = libpdfium.so（无版本号；crates/pdf_core/src/parser/pdfium.rs:40），
 #      定位候选 [exe_dir/bin/pdf/libpdfium.so, exe_dir/libpdfium.so, resources/pdfium/libpdfium.so]
 #      （pdfium.rs:104-116）；装配 = 确保 target/<profile>/bin/pdf/libpdfium.so 存在；
 #   ④ 资产名 = ffmpeg-slim-linux64.tar.gz + pdfium-linux64.tgz（Vuick-bins 的 Linux 资产）；
-#   ⑤ LD_LIBRARY_PATH 必须 export（与 run.ps1 最大的运行差异——Windows 靠 altered-search 从
-#      bin\ffmpeg 找依赖，Linux 必须 LD_LIBRARY_PATH）；
-#   ⑥ 持久化目的地 = ~/.profile（非 bashrc，env 语义统一、登录 shell 生效）；
+#   ⑤ av*.so 随 bin/ffmpeg 进包，RUNPATH=$ORIGIN 自解析，不再需要 LD_LIBRARY_PATH；
+#   ⑥ 持久化目的地 = ~/.profile（非 bashrc，env 语义统一、登录 shell 生效；
+#      仅 FFMPEG_DIR/PKG_CONFIG_PATH 编译期 env 持久化，运行库不再持久化）；
 #   ⑦ libclang 免 sudo 装配（对应 run.ps1 的 winget 指引，新增）；
 #   ⑧ 下载三链沿用 curl 直连 / git http.proxy / wget 兜底（不依赖 curl 的 env 代理）。
 #
@@ -193,20 +194,20 @@ ensure_ffmpeg_cache() {
 
 # ---------- env 持久化（Linux 翻译）：~/.profile 标记块，幂等 ----------
 persist_env_to_profile() {
-  # 非逃生路径：把三句 env 以「标记块」幂等写入 ~/.profile：
-  #   已存在且 FFMPEG_DIR 指向同一路径 → 不写（幂等）；路径不同 → 覆盖整个 marker 块（重写）；
+  # 非逃生路径：把两句 env（FFMPEG_DIR/PKG_CONFIG_PATH）以「标记块」幂等写入 ~/.profile：
+  #   已存在且 FFMPEG_DIR 指向同一路径、且块内不含旧 LD_LIBRARY_PATH 行 → 不写（幂等）；
+  #   FFMPEG_DIR 路径不同、或块内仍残留 LD_LIBRARY_PATH → 覆盖整个 marker 块（重写清掉旧行）；
   #   无块 → 追加。逃生口路径不调用本函数。
   local target="$1"
   local profile="${HOME}/.profile"
   local block cur tmp
   # 路径一律单引号包裹（防仓库根含空格/`$` 裂写；单引号在 unquoted heredoc 里是字面量，
-  # $target 仍按脚本期展开）。LD_LIBRARY_PATH 用「目标/lib 前置 + 保留既有项」保留式，
-  # 与当前进程 L274 口径一致；$LD_LIBRARY_PATH 以 \$ 转义落盘、在登录 shell source 时再求值。
+  # $target 仍按脚本期展开）。仅持久化编译期 env（FFMPEG_DIR/PKG_CONFIG_PATH）；
+  # 运行库 av*.so 随 bin/ffmpeg 由 RUNPATH=$ORIGIN 自解析，不再持久化 LD_LIBRARY_PATH。
   block="$(cat <<EOF
 ${MARKER_BEGIN}
 export FFMPEG_DIR='$target'
 export PKG_CONFIG_PATH='$target/lib/pkgconfig'
-export LD_LIBRARY_PATH='$target/lib'\${LD_LIBRARY_PATH:+":\$LD_LIBRARY_PATH"}
 ${MARKER_END}
 EOF
 )"
@@ -214,15 +215,19 @@ EOF
 
   if grep -qF "$MARKER_BEGIN" "$profile"; then
     # 提取块内当前 FFMPEG_DIR= 值（块范围由 marker 界定；管道任一环 SIGPIPE 都兜底；
-    # 剥掉单引号后再比对，兼容旧版无引号块）
+    # 剥掉单引号后再比对，兼容旧版无引号块）。FFMPEG_DIR 相同但块内仍含旧 LD_LIBRARY_PATH
+    # 行（须清除）时，也走整块重写分支，把旧 LD 行一并清掉。
     cur="$( (sed -n "/${MARKER_BEGIN}/,/${MARKER_END}/p" "$profile" 2>/dev/null \
           | sed -n 's/^export FFMPEG_DIR=//p' | head -n 1) || true )"
     cur="${cur#\'}"; cur="${cur%\'}"
-    if [ -n "$cur" ] && [ "$cur" = "$target" ]; then
+    if [ -n "$cur" ] \
+       && [ "$cur" = "$target" ] \
+       && ! { sed -n "/${MARKER_BEGIN}/,/${MARKER_END}/p" "$profile" 2>/dev/null | grep -q 'LD_LIBRARY_PATH'; }; then
       log "[ok] ~/.profile 的 FFMPEG_DIR 已指向缓存（未改写）：$target"
       return 0
     fi
-    # 路径不同 → 覆盖整个 marker 块（awk 拼接：删原块、插新块）
+    # FFMPEG_DIR 路径不同 / 块内残留旧 LD_LIBRARY_PATH → 覆盖整个 marker 块（awk 拼接：
+    # 删原块、插新块）
     tmp="$(mktemp)"
     if ! awk -v begin="$MARKER_BEGIN" -v end="$MARKER_END" -v blk="$block" '
         index($0, begin) > 0 { inside = 1; print blk; next }
@@ -244,7 +249,7 @@ EOF
     {
       printf '\n%s\n' "$block"
     } >> "$profile"
-    log "[env] ~/.profile 已写入 FFMPEG_DIR=$target（含 PKG_CONFIG_PATH；LD_LIBRARY_PATH 保留式前置；新登录 shell 或 source ~/.profile 生效）"
+    log "[env] ~/.profile 已写入 FFMPEG_DIR=$target（含 PKG_CONFIG_PATH；新登录 shell 或 source ~/.profile 生效）"
   fi
 }
 
@@ -280,11 +285,10 @@ else
   fi
 fi
 
-# 当前进程三 env 立即就位（编译 tipbin + 运行 tipbin 同源；LD_LIBRARY_PATH 保留既有项在前，
-# 避免覆盖用户其它运行库依赖）
+# 当前进程两 env 立即就位（编译 tipbin 同源；运行库 av*.so 随 bin/ffmpeg 由 RUNPATH=$ORIGIN
+# 自解析，不再 export LD_LIBRARY_PATH、不覆盖用户其它运行库依赖）
 export FFMPEG_DIR
 export PKG_CONFIG_PATH="$FFMPEG_DIR/lib/pkgconfig"
-export LD_LIBRARY_PATH="$FFMPEG_DIR/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 # 非逃生路径 → 持久化到 ~/.profile（逃生口不写、不覆盖，尊重全局 env）
 if ! { [ "${VUICK_USE_ENV_FFMPEG_DIR:-}" = "1" ] && [ -n "${FFMPEG_DIR:-}" ] && [ -d "${FFMPEG_DIR:-}" ]; }; then
@@ -511,17 +515,19 @@ fi
 # ---------- 3) 发行布局装配 + 透传（或 -SkipCargo） ----------
 add_runtime_layout() {
   # 运行库就位（Linux 版）：对每个 target/<profile> 建 bin/pdf（镜像 libpdfium.so）与
-  # bin/ffmpeg（发行镜像，放 libmedia_ffmpeg.so 一份）；**不拷贝 av*.so 到 target 根 /
-  # bin/ffmpeg**——Linux 无 altered-search（bridge.rs:219），依赖解析只靠 LD_LIBRARY_PATH
-  # （当前进程已 export + ~/.profile 已持久化）。libmedia_ffmpeg.so 留在 target 根
-  # （cargo 产物原位不挪），仅镜像一份进 bin/ffmpeg。缺才拷，重复跑不重复搬。
+  # bin/ffmpeg（发行镜像，放 libmedia_ffmpeg.so 一份 + av*.so 运行库族）；av*.so 与
+  # libmedia_ffmpeg.so 同目录，由 RUNPATH=$ORIGIN 自解析（crates/media_ffmpeg/build.rs
+  # 注入），不再需要 LD_LIBRARY_PATH——开发态与分发布局完全一致。libmedia_ffmpeg.so 留在
+  # target 根（cargo 产物原位不挪），仅镜像一份进 bin/ffmpeg。缺才拷，重复跑不重复搬。
   local target_profile="$1"
   local ffdir="$target_profile/bin/ffmpeg"
   local pdfdir="$target_profile/bin/pdf"
   mkdir -p "$ffdir" "$pdfdir"
 
-  # ① media 内核：根有则镜像一份进 bin/ffmpeg（缺才拷，幂等；根无则跳过——镜像缺件由下次 run.sh 补）
-  if [ -f "$target_profile/libmedia_ffmpeg.so" ] && [ ! -f "$ffdir/libmedia_ffmpeg.so" ]; then
+  # ① media 内核：根有则镜像一份进 bin/ffmpeg（缺才拷 + 源较新即刷新——防「已重建但
+  #    镜像仍旧 rpath/旧内核」残留致视频缺库；根无则跳过，镜像缺件由下次 run.sh 补）
+  if [ -f "$target_profile/libmedia_ffmpeg.so" ] && { [ ! -f "$ffdir/libmedia_ffmpeg.so" ] \
+      || [ "$target_profile/libmedia_ffmpeg.so" -nt "$ffdir/libmedia_ffmpeg.so" ]; }; then
     cp "$target_profile/libmedia_ffmpeg.so" "$ffdir/libmedia_ffmpeg.so"
   fi
 
@@ -530,7 +536,13 @@ add_runtime_layout() {
     cp "$pdfium_so" "$pdfdir/libpdfium.so"
   fi
 
-  # ③ 不拷贝 av*.so —— 见函数头注释（Linux 无 altered-search，仅 LD_LIBRARY_PATH 解析）
+  # ③ av*.so 运行库族：resources/ffmpeg/lib → bin/ffmpeg（与 libmedia_ffmpeg.so 同目录 →
+  #     RUNPATH=$ORIGIN 自解析，不再靠 LD_LIBRARY_PATH；库源在即整族拷贝，重复跑幂等重拷无害）
+  if [ -f "$ffmpeg_res/lib/libavcodec.so" ]; then
+    # 先清旧族（含历史未版本链 lib*.so），保证目录只留「SONAME 软链 + 真实文件」这组去冗余产物
+    rm -f "$ffdir"/lib{avcodec,avformat,avutil,swresample,swscale}.so*
+    cp -a "$ffmpeg_res/lib"/lib{avcodec,avformat,avutil,swresample,swscale}.so.* "$ffdir"/
+  fi
 
   # ④ 打印装配清单（bin 发行镜像）
   printf '\n[布局] %s 运行库就位：\n' "$(basename "$target_profile")"
@@ -582,7 +594,7 @@ for p in "${profiles[@]}"; do
   # 即跳过（幂等已支持）；提示补法。
   if [ "$p" = "release" ] && [ ! -f "$pdir/libmedia_ffmpeg.so" ]; then
     printf '  [提示] %s 尚未 cargo build --release：bin/ffmpeg 的 libmedia_ffmpeg.so 镜像缺失；\n' "$p"
-    printf '        跑 cargo build --release 后重跑本脚本可补齐镜像（运行功能不受影响，依赖由 LD_LIBRARY_PATH 解析）。\n'
+    printf '        跑 cargo build --release 后重跑本脚本可补齐镜像（依赖由 RUNPATH=$ORIGIN 从 bin/ffmpeg 自解析）。\n'
   fi
 done
 
@@ -595,8 +607,7 @@ for p in "${profiles[@]}"; do
     *)       printf '         cargo run --profile %s\n' "$p" ;;
   esac
 done
-printf '\n  运行环境（三句 env，~/.profile 已持久化；新登录 shell 或 source ~/.profile 均生效）：\n'
+printf '\n  运行环境（两句 env，~/.profile 已持久化；新登录 shell 或 source ~/.profile 均生效）：\n'
 printf '    export FFMPEG_DIR=%s\n' "$FFMPEG_DIR"
 printf '    export PKG_CONFIG_PATH=%s/lib/pkgconfig\n' "$FFMPEG_DIR"
-printf '    export LD_LIBRARY_PATH=%s/lib\n' "$FFMPEG_DIR"
 exit 0

@@ -31,6 +31,14 @@ use std::path::Path;
 fn main() {
     println!("cargo:rerun-if-env-changed=FFMPEG_DIR");
 
+    // Linux：给本 cdylib 注入 RUNPATH=$ORIGIN，使其能从自身所在目录（分发布局
+    // bin/ffmpeg/）解析 av*.so 依赖 → 打包后零 LD_LIBRARY_PATH 开箱即用
+    // （对位 scripts/package.ps1 在 Windows 用 LOAD_WITH_ALTERED_SEARCH_PATH；
+    //  开发态 LD_LIBRARY_PATH 仍照旧生效）。
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
+    }
+
     // 仅 static-link feature 且 MSVC 目标下生效；其余一概零动作。
     if env::var("CARGO_FEATURE_STATIC_LINK").is_err() {
         return;

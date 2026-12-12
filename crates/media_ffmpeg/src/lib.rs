@@ -220,6 +220,18 @@ pub unsafe extern "C" fn vff_d3d11_supports_shader_bound_textures(
     })
 }
 
+/// Linux 桩：ABI 占位（`#[cfg(not(windows))]`），签名与 Windows 版逐参一致。Linux 软解路径
+/// **不调用**本函数（消费侧 decode.rs 同符号调用点同被 `#[cfg(windows)]` 门控），仅保证
+/// media_io 桥的全符号表加载不因缺本符号而整体变 None。返回 0 = 不支持。
+#[cfg(not(windows))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vff_d3d11_supports_shader_bound_textures(
+    _device: *mut c_void,
+    _device_context: *mut c_void,
+) -> c_int {
+    0
+}
+
 /// **seek 预滚**：`seek(target)` 后逐帧解码，落点前帧**只解码不转换**（硬件 ≈0.5ms/帧、
 /// 软解 ≈2.9ms/帧），第一个 `pts ≥ target` 的帧一次性转 BGRA 拷进 `out_buf`，并写出
 /// `*pts/*w/*hh/*skipped`（已跳帧数，含 demux 包级已越过的前帧计数口径同旧预滚）。
@@ -365,6 +377,25 @@ pub unsafe extern "C" fn vff_open_video_hw(
         unsafe { *out = Box::into_raw(Box::new(r)) as Handle }
         0
     })
+}
+
+/// Linux 桩：ABI 占位（`#[cfg(not(windows))]`），签名与 Windows 版逐参一致。Linux 软解路径
+/// **不调用**本函数（解码走 `vff_open_video` 软解，消费侧 decode.rs 外部 D3D11 直通入口同
+/// 被 `#[cfg(windows)]` 门控），仅保证 media_io 桥的全符号表加载不因缺本符号而整体变 None。
+/// `*out` 非空则写 `null_mut()`，返回 -1 = 外部硬件解码不支持。
+#[cfg(not(windows))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vff_open_video_hw(
+    _path: *const c_char,
+    _max_dim: u32,
+    _device_ptr: *mut c_void,
+    _device_ctx_ptr: *mut c_void,
+    out: *mut Handle,
+) -> c_int {
+    if !out.is_null() {
+        unsafe { *out = std::ptr::null_mut() };
+    }
+    -1
 }
 
 /// 取下一帧 GPU 纹理句柄（零回读）。状态由**返回值指针**编码（句柄本身非空即帧，无法用

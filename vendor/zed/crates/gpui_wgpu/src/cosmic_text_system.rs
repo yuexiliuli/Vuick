@@ -1,3 +1,8 @@
+// [vuick fork] 本文件为 upstream rev 93d7456 拷贝 + 本仓 2026-12-08 tab_stops 补丁适配。
+// fork: LineLayout 新增 tab_stops 字段（gpui/text_system/line_layout.rs）后，cosmic-text
+// 后端无 `\t` 展开（tab 恒 0 advance、无盒），两处全字段初始化补空盒占位，
+// 与 gpui_windows/direct_write.rs:764 对齐。
+
 use anyhow::{Context as _, Ok, Result};
 use collections::HashMap;
 use cosmic_text::{
@@ -773,6 +778,8 @@ impl CosmicTextSystemState {
                 descent: Pixels::ZERO,
                 runs: Vec::new(),
                 len: text.len(),
+                // fork: cosmic-text 后端无 tab 展开，tab 盒恒空（与 direct_write.rs:773 同构）。
+                tab_stops: Vec::new(),
             };
         };
 
@@ -845,6 +852,8 @@ impl CosmicTextSystemState {
             descent: layout.max_descent.into(),
             runs,
             len: text.len(),
+            // fork: cosmic-text 后端无 tab 展开，tab 盒恒空（与 direct_write.rs:773 同构）。
+            tab_stops: Vec::new(),
         }
     }
 
