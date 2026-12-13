@@ -78,6 +78,7 @@ impl EditorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let sf = window.scale_factor().max(0.01);
         // 借用约束：一次 borrow 取出激活选项卡的全部廉价字段（Scalar/String/实体引用
         // 读数）即释放 guard——杜绝「长借用 model.borrow() 构造子元素」后子元素继续借用的
         // 隐患；后续 `status_bar_left/right` 等自身再 borrow，互不嵌套。
@@ -204,11 +205,52 @@ impl EditorApp {
             .debug_selector(|| "status-bar".into())
             .h(px(config::layout::STATUS_BAR_H))
             // 状态栏无缝直连正文与窗缘：左右/底缘贴窗（mb 0），顶部贴正文（mt 0），
-            // 仅保留顶部/四周发丝边框分隔。
+            // 仅保留四边发丝分隔（1/sf 逻辑像素 = 1 物理像素发丝线）。
             .mt(px(0.))
-            .border_1()
-            .border_color(self.hairline(cx))
+            .relative()
             .bg(ui::shell::card_surface(cx))
+            // 四边发丝线：高 DPI 下 border_1 渲染成 2 物理像素粗线；改绝对定位贴边发丝线，
+            // 布局尺寸不变（状态栏内部竖线 status_section_divider 语义不动）。
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.0 / sf))
+                    .bg(self.hairline(cx))
+                    .debug_selector(|| "status-bar-top-hairline".into()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.0 / sf))
+                    .bg(self.hairline(cx))
+                    .debug_selector(|| "status-bar-bottom-hairline".into()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(1.0 / sf))
+                    .bg(self.hairline(cx))
+                    .debug_selector(|| "status-bar-left-hairline".into()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(1.0 / sf))
+                    .bg(self.hairline(cx))
+                    .debug_selector(|| "status-bar-right-hairline".into()),
+            )
             .flex()
             .flex_row()
             .items_center()

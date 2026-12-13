@@ -442,6 +442,7 @@ impl EditorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let sf = window.scale_factor().max(0.01);
         let text_minor = self.text_minor(cx);
         let c = self.chrome(cx);
         let hover_fill: gpui::Hsla = c.hover_fill.into();
@@ -498,6 +499,7 @@ impl EditorApp {
             .debug_selector(|| "title-bar".into())
             .h(px(32.))
             .w_full()
+            .relative()
             .flex()
             .items_center()
             .gap_1()
@@ -505,8 +507,28 @@ impl EditorApp {
             // 关闭）右缘应贴齐窗口右缘，右内边距会在关闭钮右侧留 8px 可见 gap。
             .pl_2()
             .bg(self.mica_bar_bg(cx))
-            .border_b_1()
-            .border_color(self.hairline(cx))
+            // 顶/底外壳发丝线：1/sf 逻辑像素 = 1 物理像素（高 DPI 下 border_b_1 渲染成
+            // 2 物理像素粗线）；改绝对定位贴边发丝线，布局尺寸不变。
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.0 / sf))
+                    .bg(self.hairline(cx))
+                    .debug_selector(|| "title-bar-hairline-top".into()),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.0 / sf))
+                    .bg(self.hairline(cx))
+                    .debug_selector(|| "title-bar-hairline-bottom".into()),
+            )
             // 窗口最顶部最左：应用图标（内嵌 128×128 ICO 变色龙，ui::assets 同源）。
             .child(ui::assets::app_icon_element(px(18.)))
             .child(self.render_menu_buttons(cx))

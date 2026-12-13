@@ -184,6 +184,7 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let sf = window.scale_factor().max(0.01);
         let (side_bg, border) = (self.mica_bar_bg(cx), self.bar_border(cx));
         let width_px = if sb.panel_open {
             sb.width
@@ -204,9 +205,19 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
             .mt(px(0.))
             .mb(px(0.))
             .bg(side_bg)
-            .border_r_1()
-            .border_color(self.hairline(cx))
             .overflow_hidden()
+            // 右缘外壳发丝线：1/sf 逻辑像素 = 1 物理像素（高 DPI 下 border_r_1 渲染成
+            // 2 物理像素粗线）；绝对定位贴右缘发丝线，布局尺寸不变。
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(1.0 / sf))
+                    .bg(self.hairline(cx))
+                    .debug_selector(|| "sidebar-right-hairline".into()),
+            )
             // 拖拽调宽事件由外层 app-body-with-sidebar 容器统一处理（见宿主 render_body_sidebar）
             .child(self.render_sidebar_activity_bar(sb, window, border, cx))
             .children(panel)
@@ -291,6 +302,7 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
         border: Hsla,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
+        let sf = window.scale_factor().max(0.01);
         let (fg, muted) = (self.text_primary(cx), self.text_minor(cx));
         let accent: Hsla = ui::theme::Theme::global(cx).colors.accent.into();
         let c = self.chrome(cx);
@@ -441,8 +453,19 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
             .flex_col()
             .items_center()
             .py_1()
-            .border_r_1()
-            .border_color(border)
+            .relative()
+            // 右缘发丝线 = 活动栏与面板的接缝：1/sf 逻辑像素 = 1 物理像素（border_r_1
+            // 高 DPI 下渲染成 2 物理像素粗线）。
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(1.0 / sf))
+                    .bg(border)
+                    .debug_selector(|| "sidebar-activity-hairline".into()),
+            )
             .children(btns)
             .child(div().flex_grow(1.0))
             .child(music_btn)

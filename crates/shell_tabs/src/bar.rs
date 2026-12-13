@@ -29,7 +29,6 @@ use gpui::{
     IntoElement, MouseButton, MouseDownEvent, ParentElement, Pixels, SharedString,
     StatefulInteractiveElement, Styled, WeakEntity, Window,
 };
-use gpui::prelude::FluentBuilder as _;
 use shell_core::{AppModel, TabDragData, TabDragGhost};
 use shell_widgets::scrollbar::{horizontal_scrollbar, TableScrollState};
 use shell_widgets::TabBoundsRecorder;
@@ -157,7 +156,6 @@ impl<H: TabsHost + TabDragHost> TabBar<H> {
         path_hint: Option<String>,
         idx: usize,
         is_active: bool,
-        is_last: bool,
         reorder_line: Option<ReorderSide>,
         bounds_cell: Rc<Cell<Bounds<Pixels>>>,
         colors: &TabBarColors,
@@ -166,6 +164,7 @@ impl<H: TabsHost + TabDragHost> TabBar<H> {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
+        let sf = window.scale_factor().max(0.01);
         let name = name.to_string();
 
         // 元素级 hover 状态：跨帧记住「该 tab 是否被悬停」，关闭 × 因此在
@@ -280,16 +279,25 @@ impl<H: TabsHost + TabDragHost> TabBar<H> {
             .cursor(CursorStyle::PointingHand)
             .text_size(px(12.))
             .text_color(colors.text_primary)
-            // 选项卡间分隔细线：每项右缘 1px 发丝线（末尾项不画，避免空区孤立竖线）；
-            // 紧贴摆（`#tab-bar-tabs` 已去 gap_1），线与相邻项左缘相接。
-            .when(!is_last, |this| {
-                this.border_r_1().border_color(colors.tab_divider)
-            });
+            // 选项卡间分隔细线：每项右缘 1 物理像素发丝线（1/sf，含末尾项——用户
+            // 2026-12-13 要求末尾选项卡右缘也恒有线，不再省略）；紧贴摆（`#tab-bar-tabs`
+            // 已去 gap_1）→ 相邻项左缘相接。绝对定位贴边，布局尺寸/命中不变。
+            .child(
+                div()
+                    .absolute()
+                    .right_0()
+                    .top_0()
+                    .bottom_0()
+                    .w(px(1.0 / sf))
+                    .bg(colors.tab_divider)
+                    .debug_selector(move || format!("tab-divider-{idx}")),
+            );
         // 全高 32px 单元格（激活/非激活统一）：内容 items_center 垂直居中 → 内容中心恒
         // y=16、选中文字不位移（旧「激活 29+mt3 中心 17.5 vs 非激活 26+my3 中心 16」使选中
         // 时文字下移 1.5px，即 bug 1）；hover/激活底色画在 32px 全高盒上、铺满整格（旧底色
-        // 画在 26/29 盒上、3px 上下 margin 在盒外留空隙，即 bug 2）。顶部 1px 蓝强调线 =
-        // 激活分支的绝对定位子元素（见下），非盒 border。
+        // 表示…激活分支的绝对定位子元素（见下），非盒 border。
+        // 激活项顶部强调线：按用户 2026-12-13 定为 **1 逻辑像素**（对标 VS Code），
+        // 不随 DPI 缩薄（区别于选项卡间 1 物理像素发丝线）。
         el = if is_active {
             el.child(
                 div()
@@ -660,7 +668,6 @@ impl<H: TabsHost + TabDragHost> TabBar<H> {
                 path_hint,
                 i,
                 i == active,
-                i + 1 == tabs_len,
                 line,
                 tab_bounds[i].clone(),
                 &colors,
@@ -704,6 +711,8 @@ impl<H: TabsHost + TabDragHost> TabBar<H> {
             // 下方编辑区卡顶边绘制（render_body_card 的 border_t_1），后绘制的卡会把任何
             // 伸下去的激活 tab 底缘盖回来；迁移后线在选中项 x 范围内被激活项不透明底色
             // 盖断、仅非选中项/间隙下连续（选中项底缘贴栏底，见 render_tab_bar_item）。
+            // VS Code 语义（用户 2026-12-13 定）：本线恒为 **1 逻辑像素**，不随 DPI 缩薄
+            // （区别于其余外壳接缝发丝线统一 1 物理像素）。
             // 选项卡横向滚动区：占满剩余宽度；标签不收缩，过多即横向溢出可滚轮/拖拽滚动。
             // 横向滚动条浮在标签底部（见 hscroll_overlay），不改变整体高度。
             .child(

@@ -349,3 +349,105 @@
         );
     }
 
+    /// 外壳接缝/分隔线 DPI 回归（2026-12-13）：sf=2 下「1 物理像素」发丝线须为 1/sf 逻辑
+    /// 像素（旧 border_*_1 / h(px(1.)) 在 200%± 屏渲染成 2 物理像素粗线）：
+    /// - title-bar-hairline-top/bottom：标题栏顶/底贴边发丝线
+    /// - status-bar-top-hairline：状态栏顶贴边发丝线
+    /// - sidebar-right-hairline：侧栏右缘发丝线
+    /// - tab-divider-*：选项卡间分隔线，**含末尾项**（用户 2026-12-13 要求右缘恒有线）
+    /// 另两条按 VS Code 语义恒为 **1 逻辑像素**（不随 DPI 缩薄，各自锁 1.0）：
+    /// `tab-bar-divider`（选项卡区域↔编辑区分隔线）、`tab-accent-0`（激活项顶部强调线）。
+    /// 判别式（1/sf 组）：撤掉 1/sf 改回 1.0 → sf=2 下厚度 1.0 > 0.75 → 红。
+    #[gpui::test]
+    async fn tab_bar_chrome_seam_hairlines_one_physical_pixel_at_scale_2(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        cx.simulate_scale_factor_change(2.0);
+        for _ in 0..3 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+        }
+        let _ = app;
+        let assert_thin = |name: &str, got: f32| {
+            assert!(
+                got <= 0.75,
+                "{name} 在 sf=2 应 ≤0.75 逻辑 px（=1 物理像素），got {got}"
+            );
+        };
+        // 标题栏顶/底发丝线
+        let top = cx
+            .debug_bounds("title-bar-hairline-top")
+            .expect("标题栏顶部发丝线应渲染")
+            .size
+            .height
+            .as_f32();
+        assert_thin("title-bar-hairline-top", top);
+        let bottom = cx
+            .debug_bounds("title-bar-hairline-bottom")
+            .expect("标题栏底部发丝线应渲染")
+            .size
+            .height
+            .as_f32();
+        assert_thin("title-bar-hairline-bottom", bottom);
+        // 选项卡栏底分隔线：VS Code 语义 = 恒 1 逻辑像素（不随 DPI 缩薄，区别于其余
+        // 1/sf 发丝线）；判别：被误改成 1/sf → sf=2 下厚度 0.5 ≠ 1.0 → 红。
+        let divider = cx
+            .debug_bounds("tab-bar-divider")
+            .expect("选项卡栏底分隔线应渲染")
+            .size
+            .height
+            .as_f32();
+        assert!(
+            (divider - 1.0).abs() <= 0.05,
+            "选项卡栏底分隔线应恒为 1 逻辑像素（VS Code 语义），sf=2 下 got {divider}"
+        );
+        // 激活项顶边强调线：VS Code 语义 = 恒 1 逻辑像素（不随 DPI 缩薄，与 tab-bar-divider
+        // 同；add_app 默认 tab-0 激活 → tab-accent-0 在场）；判别：被误改成 1/sf →
+        // sf=2 下 0.5 ≠ 1.0 → 红。
+        let accent = cx
+            .debug_bounds("tab-accent-0")
+            .expect("激活选项卡顶边强调线应渲染")
+            .size
+            .height
+            .as_f32();
+        assert!(
+            (accent - 1.0).abs() <= 0.05,
+            "激活项顶部强调线应恒为 1 逻辑像素（VS Code 语义），sf=2 下 got {accent}"
+        );
+        // 选项卡间分隔线：每项右缘 1 物理像素（1/sf）。tab-0 是唯一/末尾选项卡——若末尾
+        // 项仍被省略（旧 is_last 逻辑回归）→ debug_bounds 缺 → 红（同时覆盖用户「末尾
+        // 选项卡右缘也恒有线」的要求）；判别：撤掉 1/sf → sf=2 下 1.0 > 0.75 → 红。
+        let tab_div = cx
+            .debug_bounds("tab-divider-0")
+            .expect("选项卡右缘分隔线应渲染（含末尾项）")
+            .size
+            .width
+            .as_f32();
+        assert_thin("tab-divider-0", tab_div);
+        // 状态栏顶发丝线
+        let sbtop = cx
+            .debug_bounds("status-bar-top-hairline")
+            .expect("状态栏顶发丝线应渲染")
+            .size
+            .height
+            .as_f32();
+        assert_thin("status-bar-top-hairline", sbtop);
+        // 侧边栏右缘分隔线：add_app 默认侧边栏在（活动栏展开态，tests/sidebar
+        // 已实证 debug_bounds("sidebar")=Some）→ 应渲染。判别式（K201）：侧边栏
+        // 在渲染而 hairline 缺失（丢 debug_selector / 忘画）→ 红；仅侧边栏整体未
+        // 渲染（open=false 的合理环境差异）才 SKIP。
+        match cx.debug_bounds("sidebar-right-hairline") {
+            Some(bounds) => assert_thin("sidebar-right-hairline", bounds.size.width.as_f32()),
+            None => {
+                assert!(
+                    cx.debug_bounds("sidebar").is_none(),
+                    "侧边栏在渲染但右缘发丝线 sidebar-right-hairline 缺失——判别红"
+                );
+                eprintln!(
+                    "SKIP: 本环境侧边栏未渲染（sidebar.open=false），跳过 sidebar-right-hairline 厚度断言"
+                );
+            }
+        }
+    }
+
