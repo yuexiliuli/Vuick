@@ -186,6 +186,7 @@ impl EditorApp {
             drag_ghost: None,
             constructing: false,
             drag_ghost_pending: false,
+            window_close_pending: false,
             is_detached,
             // 会话持久化责任：仅首个主窗口（`startup` 仅 `new` 传 true；new_media_window /
             // new_detached 传 false）——会话清单单份全局，非主窗口参与写会顶替主窗口会话。
@@ -384,50 +385,80 @@ impl EditorApp {
                     async {}
                 })
                 .detach();
-                // 关窗默认保存：不再注册 `on_window_should_close` 询问钩子——临时文件
-                // 由「状态变化即持久化」的连续落盘常态写在盘上，点窗口 × 直接关闭，
-                // 下次启动原样恢复（见 session 模块注释）。
-                // 关闭到托盘接线（仅主窗口；detached 拆分窗口不参与托盘隐藏/恢复）：
-                // 1) 提取主窗口原生 HWND 交给 tray crate 记录（0 = 未知）；
-                // 2) 按当前开关建/撤托盘图标（默认关仅清状态不建图标）；
-                // 3) 注册 `should_close` 钩子：开关开且非强制退出 → 隐藏到托盘并拦下关闭
-                //    （返回 false）；否则放行真正退出。显式退出路径（Ctrl+Q / 菜单退出 /
-                //    命令面板 → cx.quit，本平台走 PostQuitMessage 不触发 should_close）
-                //    天然不受影响。
-                #[cfg(windows)]
+            }
+            // 关闭到托盘接线（仅主窗口；detached 拆分窗口不参与托盘隐藏/恢复）：
+            // 1) 提取主窗口原生 HWND 交给 tray crate 记录（0 = 未知）；
+            // 2) 按当前开关建/撤托盘图标（默认关仅清状态不建图标）；
+            // 3) 注册 `should_close` 钩子：开关开且非强制退出 → 隐藏到托盘并拦下关闭
+            //    （返回 false）；否则走「关窗未保存确认」或放行真正退出。显式退出路径
+            //    （Ctrl+Q / 菜单退出 / 命令面板 → cx.quit，本平台走 PostQuitMessage 不触发
+            //    should_close）天然不受影响。
+            //
+            // **本接线不从 `cfg(not(test))` 排除**：tray 侧全部函数在测试构建为纯 flag /
+            // no-op（建隐藏窗口 / 图标 / WM_SETICON / 销毁等 unsafe Win32 内层均有
+            // `#[cfg(not(test))]` 守卫），故 `on_window_should_close` 及其「关窗未保存确认」
+            // 可在 headless 测试经 `simulate_close` 驱动断言（test_context 注释：无钩子时
+            // `simulate_close` 恒返 false）；仅 `cx.on_app_quit`（真实会话落盘点）保留
+            // `not(test)`。issue 语义：统一逐 tab 原生对话框；任一「取消」→ 阻止关窗。
+            #[cfg(windows)]
+            {
+                use raw_window_handle::HasWindowHandle as _;
+                if let Ok(handle) = window.window_handle()
+                    && let raw_window_handle::RawWindowHandle::Win32(win32) = From::from(handle)
                 {
-                    use raw_window_handle::HasWindowHandle as _;
-                    if let Ok(handle) = window.window_handle()
-                        && let raw_window_handle::RawWindowHandle::Win32(win32) = From::from(handle)
-                    {
-                        tray::set_main_hwnd(win32.hwnd.get());
-                    }
-                    tray::set_close_to_tray(app.model.borrow().close_to_tray);
-                    // A5：托盘图标 / 程序窗口图标 **defer 到首帧后**（窗口先显示、图标随后
-                    // 毫秒级出现）。`add_tray_icon`（建隐藏消息窗口 + 解码 PNG +
-                    // Shell_NotifyIconW）与 `WM_SETICON` 不再挡首帧；`set_main_hwnd` /
-                    // `set_close_to_tray` / `on_window_should_close` 是纯 flag + 注册（零
-                    // 窗口/图标成本），保持首帧前同步。图标在此注册，行为 = 稍晚出现。
-                    // 托盘图标常驻（用户要求：任务栏 + 系统托盘都用变色龙；不随开关消失）。
-                    window.on_next_frame(move |_window, _cx| {
-                        tray::ensure_tray_icon();
-                        // 程序图标：运行时对主窗口 HWND 发 WM_SETICON（任务栏 / Alt+Tab /
-                        // 标题栏）= icon-chameleon_64x64.ico 图标（tray::APP_ICO，与托盘共用）。
-                        tray::set_window_icon();
-                    });
-                    window.on_window_should_close(cx, |_window, _cx| {
-                        if tray::should_close_to_tray() {
-                            tray::hide_main_window();
-                            false
-                        } else {
-                            // 真正关闭主窗口 = 应用即将退出 → 先移除托盘图标（NIM_DELETE），
-                            // 杜绝「幽灵图标」残留：本平台最后窗口退出不走 on_app_quit（K9），
-                            // 若 NIM_DELETE 不挂在此，每次启动留下的图标都不清、鼠标划过才消。
+                    tray::set_main_hwnd(win32.hwnd.get());
+                }
+                tray::set_close_to_tray(app.model.borrow().close_to_tray);
+                // A5：托盘图标 / 程序窗口图标 **defer 到首帧后**（窗口先显示、图标随后
+                // 毫秒级出现）。`add_tray_icon`（建隐藏消息窗口 + 解码 PNG +
+                // Shell_NotifyIconW）与 `WM_SETICON` 不再挡首帧；`set_main_hwnd` /
+                // `set_close_to_tray` / `on_window_should_close` 是纯 flag + 注册（零
+                // 窗口/图标成本），保持首帧前同步。图标在此注册，行为 = 稍晚出现。
+                // 托盘图标常驻（用户要求：任务栏 + 系统托盘都用变色龙；不随开关消失）。
+                window.on_next_frame(move |_window, _cx| {
+                    tray::ensure_tray_icon();
+                    // 程序图标：运行时对主窗口 HWND 发 WM_SETICON（任务栏 / Alt+Tab /
+                    // 标题栏）= icon-chameleon_64x64.ico 图标（tray::APP_ICO，与托盘共用）。
+                    tray::set_window_icon();
+                });
+                let app_weak = app.own_weak.clone();
+                window.on_window_should_close(cx, move |window, cx| {
+                    if tray::should_close_to_tray() {
+                        tray::hide_main_window();
+                        false
+                    } else {
+                        // 真正关闭主窗口 = 应用即将退出。**先拦截未保存确认**：有「需
+                        // 确认 tab」（脏 / 未命名，口径同 `close_tab`）→ 返回 false
+                        // 保持窗口 + spawn 逐 tab 原生确认流；全部确认关闭后才
+                        // `tray::shutdown` + `cx.quit` 真正退出（绕 should_close）。
+                        // 无需确认 → 直接放行并先移除托盘图标（NIM_DELETE），杜绝
+                        // 「幽灵图标」残留：本平台最后窗口退出不走 on_app_quit（K9）。
+                        let Some(app) = app_weak.upgrade() else {
+                            tray::shutdown();
+                            return true;
+                        };
+                        if !app.read(cx).has_tabs_needing_confirm() {
                             tray::shutdown();
                             true
+                        } else if app.read(cx).window_close_pending {
+                            // 重入守卫：确认流已在途（用户连点 × / Alt+F4 复入）→
+                            // 仍返回 false 保持窗口、不重复 spawn 第二个确认流。
+                            false
+                        } else {
+                            // 置位守卫（headless 可断言）+ 同一个回调里 spawn 确认流；
+                            // 弹原生对话框的异步段全部在 spawn 的 AsyncWindowContext 里，
+                            // 本回调自身只同步返回 bool（WM_CLOSE 同步调用的协议要求）。
+                            let _ = app.update(cx, |a, _cx| a.window_close_pending = true);
+                            let app_handle = app.clone();
+                            window
+                                .spawn(cx, async move |cx| {
+                                    EditorApp::run_window_close_confirmation(cx, &app_handle).await;
+                                })
+                                .detach();
+                            false
                         }
-                    });
-                }
+                    }
+                });
             }
         }
         app

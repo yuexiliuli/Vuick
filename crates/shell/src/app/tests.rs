@@ -8,6 +8,10 @@ include!("tests/setup.rs");
 include!("tests/tabs_actions.rs");
 include!("tests/tabs_context.rs");
 include!("tests/sidebar.rs");
+// 关窗确认测试依赖 `on_window_should_close` 钩子（init.rs `#[cfg(windows)]` 注册）；非
+// windows 测试构建无钩子 → `simulate_close` 恒 false，用例必红，故整文件随钩子平台门控。
+#[cfg(windows)]
+include!("tests/close_window.rs");
 include!("tests/preview.rs");
 include!("tests/scroll_sync.rs");
 include!("tests/tab_bar.rs");

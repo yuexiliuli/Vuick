@@ -293,6 +293,11 @@ pub struct EditorApp {
     /// 幽灵窗创建已 `cx.defer` 延迟在建（防同周期内第 2 次 `on_drag_move` 重复排程建第 2 个
     /// 幽灵窗）；defer 回调落地（建成或放弃）后清 false。
     drag_ghost_pending: bool,
+    /// 关窗确认流重入守卫：`on_window_should_close` 拦截到「有需确认 tab」后置位、逐 tab
+    /// 确认流结束（取消保持窗口 / 全部关闭退出）时复位。守卫置位期间再触发关窗（连点 × /
+    /// Alt+F4 复入）→ 仍返回 false 保持窗口、不重复 spawn 第二个确认流。
+    /// headless 可断言：`simulate_close` 用例读此字段验证确认流已被触发 / 复位。
+    window_close_pending: bool,
     /// 本窗口是否为「拖出拆分」生成的独立文件窗口。是 → 把选项卡拖出窗口 = 还原回主窗口；
     /// 否（主窗口）→ 把选项卡拖出窗口 = 拆分出新的独立窗口。
     is_detached: bool,

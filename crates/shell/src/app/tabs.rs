@@ -19,6 +19,18 @@
 
 use super::*;
 use config::timing::TAB_HSCROLL_HIDE_MS;
+use futures::channel::oneshot;
+use gpui::AsyncWindowContext;
+
+/// 逐 tab「确认并关闭」的结果（`close_tab` 共享核心与关窗确认流共用）：
+/// - [`TabCloseOutcome::Closed`]：该 tab 已确认关闭——干净直关 / 保存或不保存后移除，
+///   或发起后已被其它路径关闭（同 P1-33 语义视为已关），关窗流程可继续。
+/// - [`TabCloseOutcome::Cancelled`]：用户取消（确认框「cancel」/ 未命名另存为取消 /
+///   保存失败）→ 该 tab 保持打开，关窗流程应中止。
+pub(super) enum TabCloseOutcome {
+    Closed,
+    Cancelled,
+}
 
 impl EditorApp {
     /// 动作体在 `AppModel::make_tab`（shell_core::actions）。此处 glue 转发。
@@ -76,6 +88,9 @@ impl EditorApp {
     /// 关闭选项卡：干净命名文件夹闭直通 `remove_tab`；脏 / 未命名（空内容同样在盘上有
     /// 会话槽位）→ 弹原生任务对话框异步等待用户选择（是=另存为转正 / 否=删临时槽位 /
     /// 取消=留在应用）。宿主文件保存副作用收在此（PDF 走待保存模型 save 流程）。
+    /// 确认框（原生任务对话框）必须在**当前调用帧同步创建**（既有测试断言 `close_tab`
+    /// 返回后 pending prompt 即刻成立），receiver 随后交给共享异步核心
+    /// [`Self::confirm_close_tab`]（与关窗确认流同一份实现，Ctrl+W 行为字节等价）。
     #[doc(hidden)]
     pub fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         if idx >= self.model.borrow().tabs.len() {
@@ -93,7 +108,7 @@ impl EditorApp {
             self.remove_tab(idx, window, cx);
             return;
         }
-        // 未保存 / 未命名 → 弹原生任务对话框，异步等待用户选择
+        // 未保存 / 未命名 → 弹原生任务对话框，异步等待用户选择。
         let entity = cx.entity();
         let answer = window.prompt(
             PromptLevel::Warning,
@@ -104,167 +119,292 @@ impl EditorApp {
         );
         window
             .spawn(cx, async move |cx| {
-                // oneshot 通道被取消视为"取消"
-                let idx_ans = answer.await.unwrap_or(2);
-                // P1-33：await 期间用户可能拖拽重排 / 经其它路径关闭选项卡，原 `idx`
-                // 已不可靠。按「发起时的选项卡身份（CodeEditor 实体 id）」复验当前下标；
-                // 已不在（被其它路径关闭）→ 放弃本次关闭（不误删/误存错选项卡）。
-                let Some(idx) = cx
-                    .update_window_entity(&entity, |this, _w, _cx| {
-                        this.tab_index_for_editor_id(tab_id)
-                    })
-                    .unwrap_or(None)
-                else {
-                    return;
-                };
-                let should_close = match idx_ans {
-                    0 => {
-                        // PDF 选项卡：走待保存模型——触发 PdfViewer::save，等完成信号；
-                        // 保存成功（或本就无待存）才关，失败保留标签（observe 已 toast）。
-                        let is_pdf = cx
-                            .update_window_entity(&entity, |this, _w, _cx| {
-                                this.model.borrow().tabs
-                                    .get(idx)
-                                    .is_some_and(|t| matches!(t.payload.reader, MediaReader::Pdf(_)))
-                            })
-                            .unwrap_or(false);
-                        if is_pdf {
-                            // 触发 PdfViewer::save（fire-and-forget，成功清 dirty + notify）；
-                            // 随后在**前台**用 timer 轮询 dirty 是否清（save 成功即清）。不在
-                            // 后台做阻塞 recv / 长自旋——与 save 自身的 worker 任务零竞争
-                            // （后台线程池被阻塞 recv 占住会让 save 的 worker 任务饿死）。
-                            let started = cx
-                                .update_window_entity(&entity, |this, _w, cx| {
-                                    let p = this
-                                        .model.borrow().tabs
-                                        .get(idx)
-                                        .and_then(|t| match &t.payload.reader {
-                                            MediaReader::Pdf(p) => Some(p.clone()),
-                                            _ => None,
-                                        });
-                                    p.map(|p| p.update(cx, |v, cx| v.save(cx)))
-                                        .unwrap_or(false)
-                                })
-                                .unwrap_or(false);
-                            if !started {
-                                true // 无待存 → 直接关
-                            } else {
-                                // 等 save 完成（dirty 清）：200 × 25ms = 5s 上限；
-                                // save 失败 → dirty 保持 → 超时返回 false → 保留标签。
-                                let mut saved = false;
-                                for _ in 0..200 {
-                                    let clean = cx
-                                        .update_window_entity(&entity, |this, _w, cx| {
-                                            this.model.borrow().tabs
-                                                .get(idx)
-                                                .map(|t| match &t.payload.reader {
-                                                    MediaReader::Pdf(p) => {
-                                                        !p.read(cx).is_dirty()
-                                                    }
-                                                    _ => true,
-                                                })
-                                                .unwrap_or(true)
-                                        })
-                                        .unwrap_or(true);
-                                    if clean {
-                                        saved = true;
-                                        break;
-                                    }
-                                    cx.background_executor()
-                                        .timer(std::time::Duration::from_millis(25))
-                                        .await;
-                                }
-                                saved
-                            }
-                        } else {
-                            let (saved, need_dialog) = cx
-                                .update_window_entity(&entity, |this, _window, cx| {
-                                    // 先取出 path（owned）再 match，避免 `match` 掮获 `borrow()`
-                                    // 临时 Ref 跨过块内 `&mut self` 调用（E0502 / 借用约束收窄）。
-                                    let path = this
-                                        .model.borrow().tabs
-                                        .get(idx)
-                                        .and_then(|t| t.payload.file_path.clone());
-                                    match path {
-                                        Some(p) => {
-                                            // 走统一口径：live2 开启时读 WyEditor 实时内容
-                                            // （否则关闭保存的是陈旧的源码编辑区，丢整段编辑）。
-                                            let text =
-                                                this.model.borrow().tab_effective_text(idx, cx);
-                                            (Some(this.write_to_path(idx, &p, text, cx)), false)
-                                        }
-                                        None => (None, true),
-                                    }
-                                })
-                                .unwrap_or((None, false));
-                            if need_dialog {
-                                let _ =
-                                    cx.update_window_entity(&entity, |this, window, cx| {
-                                        this.save_unnamed_and_close(idx, window, cx);
-                                    });
-                                false
-                            } else {
-                                saved.unwrap_or(false)
-                            }
-                        }
-                    }
-                    1 => true,
-                    _ => false,
-                };
-                if should_close {
-                    let _ = cx.update_window_entity(&entity, |this, window, cx| {
-                        this.remove_tab(idx, window, cx);
-                    });
-                }
+                let _ = Self::confirm_close_tab(cx, &entity, tab_id, answer).await;
             })
             .detach();
     }
 
-    /// 未命名选项卡关闭「保存（另存为）」→ 系统另存为对话框，成功转正后关闭。
-    fn save_unnamed_and_close(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if idx >= self.model.borrow().tabs.len() {
-            return;
-        }
-        // 记录发起时选项卡身份：另存为对话框异步等待期间同样可能拖拽重排/另路关闭，
-        // await 返回后须按身份复验再操作（P1-33）。
-        let tab_id = self.model.borrow().tabs[idx].payload.editor.entity_id();
-        let file_name = self.tab_file_name(idx);
-        // live2 开启时读 WyEditor 实时内容（防关闭保存丢编辑）。
-        let text = self.model.borrow().tab_effective_text(idx, cx);
-        let entity = cx.entity();
-        window
-            .spawn(cx, async move |cx| {
-                let Some(file) = rfd::AsyncFileDialog::new()
-                    .set_title("保存文件")
-                    .set_file_name(&file_name)
-                    .save_file()
-                    .await
-                else {
-                    return;
-                };
-                let file = file.path().to_path_buf();
-                // P1-33：对话框 await 返回后按身份复验当前下标；已不在（被其它路径
-                // 关闭）→ 放弃（不把写到/关闭错选项卡）。仍在 → 用复验后的下标。
-                let Some(idx) = cx
-                    .update_window_entity(&entity, |this, _w, _cx| {
-                        this.tab_index_for_editor_id(tab_id)
-                    })
-                    .unwrap_or(None)
-                else {
-                    return;
-                };
-                let saved = cx
-                    .update_window_entity(&entity, |this, _window, cx| {
-                        this.write_to_path(idx, &file, text.clone(), cx)
+    /// 逐 tab「确认并关闭」的共享异步核心：`close_tab`（Ctrl+W）与关窗确认流共用同一份
+    /// 实现，保证两端行为一致。调用方已**同步创建**确认框（receiver 传入，保持 Ctrl+W
+    /// 的 pending-prompt 即刻语义）；本方法 await 答案 → P1-33 按「发起时选项卡身份
+    /// （CodeEditor 实体 id）」复验下标 → 三分支（PDF 走待保存模型 save / 命名文本写盘 /
+    /// 未命名另存为）→ 关闭或保持。返回 [`TabCloseOutcome`]。
+    async fn confirm_close_tab(
+        cx: &mut AsyncWindowContext,
+        app: &gpui::Entity<Self>,
+        tab_id: gpui::EntityId,
+        answer: oneshot::Receiver<usize>,
+    ) -> TabCloseOutcome {
+        // oneshot 通道被取消视为"取消"
+        let idx_ans = answer.await.unwrap_or(2);
+        // P1-33：await 期间用户可能拖拽重排 / 经其它路径关闭选项卡，原 `idx` 已不可靠。
+        // 按「发起时的选项卡身份（CodeEditor 实体 id）」复验当前下标；已不在（被其它
+        // 路径关闭）→ 放弃本次关闭（不误删/误存错选项卡），视为已关闭。
+        let Some(idx) = cx
+            .update_window_entity(app, |this, _w, _cx| {
+                this.tab_index_for_editor_id(tab_id)
+            })
+            .unwrap_or(None)
+        else {
+            return TabCloseOutcome::Closed;
+        };
+        let should_close = match idx_ans {
+            0 => {
+                // PDF 选项卡：走待保存模型——触发 PdfViewer::save，等完成信号；
+                // 保存成功（或本就无待存）才关，失败保留标签（observe 已 toast）。
+                let is_pdf = cx
+                    .update_window_entity(app, |this, _w, _cx| {
+                        this.model.borrow().tabs
+                            .get(idx)
+                            .is_some_and(|t| matches!(t.payload.reader, MediaReader::Pdf(_)))
                     })
                     .unwrap_or(false);
-                if saved {
-                    let _ = cx.update_window_entity(&entity, |this, window, cx| {
-                        this.remove_tab(idx, window, cx);
-                    });
+                if is_pdf {
+                    // 触发 PdfViewer::save（fire-and-forget，成功清 dirty + notify）；
+                    // 随后在**前台**用 timer 轮询 dirty 是否清（save 成功即清）。不在
+                    // 后台做阻塞 recv / 长自旋——与 save 自身的 worker 任务零竞争
+                    // （后台线程池被阻塞 recv 占住会让 save 的 worker 任务饿死）。
+                    let started = cx
+                        .update_window_entity(app, |this, _w, cx| {
+                            let p = this
+                                .model.borrow().tabs
+                                .get(idx)
+                                .and_then(|t| match &t.payload.reader {
+                                    MediaReader::Pdf(p) => Some(p.clone()),
+                                    _ => None,
+                                });
+                            p.map(|p| p.update(cx, |v, cx| v.save(cx)))
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false);
+                    if !started {
+                        true // 无待存 → 直接关
+                    } else {
+                        // 等 save 完成（dirty 清）：200 × 25ms = 5s 上限；
+                        // save 失败 → dirty 保持 → 超时返回 false → 保留标签。
+                        let mut saved = false;
+                        for _ in 0..200 {
+                            let clean = cx
+                                .update_window_entity(app, |this, _w, cx| {
+                                    this.model.borrow().tabs
+                                        .get(idx)
+                                        .map(|t| match &t.payload.reader {
+                                            MediaReader::Pdf(p) => {
+                                                !p.read(cx).is_dirty()
+                                            }
+                                            _ => true,
+                                        })
+                                        .unwrap_or(true)
+                                })
+                                .unwrap_or(true);
+                            if clean {
+                                saved = true;
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(25))
+                                .await;
+                        }
+                        saved
+                    }
+                } else {
+                    let (saved, need_dialog) = cx
+                        .update_window_entity(app, |this, _window, cx| {
+                            // 先取出 path（owned）再 match，避免 `match` 掮获 `borrow()`
+                            // 临时 Ref 跨过块内 `&mut self` 调用（E0502 / 借用约束收窄）。
+                            let path = this
+                                .model.borrow().tabs
+                                .get(idx)
+                                .and_then(|t| t.payload.file_path.clone());
+                            match path {
+                                Some(p) => {
+                                    // 走统一口径：live2 开启时读 WyEditor 实时内容
+                                    // （否则关闭保存的是陈旧的源码编辑区，丢整段编辑）。
+                                    let text =
+                                        this.model.borrow().tab_effective_text(idx, cx);
+                                    (Some(this.write_to_path(idx, &p, text, cx)), false)
+                                }
+                                None => (None, true),
+                            }
+                        })
+                        .unwrap_or((None, false));
+                    if need_dialog {
+                        // 未命名：另存为对话框 await 完成（内部按需移除该 tab / 保持），
+                        // 当前不在此移除；结果直接映射为本次确认结果并提前返回。
+                        return if Self::save_unnamed_and_close_async(cx, app, tab_id).await {
+                            TabCloseOutcome::Closed
+                        } else {
+                            TabCloseOutcome::Cancelled
+                        };
+                    } else {
+                        saved.unwrap_or(false)
+                    }
                 }
+            }
+            1 => true,
+            _ => false,
+        };
+        if should_close {
+            let _ = cx.update_window_entity(app, |this, window, cx| {
+                this.remove_tab(idx, window, cx);
+            });
+            TabCloseOutcome::Closed
+        } else {
+            TabCloseOutcome::Cancelled
+        }
+    }
+
+    /// 关窗确认流（`on_window_should_close` 拦截后 spawn 里跑）：快照当前「需确认 tab」
+    /// （脏 / 未命名，口径同 [`Self::has_tabs_needing_confirm`]）的实体 id 集合 → 逐 id
+    /// 同步弹一个原生任务对话框（复用 `close_tab` 文案与按钮）调共享确认核心；任一
+    /// 「取消」→ 中止流、保持窗口；全部关闭 → 复位重入守卫并真正退出
+    /// （`tray::shutdown` + `cx.quit`，绕过 should_close——与菜单「退出」同旁路）。
+    /// 结束（取消 / 全部关闭任一路径）都复位 [`EditorApp::window_close_pending`] 守卫。
+    pub(super) async fn run_window_close_confirmation(
+        cx: &mut AsyncWindowContext,
+        app: &gpui::Entity<Self>,
+    ) {
+        // 快照此刻「需确认 tab」的实体 id（逐 id 处理；确认框等待期间用户不能操作主
+        // 窗口，但每个 tab 处理前仍按 id 现查一次，防另路关闭/转干净，稳过 P1-33 语义）。
+        let pending_ids: Vec<gpui::EntityId> = cx
+            .update_window_entity(app, |this, _w, _cx| {
+                this.model
+                    .borrow()
+                    .tabs
+                    .iter()
+                    .filter(|t| t.payload.file_path.is_none() || t.payload.dirty)
+                    .map(|t| t.payload.editor.entity_id())
+                    .collect()
             })
-            .detach();
+            .unwrap_or_default();
+        let mut aborted = false;
+        for tab_id in pending_ids {
+            // ① 按 id 现查：已不在（另路关闭）→ 跳过；无需确认（已转干净）→ 直关；
+            //    仍需确认 → 进入弹框流程。
+            let needs_confirm = cx
+                .update_window_entity(app, |this, window, cx| {
+                    match this.tab_index_for_editor_id(tab_id) {
+                        None => false,
+                        Some(idx) => {
+                            // 先提纯「干净」判定（owned）再分支：条件里的 `borrow()`
+                            // 临时 Ref 跨过块内 `&mut self` 调用（E0502 / 借用约束收窄），
+                            // 与 close_tab 同款姿势。
+                            let clean = {
+                                let t = &this.model.borrow().tabs[idx].payload;
+                                t.file_path.is_some() && !t.dirty
+                            };
+                            if clean {
+                                this.remove_tab(idx, window, cx);
+                                false
+                            } else {
+                                true
+                            }
+                        }
+                    }
+                })
+                .unwrap_or(false);
+            if !needs_confirm {
+                continue;
+            }
+            // ② 同步创建原生任务对话框（逐 tab，沿用 close_tab 文案与按钮）。
+            let answer = cx
+                .update_window_entity(app, |_this, window, cx| {
+                    window.prompt(
+                        PromptLevel::Warning,
+                        "未保存的更改",
+                        Some("此文件尚未保存，关闭前要保存吗？"),
+                        &["保存", "不保存", "cancel"],
+                        cx,
+                    )
+                })
+                .unwrap_or_else(|_| oneshot::channel().1);
+            // ③ 共享核心流确认；「取消」→ 中止整个关窗（保持窗口、不误关剩余 tab）。
+            if let TabCloseOutcome::Cancelled =
+                Self::confirm_close_tab(cx, app, tab_id, answer).await
+            {
+                aborted = true;
+                break;
+            }
+        }
+        // 任何路径结束都复位重入守卫（取消 → 窗口保持、可再点 ×；全部关闭 → 即将退出）。
+        let _ = cx.update_window_entity(app, |this, _w, _cx| {
+            this.window_close_pending = false;
+        });
+        if aborted {
+            return;
+        }
+        // 全部确认关闭 → 真正退出（绕 should_close：本平台 `cx.quit` 走 PostQuitMessage
+        // 直出，不再触发关窗钩子，见 init.rs `on_window_should_close` 注释）。
+        let _ = cx.update(|_window, cx| {
+            tray::shutdown();
+            cx.quit();
+        });
+    }
+
+    /// 关窗拦截判定：是否存在任何「需确认 tab」（脏或未命名）。口径与 `close_tab` 的
+    /// 弹框判定完全一致（`on_window_should_close` 回调只读此谓词，不弹框）。
+    pub(super) fn has_tabs_needing_confirm(&self) -> bool {
+        self.model
+            .borrow()
+            .tabs
+            .iter()
+            .any(|t| t.payload.file_path.is_none() || t.payload.dirty)
+    }
+
+    /// 未命名选项卡关闭「保存（另存为）」→ 系统另存为对话框，成功转正后关闭该选项卡。
+    /// 返回 `true` = 已另存为并关闭；`false` = 用户在另存为对话框取消（或该 tab 已被
+    /// 其它路径关闭 / 写入失败）→ 该 tab 保持打开（不误关）。
+    /// await 前后都按「发起时选项卡身份」复验（P1-33：对话框异步等待期间可能拖拽重排 /
+    /// 另路关闭，await 返回后须按身份复验再操作）。
+    async fn save_unnamed_and_close_async(
+        cx: &mut AsyncWindowContext,
+        app: &gpui::Entity<Self>,
+        tab_id: gpui::EntityId,
+    ) -> bool {
+        // await 另存为对话框前先按身份取推进所需快照（文件名 + live2 实时文本）；对话框
+        // 异步期间不能持 `&mut self`，先按身份取出 owned 值。
+        let (file_name, text) = cx
+            .update_window_entity(app, |this, _w, cx| {
+                this.tab_index_for_editor_id(tab_id)
+                    .map(|idx| {
+                        (
+                            this.tab_file_name(idx),
+                            this.model.borrow().tab_effective_text(idx, cx),
+                        )
+                    })
+                    .unwrap_or_default()
+            })
+            .unwrap_or_default();
+        let Some(file) = rfd::AsyncFileDialog::new()
+            .set_title("保存文件")
+            .set_file_name(&file_name)
+            .save_file()
+            .await
+        else {
+            return false; // 另存为对话框取消 → 取消关闭
+        };
+        let file = file.path().to_path_buf();
+        // P1-33：对话框 await 返回后按身份复验当前下标；已不在（被其它路径关闭）→ 放弃
+        // （不把写到/关闭错选项卡）。
+        let Some(idx) = cx
+            .update_window_entity(app, |this, _w, _cx| {
+                this.tab_index_for_editor_id(tab_id)
+            })
+            .unwrap_or(None)
+        else {
+            return false;
+        };
+        let saved = cx
+            .update_window_entity(app, |this, _window, cx| {
+                this.write_to_path(idx, &file, text.clone(), cx)
+            })
+            .unwrap_or(false);
+        if saved {
+            let _ = cx.update_window_entity(app, |this, window, cx| {
+                this.remove_tab(idx, window, cx);
+            });
+        }
+        saved
     }
 
     /// 动作体在 `AppModel::remove_tab`。glue 转发。
