@@ -133,7 +133,8 @@ pub struct ColorScheme {
     /// 亮/暗随本 token 自动分流，paint 侧再按 a≈0.85 弱化）。
     pub mermaid_border: Rgba,
     /// 编辑器选区底色 = **半透明补偿色**：叠到编辑区底上复合成目标取色值（暗
-    /// `rgba(0x3ab5e973)`≈#245C74 / 亮 `rgba(0x619bd373)`≈#B8D2EB）。用半透明而非
+    /// `rgba(0x3ab5e973)`≈#245C74 / 亮 `rgba(0xadd6ffb3)` = VS Code 默认 light
+    /// `editor.selectionBackground` #ADD6FF，按本仓半透明契约 α≈70%、白上≈#C5E2FF）。用半透明而非
     /// 不透明，保证**括号竖线穿过选区仍能透出**（竖线叠层在文字/选区层之下）；非竖线
     /// 像素复合后与不透明目标色一致。消费方（`CodeEditor::refresh_metrics`）直读本
     /// token，零裸色四处散落。
@@ -142,7 +143,8 @@ pub struct ColorScheme {
     /// 更贴内容底，一眼认出折叠位置、又不喧宾夺主。
     pub editor_fold_bg: Rgba,
     /// 编辑器光标所在行（selection head 所在行、且持焦且选区坍缩）的整行高亮底
-    /// （暗 #242525 中性灰 / 亮 #E6EFF8）；暗色与折叠行（#172931）区分开。稳定持焦
+    /// （暗 #242525 中性灰 / 亮 #DFEAF7）；亮/暗均与折叠行（暗 #172931 / 亮 #E6EFF8）
+    /// 区分开。稳定持焦
     /// 高亮，不受光标闪烁影响；存在非坍缩选区时不高亮整行（只高亮选中字符本身）。
     pub editor_active_line_bg: Rgba,
     /// 编辑器「查找」（Ctrl+F）**非当前**匹配的字符底色（明 #FFE497 / 暗 #4A3F16，
@@ -151,18 +153,18 @@ pub struct ColorScheme {
     /// 编辑器「查找」**当前命中**（导航所指）的字符底色（明 #FFB703 / 暗 #FFB703 同
     /// 一饱和橙黄，比非当前更醒目，与选区/折叠底都可辨）。
     pub editor_find_current_bg: Rgba,
-    /// 同词高亮 1 档：其它相同词的**选中片段**底色（#253A42，暗系深青灰；三档模型下
-    /// —0 档整词基础 / 1 档 peer 片段 / 2 档锚片段选区色；亮/暗初始同值，亮主题可见性
-    /// 待用户定，见 word-highlight 线报告）。
+    /// 同词高亮 1 档：其它相同词的**选中片段**底色（暗 #253A42 深青灰 / 亮采 VS Code 默认
+    /// `wordHighlightBackground` #57575740 读访问灰 25%；三档模型下 —0 档整词基础 /
+    /// 1 档 peer 片段 / 2 档锚片段选区色）。
     pub editor_word_hl_click_bg: Rgba,
-    /// 同词高亮 0 档：全部相同词的**整词基础**底色（#182D36，比 1 档更深一档、不喧宾；
-    /// 非空选区时锚词与 peer 的未选中部分都用它，坍缩分支它仍作 Single peer 色）。
+    /// 同词高亮 0 档：全部相同词的**整词基础**底色（暗 #182D36 更深一档、不喧宾；亮
+    /// 同 `click_bg` 的 VS Code 色（坍缩分支、非空选区时锚词与 peer 的未选中部分都用它）。
     pub editor_word_hl_click_peer_bg: Rgba,
-    /// 双击同词高亮：聚焦词底色（#255F78，蓝系）。三档模型下已不随 mode 区分颜色——
-    /// token 保留（休眠），选中片段时以统一一套（`click_bg`/`click_peer_bg`）上色。
+    /// 双击同词高亮：聚焦词底色（暗 #255F78 蓝系 / 亮 #0E639C40 VS Code
+    /// `wordHighlightStrongBackground` 写访问蓝 25%）。Double 模式消费（rows.rs）。
     pub editor_word_hl_dbl_bg: Rgba,
-    /// 双击同词高亮：其它相同词的底色（#1E4352）。三档模型下已不随 mode 区分颜色——
-    /// token 保留（休眠）。
+    /// 双击同词高亮：其它相同词的底色（暗 #1E4352 / 亮 #57575740 VS Code
+    /// `wordHighlightBackground`，与聚焦词同为 25% 半透明）。
     pub editor_word_hl_dbl_peer_bg: Rgba,
     /// 缩进引导线（indentation guides）**非 active** 竖线色 = VSCode 默认灰（Light+
     /// #D3D3D3 / Dark+ #404040，2026-11-14「完全对齐 VSCode 默认主题」；替代旧
@@ -261,15 +263,17 @@ impl ColorScheme {
                 hsla(187.0 / 360., 0.55, 0.36, 1.0).into(),
             ],
             mermaid_border: rgb(0x909090),
-            editor_selection_bg: rgba(0x619bd373),
+            editor_selection_bg: rgba(0xadd6ffb3),
             editor_fold_bg: rgb(0xe6eff8),
-            editor_active_line_bg: rgb(0xe6eff8),
+            editor_active_line_bg: rgb(0xdfeaf7),
             editor_find_match_bg: rgb(0xffe497),
             editor_find_current_bg: rgb(0xffb703),
-            editor_word_hl_click_bg: rgb(0x253a42),
-            editor_word_hl_click_peer_bg: rgb(0x182d36),
-            editor_word_hl_dbl_bg: rgb(0x255f78),
-            editor_word_hl_dbl_peer_bg: rgb(0x1e4352),
+            // 采 VS Code 默认 light editor.wordHighlight(Strong)Background：
+            // 聚焦词 = 写访问蓝 #0E639C、其它同词 = 读访问灰 #575757，均 25% 半透明不遮字。
+            editor_word_hl_click_bg: rgba(0x0e639c40),
+            editor_word_hl_click_peer_bg: rgba(0x57575740),
+            editor_word_hl_dbl_bg: rgba(0x0e639c40),
+            editor_word_hl_dbl_peer_bg: rgba(0x57575740),
             // VSCode Light+ 默认缩进引导线（灰系；与 active 档 #939393 区分）。
             guide_inactive: rgb(0xd3d3d3),
             guide_active: rgb(0x939393),
@@ -1774,8 +1778,10 @@ mod tests {
     #[gpui::test]
     fn editor_row_bg_tokens_pinned_both_themes(_cx: &mut TestAppContext) {
         // 编辑器行底色三 token 逐字节钉死：选区为**半透明补偿色**（叠编辑区底合成目标
-        // 取色值：暗 rgba(0x3ab5e973)≈#245C74 / 亮 rgba(0x619bd373)≈#B8D2EB，保证括号
-        // 竖线穿选区透出），折叠/光标行保持不透明（暗 #172931/#242525、亮 #E6EFF8×2）。
+        // 取色值：暗 rgba(0x3ab5e973)≈#245C74 / 亮 rgba(0xadd6ffb3) = VS Code 默认 light
+        // `editor.selectionBackground` #ADD6FF，按半透明契约 α≈70%、白上≈#C5E2FF），
+        // 保证括号竖线穿选区透出），折叠/光标行保持不透明
+        // （暗 #172931/#242525、亮 折叠 #E6EFF8 / 光标行 #DFEAF7）。
         let light = Theme::light().colors;
         let dark = Theme::dark().colors;
         assert_eq!(
@@ -1791,23 +1797,22 @@ mod tests {
         );
         assert_eq!(
             light.editor_selection_bg,
-            rgba(0x619bd373),
-            "亮选区底（半透明补偿色）"
+            rgba(0xadd6ffb3),
+            "亮选区底（半透明补偿色，VS Code 蓝 α 70%）"
         );
         assert_eq!(light.editor_fold_bg, rgb(0xe6eff8), "亮折叠行底色");
         assert_eq!(
             light.editor_active_line_bg,
-            rgb(0xe6eff8),
-            "亮光标行底色 = 折叠行同色"
+            rgb(0xdfeaf7),
+            "亮光标行底色（已与折叠行区分）"
         );
         // 选区半透明（竖线透出契约）；折叠/光标行不透明不动。
         assert!(dark.editor_selection_bg.a < 1.0, "暗选区底应半透明（a<1）");
         assert!(light.editor_selection_bg.a < 1.0, "亮选区底应半透明（a<1）");
         assert_eq!(dark.editor_fold_bg.a, 1.0, "暗折叠底应不透明");
         assert_eq!(dark.editor_active_line_bg.a, 1.0, "暗光标行底应不透明");
-        // 语义不变式：亮色光标行底色恒等于折叠行底色；暗色三档两两互不相同（折叠冷灰蓝
-        // #172931 / 光标行中性灰 #242525 / 选区半透明蓝系另档）。两主题都「折叠/光标
-        // 行比选区更贴背景」。
+        // 语义不变式：亮/暗两主题光标行底色均与折叠行底色区分（暗 #172931 vs #242525、
+        // 亮 #E6EFF8 vs #DFEAF7）；选区半透明蓝系另档。两主题都「折叠/光标行比选区更贴背景」。
         assert_ne!(
             dark.editor_selection_bg, dark.editor_fold_bg,
             "暗：选区 ≠ 折叠"
@@ -1820,9 +1825,9 @@ mod tests {
             dark.editor_fold_bg, dark.editor_active_line_bg,
             "暗：折叠 ≠ 光标行（两色已区分）"
         );
-        assert_eq!(
+        assert_ne!(
             light.editor_active_line_bg, light.editor_fold_bg,
-            "亮：光标行=折叠行"
+            "亮：折叠 ≠ 光标行（两色已区分）"
         );
         // 同同档值随明暗分离（暗深 / 亮浅）。
         assert_ne!(
@@ -1861,27 +1866,51 @@ mod tests {
     }
 
     #[gpui::test]
-    fn word_hl_tokens_pinned_both_themes(_cx: &mut TestAppContext) {
-        // 单击/双击同词高亮 4 token：亮暗同值（暗系深色，用户四色精确 hex）、不透明、
-        // 「聚焦 ≠ peer」保证被点词与全文相同词可辨、双击(蓝) ≠ 单击(青灰)。
+    fn word_hl_tokens_light_dark_disjoint_values(_cx: &mut TestAppContext) {
+        // 单击/双击同词高亮 4 token：亮暗**分套**取值。亮 = 采 VS Code 默认
+        // editor.wordHighlight(Strong)Background——聚焦词 #0E639C 写访问蓝 25%、
+        // 其它同词 #575757 读访问灰 25%（半透明不遮字）；暗 = 原深色（不透明）。
+        // 判别式：把 light 值改回暗色 → 本测试红。
         let light = Theme::light().colors;
         let dark = Theme::dark().colors;
-        for (mode, cs) in [("light", &light), ("dark", &dark)] {
-            assert_eq!(cs.editor_word_hl_click_bg, rgb(0x253a42), "{mode} 单击聚焦");
-            assert_eq!(
-                cs.editor_word_hl_click_peer_bg,
-                rgb(0x182d36),
-                "{mode} 单击 peer"
-            );
-            assert_eq!(cs.editor_word_hl_dbl_bg, rgb(0x255f78), "{mode} 双击聚焦");
-            assert_eq!(
-                cs.editor_word_hl_dbl_peer_bg,
-                rgb(0x1e4352),
-                "{mode} 双击 peer"
-            );
-            assert_eq!(cs.editor_word_hl_click_bg.a, 1.0, "{mode} 单击聚焦不透明");
-            assert_eq!(cs.editor_word_hl_dbl_bg.a, 1.0, "{mode} 双击聚焦不透明");
-        }
+        // 亮主题分套取值（VS Code 默认 light 25% 半透明）。
+        assert_eq!(light.editor_word_hl_click_bg, rgba(0x0e639c40), "亮 单击聚焦");
+        assert_eq!(
+            light.editor_word_hl_click_peer_bg,
+            rgba(0x57575740),
+            "亮 单击 peer"
+        );
+        assert_eq!(light.editor_word_hl_dbl_bg, rgba(0x0e639c40), "亮 双击聚焦");
+        assert_eq!(
+            light.editor_word_hl_dbl_peer_bg,
+            rgba(0x57575740),
+            "亮 双击 peer"
+        );
+        // 暗主题分套取值（原深色，保持不动）。
+        assert_eq!(dark.editor_word_hl_click_bg, rgb(0x253a42), "暗 单击聚焦");
+        assert_eq!(
+            dark.editor_word_hl_click_peer_bg,
+            rgb(0x182d36),
+            "暗 单击 peer"
+        );
+        assert_eq!(dark.editor_word_hl_dbl_bg, rgb(0x255f78), "暗 双击聚焦");
+        assert_eq!(
+            dark.editor_word_hl_dbl_peer_bg,
+            rgb(0x1e4352),
+            "暗 双击 peer"
+        );
+        // 亮 = 25% 半透明（VS Code 同款，不遮下层装饰/文字）；暗保持不透明。
+        assert!(
+            (light.editor_word_hl_click_bg.a - 64.0 / 255.0).abs() < 1e-5,
+            "亮 单击聚焦 = VS Code 25% 半透明"
+        );
+        assert!(
+            (light.editor_word_hl_dbl_bg.a - 64.0 / 255.0).abs() < 1e-5,
+            "亮 双击聚焦 = VS Code 25% 半透明"
+        );
+        assert_eq!(dark.editor_word_hl_click_bg.a, 1.0, "暗 单击聚焦不透明");
+        assert_eq!(dark.editor_word_hl_dbl_bg.a, 1.0, "暗 双击聚焦不透明");
+        // 同档内「聚焦 ≠ peer」可辨（蓝 0E639C vs 灰 575757）。
         assert_ne!(
             light.editor_word_hl_click_bg, light.editor_word_hl_click_peer_bg,
             "单击：聚焦 ≠ peer"
@@ -1890,9 +1919,31 @@ mod tests {
             light.editor_word_hl_dbl_bg, light.editor_word_hl_dbl_peer_bg,
             "双击：聚焦 ≠ peer"
         );
-        assert_ne!(
+        // 双击与单击共用 VS Code 同套色（VS Code wordHighlight 与 selection 同源）。
+        assert_eq!(
             light.editor_word_hl_dbl_bg, light.editor_word_hl_click_bg,
-            "双击(蓝) ≠ 单击(青灰)"
+            "双击聚焦 == 单击聚焦（VS Code 同源蓝）"
+        );
+        assert_eq!(
+            light.editor_word_hl_dbl_peer_bg, light.editor_word_hl_click_peer_bg,
+            "双击 peer == 单击 peer（VS Code 同源灰）"
+        );
+        // 判别式：亮暗两套取值不再相等。
+        assert_ne!(
+            light.editor_word_hl_click_bg, dark.editor_word_hl_click_bg,
+            "亮暗单击聚焦分套"
+        );
+        assert_ne!(
+            light.editor_word_hl_click_peer_bg, dark.editor_word_hl_click_peer_bg,
+            "亮暗单击 peer 分套"
+        );
+        assert_ne!(
+            light.editor_word_hl_dbl_bg, dark.editor_word_hl_dbl_bg,
+            "亮暗双击聚焦分套"
+        );
+        assert_ne!(
+            light.editor_word_hl_dbl_peer_bg, dark.editor_word_hl_dbl_peer_bg,
+            "亮暗双击 peer 分套"
         );
     }
 

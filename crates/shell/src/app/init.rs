@@ -181,6 +181,8 @@ impl EditorApp {
             title_ctrl_fg_probe: std::rc::Rc::new(std::cell::RefCell::new(
                 TitleCtrlIconFg::default(),
             )),
+            linux_title_ctrl_probe: std::rc::Rc::new(std::cell::RefCell::new(None)),
+            linux_title_drag_probe: std::rc::Rc::new(std::cell::RefCell::new(None)),
             material_layer_cache: None,
             tab_bounds: Vec::new(),
             drag_ghost: None,
@@ -400,6 +402,11 @@ impl EditorApp {
             // 可在 headless 测试经 `simulate_close` 驱动断言（test_context 注释：无钩子时
             // `simulate_close` 恒返 false）；仅 `cx.on_app_quit`（真实会话落盘点）保留
             // `not(test)`。issue 语义：统一逐 tab 原生对话框；任一「取消」→ 阻止关窗。
+            //
+            // CPU/托盘部分（HWND 提取 + 图标）仅 Windows 有托盘能力；`should_close` 钩子
+            // 则**跨平台**注册（Windows 由 WM_CLOSE 驱动、Linux 由平台关窗请求驱动），
+            // 钩子体统一走 [`EditorApp::close_needs_no_confirm`]（托盘隐藏分支在方法内
+            // `#[cfg(windows)]`，Windows 语义逐字不变；Linux 无托盘 = 走确认/放行两分支）。
             #[cfg(windows)]
             {
                 use raw_window_handle::HasWindowHandle as _;
@@ -421,47 +428,60 @@ impl EditorApp {
                     // 标题栏）= icon-chameleon_64x64.ico 图标（tray::APP_ICO，与托盘共用）。
                     tray::set_window_icon();
                 });
-                let app_weak = app.own_weak.clone();
-                window.on_window_should_close(cx, move |window, cx| {
-                    if tray::should_close_to_tray() {
-                        tray::hide_main_window();
-                        false
-                    } else {
-                        // 真正关闭主窗口 = 应用即将退出。**先拦截未保存确认**：有「需
-                        // 确认 tab」（脏 / 未命名，口径同 `close_tab`）→ 返回 false
-                        // 保持窗口 + spawn 逐 tab 原生确认流；全部确认关闭后才
-                        // `tray::shutdown` + `cx.quit` 真正退出（绕 should_close）。
-                        // 无需确认 → 直接放行并先移除托盘图标（NIM_DELETE），杜绝
-                        // 「幽灵图标」残留：本平台最后窗口退出不走 on_app_quit（K9）。
-                        let Some(app) = app_weak.upgrade() else {
-                            tray::shutdown();
-                            return true;
-                        };
-                        if !app.read(cx).has_tabs_needing_confirm() {
-                            tray::shutdown();
-                            true
-                        } else if app.read(cx).window_close_pending {
-                            // 重入守卫：确认流已在途（用户连点 × / Alt+F4 复入）→
-                            // 仍返回 false 保持窗口、不重复 spawn 第二个确认流。
-                            false
-                        } else {
-                            // 置位守卫（headless 可断言）+ 同一个回调里 spawn 确认流；
-                            // 弹原生对话框的异步段全部在 spawn 的 AsyncWindowContext 里，
-                            // 本回调自身只同步返回 bool（WM_CLOSE 同步调用的协议要求）。
-                            let _ = app.update(cx, |a, _cx| a.window_close_pending = true);
-                            let app_handle = app.clone();
-                            window
-                                .spawn(cx, async move |cx| {
-                                    EditorApp::run_window_close_confirmation(cx, &app_handle).await;
-                                })
-                                .detach();
-                            false
-                        }
-                    }
-                });
             }
+            let app_weak = app.own_weak.clone();
+            window.on_window_should_close(cx, move |window, cx| {
+                // 真正关闭主窗口 = 应用即将退出。统一先走「共享关窗确认入口」：有「需
+                // 确认 tab」（脏 / 未命名，口径同 `close_tab`）→ 返回 false 保持窗口 +
+                // spawn 逐 tab 原生确认流；全部确认关闭后才 `tray::shutdown` + `cx.quit`
+                // 真正退出（绕 should_close）。无需确认 → 直接放行并先移除托盘图标
+                // （NIM_DELETE），杜绝「幽灵图标」残留：本平台最后窗口退出不走
+                // on_app_quit（K9）。实体已销毁 → 放行关闭。返回值：true=放行关窗。
+                let Some(app) = app_weak.upgrade() else {
+                    tray::shutdown();
+                    return true;
+                };
+                app.update(cx, |this, cx| this.close_needs_no_confirm(window, cx))
+            });
         }
         app
+    }
+
+    /// 共享关窗确认入口（`on_window_should_close` 钩子 / Linux Close 钮共用）：
+    /// 返回 `true` = 无需确认、调用方应真正关闭/退出；`false` = 已拦截（关到托盘）/
+    /// 确认流已在途（重入）或已 spawn（保持窗口）。
+    ///
+    /// 顺序镜像旧 `on_window_should_close` 钩子体，Windows 语义逐字不变：托盘隐藏分支在
+    /// `#[cfg(windows)]`（Linux 无托盘能力，`should_close_to_tray()` 恒 false）；无「需确认
+    /// tab」→ `tray::shutdown()` + 放行；确认流在途（连点 × / Alt+F4 复入）→ 保持窗口、
+    /// 不重复 spawn；否则置位重入守卫 + 以与旧钩子相同的姿势 spawn 逐 tab 确认流
+    /// （`cx.entity()` clone + `window.spawn` + `.detach()`），关窗确认内容
+    /// （`run_window_close_confirmation` / `has_tabs_needing_confirm`）本就跨平台。
+    pub(super) fn close_needs_no_confirm(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        #[cfg(windows)]
+        if tray::should_close_to_tray() {
+            tray::hide_main_window();
+            return false;
+        }
+        if !self.has_tabs_needing_confirm() {
+            tray::shutdown();
+            return true;
+        }
+        if self.window_close_pending {
+            return false;
+        }
+        self.window_close_pending = true;
+        let this = cx.entity();
+        window
+            .spawn(cx, async move |cx| {
+                EditorApp::run_window_close_confirmation(cx, &this).await;
+            })
+            .detach();
+        false
     }
 
     /// 把本窗口登记进全局 `EditorAppRegistry`（惰性清理已关闭窗口的失效项）。

@@ -8,9 +8,10 @@
 # 职责：
 #   1. 编译期供给：FFMPEG_DIR — 默认 = resources/ffmpeg/（slim 两层 include/lib 包，
 #      **编译/运行同源**，不依赖机器全局 env），在即用、缺则下载（`ffmpeg-slim-linux64.tar.gz`），
-#      下载失败**报错 exit 1**（编译没它过不了）；并把 `~/.profile` 中的「标记块」幂等指向它
-#      （新登录 shell / source ~/.profile 生效，裸 cargo build/run 也同源读到；
-#      逃生口 `VUICK_USE_ENV_FFMPEG_DIR=1` 且全局 FFMPEG_DIR 有效时不写、不覆盖）。
+#      下载失败**报错 exit 1**（编译没它过不了）；并把 `~/.profile` 与 `~/.bashrc` 中的
+#      「标记块」幂等指向它（新登录 shell / source ~/.profile 生效，交互 shell 经 ~/.bashrc
+#      也能读到——裸 cargo build/run 在任何 shell 形态下同源；逃生口
+#      `VUICK_USE_ENV_FFMPEG_DIR=1` 且全局 FFMPEG_DIR 有效时不写、不覆盖）。
 #   2. LIBCLANG_PATH（bindgen 的 libclang）：env 优先 → 探测 Linux 常见路径
 #      （/usr/lib/llvm-*/lib、/usr/lib/x86_64-linux-gnu 内找 libclang.so* / libclang-*.so*）
 #      → 仍无 → **免 sudo 自动装配**（apt-get download + dpkg-deb -x 到本地前缀，不 touch 系统）
@@ -33,7 +34,8 @@
 #      （pdfium.rs:104-116）；装配 = 确保 target/<profile>/bin/pdf/libpdfium.so 存在；
 #   ④ 资产名 = ffmpeg-slim-linux64.tar.gz + pdfium-linux64.tgz（Vuick-bins 的 Linux 资产）；
 #   ⑤ av*.so 随 bin/ffmpeg 进包，RUNPATH=$ORIGIN 自解析，不再需要 LD_LIBRARY_PATH；
-#   ⑥ 持久化目的地 = ~/.profile（非 bashrc，env 语义统一、登录 shell 生效；
+#   ⑥ 持久化目的地 = ~/.profile 与 ~/.bashrc 两处（交互 shell 不 source ~/.profile 却
+#      source ~/.bashrc，两边都写才能让裸 cargo build/run 在任何 shell 形态下同源读到；
 #      仅 FFMPEG_DIR/PKG_CONFIG_PATH 编译期 env 持久化，运行库不再持久化）；
 #   ⑦ libclang 免 sudo 装配（对应 run.ps1 的 winget 指引，新增）；
 #   ⑧ 下载三链沿用 curl 直连 / git http.proxy / wget 兜底（不依赖 curl 的 env 代理）。
@@ -56,9 +58,11 @@ set -euo pipefail
 # ---------- 可配置顶部 ----------
 MARKER_BEGIN='# >>> vuick run.sh env (auto-managed) begin'
 MARKER_END='# >>> vuick run.sh env (auto-managed) end'
-# libclang 免 sudo 装配固定后备版本（每版本装配 = libclang-${v}-dev + libclang1-${v} 两包：
-# dev 只是符号链接、真实 .so.1 在 libclang1-${v}，须合树才可解析；22.04 → 15；
-# 探测到「apt 源里最高 libclang-N-dev」则优先于本清单）
+# libclang 免 sudo 装配固定后备版本（每版本装配 = libclang-${v}-dev + libclang1-${v} +
+# libclang-common-${v}-dev 三包：dev 只是符号链接、真实 .so.1 在 libclang1-${v}，clang 内置头
+# （lib/clang/<ver>/include/*.h，bindgen 解析标准库必需，缺则报 limits.h not found）在
+# libclang-common-${v}-dev；三包须合树才可解析；22.04 → 15；探测到「apt 源里最高
+# libclang-N-dev」则优先于本清单）
 LIBCLANG_FALLBACK_VER=(15 14 13)
 
 # ---------- 日志 ----------
@@ -192,14 +196,17 @@ ensure_ffmpeg_cache() {
   return 1
 }
 
-# ---------- env 持久化（Linux 翻译）：~/.profile 标记块，幂等 ----------
+# ---------- env 持久化（Linux 翻译）：标记块幂等写入目标 shell 文件（~/.profile + ~/.bashrc） ----------
 persist_env_to_profile() {
-  # 非逃生路径：把两句 env（FFMPEG_DIR/PKG_CONFIG_PATH）以「标记块」幂等写入 ~/.profile：
+  # 非逃生路径：把两句 env（FFMPEG_DIR/PKG_CONFIG_PATH）以「标记块」幂等写入目标文件
+  # （第 2 参 = 目标文件路径，默认 ~/.profile；调用方对 ~/.profile 与 ~/.bashrc 各调一次——
+  # 交互 shell 不 source ~/.profile 却 source ~/.bashrc，两边都持久化才能让任何 shell 形态
+  # 下裸 cargo build/run 读到同一 FFMPEG_DIR，防 `rerun-if-env-changed=FFMPEG_DIR` 每次翻转重编）：
   #   已存在且 FFMPEG_DIR 指向同一路径、且块内不含旧 LD_LIBRARY_PATH 行 → 不写（幂等）；
   #   FFMPEG_DIR 路径不同、或块内仍残留 LD_LIBRARY_PATH → 覆盖整个 marker 块（重写清掉旧行）；
   #   无块 → 追加。逃生口路径不调用本函数。
   local target="$1"
-  local profile="${HOME}/.profile"
+  local prof="${2:-${HOME}/.profile}"
   local block cur tmp
   # 路径一律单引号包裹（防仓库根含空格/`$` 裂写；单引号在 unquoted heredoc 里是字面量，
   # $target 仍按脚本期展开）。仅持久化编译期 env（FFMPEG_DIR/PKG_CONFIG_PATH）；
@@ -211,19 +218,19 @@ export PKG_CONFIG_PATH='$target/lib/pkgconfig'
 ${MARKER_END}
 EOF
 )"
-  touch "$profile"
+  touch "$prof"
 
-  if grep -qF "$MARKER_BEGIN" "$profile"; then
+  if grep -qF "$MARKER_BEGIN" "$prof"; then
     # 提取块内当前 FFMPEG_DIR= 值（块范围由 marker 界定；管道任一环 SIGPIPE 都兜底；
     # 剥掉单引号后再比对，兼容旧版无引号块）。FFMPEG_DIR 相同但块内仍含旧 LD_LIBRARY_PATH
     # 行（须清除）时，也走整块重写分支，把旧 LD 行一并清掉。
-    cur="$( (sed -n "/${MARKER_BEGIN}/,/${MARKER_END}/p" "$profile" 2>/dev/null \
+    cur="$( (sed -n "/${MARKER_BEGIN}/,/${MARKER_END}/p" "$prof" 2>/dev/null \
           | sed -n 's/^export FFMPEG_DIR=//p' | head -n 1) || true )"
     cur="${cur#\'}"; cur="${cur%\'}"
     if [ -n "$cur" ] \
        && [ "$cur" = "$target" ] \
-       && ! { sed -n "/${MARKER_BEGIN}/,/${MARKER_END}/p" "$profile" 2>/dev/null | grep -q 'LD_LIBRARY_PATH'; }; then
-      log "[ok] ~/.profile 的 FFMPEG_DIR 已指向缓存（未改写）：$target"
+       && ! { sed -n "/${MARKER_BEGIN}/,/${MARKER_END}/p" "$prof" 2>/dev/null | grep -q 'LD_LIBRARY_PATH'; }; then
+      log "[ok] $prof 的 FFMPEG_DIR 已指向缓存（未改写）：$target"
       return 0
     fi
     # FFMPEG_DIR 路径不同 / 块内残留旧 LD_LIBRARY_PATH → 覆盖整个 marker 块（awk 拼接：
@@ -233,23 +240,23 @@ EOF
         index($0, begin) > 0 { inside = 1; print blk; next }
         index($0, end)   > 0 { inside = 0; next }
         inside == 0 { print }
-    ' "$profile" > "$tmp"; then
+    ' "$prof" > "$tmp"; then
       rm -f "$tmp"
-      die "改写 ~/.profile 失败"
+      die "改写 $prof 失败"
     fi
-    # 用 cat 写穿（~/.profile 可能是符号链接，mv 会替换链接本身；cat 重定向写穿到目标并保留
+    # 用 cat 写穿（目标文件可能是符号链接，mv 会替换链接本身；cat 重定向写穿到目标并保留
     # 原文件权限/inode）
-    if ! cat "$tmp" > "$profile"; then
+    if ! cat "$tmp" > "$prof"; then
       rm -f "$tmp"
-      die "写穿 ~/.profile 失败"
+      die "写穿 $prof 失败"
     fi
     rm -f "$tmp"
-    log "[env] ~/.profile 的 FFMPEG_DIR 改为：$target（原：${cur:-<未设置>}；新登录 shell 或 source ~/.profile 生效）"
+    log "[env] $prof 的 FFMPEG_DIR 改为：$target（原：${cur:-<未设置>}；新登录 shell 或新开交互 shell 生效）"
   else
     {
       printf '\n%s\n' "$block"
-    } >> "$profile"
-    log "[env] ~/.profile 已写入 FFMPEG_DIR=$target（含 PKG_CONFIG_PATH；新登录 shell 或 source ~/.profile 生效）"
+    } >> "$prof"
+    log "[env] $prof 已写入 FFMPEG_DIR=$target（含 PKG_CONFIG_PATH；新登录 shell 或新开交互 shell 生效）"
   fi
 }
 
@@ -290,9 +297,12 @@ fi
 export FFMPEG_DIR
 export PKG_CONFIG_PATH="$FFMPEG_DIR/lib/pkgconfig"
 
-# 非逃生路径 → 持久化到 ~/.profile（逃生口不写、不覆盖，尊重全局 env）
+# 非逃生路径 → 持久化到 ~/.profile 与 ~/.bashrc 两处（逃生口不写、不覆盖，尊重全局 env；
+# 交互 shell 不 source ~/.profile 却 source ~/.bashrc——两边都写才能让裸 cargo build/run
+# 在任何 shell 形态下读到同一 FFMPEG_DIR，防 `rerun-if-env-changed=FFMPEG_DIR` 每次翻转重编）
 if ! { [ "${VUICK_USE_ENV_FFMPEG_DIR:-}" = "1" ] && [ -n "${FFMPEG_DIR:-}" ] && [ -d "${FFMPEG_DIR:-}" ]; }; then
-  persist_env_to_profile "$FFMPEG_DIR"
+  persist_env_to_profile "$FFMPEG_DIR" "${HOME}/.profile"
+  persist_env_to_profile "$FFMPEG_DIR" "${HOME}/.bashrc"
 fi
 
 # ---------- libclang 工具函数 ----------
@@ -312,7 +322,7 @@ probe_libclang_dir() {
   # 探测 Linux 常见路径，输出含 libclang 的目录（首个命中）
   local d
   for d in /usr/lib/llvm-*/lib /usr/lib/x86_64-linux-gnu /usr/lib /usr/local/lib; do
-    if [ -d "$d" ] && libclang_found_in "$d"; then
+    if [ -d "$d" ] && libclang_found_in "$d" && clang_builtin_headers_in "$d"; then
       printf '%s' "$d"
       return 0
     fi
@@ -340,6 +350,16 @@ find_libclang_under() {
   return 1
 }
 
+clang_builtin_headers_in() {
+  # 树内是否含 clang 内置头（*/lib/clang/<ver>/include/stddef.h 等）——bindgen 解析标准库必需，
+  # 缺则报「limits.h not found」；libclang-common-N-dev 未合参会命中此判据判失败。兼容
+  # llvm-*/lib 与 /usr/lib 两种资源目录布局。
+  local base="$1"
+  [ -n "$base" ] || return 1
+  find "$base" \( -path '*/lib/clang/*/include/stddef.h' -o -path '*/clang/*/include/stddef.h' \) \
+      -print -quit 2>/dev/null | grep -q .
+}
+
 hint_libclang_llvm() {
   # 交付提示（不阻塞、不改判据/退出码）：对 LIBCLANG_PATH 目录里最终真实 libclang 文件跑一次
   # ldd，探测传递依赖是否缺 libLLVM（裸机 bindgen dlopen libclang 时 `libLLVM-*.so.1: cannot
@@ -364,17 +384,18 @@ hint_libclang_llvm() {
 }
 
 assemble_libclang() {
-  # 免 sudo 装配：对每个候选版本 N，同时 apt-get download libclang-N-dev + libclang1-N
-  # （真实 .so.1 所在包），dpkg-deb -x 解到同一前缀树，把「可解析」libclang.so* 的目录设为
-  # LIBCLANG_PATH。dev 的 libclang.so 是符号链接，真实 .so.1 在 libclang1-N：必须两包
-  # 合树，链接才可解析；libclang1 下载失败 / 合树不可解析 → 整候选判失败 → 继续下一候选；
-  # 全败 → 返回 1（调用方打印动态候选 apt 指引）。
+  # 免 sudo 装配：对每个候选版本 N，同时 apt-get download libclang-N-dev + libclang1-N +
+  # libclang-common-N-dev（真实 .so.1 在 libclang1-N、clang 内置头在 common 包），dpkg-deb -x
+  # 解到同一前缀树，把「可解析」libclang.so* 的目录设为 LIBCLANG_PATH。dev 的 libclang.so 是
+  # 符号链接，真实 .so.1 在 libclang1-N：必须合树，链接才可解析；libclang1/common 下载失败、
+  # 合树不可解析或缺内置头 → 整候选判失败 → 继续下一候选；全败 → 返回 1（调用方打印动态
+  # 候选 apt 指引）。
   local prefix="${VUICK_DEV_DIR:-$HOME/.vuick-dev}/libclang"
   local dir=""
   # 幂等 skip 也走「可解析」判据（find_libclang_under 用 -f 跟随符号链接）：坏产物（悬空链接）
   # 不会命中，二跑不会指向坏产物。
   dir="$(find_libclang_under "$prefix" || true)"
-  if [ -n "$dir" ]; then
+  if [ -n "$dir" ] && clang_builtin_headers_in "$prefix"; then
     export LIBCLANG_PATH="$dir"
     log "[ok] 免 sudo 装配的 libclang 已就位：$LIBCLANG_PATH"
     hint_libclang_llvm
@@ -391,12 +412,12 @@ assemble_libclang() {
     tt="${top#libclang-}"; tt="${tt%-dev}"
     vers+=("$tt")
     lc_suggest_dev="$top"; lc_suggest_clang="clang-$tt"; lc_suggest_num="$tt"
-    lc_suggest_lib1="libclang1-$tt"
+    lc_suggest_lib1="libclang1-$tt"; lc_suggest_common="libclang-common-$tt"
   else
     log "[libclang 装配] 未在 apt 源探测到 libclang-N-dev，走固定后备版本"
     vers+=("${LIBCLANG_FALLBACK_VER[@]}")
     lc_suggest_dev="libclang-15-dev"; lc_suggest_clang="clang-15"; lc_suggest_num="15"
-    lc_suggest_lib1="libclang1-15"
+    lc_suggest_lib1="libclang1-15"; lc_suggest_common="libclang-common-15-dev"
   fi
   local -a cand_vers=() tried=()
   local seen="" v=""
@@ -404,21 +425,23 @@ assemble_libclang() {
     case " $seen " in *" $v "*) continue ;; esac
     seen="$seen $v"; cand_vers+=("$v")
   done
-  for v in "${cand_vers[@]}"; do tried+=("libclang-${v}-dev+libclang1-${v}"); done
+  for v in "${cand_vers[@]}"; do tried+=("libclang-${v}-dev+libclang1-${v}+common"); done
   lc_tried_all="${tried[*]}"
 
   local dev_pkg lib_pkg work extracted deb
   for v in "${cand_vers[@]}"; do
-    dev_pkg="libclang-${v}-dev"; lib_pkg="libclang1-${v}"
-    log "[libclang 装配] 尝试 ${dev_pkg} + ${lib_pkg} → $prefix"
-    # 两包都必须在 apt 缓存、都下载成功；libclang1 失败 → 整候选判失败
-    if ! apt-cache show "$dev_pkg" >/dev/null 2>&1 || ! apt-cache show "$lib_pkg" >/dev/null 2>&1; then
-      log "  ${dev_pkg} 或 ${lib_pkg} 不在 apt 缓存，候选 $v 判失败"
+    dev_pkg="libclang-${v}-dev"; lib_pkg="libclang1-${v}"; common_pkg="libclang-common-${v}-dev"
+    log "[libclang 装配] 尝试 ${dev_pkg} + ${lib_pkg} + ${common_pkg} → $prefix"
+    # 三包都必须在 apt 缓存、都下载成功；common 缺 = 无 clang 内置头（bindgen 报 limits.h not
+    # found），整候选判失败
+    if ! apt-cache show "$dev_pkg" >/dev/null 2>&1 || ! apt-cache show "$lib_pkg" >/dev/null 2>&1 \
+        || ! apt-cache show "$common_pkg" >/dev/null 2>&1; then
+      log "  ${dev_pkg}/${lib_pkg}/${common_pkg} 不在 apt 缓存，候选 $v 判失败"
       continue
     fi
     work="$(mktemp -d)"
-    if ! (cd "$work" && apt-get download "$dev_pkg" "$lib_pkg" >/dev/null 2>&1); then
-      log "  ${dev_pkg}/${lib_pkg} 下载失败，候选 $v 判失败"
+    if ! (cd "$work" && apt-get download "$dev_pkg" "$lib_pkg" "$common_pkg" >/dev/null 2>&1); then
+      log "  ${dev_pkg}/${lib_pkg}/${common_pkg} 下载失败，候选 $v 判失败"
       rm -rf "$work"
       continue
     fi
@@ -441,6 +464,11 @@ assemble_libclang() {
       rm -rf "$work"
       continue
     fi
+    if ! clang_builtin_headers_in "$extracted"; then
+      log "  ${dev_pkg} 合树缺 clang 内置头（libclang-common-${v}-dev 未生效），候选 $v 判失败"
+      rm -rf "$work"
+      continue
+    fi
 
     # 装配：合树整份拷入持久前缀（保留 usr/... 相对布局，dev 的跨树符号链接才保持可达），
     # 再在 prefix 内复核可解析并定位 LIBCLANG_PATH 目录
@@ -450,6 +478,10 @@ assemble_libclang() {
     dir="$(find_libclang_under "$prefix" || true)"
     if [ -z "$dir" ]; then
       log "  $v 装配到 $prefix 后仍不可解析，候选判失败"
+      continue
+    fi
+    if ! clang_builtin_headers_in "$prefix"; then
+      log "  $v 装配到 $prefix 后缺 clang 内置头，候选判失败"
       continue
     fi
     export LIBCLANG_PATH="$dir"
@@ -475,8 +507,8 @@ else
     printf '\n'
     log "[错误] 未找到 libclang，bindgen 无法生成 FFmpeg 绑定。"
     log "       已尝试免 sudo 装配（${lc_tried_all:-libclang-15-dev+libclang1-15}）仍失败。请安装 LLVM："
-    log "         sudo apt-get install ${lc_suggest_dev:-libclang-15-dev} ${lc_suggest_lib1:-libclang1-15}"
-    log "         （dev 只是符号链接，真实 libclang .so.1 在 ${lc_suggest_lib1:-libclang1-15}；或 ${lc_suggest_clang:-clang-15}，按发行版选择）"
+    log "         sudo apt-get install ${lc_suggest_dev:-libclang-15-dev} ${lc_suggest_lib1:-libclang1-15} ${lc_suggest_common:-libclang-common-15-dev}"
+    log "         （dev 只是符号链接，真实 .so.1 在 ${lc_suggest_lib1:-libclang1-15}、clang 内置头在 ${lc_suggest_common:-libclang-common-15-dev}；或 ${lc_suggest_clang:-clang-15}，按发行版选择）"
     log "       安装后设 LIBCLANG_PATH（或重跑本脚本自动探测）："
     log "         export LIBCLANG_PATH=/usr/lib/llvm-${lc_suggest_num:-15}/lib   （含可解析 libclang.so 的目录）"
     exit 1
@@ -557,7 +589,7 @@ if [ "$skip_cargo" = 1 ]; then
   log '[SkipCargo] 供给完成，未跑 cargo。'
   printf '  FFMPEG_DIR    = %s\n' "$FFMPEG_DIR"
   printf '  LIBCLANG_PATH = %s\n' "${LIBCLANG_PATH:-<未设置>}"
-  printf '  装配所需：新登录 shell 或 source ~/.profile 后可裸 cargo build/run 同源生效。\n'
+  printf '  装配所需：新登录 shell / source ~/.profile 或新开交互 shell（~/.bashrc）后可裸 cargo build/run 同源生效。\n'
   exit 0
 fi
 
@@ -607,7 +639,8 @@ for p in "${profiles[@]}"; do
     *)       printf '         cargo run --profile %s\n' "$p" ;;
   esac
 done
-printf '\n  运行环境（两句 env，~/.profile 已持久化；新登录 shell 或 source ~/.profile 均生效）：\n'
+printf '\n  运行环境（两句 env，~/.profile 与 ~/.bashrc 均已持久化；新登录 shell / source
+  ~/.profile 或新开交互 shell 均生效）：\n'
 printf '    export FFMPEG_DIR=%s\n' "$FFMPEG_DIR"
 printf '    export PKG_CONFIG_PATH=%s/lib/pkgconfig\n' "$FFMPEG_DIR"
 exit 0

@@ -12,6 +12,7 @@ include!("tests/sidebar.rs");
 // windows 测试构建无钩子 → `simulate_close` 恒 false，用例必红，故整文件随钩子平台门控。
 #[cfg(windows)]
 include!("tests/close_window.rs");
+include!("tests/linux_title_bar.rs");
 include!("tests/preview.rs");
 include!("tests/scroll_sync.rs");
 include!("tests/tab_bar.rs");

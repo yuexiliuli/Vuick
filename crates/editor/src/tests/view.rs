@@ -983,7 +983,7 @@ fn folded_row_highlight_bg_tracks_fold_state(cx: &mut TestAppContext) {
 #[gpui::test]
 fn fold_row_bg_fainter_than_selection_bg_both_themes(cx: &mut TestAppContext) {
     // 选区底 = **半透明补偿色**（rgba 钉死 + 叠编辑区底复合验证 = 目标取色值）；
-    // 折叠/光标行底 = 不透明 token（暗 #172931/#242525、亮 #E6EFF8×2）。
+    // 折叠/光标行底 = 不透明 token（暗 #172931/#242525、亮 折叠 #E6EFF8 / 光标行 #DFEAF7）。
     // 「折叠/光标行比选区更贴背景」的亮度/luminance 语义按**选区复合目标色**比较
     // （半透明 fill 自身的 luminance 不代表实际观感——像素观感是 alpha×fill 叠底）。
     let (host, cx) = open(cx, "a\nb");
@@ -1037,18 +1037,17 @@ fn fold_row_bg_fainter_than_selection_bg_both_themes(cx: &mut TestAppContext) {
         };
     // 未初始化主题默认 Light：精确色值 + 半透明 + 复合目标验证。
     let (l_sel, l_fold, l_active) = read_bg(&host, cx);
-    assert_eq!(l_sel, gpui::rgba(0x619bd373).into(), "亮：选区底 = rgba(0x619BD373)");
+    assert_eq!(l_sel, gpui::rgba(0xadd6ffb3).into(), "亮：选区底 = rgba(0xADD6FFB3)");
     assert!(l_sel.a < 1.0, "亮：选区底应半透明（竖线穿选区透出）");
     assert_eq!(l_fold, gpui::rgb(0xe6eff8).into(), "亮：折叠底 = #E6EFF8");
-    assert_eq!(
-        l_active, l_fold,
-        "亮：光标行底 = 折叠行底（#E6EFF8 同色）"
-    );
-    // 亮：rgba(0x619BD373) 叠 #FFFFFF 应复合出目标 #B8D2EB=(184,210,235)。
+    assert_eq!(l_active, gpui::rgb(0xdfeaf7).into(), "亮：光标行底 = #DFEAF7");
+    assert_ne!(l_active, l_fold, "亮：光标行 ≠ 折叠行（两色已区分）");
+    // 亮：rgba(0xADD6FFB3) 叠 #FFFFFF 应复合出目标 #C5E2FF=(197,226,255)。
+    // α=179/255≈0.702：R=173*0.702+255*0.298≈197，G=214*0.702+255*0.298≈226，B=255。
     let (lr, lg, lb) = composite_rgb(&l_sel, &gpui::rgb(0xffffff).into());
     assert!(
-        near(lr, 184.0 / 255.0) && near(lg, 210.0 / 255.0) && near(lb, 235.0 / 255.0),
-        "亮：半透明选区复合应=#B8D2EB（{lr}/{lg}/{lb}）"
+        near(lr, 197.0 / 255.0) && near(lg, 226.0 / 255.0) && near(lb, 255.0 / 255.0),
+        "亮：半透明选区复合应=#C5E2FF（{lr}/{lg}/{lb}）"
     );
     assert_fainter_than_sel(&l_sel, &l_fold, &gpui::rgb(0xffffff).into(), "亮底折叠");
     // 切暗 → 重渲染后读回：精确色值 + 半透明 + 复合目标验证（暗色光标行 ≠ 折叠行）。
@@ -2835,11 +2834,31 @@ fn word_hl_rows(
     })
 }
 
+/// 当前全局主题的同词高亮四色 `(click_bg, click_peer_bg, dbl_bg, dbl_peer_bg)`——与
+/// `refresh_metrics`（layout.rs）同源 `Theme::global(cx).colors.editor_word_hl_*`。
+/// **期望值禁硬编码 hex**：字面值由 theme.rs 的 pin 测试兜底，此处行为测试只断言「该
+/// 段带正确主题 token 底色」（撤 word 层渲染 → 红；将来换主题色这类断言仍绿）。
+fn word_hl_theme_colors(
+    cx: &mut VisualTestContext,
+) -> (gpui::Hsla, gpui::Hsla, gpui::Hsla, gpui::Hsla) {
+    cx.update(|_, cx| {
+        let c = ui::theme::Theme::global(cx).colors;
+        (
+            c.editor_word_hl_click_bg.into(),
+            c.editor_word_hl_click_peer_bg.into(),
+            c.editor_word_hl_dbl_bg.into(),
+            c.editor_word_hl_dbl_peer_bg.into(),
+        )
+    })
+}
+
 #[gpui::test]
 fn word_hl_single_click_paints_focus_and_peers(cx: &mut TestAppContext) {
     // 文内重复词（ASCII 标识符 + 中文连串混排特征）：单击行 0 第二个「foo」中部（字节
-    // 9）→ 聚焦词 [8,11) 底色 #253a42、全文其它「foo」（行 0 [0,3) / 行 1 [4,7)）底色
-    // #182d36、非该词（bar/qux）无底。精确 hex 直接由用户四色表推导（K143）。
+    // 9）→ 聚焦词 [8,11) 底色 = 主题 `editor_word_hl_click_bg`、全文其它「foo」（行 0
+    // [0,3) / 行 1 [4,7)）底色 = 主题 `editor_word_hl_click_peer_bg`、非该词（bar/qux）
+    // 无底。期望 = 当前全局主题 token（Single 坍缩分支 focus/peer 整词，rows.rs
+    // `row_word_layers`；字面值见 theme.rs pin 测试，不硬编码 hex）。
     let text = "foo bar foo\nbaz foo qux";
     let (host, cx) = open(cx, text);
     focus(&host, cx);
@@ -2852,16 +2871,15 @@ fn word_hl_single_click_paints_focus_and_peers(cx: &mut TestAppContext) {
     simulate_multi_click(&mut *cx, point(x, y), 1);
     settle(cx);
     let rows = word_hl_rows(&host, cx, 0, 1);
-    let focus_c: gpui::Hsla = gpui::rgb(0x253a42).into();
-    let peer_c: gpui::Hsla = gpui::rgb(0x182d36).into();
+    let (focus_c, peer_c, _dbl_bg, _dbl_peer_bg) = word_hl_theme_colors(cx);
     let r0 = &rows[0].1;
     assert!(
         r0.iter().any(|(r, s)| r.start == 8 && r.end == 11 && s.background_color == Some(focus_c)),
-        "聚焦词 [8,11) 应带 #253a42 底: {r0:?}"
+        "聚焦词 [8,11) 应带 主题 click_bg 底: {r0:?}"
     );
     assert!(
         r0.iter().any(|(r, s)| r.start == 0 && r.end == 3 && s.background_color == Some(peer_c)),
-        "同行同词 [0,3) 应带 peer #182d36: {r0:?}"
+        "同行同词 [0,3) 应带 主题 click_peer_bg: {r0:?}"
     );
     assert!(
         !r0.iter().any(|(r, _)| r.start == 4 && r.end == 7),
@@ -2881,11 +2899,12 @@ fn word_hl_single_click_paints_focus_and_peers(cx: &mut TestAppContext) {
 #[gpui::test]
 fn word_hl_double_click_selection_visible_peers_remain(cx: &mut TestAppContext) {
     // 2026-12-08 用户三连决策：双击 = 选整词 → 片段=整词 → 锚词整词选区色（2 档，merge
-    // 选区路径上色，word 层跳过该片段）、其它相同词整词 1 档 #253a42（片段=整词）。pin
-    // （Double）仍钉住，选区仍是真选区 [0,3)（可复制/撤销语义不变）。统一三档模型下
-    // 颜色**不随 mode**——Double 变休眠引用但 enum/token 保留。
-    // 判别式（K201/K173）：回本轮前实现（非空选区恒渲染、peer 整词 Double peer #1e4352）
-    // → [4,7) 非 #253a42 → 红；回更早「非空选区隐藏 word 层」→ [4,7) 无段 → 红。
+    // 选区路径上色，word 层跳过该片段）、其它相同词整词 1 档 = 主题
+    // `editor_word_hl_click_bg`（片段=整词；非空选区三档分支 1 档用 click_bg，不随
+    // mode，rows.rs `row_word_layers`）。pin（Double）仍钉住，选区仍是真选区 [0,3)
+    // （可复制/撤销语义不变）。
+    // 判别式（K201/K173）：回本轮前实现（非空选区恒渲染、peer 整词 Double peer
+    // #1e4352）→ [4,7) 非 click_bg → 红；回更早「非空选区隐藏 word 层」→ [4,7) 无段 → 红。
     let text = "foo foo";
     let (host, cx) = open(cx, text);
     focus(&host, cx);
@@ -2907,10 +2926,10 @@ fn word_hl_double_click_selection_visible_peers_remain(cx: &mut TestAppContext) 
     let sel = editor_selection(&host, cx);
     assert_eq!(sel.range(), 0..3, "双击选区仍是 [0,3)");
     // 渲染三档（双击=选整词 → 片段=整词）：[0,3) = 主题选区色（2 档，merge 选区路径
-    // 上色，word 层跳过锚词整词）；同行其它相同词 [4,7) = 1 档 #253a42（片段=整词）。
+    // 上色，word 层跳过锚词整词）；同行其它相同词 [4,7) = 1 档 click_bg（片段=整词）。
     let rows = word_hl_rows(&host, cx, 0, 0);
     let sel_bg: gpui::Hsla = cx.update(|_, cx| host.read(cx).ed.read(cx).test_sel_and_fold_bg().0);
-    let t1_c: gpui::Hsla = gpui::rgb(0x253a42).into();
+    let (t1_c, _base0, _dbl_bg, _dbl_peer_bg) = word_hl_theme_colors(cx);
     let r0 = &rows[0].1;
     assert!(
         r0.iter().any(|(r, s)| r.start == 0 && r.end == 3 && s.background_color == Some(sel_bg)),
@@ -2918,21 +2937,22 @@ fn word_hl_double_click_selection_visible_peers_remain(cx: &mut TestAppContext) 
     );
     assert!(
         r0.iter().any(|(r, s)| r.start == 4 && r.end == 7 && s.background_color == Some(t1_c)),
-        "同行其它相同词 [4,7) 应带 1 档 #253a42（整词=片段整词）: {r0:?}"
+        "同行其它相同词 [4,7) 应带 1 档 click_bg（整词=片段整词）: {r0:?}"
     );
 }
 
 #[gpui::test]
 fn word_hl_drag_partial_selection_keeps_partial_highlight(cx: &mut TestAppContext) {
     // 2026-12-08 用户三连决策：**片段定位 = 词内相对位置镜像**——锚词里选中 x..y 字节，
-    // 其它相同词亮各自 x..y 字节；**三档颜色统一一套** = 0 档整词基础 click_peer #182D36、
-    // 1 档其它词选中片段 click #253A42、2 档锚词选中片段选区色（merge 选区路径上色，
-    // word 层跳过该片段）；单击/双击不再细分。拖选首 foo [1,3) 的行 0 期望段：
-    // [0,1)==#182D36（0 档锚前缀）、[1,3)==选区色（2 档）、[4,5)==#182D36（0 档 peer
-    // 前缀）、[5,7)==#253A42（1 档 peer 片段「oo」）、bar [8,11) 无段。
-    // 判别式（K201/K173）：回本轮前实现（无选区三档分支，锚词整词 #253a42 / peer 整词
-    // #182d36）→ [0,1) 非 #182d36 / 无独立 [5,7) #253a42 → 红；回更早「word 后置盖
-    // 选区底」→ [1,3) 被 #253a42 盖住 → sel_bg 断言红。
+    // 其它相同词亮各自 x..y 字节；**三档颜色统一一套**（非空选区三档分支，rows.rs
+    // `row_word_layers`） = 0 档整词基础 = 主题 `editor_word_hl_click_peer_bg`、1 档其它
+    // 词选中片段 = 主题 `editor_word_hl_click_bg`、2 档锚词选中片段选区色（merge 选区
+    // 路径上色，word 层跳过该片段）；单击/双击不再细分。拖选首 foo [1,3) 的行 0 期望段：
+    // [0,1)==click_peer_bg（0 档锚前缀）、[1,3)==选区色（2 档）、[4,5)==click_peer_bg
+    // （0 档 peer 前缀）、[5,7)==click_bg（1 档 peer 片段「oo」）、bar [8,11) 无段。
+    // 判别式（K201/K173）：回本轮前实现（无选区三档分支，锚词整词 click_bg / peer 整词
+    // click_peer_bg）→ [0,1) 非 click_peer_bg / 无独立 [5,7) click_bg → 红；回更早「word
+    // 后置盖选区底」→ [1,3) 被 click_bg 盖住 → sel_bg 断言红。
     let text = "foo foo bar";
     let (host, cx) = open(cx, text);
     focus(&host, cx);
@@ -2958,8 +2978,7 @@ fn word_hl_drag_partial_selection_keeps_partial_highlight(cx: &mut TestAppContex
     // 渲染三档（用户三连决策）：行 0 段——[0,1)=0 档锚前缀、[1,3)=2 档选区色、[4,5)=
     // 0 档 peer 前缀、[5,7)=1 档 peer 片段（词内相对镜像）；bar [8,11) 无任何段。
     let rows = word_hl_rows(&host, cx, 0, 0);
-    let t0_c: gpui::Hsla = gpui::rgb(0x182d36).into();
-    let t1_c: gpui::Hsla = gpui::rgb(0x253a42).into();
+    let (t1_c, t0_c, _dbl_bg, _dbl_peer_bg) = word_hl_theme_colors(cx);
     let r0 = &rows[0].1;
     let sel_bg: gpui::Hsla = cx.update(|_, cx| host.read(cx).ed.read(cx).test_sel_and_fold_bg().0);
     assert!(
@@ -2968,15 +2987,15 @@ fn word_hl_drag_partial_selection_keeps_partial_highlight(cx: &mut TestAppContex
     );
     assert!(
         r0.iter().any(|(r, s)| r.start == 0 && r.end == 1 && s.background_color == Some(t0_c)),
-        "锚词未选中前缀 [0,1) 应带 0 档基础 #182d36: {r0:?}"
+        "锚词未选中前缀 [0,1) 应带 0 档基础 click_peer_bg: {r0:?}"
     );
     assert!(
         r0.iter().any(|(r, s)| r.start == 4 && r.end == 5 && s.background_color == Some(t0_c)),
-        "peer 词未选中前缀 [4,5) 应带 0 档基础 #182d36: {r0:?}"
+        "peer 词未选中前缀 [4,5) 应带 0 档基础 click_peer_bg: {r0:?}"
     );
     assert!(
         r0.iter().any(|(r, s)| r.start == 5 && r.end == 7 && s.background_color == Some(t1_c)),
-        "peer 词镜像片段 [5,7) 应带 1 档 #253a42: {r0:?}"
+        "peer 词镜像片段 [5,7) 应带 1 档 click_bg: {r0:?}"
     );
     assert!(
         !r0.iter().any(|(r, _)| r.start == 8 && r.end == 11),
@@ -3017,7 +3036,7 @@ fn word_hl_pinned_until_next_click(cx: &mut TestAppContext) {
         cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_focus()).is_none(),
         "点孤立空白应清除钉"
     );
-    let focus_c: gpui::Hsla = gpui::rgb(0x253a42).into();
+    let (focus_c, _peer_c, _dbl_bg, _dbl_peer_bg) = word_hl_theme_colors(cx);
     let rows_blank = word_hl_rows(&host, cx, 0, 0);
     assert!(
         !rows_blank[0].1
@@ -3069,14 +3088,11 @@ fn word_hl_triple_click_clears(cx: &mut TestAppContext) {
         (ed.test_word_hl_focus(), ed.test_word_hl_mode())
     });
     assert_eq!(wl, (None, None), "三击后应清钉（无 focus/无 mode）");
-    // 渲染层：不得再有任何 word 色（单击/双击/peer 四色都不该出现）。
+    // 渲染层：不得再有任何 word 色（单击/双击/peer 四色都不该出现）——四色全部读
+    // 当前主题 token，亮暗随主题（字面值见 theme.rs pin 测试，不硬编码 hex）。
     let rows = word_hl_rows(&host, cx, 0, 0);
-    let singles = [
-        gpui::rgb(0x253a42).into(),
-        gpui::rgb(0x182d36).into(),
-        gpui::rgb(0x255f78).into(),
-        gpui::rgb(0x1e4352).into(),
-    ];
+    let (cb, cpb, db, dpb) = word_hl_theme_colors(cx);
+    let singles = [cb, cpb, db, dpb];
     assert!(
         !rows[0]
             .1
@@ -3121,8 +3137,7 @@ fn word_hl_visible_region_only(cx: &mut TestAppContext) {
     let _ = cx.refresh();
     cx.run_until_parked();
 
-    let focus_c: gpui::Hsla = gpui::rgb(0x253a42).into();
-    let peer_c: gpui::Hsla = gpui::rgb(0x182d36).into();
+    let (focus_c, peer_c, _dbl_bg, _dbl_peer_bg) = word_hl_theme_colors(cx);
     assert_eq!(
         cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_focus()),
         Some(top_foo),
@@ -3135,14 +3150,14 @@ fn word_hl_visible_region_only(cx: &mut TestAppContext) {
         rows[0].1
             .iter()
             .any(|(r, s)| *r == (0..3) && s.background_color == Some(focus_c)),
-        "顶部聚焦词应 #253a42: {:?}",
+        "顶部聚焦词应 click_bg 底: {:?}",
         rows[0].1
     );
     assert!(
         rows[2].1
             .iter()
             .any(|(r, s)| *r == (5..8) && s.background_color == Some(peer_c)),
-        "可见区其它同词应 peer #182d36: {:?}",
+        "可见区其它同词应 click_peer_bg 底: {:?}",
         rows[2].1
     );
 
@@ -3189,8 +3204,7 @@ fn word_hl_uses_word_boundary_for_cjk_and_underscore(cx: &mut TestAppContext) {
     let wl = cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_focus());
     assert_eq!(wl, Some(0..6), "CJK 连串应整串成词 [0,6)");
     let rows = word_hl_rows(&host, cx, 0, 0);
-    let focus_c: gpui::Hsla = gpui::rgb(0x253a42).into();
-    let peer_c: gpui::Hsla = gpui::rgb(0x182d36).into();
+    let (focus_c, peer_c, _dbl_bg, _dbl_peer_bg) = word_hl_theme_colors(cx);
     let r0 = &rows[0].1;
     assert!(
         r0.iter().any(|(r, s)| r.start == 0 && r.end == 6 && s.background_color == Some(focus_c)),

@@ -77,6 +77,23 @@ fn extract_zed_rev(text: &str) -> Option<String> {
 fn main() {
     let root = repo_root();
 
+    // 构建脚本自身重跑口径：显式声明依赖文件，禁 cargo 对包目录全文件做 mtime 哈希判脏
+    // ——VM/共享盘/粗粒度 mtime 下漂移即重跑 → shell 每次重编。声明：本脚本 / 仓库根
+    // Cargo.lock / vendor gpui Cargo.toml（即本脚本手动 read 的两个文件）/ RUSTC env 变化。
+    // TARGET 与 CARGO_* 已由 cargo 自动跟踪。`.git/HEAD` 仅当存在（git 工作树）才声明——
+    // cargo 对不存在路径恒判脏。
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed={}", root.join("Cargo.lock").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        root.join("vendor/zed/crates/gpui/Cargo.toml").display()
+    );
+    let git_head = root.join(".git/HEAD");
+    if git_head.exists() {
+        println!("cargo:rerun-if-changed={}", git_head.display());
+    }
+    println!("cargo:rerun-if-env-changed=RUSTC");
+
     // VUICK_GIT_SHA：`git -C <root> rev-parse --short HEAD`；失败 → 空串（消费方显示
     // unknown）。
     let git_sha = {

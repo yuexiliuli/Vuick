@@ -276,6 +276,17 @@ pub struct EditorApp {
     /// 每帧新建 `Rc<RefCell>` 的分配噪音（标题栏每帧重建 ×3）。渲染路径与原先相同：
     /// 闭包写入 → 构建后按当前 kind 合并进 `last_title_ctrl_fg`。
     pub(crate) title_ctrl_fg_probe: std::rc::Rc<std::cell::RefCell<TitleCtrlIconFg>>,
+    /// Linux 自绘标题栏·窗口控制钮点击探针（仅测试可读）：minimize/maximize 按钮点击在
+    /// `cfg!(test)` 构建写被点 kind 到探针而非真调平台（test platform `minimize`/`zoom`
+    /// 是 `unimplemented!()`）；生产路径按 `cfg!(target_os="linux")` 调真实平台动作。
+    /// Close 不进探针（走真实关窗确认流，跨平台 headless 可测）。
+    pub(crate) linux_title_ctrl_probe: std::rc::Rc<std::cell::RefCell<Option<WinCtrlKind>>>,
+    /// Linux 自绘标题栏·拖拽 armed 态探针（仅测试可读）：持有 `#title-drag` 区 keyed
+    /// 拖拽 armed 状态的**实时句柄**（`use_keyed_state(ElementId::from("title-drag-move"))`
+    /// 返回的 `Entity<bool>`，由 chrome.rs 渲染期镜像）。拖拽状态机（down→armed /
+    /// up·out→unarmed / move→消费并移窗）本体在 keyed 态，不放 EditorApp 字段；此处仅
+    /// 测试可读句柄，headless 断言 armed 翻转。`None` = 标题栏尚未渲染。
+    pub(crate) linux_title_drag_probe: std::rc::Rc<std::cell::RefCell<Option<gpui::Entity<bool>>>>,
     /// Mica 材质层缓存：`(高度桶, dark_mode)` → 已算好的 64 段材质带（`Rc` 共享）。
     /// 根渲染每帧调 `render_material_layer`，桶/主题不变时只 clone `Rc` 复用段数组、
     /// 由 `MaterialLayer` 元素直接画 64 个 quad——不再每帧重建 64 个 band Div；

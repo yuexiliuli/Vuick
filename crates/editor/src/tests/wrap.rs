@@ -1300,11 +1300,13 @@ fn word_hl_wrap_line_memo_reuses_segment_scans(cx: &mut gpui::TestAppContext) {
         delta >= segs.saturating_sub(1) as u64,
         "wrap 同一逻辑行 N 段应命中 N-1 次（第 1 段扫、后段复用 memo），delta={delta} segs={segs}"
     );
-    // 语义抽查：聚焦词（行 0 首 "word"）仍以聚焦色出现在第 0 段。
-    let focus_c: gpui::Hsla = gpui::rgb(0x253a42).into();
+    // 语义抽查：聚焦词（行 0 首 "word"）仍以聚焦色出现在第 0 段（Single 坍缩分支聚焦词
+    // = 主题 `editor_word_hl_click_bg`，rows.rs `row_word_layers`；wrap 每段复用同一行扫描，
+    // 颜色不因分段改变。期望 = 当前全局主题 token，字面值见 theme.rs pin 测试）。
+    let (focus_c, _peer_c, _dbl_bg, _dbl_peer_bg) = word_hl_theme_colors(cx);
     assert!(
         _rows[0].1.iter().any(|(r, s)| *r == (0..4) && s.background_color == Some(focus_c)),
-        "wrap 第 0 段聚焦词应 #253a42: {:?}",
+        "wrap 第 0 段聚焦词应 click_bg 底: {:?}",
         _rows[0].1
     );
 }

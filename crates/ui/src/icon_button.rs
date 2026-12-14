@@ -16,10 +16,15 @@
 //! 裸键读取/写入同一 keyed 态，探针会断。）
 //!
 //! # gpui 语义注意（on_mouse_down ↔ on_click）
-//! 元素注册 `on_mouse_down(Left)`（如 `.pressed(...)` 内部压住态接线）后，gpui 的
-//! `on_click` 鼠标点击合成会被压制（手搓 div 同证，非本组件缺陷）。因此 `.pressed()`
-//! 与 `.on_click()` **不要在同一按钮上并用**——与旧调用点分工一致：标题钮 pressed 无
-//! click（A/C），侧栏开关/圆角钮 click/down 无 pressed（B/I）。
+//! 本 fork 的 gpui 中 `on_click` 鼠标点击合成**不依赖调用方是否注册 `on_mouse_down`**
+//! （div.rs `pending_mouse_down` 由元素级合成监听器无条件记录、mouse_up 时统一放行
+//! click_listeners，判定不含 on_mouse_down）。但**带 `hover_fill` 弹簧包装 + `pressed`
+//! 的钮上 `on_click` 不再触发**（headless A/B 实证：撤掉 `hover_fill` 即恢复；纯 hover
+//! 无 pressed、或无 hover 无 pressed 形态下 `on_click` 可用）。故标题钮
+//! （`hover_fill` + `pressed` + `native`）的 Linux 动作落地走 **`.on_mouse_down`**
+//! （按下即动作，见 chrome.rs `title_ctrl_button`）；侧栏开关走 on_mouse_down / 圆角钮
+//! 走 on_click（均无 pressed）；`.pressed` 与 `.on_click` 并用只在**无 `hover_fill`
+//! 弹簧包装**的形态下成立。
 
 use std::rc::Rc;
 
@@ -374,10 +379,12 @@ mod tests {
 
     #[gpui::test]
     fn click_fires_on_click(cx: &mut TestAppContext) {
-        // 注：gpui 语义——元素挂 `on_mouse_down(Left)` 后 `on_click` 合成被压制
-        // （手搓 div 同证）。故 on_click 在**无 pressed** 路径上验证（对应 shell 侧栏开关 /
-        // music 圆角钮形态）；pressed keyed 态另由 pressed 测试覆盖。真实调用点亦如此
-        // 分工（A/C：pressed 无 click；B/I：click/down 无 pressed）。
+        // 本 fork gpui 语义：`on_click` 合成不查调用方是否挂 `on_mouse_down`（div.rs
+        // pending_mouse_down 无条件记录）。本用例锁「纯 hover_fill（无 pressed）形态下
+        // on_click 仍触发」——shell Linux 标题栏三钮因 hover_fill+pressed 组合使
+        // on_click 不触发（headless 实测），改用 on_mouse_down，见 chrome.rs
+        // `title_ctrl_button`；其前置（on_mouse_down 在 hover+pressed+native 上必达）
+        // 由 shell `canary_mouse_down_fires_with_hover_fill` 覆盖。
         let (cx, state) = harness(cx, None);
         let btn = cx
             .debug_bounds("test-icon-btn")

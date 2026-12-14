@@ -369,8 +369,11 @@ impl EditorApp {
     }
 
     /// 构建单个窗口控制钮（最小化/最大化/关闭共用）：
-    /// - 点击/双击/键盘语义由平台原生处理（`window_control_area` → WM_NCHITTEST 返回
-    ///   HTMINBUTTON / HTMAXBUTTON / HTCLOSE，系统完成动作，应用层不重复处理）；
+    /// - Windows：点击/双击/键盘语义由平台原生处理（`window_control_area` → WM_NCHITTEST
+    ///   返回 HTMINBUTTON / HTMAXBUTTON / HTCLOSE，系统完成动作，应用层不重复处理）；
+    /// - Linux（+ 测试构建）：gpui Linux 后端 `window_control_area` 无平台动作 → 应用层
+    ///   on_click 接管（minimize/zoom/Close 确认流；测试构建 Min/Max 写探针），
+    ///   `.native(area)` 原样保留（对 Windows 原生流程无影响、Linux 上是 inert 标注）；
     /// - hover 背景淡入（P2-10 统一 spring，关闭钮红、其余灰）；
     /// - 按压底色 keyed「press」（P1-7 `pressed_fill` / 关闭钮 `close_pressed`），按下/
     ///   松开/移出三事件翻转 + `cx.notify(view_id)`（等效旧 CSS `.active` 的「按下即换底、
@@ -399,7 +402,7 @@ impl EditorApp {
         // `last_title_ctrl_fg`。
         let probe = self.title_ctrl_fg_probe.clone();
         let pb = probe.clone();
-        let el = ui::icon_button(kind.id(), icon)
+        let mut el = ui::icon_button(kind.id(), icon)
             .wh(40., 32.)
             .icon_size(14.)
             .icon_color_for(move |hovered, pressed| {
@@ -414,8 +417,61 @@ impl EditorApp {
             })
             .hover_fill(Some(kind.hover_bg(c)))
             .pressed(Some(kind.active_bg(c)))
-            .native(kind.area())
-            .build(window, cx);
+            .native(kind.area());
+        // Linux 自绘标题栏：gpui Linux 后端的 `on_hit_test_window_control` 是空壳 →
+        // `window_control_area` 在 Linux 无平台动作，三钮动作在此应用层实现（照 zed
+        // platform_title_bar 的 `minimize_window`/`zoom_window`/Close 语义）。
+        // **用 `on_mouse_down` 而非 `on_click`**：`ui::icon_button` 带 `hover_fill`
+        // （`hoverable` → `with_spring` 弹簧包装）时，本引擎的鼠标点击合成在弹簧包装
+        // 元素的 paint 链上不触发 `on_click`（headless 实测：移除 hover_fill 即恢复；
+        // 移除 pressed 不减），而 `on_mouse_down` 始终可达（hover/pressed 态已由既有
+        // 测试证达）——故动作在按下（`click_count==1`）触发，等价「点按按钮」。注：
+        // click_count==2（双击第二击）跳过，防最小化/最大化被双击双触发。
+        // **Windows/macOS 不受影响**：运行时 `cfg!(target_os="linux")=false` 不触发任何
+        // 平台调用；原生命中区截走客户端点击，应用层收不到（零干扰）。测试构建 Min/Max
+        // 写探针（test platform `minimize`/`zoom` 是 `unimplemented!()`）；Close 走真实
+        // 关窗确认流（`close_needs_no_confirm`，跨平台 headless 可测）。
+        let ctrl_probe = self.linux_title_ctrl_probe.clone();
+        el = el.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(
+                move |this: &mut EditorApp,
+                      ev: &gpui::MouseDownEvent,
+                      window: &mut Window,
+                      cx: &mut Context<Self>| {
+                    if ev.click_count != 1 {
+                        return;
+                    }
+                    match kind {
+                        WinCtrlKind::Minimize => {
+                            if cfg!(test) {
+                                *ctrl_probe.borrow_mut() = Some(kind);
+                            } else if cfg!(target_os = "linux") {
+                                window.minimize_window();
+                            }
+                        }
+                        WinCtrlKind::Maximize => {
+                            if cfg!(test) {
+                                *ctrl_probe.borrow_mut() = Some(kind);
+                            } else if cfg!(target_os = "linux") {
+                                window.zoom_window();
+                            }
+                        }
+                        WinCtrlKind::Close => {
+                            // Linux 自绘标题栏（+ 测试构建）由应用层驱动关窗确认：
+                            // 无需确认 → 真正退出；确认流已在途/已 spawn → 保持窗口。
+                            // Windows 运行时不干预（原生 HTCLOSE 处理；此处恒跳过）。
+                            if cfg!(test) || cfg!(target_os = "linux") {
+                                if this.close_needs_no_confirm(window, cx) {
+                                    cx.quit();
+                                }
+                            }
+                        }
+                    }
+                },
+            ),
+        );
+        let el = el.build(window, cx);
         // 测试可读：按「当前 kind」把解析出的前景色合并写进 `last_title_ctrl_fg`——
         // 三钮每次只覆盖自己那一字段，保持其余字段（首帧三钮在各自 render 落盘）。
         let cur = *probe.borrow();
@@ -433,10 +489,14 @@ impl EditorApp {
     /// 右侧为最小化 / 最大化 / 关闭按钮。
     ///
     /// 标题栏底边绘一条通宽发丝线（`bar_border`），分隔下方侧栏/选项卡栏内容区。
-    /// 拖拽与窗口控制全部交给平台原生处理：各元素标上
-    /// [`gpui::WindowControlArea`]，GPUI 在 WM_NCHITTEST 里返回对应
-    /// HTCAPTION / HTMINMAXBUTTON，由系统完成移动（贴边吸附）、
-    /// 最小化、最大化（含双击标题栏切换）与关闭。
+    /// 交互双轨：
+    /// - **Windows**：拖拽与窗口控制交给平台原生处理——各元素标上
+    ///   [`gpui::WindowControlArea`]，GPUI 在 WM_NCHITTEST 里返回对应
+    ///   HTCAPTION / HTMINMAXBUTTON / HTCLOSE，由系统完成移动（贴边吸附）、
+    ///   最小化、最大化（含双击标题栏切换）与关闭；
+    /// - **Linux**：gpui 后端 `window_control_area` 无平台动作（`on_hit_test_window_control`
+    ///   空壳）→ 应用层接管（见 [`Self::render_title_drag_area`] 拖拽/双击 与
+    ///   [`Self::title_ctrl_button`] 三钮），Windows 语义零变更。
     pub(crate) fn render_title_bar(
         &mut self,
         window: &mut Window,
@@ -532,14 +592,85 @@ impl EditorApp {
             // 窗口最顶部最左：应用图标（内嵌 128×128 ICO 变色龙，ui::assets 同源）。
             .child(ui::assets::app_icon_element(px(18.)))
             .child(self.render_menu_buttons(cx))
-            .child(
-                div()
-                    .id("title-drag")
-                    .flex_1()
-                    .h_full()
-                    .window_control_area(gpui::WindowControlArea::Drag),
-            )
+            .child(self.render_title_drag_area(window, cx))
             .children(window_ctrl_children)
+    }
+
+    /// 双击最大化判定（Linux 自绘标题栏 `#title-drag` 区双击）：窗口可缩放 **且** 平台
+    /// 支持最大化时双击标题栏应切换最大化（照 zed platform_title_bar 语义，Linux 无原生
+    /// 双击标题栏动作）。Windows 由原生标题栏/拖拽区处理双击，不受此判定影响。
+    /// headless 可直测：返回纯判定，真实 zoom 仅 `cfg!(linux) && !cfg!(test)` 执行。
+    pub(super) fn titlebar_double_click_should_zoom(window: &Window) -> bool {
+        window.is_resizable() && window.window_controls().maximize
+    }
+
+    /// Linux 自绘标题栏·标题栏拖拽区（`#title-drag`）：gpui Linux 后端
+    /// `on_hit_test_window_control` 是空壳 → `window_control_area(Drag)` 在 Linux 无平台
+    /// 移窗动作，移窗在应用层实现（照 zed platform_title_bar 语义）：左键按下（非双击）
+    /// → armed=true；移动首帧调 `window.start_window_move()`（合成器接管移动）并复位；
+    /// 松开 / 移出复位。
+    ///
+    /// **Windows 不受影响**：`window_control_area(Drag)` → WM_NCHITTEST HTCAPTION 原生移窗，
+    /// 该区点击在客户端之外（gpui 收不到客户端事件），本态机在 Windows 运行时因
+    /// `cfg!(target_os="linux")=false` 恒不触发平台调用，零干扰。keyed 拖拽 armed 态用
+    /// `use_keyed_state(ElementId::from("title-drag-move"))`（不放 EditorApp 字段），探针
+    /// 句柄镜像供 headless 测试读 armed 翻转；`start_window_move` / `zoom_window` 在测试
+    /// 构建跳过（test platform 二者是 `unimplemented!()`）。
+    fn render_title_drag_area(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let mut el = div()
+            .id("title-drag")
+            .debug_selector(|| "title-drag".into())
+            .flex_1()
+            .h_full()
+            .window_control_area(gpui::WindowControlArea::Drag);
+        let armed = window.use_keyed_state(gpui::ElementId::from("title-drag-move"), cx, |_, _| false);
+        let drag_probe = self.linux_title_drag_probe.clone();
+        *drag_probe.borrow_mut() = Some(armed.clone());
+        let armed_down = armed.clone();
+        let armed_move = armed.clone();
+        let armed_up = armed.clone();
+        let armed_out = armed.clone();
+        el = el
+            .on_mouse_down(
+                MouseButton::Left,
+                move |ev, _window, cx| {
+                    // 双击的第二下（click_count==2）不 armed——双击交给 on_click 的
+                    // 最大化路由，避免双击时误触发移窗（第一击已在上一次 up 复位）。
+                    if ev.click_count <= 1 {
+                        armed_down.update(cx, |a, _| *a = true);
+                    }
+                },
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                move |_ev, _window, cx| {
+                    armed_up.update(cx, |a, _| *a = false);
+                },
+            )
+            .on_mouse_down_out(move |_ev, _window, cx| {
+                armed_out.update(cx, |a, _| *a = false);
+            })
+            .on_mouse_move(move |_ev, window, cx| {
+                if *armed_move.read(cx) {
+                    armed_move.update(cx, |a, _| *a = false);
+                    if cfg!(target_os = "linux") && !cfg!(test) {
+                        window.start_window_move();
+                    }
+                }
+            })
+            .on_click(move |ev: &gpui::ClickEvent, window, _cx| {
+                // 双击最大化：仅 Linux 运行时要真 zoom（Windows 由原生标题栏/拖拽区处理
+                // 双击；测试构建/非 Linux 由编译期门控跳过，`titlebar_double_click_should_zoom`
+                // 判定可 headless 直测）。
+                if ev.click_count() == 2
+                    && Self::titlebar_double_click_should_zoom(window)
+                    && cfg!(target_os = "linux")
+                    && !cfg!(test)
+                {
+                    window.zoom_window();
+                }
+            });
+        el.into_any_element()
     }
 
     /// 右上角 toast 层：卡片可见即渲染，点击卡片按「类型 + key」精确关闭。
