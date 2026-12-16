@@ -74,7 +74,28 @@ fn gpu_gate_env_default() -> bool {
 
 /// 当前 GPU 重着色门控（进程级：单 worker 单进程，与 worker 单例对齐；生产读一次后
 /// 进程内恒定，不随 env 变化动态翻转）。
+/// 渲染器是否支持 RecolorSprites 批次：macOS 的 vendored gpui_apple 不实现该批次
+/// （metal_renderer.rs 对 RecolorSprites/ExternalYuv 为 no-op），其余平台支持。
+fn renderer_supports_recolor_sprites() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        false
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
 pub fn gpu_recolor_gate() -> bool {
+    // macOS 硬关 GPU 重着色（2026-12-15 评审加固）：若门控开 → worker 直传未着色原图 +
+    // 片元着色，而 mac 渲染器不画 RecolorSprites → 重着色 PDF 页/瓦片会整片空白。强制回
+    // CPU apply_recolor（普通 sprites，mac 可渲染），即便 env/测试显式开也不生效；
+    // 真机实现 Metal recolor 片元后可翻转 `renderer_supports_recolor_sprites`。
+    if !renderer_supports_recolor_sprites() {
+        return false;
+    }
+
     let on = GPU_RECOLOR_GATE.load(Ordering::Relaxed);
     if on {
         // 真机诊断 1/4：门控激活（进程级首次读为真时打一次；门控 off 完全静默）。

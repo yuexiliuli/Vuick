@@ -15,6 +15,8 @@
 //! 输出 `JPEG_TURBO FILE <name> turbo=..ms ours=..ms zune=..ms` 与 `JPEG_TURBO AGG ...`
 //! （ratio_turbo_ours = ours÷turbo，<1 即自研更快；ratio_ours_zune = ours÷zune）。
 
+#![cfg(target_os = "windows")]
+
 mod fixtures;
 
 use std::ffi::{c_int, c_uchar, c_void, c_ulong, OsStr};

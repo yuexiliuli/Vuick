@@ -17,13 +17,20 @@ doctest = false
 # branch (gpui_linux + gpui_wgpu, upstream rev 93d7456 as-is) alongside
 # Windows; wayland/x11 features forwarded to gpui_linux. Feature names kept so
 # consumer manifests (vuick root: features=["font-kit"]) still parse.
+# 2026-12 macos 适配：恢复 macOS 分支（gpui_macos，上游 rev 93d7456 as-is），
+# font-kit 转发到 gpui_macos/font-kit（否则空文本系统，运行时提示无文本渲染）。
 [features]
 default = []
-font-kit = []
+font-kit = ["gpui_macos/font-kit"]
 inspector = ["gpui/inspector"]
 test-support = ["gpui/test-support", "gpui_windows/test-support"]
 wayland = ["gpui_linux/wayland"]
 x11 = ["gpui_linux/x11"]
+# macOS：不依赖完整 Xcode 的 `xcrun metal`（仅 CLT 时不可用）——改用运行时
+# Metal API 编译 MSL（gpui_apple::metal_renderer 在 feature=runtime_shaders 下
+# 缝合 stitched_shaders.metal 进 OUT_DIR，运行期 newLibrary(source:)）。对位
+# upstream gpui_platform 的 runtime_shaders 转发（2026-12 macos 适配）。
+runtime_shaders = ["gpui_macos/runtime_shaders"]
 
 [dependencies]
 anyhow.workspace = true
@@ -38,6 +45,9 @@ gpui_linux.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_wgpu = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_macos.workspace = true
 
 [lints]
 workspace = true

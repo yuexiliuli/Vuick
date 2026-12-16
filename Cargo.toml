@@ -50,7 +50,8 @@ gpui = { workspace = true, features = ["test-support"] }
 [workspace]
 resolver = "2"
 members = ["crates/media_ffmpeg", "crates/media_io", "crates/config", "crates/base", "crates/ime", "crates/viewer", "crates/syntax", "crates/ui", "crates/editor", "crates/editor_core", "crates/text_open", "crates/markdown", "crates/markdown_wysiwyg", "crates/markdown_wysiwyg_engine", "crates/markdown_wysiwyg_mermaid", "crates/markdown_wysiwyg_math", "crates/toc", "crates/pdf", "crates/pdf_core", "crates/image_viewer", "crates/video", "crates/epub",     "crates/shell", "crates/shell_core", "crates/shell_sidebar", "crates/shell_pdf", "crates/shell_media", "crates/shell_preview", "crates/shell_tabs", "crates/tray", "crates/music", "crates/session_store", "crates/shell_commands", "crates/shell_scan", "crates/shell_widgets", "crates/imgbench", "crates/kimg", "crates/kimg_core", "crates/kimg_png", "crates/kimg_gif", "crates/kimg_webp", "crates/kimg_jpeg", "crates/kimg_tiff", "crates/kimg_bmp",     "crates/kimg_ico", "crates/kimg_pnm", "crates/kimg_heif",
-    "vendor/zed/crates/gpui", "vendor/zed/crates/gpui_windows", "vendor/zed/crates/gpui_platform", "vendor/zed/crates/gpui_macros", "vendor/zed/crates/gpui_shared_string", "vendor/zed/crates/gpui_util", "vendor/zed/crates/collections", "vendor/zed/crates/scheduler", "vendor/zed/crates/sum_tree", "vendor/zed/crates/refineable", "vendor/zed/crates/refineable/derive_refineable", "vendor/zed/crates/http_client", "vendor/zed/crates/gpui_linux", "vendor/zed/crates/gpui_wgpu"]
+    "vendor/zed/crates/gpui", "vendor/zed/crates/gpui_windows", "vendor/zed/crates/gpui_platform", "vendor/zed/crates/gpui_macros", "vendor/zed/crates/gpui_shared_string", "vendor/zed/crates/gpui_util", "vendor/zed/crates/collections", "vendor/zed/crates/scheduler", "vendor/zed/crates/sum_tree", "vendor/zed/crates/refineable", "vendor/zed/crates/refineable/derive_refineable", "vendor/zed/crates/http_client", "vendor/zed/crates/gpui_linux", "vendor/zed/crates/gpui_wgpu",
+    "vendor/zed/crates/gpui_apple", "vendor/zed/crates/gpui_macos"]
 # 根包 + 视频解码内核成员同为默认成员：`cargo build` / `cargo run` / `cargo test`（不带 -p）
 # 默认同时覆盖两者——否则（根包子包工作区）普通 `cargo build` 只构建本包，`media_ffmpeg.dll`
 # 不产出（运行/测试/打包都找不到它），迁走的解码回归测试也被漏跑。
@@ -75,7 +76,9 @@ unexpected_cfgs = "allow"
 # 不再用 git 依赖——GPU 直通（YUV 着色器/D3D11 设备暴露/外部纹理）需改 gpui/gpui_windows，本仓内 fork 可随意改。
 gpui = { path = "vendor/zed/crates/gpui" }
 gpui_linux = { path = "vendor/zed/crates/gpui_linux", default-features = false }
-gpui_platform = { path = "vendor/zed/crates/gpui_platform", features = ["font-kit", "x11", "wayland"] }
+gpui_apple = { path = "vendor/zed/crates/gpui_apple" }
+gpui_macos = { path = "vendor/zed/crates/gpui_macos", default-features = false, features = ["runtime_shaders"] }
+gpui_platform = { path = "vendor/zed/crates/gpui_platform", features = ["font-kit", "x11", "wayland", "runtime_shaders"] }
 serde_json = "1"
 regex = "1"
 memchr = "2"
@@ -256,6 +259,93 @@ log = { version = "0.4", default-features = false, features = ["std"] }
 objc2 = "0.6"
 objc2-core-foundation = { version = "=0.3.2", default-features = false }
 objc2-core-video = { version = "=0.3.2", default-features = false, features = ["CVBuffer", "CVImageBuffer"] }
+# macOS 后端（vendored 追加，2026-12-15 macos 适配）：与 sample/zed-93d7456 的 [workspace.dependencies]
+# 逐条对齐（gpui_macos/gpui_apple 使用；值照抄上游，勿自改版本）。
+accesskit_macos = "0.26.0"
+block2 = "0.6"
+cbindgen = { version = "0.28.0", default-features = false }
+cocoa = "=0.26.0"
+core-foundation = "0.10"
+core-foundation-sys = "0.8.6"
+core-graphics = "0.24"
+core-text = "21"
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
+foreign-types = "0.5"
+mach2 = "0.6"
+metal = "0.33"
+objc = "0.2"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "NSAlert",
+    "NSApplication",
+    "NSButton",
+    "NSControl",
+    "NSDraggingItem",
+    "NSGraphics",
+    "NSImage",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSPasteboard",
+    "NSResponder",
+    "NSSavePanel",
+    "NSScreen",
+    "NSTrackingArea",
+    "NSView",
+    "NSWindow",
+    "NSWorkspace",
+    "block2",
+    "objc2-core-foundation",
+] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = ["CGDirectDisplay"] }
+objc2-core-media = { version = "=0.3.2", default-features = false, features = ["CMSampleBuffer", "objc2-core-video"] }
+objc2-core-text = { version = "0.3.2", default-features = false, features = ["std", "CTFont", "CTFontDescriptor"] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "NSArray",
+    "NSAttributedString",
+    "NSCoder",
+    "NSData",
+    "NSDate",
+    "NSDictionary",
+    "NSEnumerator",
+    "NSError",
+    "NSGeometry",
+    "NSNull",
+    "NSObjCRuntime",
+    "NSObject",
+    "NSProcessInfo",
+    "NSRange",
+    "NSRunLoop",
+    "NSSet",
+    "NSString",
+    "NSURL",
+    "NSValue",
+    "objc2-core-foundation",
+    "std",
+] }
+objc2-security = { version = "0.3.2", default-features = false, features = ["std", "SecBase", "SecItem"] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = ["std", "CALayer", "CAMetalLayer"] }
+objc2-screen-capture-kit = { version = "=0.3.2", default-features = false, features = [
+    "block2",
+    "dispatch2",
+    "objc2-core-graphics",
+    "objc2-core-media",
+    "SCShareableContent",
+    "SCStream",
+    "std"
+] }
+objc2-user-notifications = { version = "0.3", default-features = false, features = [
+    "std",
+    "block2",
+    "UNNotification",
+    "UNNotificationAction",
+    "UNNotificationCategory",
+    "UNNotificationContent",
+    "UNNotificationRequest",
+    "UNNotificationResponse",
+    "UNNotificationTrigger",
+    "UNUserNotificationCenter",
+] }
+pathfinder_geometry = "0.5"
+semver = { version = "1.0", features = ["serde"] }
 notify-rust = "4"
 oo7 = { version = "0.6", default-features = false }
 parking_lot = "0.12.1"

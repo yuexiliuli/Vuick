@@ -39,6 +39,17 @@ fn main() {
         println!("cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN");
     }
 
+    // macOS（2026-12 macos 适配）：对位 Linux RUNPATH=$ORIGIN。FFmpeg darwin 瘦包
+    // （scripts/build-slim-ffmpeg-macos.sh）以 `--install-name-dir=@rpath` 构建，av*.dylib
+    // 的 install_name 为 @rpath/libavcodec.N.dylib…；本库加 LC_RPATH@loader_path(=自身所在
+    // 目录，即 bin/ffmpeg/) 并在自身 install_name 置 @rpath → dlopen 加载时 dyld 以
+    // @loader_path 为 rpath 解析同目录 av*.dylib，零 DYLD_LIBRARY_PATH 开箱即用
+    // （对位 package-linux.sh 的 RUNPATH 机制；bridge.rs 用绝对路径 dlopen，不受影响）。
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,@loader_path");
+        println!("cargo:rustc-link-arg=-Wl,-install_name,@rpath/libmedia_ffmpeg.dylib");
+    }
+
     // 仅 static-link feature 且 MSVC 目标下生效；其余一概零动作。
     if env::var("CARGO_FEATURE_STATIC_LINK").is_err() {
         return;
