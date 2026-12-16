@@ -8,6 +8,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # 占位 job：check/clippy 已按下方注释停用（有意为之），但 jobs 不能为空——
+  # 空 jobs 会让 GitHub 把它当「无效 workflow 文件」在解析期直接判失败。
+  ci-placeholder:
+    name: ci placeholder (check/clippy 停用，工作流保持合法)
+    runs-on: ubuntu-latest
+    steps:
+      - name: no-op
+        run: 'echo "CI intentionally no-op: check/clippy jobs are commented out by design"'
+
   # check:
   #   name: check (windows-latest)
   #   runs-on: windows-latest

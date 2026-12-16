@@ -17,11 +17,13 @@ on:
 
 permissions:
   contents: write
+  actions: write
 
 jobs:
   build-windows:
     name: build windows release
     runs-on: windows-latest
+    needs: build-linux
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -58,6 +60,12 @@ jobs:
                            (Join-Path $dist 'third_party') `
             -DestinationPath $zip -Force
           Write-Output "ZIP=$zip  size=$((Get-Item $zip).Length) bytes"
+
+      - name: 下载 Linux 产物（build-linux job 上传，附入同一 GitHub Release）
+        uses: actions/download-artifact@v4
+        with:
+          name: vuick-linux64
+          path: .
 
       - name: 发布 GitHub Release
         uses: softprops/action-gh-release@v2
@@ -106,3 +114,9 @@ jobs:
           tag="${{ github.ref_name }}"
           cd dist && zip -r "$GITHUB_WORKSPACE/vuick-linux64-$tag.zip" vuick bin third_party
         shell: bash
+
+      - name: 上传 Linux 产物（供 build-windows 附入同一 GitHub Release）
+        uses: actions/upload-artifact@v4
+        with:
+          name: vuick-linux64
+          path: ${{ github.workspace }}/vuick-linux64-*.zip
