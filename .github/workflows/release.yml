@@ -94,7 +94,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libx11-dev libxcb1-dev libxkbcommon-dev \
-            libwayland-dev libasound2-dev pkg-config libclang-dev zip
+            libxkbcommon-x11-dev libwayland-dev libasound2-dev pkg-config libclang-dev zip
         shell: bash
 
       - name: 供给 FFmpeg/pdfium + 探测 libclang（run.sh -SkipCargo 只做供给不构建）
