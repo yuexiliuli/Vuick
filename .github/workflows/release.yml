@@ -76,9 +76,23 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   build-linux:
-    name: build linux release
+    # glibc 兼容地平线 = 2.35（Ubuntu 22.04 LTS）：产物里 GLIBC_* 符号的版本上限
+    # 由构建机的 libc/libm 决定——`ubuntu-latest` runner 已升到 glibc >2.39，直接在上面
+    # 构建会打出 GLIBC_2.39/2.43 依赖，22.04 等旧发行版启动即报
+    # `version 'GLIBC_2.43' not found`。因此 Linux 发布一律放进 ubuntu:22.04 容器构建，
+    # 并在打包后对产物做 GLIBC 符号上限断言（防回归）。
+    name: build linux release (glibc 2.35 baseline)
     runs-on: ubuntu-latest
+    container:
+      image: ubuntu:22.04
     steps:
+      - name: 容器基础工具（actions/checkout 依赖 git，先于 checkout 安装）
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            ca-certificates curl git
+        shell: bash
+
       - name: Checkout
         uses: actions/checkout@v4
 
@@ -90,11 +104,12 @@ jobs:
       - name: Rust 缓存
         uses: Swatinem/rust-cache@v2
 
-      - name: 系统依赖（GTK3/X/Wayland/ALSA + bindgen libclang + zip）
+      - name: 系统依赖（GTK3/X/Wayland/ALSA + bindgen libclang + binutils/zip）
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libx11-dev libxcb1-dev libxkbcommon-dev \
-            libxkbcommon-x11-dev libwayland-dev libasound2-dev pkg-config libclang-dev zip
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential pkg-config binutils zip libclang-dev \
+            libgtk-3-dev libx11-dev libxcb1-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libwayland-dev libasound2-dev
         shell: bash
 
       - name: 供给 FFmpeg/pdfium + 探测 libclang（run.sh -SkipCargo 只做供给不构建）
@@ -107,6 +122,21 @@ jobs:
       - name: 打包（package-linux.sh 释放 → dist/）
         run: |
           bash scripts/package-linux.sh
+        shell: bash
+
+      - name: 断言 glibc 兼容地平线（产物最高 GLIBC_* ≤ 2.35）
+        run: |
+          set -euo pipefail
+          max_ver="$(
+            objdump -T dist/vuick dist/bin/pdf/libpdfium.so dist/bin/ffmpeg/*.so* 2>/dev/null \
+              | grep -o 'GLIBC_[0-9][0-9.]*' | sed 's/^GLIBC_//' | sort -V | tail -n1
+          )"
+          echo "产物最高 GLIBC 符号版本 = ${max_ver:-<none>}"
+          [ -n "$max_ver" ] || { echo "[错误] objdump 未解析出任何 GLIBC 符号版本" >&2; exit 1; }
+          if [ "$(printf '%s\n' 2.35 "$max_ver" | sort -V | tail -n1)" != "2.35" ]; then
+            echo "[错误] 产物需要 GLIBC_$max_ver > 2.35 基线（Ubuntu 22.04 将无法启动）" >&2
+            exit 1
+          fi
         shell: bash
 
       - name: 收集产物为 zip
