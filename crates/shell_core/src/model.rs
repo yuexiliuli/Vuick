@@ -896,7 +896,8 @@ impl Render for TabDragGhost {
         }
         base.text_size(px(12.))
             .text_color(c.text_primary.opacity(0.92))
-            .child(if self.dirty { "● " } else { "" })
+            // 脏点已移入真实选项卡的关闭槽位（圆点态）；拖影只保留名称，不再带 "● " 前缀
+            // （避免残留与宽度虚胖）。
             .child(self.name.clone())
             // 视觉关闭钮（不交互）：与真实 tab 同款拖尾，整体观感更接近原选项卡。
             .child(

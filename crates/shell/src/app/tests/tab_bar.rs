@@ -451,3 +451,194 @@
         }
     }
 
+    /// 脏点移入关闭槽位：**未悬停**的脏 tab 在 18×18 关闭槽位内渲染主题 dirty 色圆点
+    /// `tab-dirty-{idx}`（标题前不再有 "● " 文本节点）；干净 tab 无该锚。覆盖行为表
+    /// 「dirty=是 / 激活=任意 / 悬停=否 → 圆点」：tab-1 非激活、tab-2 激活，两者置脏后
+    /// 都应显示圆点。
+    /// 判别式（K201）：把脏点放回标题前 / 不在槽位内渲染圆点 → `tab-dirty-1` 缺失 → 红；
+    /// 圆点若落在槽位外 → `close.contains(dot.center())` 红；仅非激活显示圆点（激活仍 ×）
+    /// → `tab-dirty-2` 缺失 → 红。
+    #[gpui::test]
+    async fn dirty_tab_dot_renders_in_close_slot(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        // 打开两个有名文件：tab-1 / tab-2（tab-2 成为激活）；两者都置脏 → 未悬停时
+        // 非激活（tab-1）与激活（tab-2）槽位都应显示圆点。
+        let f1 = std::env::temp_dir().join(format!("gpui-tab-dirty-a-{}.txt", std::process::id()));
+        let f2 = std::env::temp_dir().join(format!("gpui-tab-dirty-b-{}.txt", std::process::id()));
+        std::fs::write(&f1, "aaa\n").unwrap();
+        std::fs::write(&f2, "bbb\n").unwrap();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_file(f1.to_str().unwrap(), window, cx);
+                app.open_file(f2.to_str().unwrap(), window, cx);
+            });
+        });
+        for _ in 0..6 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            cx.update(|_w, cx| app.read(cx).model.borrow().tabs.len()),
+            3,
+            "预置：初始 tab-0 + 两个文件 tab-1/tab-2"
+        );
+        cx.update(|_window, cx| {
+            app.update(cx, |a, cx| {
+                let mut model = a.model.borrow_mut();
+                model.tabs[1].payload.dirty = true;
+                model.tabs[2].payload.dirty = true;
+                drop(model);
+                cx.notify();
+            });
+        });
+        for _ in 0..4 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        // 非激活 + 未悬停 → 圆点；关闭槽位 debug 锚仍在且恒 18×18（圆点态可点）。
+        let dot = cx
+            .debug_bounds("tab-dirty-1")
+            .expect("非激活未悬停的脏 tab 应在关闭槽位渲染圆点 tab-dirty-1");
+        let close = cx
+            .debug_bounds("tab-close-1")
+            .expect("关闭槽位 tab-close-1 应恒在（圆点态亦可点）");
+        assert_eq!(
+            (
+                close.size.width.as_f32().round(),
+                close.size.height.as_f32().round(),
+            ),
+            (18., 18.),
+            "关闭槽位应恒 18×18：close={close:?}"
+        );
+        assert!(
+            (dot.size.width.as_f32() - 8.0).abs() <= 0.01
+                && (dot.size.height.as_f32() - 8.0).abs() <= 0.01,
+            "圆点 bounds 应恰为 8×8：dot={dot:?}"
+        );
+        // 严格居中于 18×18 槽位内（中心离四边均 >1px，非贴边/越界）。
+        let dc = dot.center();
+        assert!(
+            dc.x.as_f32() > close.origin.x.as_f32() + 1.0
+                && dc.x.as_f32() < close.bottom_right().x.as_f32() - 1.0
+                && dc.y.as_f32() > close.origin.y.as_f32() + 1.0
+                && dc.y.as_f32() < close.bottom_right().y.as_f32() - 1.0,
+            "圆点中心应严格落在关闭槽位 bounds 内（离四边 >1px）：dot={dot:?} close={close:?}"
+        );
+        // 激活且未悬停的脏 tab 同样显示圆点（行为表「激活=任意」）。
+        assert!(
+            cx.debug_bounds("tab-dirty-2").is_some(),
+            "激活未悬停的脏 tab-2 也应显示圆点"
+        );
+        // 干净 tab 不应有圆点锚（tab-0 未命名干净）。
+        assert!(
+            cx.debug_bounds("tab-dirty-0").is_none(),
+            "干净 tab-0 不应有圆点锚"
+        );
+        // 点击圆点 → 走既有 `tabs_host_close_tab`：命名脏文件应拉起「未保存的更改」确认
+        // （圆点/× 同理命中同一 18×18 槽位容器）。判别：圆点吞事件/未绑定关闭 → 无 prompt → 红。
+        cx.simulate_click(dot.center(), Default::default());
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        assert!(
+            cx.has_pending_prompt(),
+            "点击脏点应拉起未保存确认（走现有关闭流程）"
+        );
+        cx.simulate_prompt_answer("Cancel");
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let _ = std::fs::remove_file(&f1);
+        let _ = std::fs::remove_file(&f2);
+    }
+
+    /// 整个 tab 悬停 → 脏点换成关闭 ×（`tab-dirty-{idx}` 消失）；移出 tab 后圆点恢复。
+    /// 判别式（K201）：只监听关闭槽位 / 读错 hover 态 → 悬停 tab 中部后圆点仍在 → 红；
+    /// 圆点恢复断言失败 → 移出后 hover 态未复位 → 红。
+    #[gpui::test]
+    async fn dirty_tab_hover_swaps_dot_for_close(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let f1 = std::env::temp_dir().join(format!("gpui-tab-dirty-c-{}.txt", std::process::id()));
+        let f2 = std::env::temp_dir().join(format!("gpui-tab-dirty-d-{}.txt", std::process::id()));
+        std::fs::write(&f1, "ccc\n").unwrap();
+        std::fs::write(&f2, "ddd\n").unwrap();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.open_file(f1.to_str().unwrap(), window, cx);
+                app.open_file(f2.to_str().unwrap(), window, cx);
+            });
+        });
+        for _ in 0..6 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        cx.update(|_window, cx| {
+            app.update(cx, |a, cx| {
+                a.model.borrow_mut().tabs[1].payload.dirty = true;
+                cx.notify();
+            });
+        });
+        for _ in 0..4 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        let tab = cx
+            .debug_bounds("tab-1")
+            .expect("脏 tab-1 应渲染");
+        assert!(
+            cx.debug_bounds("tab-dirty-1").is_some(),
+            "悬停前：非激活脏 tab 应显示圆点"
+        );
+        // 悬停到 tab 中部（非关闭槽位）→ 验证读的是整个 tab 的 hover 态而非槽位 hover。
+        cx.simulate_mouse_move(tab.center(), None, Default::default());
+        for _ in 0..4 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        assert!(
+            cx.debug_bounds("tab-dirty-1").is_none(),
+            "悬停整个 tab 后圆点应换成关闭 ×（tab-dirty-1 消失）"
+        );
+        assert!(
+            cx.debug_bounds("tab-close-x-1").is_some(),
+            "悬停后应渲染 × 子元素 tab-close-x-1"
+        );
+        // 移出 tab（坐标先证在 tab 外）→ × 锚消失、圆点恢复。
+        let outside = gpui::point(tab.center().x, px(tab.bottom().as_f32() + 40.0));
+        assert!(
+            !tab.contains(&outside),
+            "移出坐标必须明确在 tab 外：tab={tab:?} p={outside:?}"
+        );
+        cx.simulate_mouse_move(outside, None, Default::default());
+        for _ in 0..4 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        assert!(
+            cx.debug_bounds("tab-close-x-1").is_none(),
+            "移出 tab 后 × 子元素应消失（tab-close-x-1 缺省）"
+        );
+        assert!(
+            cx.debug_bounds("tab-dirty-1").is_some(),
+            "移出 tab 后圆点应恢复"
+        );
+        let _ = std::fs::remove_file(&f1);
+        let _ = std::fs::remove_file(&f2);
+    }
+

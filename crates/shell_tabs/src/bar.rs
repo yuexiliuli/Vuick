@@ -196,7 +196,7 @@ impl<H: TabsHost + TabDragHost> TabBar<H> {
 
         // 浮层锚在 tab 下方、水平中心随鼠标 x 移动（`tooltip_layer_placed` Window 定位，锚=
         // 事件期算出的窗口坐标点；不盖相邻选项卡）：host_w = 内容宽近似 = px_2 双向 16 +
-        // 脏点宽 + 名宽 + 两个 gap_1 8 + 关闭钮 18（仅 None 回退居中使用）。measure 闭包
+        // 名宽 + 一个 gap_1 4 + 关闭钮 18（仅 None 回退居中使用）。measure 闭包
         // 姿势同 `status_bar`（`window.text_style().font()` + `shape_line(..., px(12.), ...)`）。
         let base_font = window.text_style().font();
         let measure = |text: SharedString, weight: gpui::FontWeight| -> f32 {
@@ -222,31 +222,60 @@ impl<H: TabsHost + TabDragHost> TabBar<H> {
                     .width(),
             )
         };
-        let dirty_dot_w = if dirty {
-            measure("●".into(), gpui::FontWeight::NORMAL) + 4.0
-        } else {
-            0.0
-        };
         let name_w = measure(name.clone().into(), gpui::FontWeight::NORMAL);
-        let host_w = 16.0 + dirty_dot_w + name_w + 8.0 + 18.0;
+        let host_w = 16.0 + name_w + 4.0 + 18.0;
 
+        // 关闭槽位（恒 18×18 可点击、debug 锚 `tab-close-{idx}` 不变）：内容二态——
+        // 脏且未悬停 → 实心圆点（沿用改造前标题前 "● " 的主文字色，恒可见、不参与
+        // 淡出；激活与否均如此，对齐行为表「dirty=是/激活=任意/悬停=否 → 圆点」）；
+        // 否则 → 现有 ×（非脏激活常显、非脏非激活随**整个 tab** hover 淡入、脏 tab
+        // 悬停时显示）。两态点击都走同一容器 → `tabs_host_close_tab`，命中区/
+        // stop_propagation 与旧一致。
+        let show_dot = dirty && !hovered;
         let host_close = host.clone();
+        let slot_child: gpui::AnyElement = if show_dot {
+            div()
+                .debug_selector(move || format!("tab-dirty-{idx}"))
+                .w(px(8.))
+                .h(px(8.))
+                .rounded_full()
+                .bg(colors.text_primary)
+                .into_any_element()
+        } else {
+            div()
+                .id(SharedString::from(format!("tab-close-x-{idx}")))
+                // 测试锚：× 子元素（仅 × 态存在；圆点态无此锚，供 hover 交换断言）。
+                .debug_selector(move || format!("tab-close-x-{idx}"))
+                .w(px(18.))
+                .h(px(18.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .text_size(px(13.))
+                .text_color(colors.text_minor)
+                .hover(|style| style.bg(colors.hover_fill))
+                .child("×")
+                // P2-10：仅视觉的 × 悬停显现淡入（激活项恒定、非激活项随整个 tab hover）。
+                .with_spring(
+                    format!("tab-close-op-{tab_id}"),
+                    hover_spring(if is_active || hovered { 1.0 } else { 0.0 }),
+                    move |this, v| this.opacity(v),
+                )
+                .into_any_element()
+        };
         let close = div()
             .id(SharedString::from(format!("tab-close-{idx}")))
-            // debug_selector 供 app::tests::tab_bar 断言关闭钮渲染
-            // （`debug_bounds` 只收录带 debug_selector 的元素）。
+            // debug_selector 供 app::tests::tab_bar 断言关闭槽位渲染
+            // （`debug_bounds` 只收录带 debug_selector 的元素）；圆点/× 两态槽位仍 18×18。
             .debug_selector(move || format!("tab-close-{idx}"))
             .w(px(18.))
             .h(px(18.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded_md()
-            .text_size(px(13.))
-            .text_color(colors.text_minor)
             .cursor(CursorStyle::PointingHand)
-            .hover(|style| style.bg(colors.hover_fill))
-            .child("×")
+            .child(slot_child)
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |_this: &mut Self, _ev, window, cx| {
@@ -257,12 +286,6 @@ impl<H: TabsHost + TabDragHost> TabBar<H> {
                     }
                     cx.stop_propagation();
                 }),
-            )
-            // P2-10：仅视觉的 × 悬停显现淡入（激活项恒定、非激活项随行 hover）。
-            .with_spring(
-                format!("tab-close-op-{tab_id}"),
-                hover_spring(if is_active || hovered { 1.0 } else { 0.0 }),
-                move |this, v| this.opacity(v),
             );
 
         let mut el = div()
@@ -312,9 +335,10 @@ impl<H: TabsHost + TabDragHost> TabBar<H> {
         } else {
             el
         };
-        // 几何硬约束（2026-11-10）：[脏点, 名, 关闭钮] 包进内层 flex_row + gap_1，
+        // 几何硬约束（2026-11-10）：[名, 关闭槽位] 包进内层 flex_row + gap_1，
         // 外层去掉 gap_1——tooltip_layer 空 div 作外层直子零宽度，tab 的 border-box
         // 与改动前逐像素一致；浮层锚在 tab 下方水平居中（host_w=内容宽近似）。
+        // 脏点不再占标题前文本节点（移到关闭槽位内的圆点态），标题前只剩 name，无双 gap。
         let mut el = el
             .child(
                 div()
@@ -322,13 +346,12 @@ impl<H: TabsHost + TabDragHost> TabBar<H> {
                     .flex_row()
                     .items_center()
                     .gap_1()
-                    .child(if dirty { "● " } else { "" })
                     .child(SharedString::from(name.clone()))
                     .child(close),
             )
             // 路径提示浮层（锚在 tab 下方、水平中心随鼠标 x 移动、不盖相邻选项卡；无路径
-            // （未命名）恒不显示）：host_w = 内容宽近似 = px_2 双向 16 + 脏点宽 + 名宽 + 两个
-            // gap_1 8 + 关闭钮 18。compact 密度（更小内边距/字号）仅本 tooltip 使用。
+            // （未命名）恒不显示）：host_w = 内容宽近似 = px_2 双向 16 + 名宽 + 一个
+            // gap_1 4 + 关闭钮 18。compact 密度（更小内边距/字号）仅本 tooltip 使用。
             .child(ui::tooltip::tooltip_layer_placed(
                 &tip_id,
                 &path_hint,
