@@ -664,6 +664,12 @@ pub struct CodeEditor {
     /// 不再逐事件重复 offset 换算 + set_head + emit + notify（对齐 scrollbar
     /// `pending_target`→prepaint 落地先例的视图层等价物）。
     pending_drag: Option<Point<Pixels>>,
+    /// mousedown 起点（窗口坐标）：用于位移阈值抖动过滤，防双击/三击选区被亚像素
+    /// move 坍缩（高采样率鼠标在按下-抬起间发出 1px 级 move，若照旧落 `pending_drag`
+    /// 会把选区头改写成点击字位，见 `interaction.rs::DRAG_START_THRESHOLD_PX`）。
+    /// 首次越过阈值即置回 `None`（此后拖选与既有逐字符语义完全一致）；与
+    /// `dragging`/`pending_drag` 同一生命周期（`cancel_mouse_drag` 复位）。
+    drag_origin: Option<Point<Pixels>>,
     /// 同词高亮钉（`None` = 未钉/已清除）。只在 `on_mouse_down` 重算；拖选/键盘移动
     /// 不改（定格到下次点击）。渲染时 `row_word_layers` 对每个可见逻辑行**现扫**该词的
     /// 整词 run 切成该行的 word 层（O(可见字节)/帧、与文档规模无关，无全文扫描）；

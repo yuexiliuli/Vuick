@@ -2702,6 +2702,83 @@ fn double_click_word_then_drag_extends_char(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn double_click_then_jitter_keeps_full_word(cx: &mut TestAppContext) {
+    // 回归（2026-12-18 真机反馈）：高采样率鼠标在双击「按下-抬起」之间发出 1px 级
+    // `WM_MOUSEMOVE`，旧实现把 `pending_drag` 落地成 `set_head(点击字位)` → 整词选区
+    // 坍缩成「词首..点击字位」（AtomicU64 → At / Ato）。mousedown 后位移 ≤ 4 逻辑
+    // 像素视为抖动、忽略 move；双击词选区必须保持整词。
+    // 判别式（K201/K173）：撤掉抖动过滤 → 下方 +1px move 后 head 被改写为
+    // `word_start + 3`（7）→ 红。
+    let text = "let AtomicU64 = 42;";
+    // `AtomicU64` 在 `"let "` 之后 = 字节 4 起；len = 9 → 词范围 [4,13)。
+    let word_start = text.find("AtomicU64").unwrap(); // 4
+    let word_end = word_start + 9; // 4 + 9 = 13
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let y = px(lh * 0.5);
+    // 双击词中部（词首 + 3 字节 = 7）。
+    let x = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, word_start + 3))
+    });
+    simulate_multi_click_down(&mut *cx, point(x, y), 2);
+    settle(cx);
+    assert_eq!(
+        editor_selection(&host, cx).range(),
+        word_start..word_end,
+        "双击 = 整词 [4,13)"
+    );
+    // 按下-抬起之间的 1px 抖动 move：不改变整词选区。
+    let mods = Modifiers::default();
+    cx.simulate_mouse_move(point(px(x.as_f32() + 1.), y), MouseButton::Left, mods);
+    settle(cx);
+    assert_eq!(
+        editor_selection(&host, cx).range(),
+        word_start..word_end,
+        "1px 抖动 move 不应把整词坍缩到点击字位"
+    );
+    // —— 抖动门一次性解除（N1）：首次越阈后过滤不再生效 ——
+    // ① 真实拖选：move 到明显越阈位置（词首 + 7 字节 = 11，距起点 ≈4 字符 > 4px）
+    //    → head 逐字符跟到 11。
+    // ② 再拖回「点击字位 +1px」（距起点 ≤ 4px 的抖动区）→ head 回到 7：证明首次越阈
+    //    已解除过滤，不存在「拖回起点 4px 内不更新」。
+    // 判别式（K201/K173）：若阈值判断做成永久生效（未在首次越阈解除），第 ② 步 head
+    // 会停在 11 → 红。
+    let x_far = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, word_start + 7))
+    });
+    cx.simulate_mouse_move(point(x_far, y), MouseButton::Left, mods);
+    settle(cx);
+    assert_eq!(
+        editor_selection(&host, cx).range(),
+        word_start..word_start + 7,
+        "越阈拖选应逐字符到 word_start+7（11）"
+    );
+    cx.simulate_mouse_move(point(px(x.as_f32() + 1.), y), MouseButton::Left, mods);
+    settle(cx);
+    assert_eq!(
+        editor_selection(&host, cx).range(),
+        word_start..word_start + 3,
+        "首次越阈已解除过滤：拖回抖动区 head 应回到点击字位 7"
+    );
+    // 收尾复原整词，保持下方既有 mouse_up 断言（抬起后仍是整词）。
+    let x_word_end = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, word_end))
+    });
+    cx.simulate_mouse_move(point(x_word_end, y), MouseButton::Left, mods);
+    settle(cx);
+    // 抬起后仍是整词。
+    cx.simulate_mouse_up(point(px(x.as_f32() + 1.), y), MouseButton::Left, mods);
+    settle(cx);
+    assert_eq!(
+        editor_selection(&host, cx).range(),
+        word_start..word_end,
+        "mouse_up 后仍保持整词选区"
+    );
+}
+
+#[gpui::test]
 fn triple_click_selects_whole_line_no_newline(cx: &mut TestAppContext) {
     // 三击 = click_count 1→2→3 每击重入：第 2 击选词、第 3 击以整逻辑行覆盖
     // （锚=行首、头=行尾字节，**不含行尾换行符**）。
@@ -2767,6 +2844,43 @@ fn triple_click_line_then_drag_extends_char(cx: &mut TestAppContext) {
     assert_eq!(sel.head(), 13, "头=行 1 字符边界（逐字符扩展）");
     assert_eq!(sel.range(), 0..13);
     cx.simulate_mouse_up(point(x2, y1), MouseButton::Left, mods);
+}
+
+#[gpui::test]
+fn triple_click_then_jitter_keeps_line(cx: &mut TestAppContext) {
+    // 回归（2026-12-18 同源）：三击选整行后，按下-抬起之间的 1px 抖动 move 不得把
+    // 行选区改写为「行首..点击字位」。行 0 = `"word here"` = 0..9（不含换行符，
+    // 换行在字节 9）。
+    // 判别式（K201/K173）：撤掉抖动过滤 → 下方 +1px move 后 head = 4（三击点字节）
+    // → 红。
+    let text = "word here\nlast";
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let y = px(lh * 0.5);
+    // 三击行 0 字节 4（`"word"` 后）→ 行内容 [0,9)。
+    let x = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 0, 4))
+    });
+    simulate_multi_click_down(&mut *cx, point(x, y), 3);
+    settle(cx);
+    assert_eq!(editor_selection(&host, cx).range(), 0..9, "三击 = 整行 [0,9)");
+    let mods = Modifiers::default();
+    cx.simulate_mouse_move(point(px(x.as_f32() + 1.), y), MouseButton::Left, mods);
+    settle(cx);
+    assert_eq!(
+        editor_selection(&host, cx).range(),
+        0..9,
+        "1px 抖动 move 不应把整行坍缩到点击字位"
+    );
+    cx.simulate_mouse_up(point(px(x.as_f32() + 1.), y), MouseButton::Left, mods);
+    settle(cx);
+    assert_eq!(
+        editor_selection(&host, cx).range(),
+        0..9,
+        "mouse_up 后仍保持整行选区"
+    );
 }
 
 #[gpui::test]

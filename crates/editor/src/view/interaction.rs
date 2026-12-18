@@ -9,6 +9,11 @@ use gpui::{Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, W
 use super::{CodeEditor, EditorEvent, WordHlMode};
 use crate::editor::movement;
 
+/// mousedown 后位移 ≤ 此值（逻辑像素）视为抖动：忽略 move、不写 `pending_drag`
+/// （2026-12-18 用户决策：高采样率鼠标的双击/三击会被按下-抬起间的亚像素 move
+/// 改写选区头，整词/整行选区坍缩成「首..点击字位」）。
+const DRAG_START_THRESHOLD_PX: f32 = 4.0;
+
 /// 本批 Pattern 1：`CodeEditor` 以 `caret` 字段作为光标闪烁相位状态机宿主，
 /// 供 `editor_core::caret::spawn_blink_loop` 的循环体经 `Entity` 更新访问。
 impl editor_core::caret::CaretOwner for CodeEditor {
@@ -63,6 +68,10 @@ impl CodeEditor {
         if event.button != MouseButton::Left {
             return;
         }
+        // 记 mousedown 起点：双击/三击按下后的亚像素抖动 move 由 `on_mouse_move` 的
+        // 位移阈值（`DRAG_START_THRESHOLD_PX`）过滤；单击拖选同样受益（起手抖动不抢
+        // 在真实拖动前改写选区头）。gutter 折叠分支的 `cancel_mouse_drag` 会清掉。
+        self.drag_origin = Some(event.position);
         // WY_TRACE 操作级计时（KILO_PROF::op_start，未开 WY_TRACE 时一次借锁检查即返回）：
         // 单击 → 本帧编辑器 paint 末尾结算（render.rs 的 op_finish_after_paint），产出
         // `OP kind=ed_click total=墙钟`，量「点击 → 落帧」感知延迟。
@@ -172,6 +181,19 @@ impl CodeEditor {
         if !self.dragging {
             return;
         }
+        // 抖动过滤（2026-12-18 用户决策）：mousedown 后位移 ≤ 4 逻辑像素的 move 视为
+        // 抖动，直接忽略（不写 `pending_drag`、不 notify）。高采样率鼠标在双击/三击的
+        // 按下-抬起间会发出 1px 级 move，若照旧落地会把整词/整行选区改写成
+        // 「首..点击字位」。首次越过阈值即释放起点（置 None），此后拖选与既有逐字符
+        // 扩展完全一致（含拖回起点附近的 move）。
+        if let Some(origin) = self.drag_origin {
+            let dx = (event.position.x - origin.x).as_f32().abs();
+            let dy = (event.position.y - origin.y).as_f32().abs();
+            if dx <= DRAG_START_THRESHOLD_PX && dy <= DRAG_START_THRESHOLD_PX {
+                return;
+            }
+            self.drag_origin = None;
+        }
         // WY_TRACE 操作级计时：拖选每步「移动 → 本帧 paint 结束」一次（与单击同机制，
         // 量「拖选 → 落帧」逐帧感知延迟）。
         crate::prof::op_start("ed_drag");
@@ -249,5 +271,7 @@ impl CodeEditor {
         // 落地再调用本钩子；其余复位路径（整篇写回/隐藏/切离）丢弃拖点 = 不把旧文档
         // 坐标的拖点应用到新内容（与旧「逐事件同步更新」的最终选区一致）。
         self.pending_drag = None;
+        // 抖动门与拖选态同一生命周期：新一次 mousedown 会重设起点。
+        self.drag_origin = None;
     }
 }

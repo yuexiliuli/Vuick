@@ -116,6 +116,7 @@ impl CodeEditor {
             focus_registered: false,
             element_bounds: Bounds::default(),
             pending_drag: None,
+            drag_origin: None,
             word_hl: None,
             #[cfg(test)]
             word_hl_memo_hits: Cell::new(0),
