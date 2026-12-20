@@ -20,6 +20,7 @@ pub mod find;
 pub mod fold;
 pub mod goto;
 pub mod highlight;
+pub mod line_stats;
 pub mod markdown;
 pub mod movement;
 pub mod rope_ext;
@@ -28,13 +29,17 @@ pub mod undo;
 pub mod wrap;
 
 #[allow(unused_imports)]
-pub use buffer::{Buffer, Edit};
+pub use buffer::{Buffer, Edit, LineKey, LineStamp};
 #[allow(unused_imports)]
 pub use selection::Selection;
 #[allow(unused_imports)]
 pub use undo::{EditIntent, ReplaceMeta, Transaction, UndoManager};
 #[allow(unused_imports)]
 pub use highlight::Highlighter;
+#[allow(unused_imports)]
+pub use line_stats::{
+    DocumentShape, LineClass, LineClassCounts, LineMetrics, LinePolicy, LinePrefixInfo,
+};
 #[allow(unused_imports)]
 pub use fold::{Fold, FoldMap};
 #[allow(unused_imports)]

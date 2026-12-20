@@ -2,12 +2,16 @@
 //! ListState 固定窗口重定位（`resync_list`）、纵向/横向滚动与锚定揭示（`reveal_*`）、
 //! 行几何查询（`row_layout` / `ruler_screen_x`）与点命中（`offset_at_point`）。
 
+use std::rc::Rc;
+
 use gpui::{App, Bounds, Hsla, ListOffset, ListState, Pixels, Point, Window, point, px};
 
 use super::{
     CodeEditor, FOLD_ARROW_SLOT_PX, GUTTER_LEFT_PAD_PX, GUTTER_RIGHT_PAD_PX, HSCROLL_MARGIN_COLS,
-    LIST_WINDOW_ROWS,
+    LIST_WINDOW_ROWS, RowCumWidths, render,
 };
+use crate::editor::line_stats::LinePolicy;
+use crate::editor::rope_ext::RopeExt;
 use config::limits::EDITOR_VSCROLL_BOTTOM_EXTRA_LINES;
 
 /// 渲染行吸附行距（pitch）：`ceil(lh − 0.5)` 夹低到 ≥1.0——rhtz 正值变体
@@ -223,7 +227,12 @@ impl CodeEditor {
         self.active_guide_color = colors.guide_active.into();
         // 括号引导线 3 色循环池（bracket guides，VSCode 口径）：`[Rgba; 3]` → `[Hsla; 3]`
         // 拷贝，bracket 叠加层按 `depth % 3` 取色（见 `bracket_guide_palette` 字段）。
-        self.bracket_guide_palette = colors.bracket_guide_palette.map(|c| c.into());
+        // 调色板变化（主题切换）不影响缓冲版本但影响 sticky 行样式 → 样式修订 +1。
+        let new_palette = colors.bracket_guide_palette.map(|c| c.into());
+        if self.bracket_guide_palette != new_palette {
+            self.bracket_guide_palette = new_palette;
+            self.bracket_style_rev = self.bracket_style_rev.wrapping_add(1);
+        }
         // 光标不能用 colors.accent：Light 主题 accent = #005fb8 蓝，白底上对比足够，
         // 但沿用既有口径用前景墨色，明/暗主题下都一定可见。
         self.caret_color = colors.fg.into();
@@ -662,11 +671,24 @@ impl CodeEditor {
 
     /// 整行文本整形为布局（与 `StyledText` 渲染同一个 font/size）。
     ///
-    /// 供命中测试 / 光标 x / IME 坐标使用：CJK 全角字按真实字形宽度定位，
+    /// **仅 Normal 行**（≤4096 B）允许走本函数：CJK 全角字按真实字形宽度定位，
     /// 不再用 `col × char_width` 等宽近似（否则中文行点击/光标整体后移）。
     /// `TextSystem` 内置行布局缓存，同一行同帧重复整形是缓存命中，开销≈0。
+    ///
+    /// Long/Extreme 行**禁止整行 shape**（会物化整行 `SharedString` 并把 100k+ 字节
+    /// 交给平台整形）：政策 `LinePolicy::allow_full_line_shaping` 为 false 时本函数
+    /// 直接返回 `None` 兜底；所有生产几何查询（光标/折叠/命中/IME）改走
+    /// [`Self::row_x_for_byte`] / [`Self::row_closest_index_for_x`] / [`Self::row_total_width`]
+    /// 的 `RowCumWidths` + 局部窗口路径。
     pub(super) fn row_layout(&self, window: &mut Window, row: usize) -> Option<gpui::ShapedLine> {
         if !self.metrics_ready || self.font_size.as_f32() <= 0. {
+            return None;
+        }
+        let line_len = self.buffer.line_len(row);
+        if !LinePolicy::allow_full_line_shaping(LinePolicy::class_of(line_len)) {
+            #[cfg(test)]
+            self.long_row_layout_requests
+                .set(self.long_row_layout_requests.get() + 1);
             return None;
         }
         let text = self.buffer.line_text(row);
@@ -688,6 +710,387 @@ impl CodeEditor {
         )
     }
 
+    /// 渲染行（`build_rows_legacy`）取宽索引的门控入口：
+    /// - 未横滚 / 度量未就绪 → `None`；
+    /// - **已缓存**（`RowWidthCache` 命中）→ 始终返回（复用语义不变，回浅滚也保留深滚快道）；
+    /// - 未缓存且 `hscroll_px <= 阈值 × 格宽`（[`render::LONG_LINE_WIDTH_INDEX_MIN_HSCROLL_UNITS`]）
+    ///   → `None`：让 `long_line_window` 走从行首到可视窗右缘的有界前缀扫描，不因小幅
+    ///   横移同步物化整行每字符索引；
+    /// - 深横滚（超阈值）→ 按原路径 [`Self::row_widths`] 建/取索引（结果仍然精确）。
+    pub(super) fn row_widths_for_render(
+        &self,
+        window: &mut Window,
+        row: usize,
+    ) -> Option<Rc<RowCumWidths>> {
+        if !self.metrics_ready || self.font_size.as_f32() <= 0. {
+            return None;
+        }
+        let hscroll_px = self.hscroll_px();
+        if hscroll_px <= 0. {
+            return None;
+        }
+        let key = self.buffer.line_key(row);
+        if let Some(v) = self.row_width_cache.get(key) {
+            return Some(v);
+        }
+        let cw = self.char_width.as_f32();
+        if !cw.is_finite() || cw <= 0. {
+            return None;
+        }
+        let threshold_px = render::LONG_LINE_WIDTH_INDEX_MIN_HSCROLL_UNITS * cw;
+        if hscroll_px <= threshold_px {
+            return None;
+        }
+        self.row_widths(window, row)
+    }
+
+    /// 取/建逻辑行的前缀宽索引（`RowWidthCache`，键 `LineKey`，从 `RopeSlice`
+    /// 零拷贝建、不物化整行 `String`）。度量未就绪/短行/空行 → `None`。
+    pub(super) fn row_widths(
+        &self,
+        window: &mut Window,
+        row: usize,
+    ) -> Option<Rc<RowCumWidths>> {
+        if !self.metrics_ready || self.font_size.as_f32() <= 0. {
+            return None;
+        }
+        let key = self.buffer.line_key(row);
+        if let Some(v) = self.row_width_cache.get(key) {
+            return Some(v);
+        }
+        let line = self.buffer.text().slice_line(row);
+        self.row_width_cache.get_or_build_line(
+            key,
+            line,
+            window,
+            &self.mono,
+            self.font_size,
+        )
+    }
+
+    /// 行内字节列 → 文本本地 x（px）。
+    ///
+    /// - Normal 行：既有 `row_layout(...).x_for_index(byte_col)` 精确路径（逐位不变）；
+    /// - Long/Extreme 行：`byte_col == 0` 快路径直接 `0.0`（不建宽索引、不 shape）；
+    ///   预算内（`byte_col <= LONG_LINE_DIRECT_SCAN_BUDGET_BYTES`）从行首按同一逐字宽
+    ///   oracle 直接扫描前缀（Tab 走位置相关制表位），**不建/不取稠密索引**；仅在
+    ///   超出预算时用 `RowCumWidths::x_at_byte`（行长 ≤ 上限才建索引；更大行返回
+    ///   None 由调用方走 O(1) 等宽估算兜底）。
+    pub(super) fn row_x_for_byte(
+        &self,
+        window: &mut Window,
+        row: usize,
+        byte_col: usize,
+    ) -> Option<f32> {
+        if !self.metrics_ready || self.font_size.as_f32() <= 0. {
+            return None;
+        }
+        let line_len = self.buffer.line_len(row);
+        let byte_col = byte_col.min(line_len);
+        if LinePolicy::allow_full_line_shaping(LinePolicy::class_of(line_len)) {
+            return self
+                .row_layout(window, row)
+                .map(|layout| layout.x_for_index(byte_col).as_f32());
+        }
+        if byte_col == 0 {
+            return Some(0.);
+        }
+        if byte_col <= render::LONG_LINE_DIRECT_SCAN_BUDGET_BYTES {
+            // 有界直接扫描（与 RowCumWidths 同累加顺序/同 oracle）：返回 byte_col 所在
+            // 字符起点（字符内部字节向下对齐该字符起点）的前缀宽，与 x_at_byte 语义
+            // 逐位一致；不物化索引、不整行 shape。
+            let line = self.buffer.text().slice_line(row);
+            let mut char_w = render::real_char_width_memo(window, &self.mono, self.font_size);
+            let mut x = 0.0f32;
+            let mut base = 0.0f64;
+            let mut tab_advance: Option<f32> = None;
+            let mut byte = 0usize;
+            for ch in line.chars() {
+                let end = byte + ch.len_utf8();
+                // byte_col 落在当前字符起点或字符内部 → 前缀即此前已累计宽。
+                if byte_col < end {
+                    break;
+                }
+                let w = if ch == '\t' {
+                    let ta = match tab_advance {
+                        Some(ta) => ta,
+                        None => {
+                            let ta = char_w('\t');
+                            tab_advance = Some(ta);
+                            ta
+                        }
+                    };
+                    render::char_advance_at(ch, base, ta, ta)
+                } else {
+                    char_w(ch)
+                };
+                if w > 0.0 {
+                    x += w;
+                    base += w as f64;
+                }
+                byte = end;
+            }
+            return Some(x);
+        }
+        let widths = self.row_widths(window, row)?;
+        Some(widths.x_at_byte(byte_col))
+    }
+
+    /// 逻辑行总真实宽（px）：Normal = `row_layout().width()`（精确路径）；Long/Extreme =
+    /// `RowCumWidths::total_width`（惰性建索引，不整行 shape）。
+    pub(super) fn row_total_width(&self, window: &mut Window, row: usize) -> Option<f32> {
+        let line_len = self.buffer.line_len(row);
+        if LinePolicy::allow_full_line_shaping(LinePolicy::class_of(line_len)) {
+            return self
+                .row_layout(window, row)
+                .map(|layout| layout.width().as_f32());
+        }
+        Some(self.row_widths(window, row)?.total_width())
+    }
+
+    /// 逻辑行本地 x（px）→ 最近字符边界字节索引（行内相对）。
+    ///
+    /// - Normal 行：既有 `row_layout(...).closest_index_for_x(px(x))` 精确路径；
+    /// - Long/Extreme 行：只对 x 周围「可视/需要窗口 ± 余量」做裁剪 + 局部 `shape_line`
+    ///   （`buffer.line_text_range(row, range)`，不物化整行），把整行坐标平移进窗口后
+    ///   调 `closest_index_for_x(px(x - offset))` 再加窗口起点；窗口定位复用
+    ///   `long_line_window` 同款余量（[`render::LONG_LINE_HVIEW_MARGIN_UNITS`]）：
+    ///   `x_left == 0`（浅滚）用 `RopeSlice` 逐字扫到越过 `x + margin`；深滚用
+    ///   `RowCumWidths` 二分定位窗口字节（与 `window_bytes_and_offset_with_widths`
+    ///   同语义）。`x <= 0` → 行首 `0`；`x >= 行宽` → 行字节长（与整行
+    ///   `closest_index_for_x` 越过末尾返回 `len` 一致）；返回前向下对齐字符边界。
+    pub(super) fn row_closest_index_for_x(
+        &self,
+        window: &mut Window,
+        row: usize,
+        x_px: f32,
+    ) -> Option<usize> {
+        if !self.metrics_ready || self.font_size.as_f32() <= 0. {
+            return None;
+        }
+        let line_len = self.buffer.line_len(row);
+        if LinePolicy::allow_full_line_shaping(LinePolicy::class_of(line_len)) {
+            return self
+                .row_layout(window, row)
+                .map(|layout| layout.closest_index_for_x(px(x_px)));
+        }
+        if line_len == 0 || x_px <= 0.0 || x_px.is_nan() {
+            return Some(0);
+        }
+        let margin_px =
+            render::LONG_LINE_HVIEW_MARGIN_UNITS as f32 * self.char_width.as_f32().max(1.);
+        let x_left = (x_px - margin_px).max(0.0);
+        let x_right = x_px + margin_px;
+        // 统一「从行首扫描」路径：浅滚与深滚同口径，扫描到窗口右缘即停，且限制
+        // 累计消费字节 ≤ 预算（防深列点击/超大行触发整行扫描或稠密索引分配）。
+        let (
+            start_byte,
+            start_x,
+            end_byte,
+            scanned_total_x,
+            reached_right,
+            budget_exceeded,
+            last_tab_end_before_start,
+        ) = {
+            let line = self.buffer.text().slice_line(row);
+            let mut char_w = render::real_char_width_memo(window, &self.mono, self.font_size);
+            let mut x = 0.0f32;
+            let mut base = 0.0f64;
+            let mut tab_advance: Option<f32> = None;
+            let mut byte = 0usize;
+            let mut start_byte = 0usize;
+            let mut start_x = 0.0f32;
+            let mut end_byte = line.len();
+            let mut started = x_left <= 0.0;
+            let mut reached_right = false;
+            let mut budget_exceeded = false;
+            let mut last_tab_end_before_start: Option<(usize, f32)> = None;
+            let mut scanned_bytes = 0usize;
+            for ch in line.chars() {
+                if x >= x_right {
+                    end_byte = byte;
+                    reached_right = true;
+                    break;
+                }
+                let clen = ch.len_utf8();
+                if scanned_bytes.saturating_add(clen) > render::LONG_LINE_DIRECT_SCAN_BUDGET_BYTES {
+                    budget_exceeded = true;
+                    break;
+                }
+                scanned_bytes += clen;
+                let ch_byte = byte;
+                byte += clen;
+                // Tab 与宽索引/窗口扫描同一位置相关制表位推进（不按固定逐字宽累加）。
+                let w = if ch == '\t' {
+                    let ta = match tab_advance {
+                        Some(ta) => ta,
+                        None => {
+                            let ta = char_w('\t');
+                            tab_advance = Some(ta);
+                            ta
+                        }
+                    };
+                    render::char_advance_at(ch, base, ta, ta)
+                } else {
+                    char_w(ch)
+                };
+                if w <= 0.0 {
+                    continue;
+                }
+                let x_after = x + w;
+                if !started && x_after > x_left {
+                    start_byte = ch_byte;
+                    start_x = x;
+                    started = true;
+                }
+                if ch == '\t' && !started {
+                    // 严格位于窗口起点之前的最近 Tab：其结束字节/绝对 x 可作安全前缀。
+                    last_tab_end_before_start = Some((byte, x_after));
+                }
+                x = x_after;
+                base += w as f64;
+            }
+            (
+                start_byte,
+                start_x,
+                end_byte,
+                x,
+                reached_right,
+                budget_exceeded,
+                last_tab_end_before_start,
+            )
+        };
+        let (bytes, offset_px) = if budget_exceeded {
+            // 超出直接扫描预算 → 回退整行前缀宽索引（仅行长 ≤ 上限可行；超大行
+            // `row_widths` 返回 None，由调用方走 O(log)/O(1) 兜底）。
+            let widths = self.row_widths(window, row)?;
+            let total = widths.total_width();
+            if x_px >= total {
+                return Some(line_len);
+            }
+            let n = widths.cum.len().saturating_sub(1);
+            if n == 0 {
+                return Some(0);
+            }
+            // 起点字符 s = 首个越过 x_left 的字符下沿对应的字符（同 window_by_width_index）。
+            let j = widths.cum.partition_point(|&c| c <= x_left);
+            let s = j.saturating_sub(1).min(n.saturating_sub(1));
+            // 终点排他 e = 首个起点 >= x_right 的字符下标；越过行尾则夹到 n。
+            let mut e = widths.cum.partition_point(|&c| c < x_right);
+            if e > n {
+                e = n;
+            }
+            if e <= s {
+                e = (s + 1).min(n);
+            }
+            if s == 0 && e == n {
+                // 窗口覆盖整行（视觉极窄畸形长行）→ 不整行 shape，回落宽索引最近边界。
+                return Some(widths.byte_at_x(x_px).min(line_len));
+            }
+            let start = widths.byte_offs[s] as usize;
+            let end = widths.byte_offs[e] as usize;
+            let line = self.buffer.text().slice_line(row);
+            let crop = start..end;
+            if let Some(safe) = render::tab_safe_crop_start_rope(line, &crop) {
+                (safe..end, widths.x_at_byte(safe))
+            } else {
+                (crop, widths.cum[s])
+            }
+        } else {
+            if !reached_right {
+                if x_px >= scanned_total_x {
+                    // x 越过（或恰在）行尾真实宽 → 行字节长。
+                    return Some(line_len);
+                }
+                if start_byte == 0 && end_byte >= line_len {
+                    // 整行视觉宽 < x+margin（极窄畸形长行）：避免整行 shape，回落宽索引最近边界。
+                    let widths = self.row_widths(window, row)?;
+                    return Some(widths.byte_at_x(x_px).min(line_len));
+                }
+            }
+            let mut bytes = start_byte..end_byte;
+            let mut offset_px = start_x;
+            let line = self.buffer.text().slice_line(row);
+            if line.slice(bytes.start..bytes.end).chars().any(|ch| ch == '\t') {
+                // 裁剪子串含 Tab：DirectWrite 在子串内重置制表位；起点前推到行首/上一个
+                // Tab 之后的安全前缀，并把偏移换为该前缀的行本地绝对 x，使局部整形与
+                // 渲染/宽索引的 line-absolute Tab 几何一致。
+                let safe = match last_tab_end_before_start {
+                    Some((tab_end, tab_end_x)) if tab_end < bytes.start => {
+                        Some((tab_end, tab_end_x))
+                    }
+                    Some(_) => None,
+                    None if bytes.start > 0 => Some((0, 0.0)),
+                    None => None,
+                };
+                if let Some((safe_start, safe_offset)) = safe {
+                    bytes.start = safe_start;
+                    offset_px = safe_offset;
+                }
+            }
+            (bytes, offset_px)
+        };
+        let cropped = self.buffer.line_text_range(row, bytes.clone());
+        if cropped.is_empty() {
+            let idx = bytes.start.min(line_len);
+            let line = self.buffer.text().slice_line(row);
+            return Some(line.floor_char_boundary(idx));
+        }
+        let run = gpui::TextRun {
+            len: cropped.len(),
+            font: gpui::font(self.mono.clone()),
+            color: Hsla::default(),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window
+            .text_system()
+            .shape_line(cropped, self.font_size, &[run], None);
+        let rel = shaped.closest_index_for_x(px(x_px - offset_px));
+        let idx = bytes.start.saturating_add(rel).min(line_len);
+        // 裁到行内字符边界（防御：窗口端点/形状索引异常时不落多字节字符内部）。
+        let line = self.buffer.text().slice_line(row);
+        Some(line.floor_char_boundary(idx))
+    }
+
+    /// 测试用：当前横滚下 `styled_row_text` 实际交给 `StyledText` 整形的裁剪区间与
+    /// 左偏移（含 Tab 安全前缀修正，与生产同一 `long_line_window` +
+    /// `tab_safe_crop_for_render`）；短行/未超窗 → None。
+    #[cfg(test)]
+    pub fn test_row_render_crop(
+        &self,
+        window: &mut Window,
+        row: usize,
+    ) -> Option<(std::ops::Range<usize>, f32)> {
+        if row >= self.buffer.line_count() {
+            return None;
+        }
+        let text = self.buffer.line_text(row);
+        let harea_w =
+            (self.element_bounds.size.width.as_f32() - self.gutter_width_px.as_f32()).max(0.);
+        let char_width = self.char_width.as_f32().max(1.);
+        let widths = self.row_widths_for_render(window, row);
+        let win = render::long_line_window(
+            text.as_ref(),
+            self.hscroll_px(),
+            harea_w,
+            char_width,
+            &self.mono,
+            self.font_size,
+            widths.as_deref(),
+            window,
+        )?;
+        Some(render::tab_safe_crop_for_render(
+            text.as_ref(),
+            win,
+            widths.as_deref(),
+            &self.mono,
+            self.font_size,
+            window,
+        ))
+    }
+
     /// 单逻辑行按**当前断行宽**整形（cf. [`Self::row_layout`]，A1 WordWrap 变体）。
     /// `&self`（不写编辑器级 `wrap_cache`）——命中换算等只读路径用；text_system 行
     /// 布局缓存兜底同源复用（缓存命中 ≈0.15ms，见 `wrap.rs` 探针）。空行 / 度量未
@@ -700,10 +1103,15 @@ impl CodeEditor {
         if !self.metrics_ready || self.font_size.as_f32() <= 0. || self.wrap_width_px <= 0. {
             return None;
         }
-        let text = self.buffer.line_text(row);
-        if text.is_empty() {
+        let line_len = self.buffer.line_len(row);
+        if line_len == 0 {
             return None;
         }
+        // Extreme 行：单行横向策略，绝不 shape 整行软折行（调用方走水平几何兜底）。
+        if LinePolicy::wrap_single_row(LinePolicy::class_of(line_len)) {
+            return None;
+        }
+        let text = self.buffer.line_text(row);
         let run = gpui::TextRun {
             len: text.len(),
             font: gpui::font(self.mono.clone()),
@@ -712,6 +1120,9 @@ impl CodeEditor {
             underline: None,
             strikethrough: None,
         };
+        #[cfg(test)]
+        self.wrap_shape_requests
+            .set(self.wrap_shape_requests.get() + 1);
         let wrapped = window
             .text_system()
             .shape_text(
@@ -765,11 +1176,15 @@ impl CodeEditor {
                 };
                 return self.buffer.clip(line_start + idx);
             }
-            // 兜底（度量未就绪等）：段内等宽近似。
+            // None（Extreme 单行横向 / 空行 / 度量未就绪）兜底：优先走既有水平几何
+            // 命中（Long/Extreme 窗口化 + 前缀宽索引，不整行 shape；含 hscroll 补偿）。
+            if let Some(byte_col) = self.row_closest_index_for_x(window, row, x_text) {
+                return self.buffer.clip(line_start + byte_col);
+            }
+            // 度量未就绪等最后兜底：O(log) 字符列→字节换算（越界由
+            // offset_for_char_column 夹到行尾；不再 chars().count() 扫整行）。
             let col_rel = (x_text / self.char_width.as_f32().max(1.)).floor() as usize;
-            let line_chars = self.buffer.line_text(row).chars().count();
-            let col = col_rel.min(line_chars);
-            return self.buffer.offset_for_char_column(row, col);
+            return self.buffer.offset_for_char_column(row, col_rel);
         }
 
         // 命中换算到**视觉行**，再经折叠映射成逻辑行（视觉行可被折叠压缩）。
@@ -782,17 +1197,15 @@ impl CodeEditor {
         if x_text <= 0. {
             return line_start;
         }
-        if let Some(layout) = self.row_layout(window, row) {
-            // closest_index_for_x 返回**行内字节索引**，且总落在字符边界上
-            // （绝不把光标拆进 CJK/emoji 中间）。
-            return self
-                .buffer
-                .clip(line_start + layout.closest_index_for_x(px(x_text)));
+        if let Some(byte_col) = self.row_closest_index_for_x(window, row, x_text) {
+            // 返回**行内字节索引**，且总落在字符边界上
+            // （绝不把光标拆进 CJK/emoji 中间）；Normal = 整行精确路径，
+            // Long/Extreme = 窗口化裁剪 shape 路径（不物化/不整行 shape）。
+            return self.buffer.clip(line_start + byte_col);
         }
-        // 兜底（度量未就绪等）：等宽近似。
+        // 兜底（度量未就绪等）：O(log) 字符列→字节换算（越界由
+        // offset_for_char_column 夹到行尾；不再 chars().count() 扫整行）。
         let col_rel = (x_text / self.char_width.as_f32().max(1.)).floor() as usize;
-        let line_chars = self.buffer.line_text(row).chars().count();
-        let col = col_rel.min(line_chars);
-        self.buffer.offset_for_char_column(row, col)
+        self.buffer.offset_for_char_column(row, col_rel)
     }
 }

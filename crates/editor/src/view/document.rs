@@ -14,10 +14,11 @@ use ropey::Rope;
 use super::CODE_EDITOR_FULL_RESET_CALLS;
 use super::{
     CodeEditor, EditorEvent, FindTipState, HlFill, LIST_WINDOW_ROWS, RowCache, RowWidthCache,
-    StickyHlCache, WrapCache,
+    StyleLineStore, WrapCache,
 };
 use crate::editor::fold::FoldMap;
 use crate::editor::highlight::Highlighter;
+use crate::editor::line_stats::{DocumentShape, LinePolicy};
 use crate::editor::markdown::MarkdownDecor;
 use crate::editor::rope_ext::RopeExt;
 use crate::editor::undo::{EditIntent, UndoManager};
@@ -49,8 +50,13 @@ impl CodeEditor {
             list_state,
             h_handle: ScrollHandle::new(),
             highlighter: Highlighter::new(),
+            long_hl: super::long_hl::LongHlState::default(),
             hl_dirty: None,
             hl_fill: HlFill::default(),
+            style_store: StyleLineStore::default(),
+            sticky_hl_cache: super::StickyHlCache::default(),
+            global_style_rev: 1,
+            bracket_style_rev: 1,
             row_cache: RowCache::default(),
             row_width_cache: RowWidthCache::default(),
             wrap: false,
@@ -62,6 +68,8 @@ impl CodeEditor {
             wrap_converge_budget: 256,
             #[cfg(test)]
             wrap_sync_calls: 0,
+            #[cfg(test)]
+            wrap_shape_requests: Cell::new(0),
             wrap_cache: WrapCache::default(),
             md_decor: MarkdownDecor::default(),
             md_mode: false,
@@ -122,6 +130,8 @@ impl CodeEditor {
             word_hl_memo_hits: Cell::new(0),
             #[cfg(test)]
             drag_flush_calls: Cell::new(0),
+            #[cfg(test)]
+            long_row_layout_requests: Cell::new(0),
             hscroll_tail_gap: 0.0,
             // 固定窗口虚拟化：窗口首行绝对行号（初始 0）。
             window_base: 0,
@@ -141,6 +151,8 @@ impl CodeEditor {
             scan_inflight: false,
             scan_dirty_edit: false,
             stats_completion_attempted: false,
+            #[cfg(test)]
+            stats_completion_spawns: Cell::new(0),
             scan_pending_edit: None,
             scan_multi_edit: false,
             ruler_color: ui::theme::Theme::light()
@@ -183,7 +195,7 @@ impl CodeEditor {
             sticky_end_tree: Vec::new(),
             sticky_seg_size: 0,
             sticky_chain: Vec::new(),
-            sticky_hl: StickyHlCache::default(),
+            last_theme_dark: None,
             readonly: false,
             goto: crate::editor::goto::GoToOverlay::default(),
             _goto_sub: None,
@@ -213,8 +225,14 @@ impl CodeEditor {
         // 但仍保留 syntect 用于其余语言）。`.md` 由 app 统一以 "markdown" 接入。
         self.md_mode = matches!(language, Some("markdown"));
         self.highlighter.set_language(language);
+        // 语言切换：背景 Long 行任务/结果同属旧语言，立即作废换代。
+        self.invalidate_long_hl();
         // 语言切换：高亮缓存将整段重解析，滞留的增量登记一并清除（防跨语言误用）。
         self.hl_dirty = None;
+        // 语言切换改变语法/滤镜样式（不涉及缓冲版本）→ 全局/括号样式修订推进 + 清样式存储。
+        self.global_style_rev = self.global_style_rev.wrapping_add(1);
+        self.bracket_style_rev = self.bracket_style_rev.wrapping_add(1);
+        self.style_store.clear();
     }
 
     /// 设置文档文本（清空撤销/重做与选区）。
@@ -257,6 +275,38 @@ impl CodeEditor {
         self.reset_document(true);
     }
 
+    /// 同 [`Self::set_rope_with_stats`]，但直接接管调用方（后台）提供的**文档形状**：
+    /// 不再在构造线程扫描/估计 `DocumentShape`（打开流水线携带后台形状的 O(1) 装配路径）。
+    pub fn set_rope_with_stats_with_shape(
+        &mut self,
+        text: Rope,
+        max_line_chars: usize,
+        line_width_histogram: crate::editor::buffer::LineWidthHistogram,
+        shape: DocumentShape,
+    ) {
+        #[cfg(test)]
+        CODE_EDITOR_FULL_RESET_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.buffer =
+            Buffer::from_parts_with_shape(text, max_line_chars, line_width_histogram, shape);
+        self.reset_document(false);
+    }
+
+    /// 同 [`Self::set_rope_with_stats_defer`]，并直接接管调用方提供的文档形状
+    /// （首块挂载：零形状扫描）。
+    pub fn set_rope_with_stats_defer_with_shape(
+        &mut self,
+        text: Rope,
+        max_line_chars: usize,
+        line_width_histogram: crate::editor::buffer::LineWidthHistogram,
+        shape: DocumentShape,
+    ) {
+        #[cfg(test)]
+        CODE_EDITOR_FULL_RESET_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.buffer =
+            Buffer::from_parts_with_shape(text, max_line_chars, line_width_histogram, shape);
+        self.reset_document(true);
+    }
+
     /// 大文档打开「整篇换装」专用（P3 之后）：替换全文 Rope 但**保留 Buffer id + 高亮
     /// 缓存**。换装前（挂载首块）已解析的可见窗口在新全文里逐位相同，尾交给 highlighter
     /// `tail_append` A0 门控跨版本复用→不再整窗零收益重解析（大 `.rs` 首窗 syntect
@@ -281,6 +331,38 @@ impl CodeEditor {
         self.reset_document_impl(true, true);
     }
 
+    /// 同 [`Self::set_rope_with_stats_keep_highlight`]，并直接接管调用方（后台）算好的
+    /// 精确文档形状（EOF 整篇换装：≤4MiB / 23MB+ 均不在 UI 线程做形状扫描/估计）。
+    pub fn set_rope_with_stats_keep_highlight_with_shape(
+        &mut self,
+        text: Rope,
+        max_line_chars: usize,
+        line_width_histogram: crate::editor::buffer::LineWidthHistogram,
+        tail_append_row: usize,
+        shape: DocumentShape,
+    ) {
+        #[cfg(test)]
+        CODE_EDITOR_FULL_RESET_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.buffer.replace_text_keep_id_with_shape(
+            text,
+            max_line_chars,
+            line_width_histogram,
+            tail_append_row,
+            shape,
+        );
+        self.reset_document_impl(true, true);
+    }
+
+    /// 直接替换文档形状（不推进版本、不改文本/行宽统计/行戳）：后台精确形状补齐用。
+    pub fn apply_shape(&mut self, shape: DocumentShape) {
+        self.buffer.apply_shape(shape);
+    }
+
+    /// 当前文档形状（行数、最长行字节/字符数、各类行计数）。
+    pub fn document_shape(&self) -> &DocumentShape {
+        self.buffer.shape()
+    }
+
     /// 大文档「先瞬时显示、后台补齐统计」用：全文已经由 [`Self::set_rope_with_stats`]
     /// 挂上（统计为占位），后台算好真统计后 O(1) 修正横向滑动条量程/最长行。
     /// **要求调用方保证统计与当前文本一致**（打开后未编辑）。
@@ -293,38 +375,67 @@ impl CodeEditor {
             .apply_stats(max_line_chars, line_width_histogram);
     }
 
-    /// 「`Buffer::new`/`set_text` 抽样占位」路径的后台补全：当前缓冲行宽统计若仍为
-    /// 抽样占位态（大文档直连 `set_text`/`Buffer::new`，未经 app 打开流水线的既有
-    /// 后台统计），则在后台 `compute_line_stats` 全量算出后经 [`Self::apply_stats`]
-    /// O(1) 校正（镜像 app 打开流 `finish_file_text` 的姿势与「已编辑」守卫语义）。
+    /// 一次性应用后台精确统计（行宽 + 文档形状）：等价先 [`Self::apply_stats`] 再
+    /// [`Self::apply_shape`]（不推进版本；供 `ensure_stats_completed` 后台 heal 用）。
+    pub fn apply_stats_with_shape(
+        &mut self,
+        max_line_chars: usize,
+        line_width_histogram: crate::editor::buffer::LineWidthHistogram,
+        shape: DocumentShape,
+    ) {
+        self.buffer
+            .apply_stats_with_shape(max_line_chars, line_width_histogram, shape);
+    }
+
+    /// 「`Buffer::new`/`set_text` 抽样占位 / 近似形状」路径的后台补全：当前缓冲行宽统计
+    /// 仍为抽样占位态 **或** `DocumentShape` 仍为近似/漂移态（`is_estimated()`；大文档
+    /// 直连 `set_text`/`Buffer::new`、整树换装，未经 app 打开流水线的既有后台统计）时，
+    /// 在后台 `compute_line_stats_and_shape` 单趟算出 `(max_line_chars, 直方图, 精确形状)`
+    /// 后经 [`Self::apply_stats_with_shape`] O(1) 校正（镜像 app 打开流
+    /// `finish_file_text` 的姿势与「已编辑」守卫语义）。
     ///
     /// 守卫：**文本自占位以来未编辑**（`Buffer` 的文档 id 与 version 均未变 —— id 防
-    /// 期间被整篇换装成另一份文档、version 防被编辑）才 apply；已编辑则按既有「已编辑
-    /// 守卫」语义跳过，占位估计作为近似值保留（配合直方图增量维护仍稳健，见
-    /// `sample_line_stats` 文档）。单次触发（`stats_completion_attempted`）：
-    /// 守卫失败不重试、不每帧重spawn。render 每帧调用（占位态才做检查，O(1)）。
+    /// 期间被整篇换装成另一份文档、version 防被编辑）才 apply。单次触发
+    /// （`stats_completion_attempted`）：在途期间不重复 spawn；apply 后精确统计使
+    /// `stats_pending` 与 `shape.is_estimated()` 同时为 false（无重复后台循环）。
+    /// 若 apply 守卫拒绝（扫描期间被编辑/换文档 → 快照已过期），复位
+    /// `stats_completion_attempted = false` 并 notify，让后续 render 用**新快照**
+    /// 重试补全（否则近似形状永久停留）；稳定态/无需补全时不再触发，不忙循环。
+    /// render 每帧调用（仅两种待补态才做检查，O(1)）。
     pub fn ensure_stats_completed(&mut self, cx: &mut Context<Self>) {
-        if !self.buffer.stats_pending() || self.stats_completion_attempted {
+        let pending = self.buffer.stats_pending();
+        let estimated = self.buffer.shape().is_estimated();
+        if (!pending && !estimated) || self.stats_completion_attempted {
             return;
         }
         self.stats_completion_attempted = true;
+        #[cfg(test)]
+        self.stats_completion_spawns
+            .set(self.stats_completion_spawns.get() + 1);
         let buf_id = self.buffer.id();
         let ver = self.buffer.version();
         let rope = self.buffer.text().clone(); // O(1) COW 快照（后台只读）
         cx.spawn(async move |this, cx| {
-            let (mx, hist) = cx
+            // 单趟扫描同时补齐行宽统计与精确形状（避免后台扫两遍）。
+            let (mx, hist, shape) = cx
                 .background_executor()
-                .spawn(async move { crate::editor::buffer::compute_line_stats(&rope) })
+                .spawn(async move { crate::editor::buffer::compute_line_stats_and_shape(&rope) })
                 .await;
             let _ = this.update(cx, |ed, cx| {
-                // 同一文档、自占位以来未编辑（已编辑守卫）才 O(1) 校正；否则占位保留。
-                if ed.buffer.id() == buf_id
-                    && ed.buffer.version() == ver
-                    && ed.buffer.stats_pending()
-                {
-                    ed.apply_stats(mx, hist);
-                    // 最宽行变了 → 横向内容宽/滚动条量程重排（同 `finish_file_text`）。
-                    cx.notify();
+                // 同一文档、自占位以来未编辑（已编辑守卫）才 O(1) 校正。
+                if ed.buffer.id() == buf_id && ed.buffer.version() == ver {
+                    if ed.buffer.stats_pending() || ed.buffer.shape().is_estimated() {
+                        ed.apply_stats_with_shape(mx, hist, shape);
+                        // 最宽行/形状变了 → 横向内容宽/滚动条量程/长行策略消费方重排。
+                        cx.notify();
+                    }
+                } else {
+                    // 守卫拒绝（快照过期）：复位单次触发标记，后续 render 以新快照重试；
+                    // 仅在仍处待补态时 notify 驱动下一帧（稳定文档不产生额外循环）。
+                    ed.stats_completion_attempted = false;
+                    if ed.buffer.stats_pending() || ed.buffer.shape().is_estimated() {
+                        cx.notify();
+                    }
                 }
             });
         })
@@ -345,6 +456,10 @@ impl CodeEditor {
         chunk_hist: crate::editor::buffer::LineWidthHistogram,
     ) {
         self.buffer.append_chunk(chunk, chunk_max_chars, chunk_hist);
+        if !chunk.is_empty() {
+            // 追加块推进缓冲版本：背景 Long 行已落地结果/在途任务立即作废。
+            self.invalidate_long_hl();
+        }
         self.row_count = self.buffer.line_count().max(1);
         self.folds.set_total(self.row_count);
         // A1 WordWrap 段表同步到「折叠后可视行数」（占位；可见窗真值由 build_rows
@@ -384,24 +499,29 @@ impl CodeEditor {
         self.hscroll_cols = 0;
         self.marked_range = None;
         // 整篇替换 = 文档被换掉：同词高亮钉携带的绝对字节偏移/全文 ranges 全部失效，清钉
-        // （其缓存键含 `buffer.version()`，重扫也无意义——钉的 focus/word 属旧文档）。
+        // （其缓存键含文档 id + 行修订戳，重扫也无意义——钉的 focus/word 属旧文档）。
         self.word_hl = None;
         self.clear_ime_compose();
         self.last_edit = None;
         // 整篇替换：高亮增量登记 + 高亮缓存一并作废（下一帧整段重解析；
         // 防「新旧文档同 version=0」命中上一份文档的颜色）。
         self.hl_dirty = None;
+        self.invalidate_long_hl();
         if !keep_highlight {
             self.highlighter.invalidate();
         }
-        // 整篇替换：行级缓存同样显式清空（`Buffer::new` 后 version 归零，同防
-        // 「新旧文档同 version=0」命中上一份文档的行静态内容）。
+        // 整树换文档：样式通道重置（不涉及新文档版本）→ 全局/括号样式修订推进。
+        self.global_style_rev = self.global_style_rev.wrapping_add(1);
+        self.bracket_style_rev = self.bracket_style_rev.wrapping_add(1);
+        // 整篇替换：行级样式存储/缓存同样显式清空（`LineKey.doc_id` 随新 Buffer id 变化
+        // 本已不可命中；仍显式清以回收旧条目内存，同防跨文档命中）。
+        self.style_store.clear();
+        self.sticky_hl_cache.clear();
         self.row_cache.clear();
-        // Sticky 钉头高亮 runs 缓存同源失效（键 = `buffer.version()`，防「新旧文档
-        // 同 version=0」命中上一份文档的语法配色，同 [`RowCache`] 注释）。
-        self.sticky_hl.clear();
-        // 超长行宽度索引同源失效（version 归零防旧索引命中新文档）。
+        // 超长行宽度索引同源失效（doc_id 变化防旧索引命中新文档）。
         self.row_width_cache.clear();
+        // 断行缓存同源失效（doc_id 变化防旧文档断行结果命中，显式清空回收内存）。
+        self.wrap_cache.clear();
         // Markdown「所见即所得」滤镜缓存无需作废：缓存键含文档身份（`Buffer::id`，
         // O(1)）+ version，`Buffer::new` 后 version 归零、id 必新，也不会命中上一份
         // 文档的样式区间，`scan_window` 首扫即身份 miss → 按新文档自愈（M0.3；勿再手加
@@ -559,58 +679,32 @@ impl CodeEditor {
         }
         self.scan_dirty_edit = false;
         let rope = self.buffer.text();
-        // 与生产 `refresh_fold_brackets`（editing.rs refresh_fold_brackets 分支）共用同一
-        // 访问器 gate（`use_chunked_full_accessor`，P2 + FOLDRX 扩展）：整篇兜底或增量
-        // 受影响包络巨大（大档替换后 dirty 覆盖大部分文档）→ 一次 chunk 物化 + 索引
-        // 访问器（消除逐行 `line_shared` 的 `slice_line` 下降税）；小增量单段或超限回落
-        // 逐行 `line_shared`（维持「小增量段绝不物化」）。输出集合逐位不变（fold.rs 恒等
-        // 测试护），让同步落地测试覆盖与生产同构的两条分支。
+        // 与生产 `refresh_fold_brackets` 共用同一条借用型 Rope 访问器路径
+        // （`compute_fold_brackets_rope`）：不物化 Vec<LineText>/逐行 String，Extreme 行
+        // 只扫行首前缀；同步与后台输出逐位一致（fold.rs 恒等测试护）。
         let (folds, brackets, bracket_chars, nfb, npb, nfsnaps, nbsnaps, was_incremental) =
-            if crate::editor::fold::use_chunked_full_accessor(
+            crate::editor::fold::compute_fold_brackets_rope(
+                rope,
                 self.row_count,
                 SCAN_LIMIT,
+                &self.fold_candidates,
+                &self.bracket_pairs,
+                &self.bracket_char_depths,
+                &self.fold_boundaries,
+                &self.bracket_boundaries,
+                &self.fold_snapshots,
+                &self.bracket_snapshots,
                 self.scan_pending_edit,
                 self.scan_multi_edit,
-            ) {
-                let lines = crate::editor::rope_ext::rope_line_texts(rope);
-                let line = crate::editor::rope_ext::line_texts_accessor(&lines);
-                crate::editor::fold::compute_fold_brackets(
-                    line,
-                    self.row_count,
-                    SCAN_LIMIT,
-                    &self.fold_candidates,
-                    &self.bracket_pairs,
-                    &self.bracket_char_depths,
-                    &self.fold_boundaries,
-                    &self.bracket_boundaries,
-                    &self.fold_snapshots,
-                    &self.bracket_snapshots,
-                    self.scan_pending_edit,
-                    self.scan_multi_edit,
-                )
-            } else {
-                let line = |r: usize| crate::editor::buffer::line_shared(rope, r);
-                crate::editor::fold::compute_fold_brackets(
-                    line,
-                    self.row_count,
-                    SCAN_LIMIT,
-                    &self.fold_candidates,
-                    &self.bracket_pairs,
-                    &self.bracket_char_depths,
-                    &self.fold_boundaries,
-                    &self.bracket_boundaries,
-                    &self.fold_snapshots,
-                    &self.bracket_snapshots,
-                    self.scan_pending_edit,
-                    self.scan_multi_edit,
-                )
-            };
+            );
         self.fold_candidates = folds;
         self.fold_candidates.sort_by_key(|f| f.start);
         self.bracket_pairs = brackets;
         self.bracket_pairs.sort_by_key(|p| p.open_line);
         self.bracket_char_depths = bracket_chars;
         self.bracket_char_depths.sort_by_key(|c| (c.line, c.col));
+        // 括号字符覆色输入变化（不涉及缓冲版本）→ 括号样式修订 +1。
+        self.bracket_style_rev = self.bracket_style_rev.wrapping_add(1);
         // Sticky Scroll 块头缓存随折叠/括号落地重建。
         self.rebuild_sticky_headers();
         self.fold_boundaries = nfb;
@@ -778,18 +872,28 @@ impl CodeEditor {
         let logical = self
             .folds
             .logical_row(vis.min(self.folds.visual_line_count().saturating_sub(1)));
-        let line = self.buffer.line_text(logical);
-        if line.is_empty() {
+        let line_len = self.buffer.line_len(logical);
+        if line_len == 0 {
             return 1;
         }
-        let chars = line.chars().count();
+        // Extreme 行：软折行下恒单条横向视觉行（不参与普通折行，也不扫描/复制整行）。
+        if LinePolicy::wrap_single_row(LinePolicy::class_of(line_len)) {
+            return 1;
+        }
+        let chars = self.buffer.line_char_count(logical);
         let cw = self.char_width.as_f32().max(1.);
         let per = (wa / cw).max(1.);
         ((chars as f32 / per).ceil() as usize).max(1)
     }
 
     /// 字号覆盖（px；`None` 走主题默认）。由应用 Ctrl+=/- 调节。
+    ///
+    /// 幂等：值未变直接 no-op（宿主渲染期每帧推送同一字号时不得反复清
+    /// `metrics_ready`/字体度量与行宽索引缓存）；仅真正变化才置 `metrics_ready=false`。
     pub fn set_font_override(&mut self, size_px: Option<f32>) {
+        if self.font_override == size_px {
+            return;
+        }
         self.font_override = size_px;
         self.metrics_ready = false;
     }
@@ -836,6 +940,8 @@ impl CodeEditor {
         let line_a = self.buffer.line_of_offset(range.start);
         let line_b = self.buffer.line_of_offset(range.end);
         let edit = self.buffer.apply_edit(range, text);
+        // 编辑推进版本：背景 Long 行结果与在途任务立即作废（跨行上下文可能变化）。
+        self.invalidate_long_hl();
         self.row_count = self.buffer.line_count().max(1);
         // 高亮增量登记：编辑前最小受影响行 + 编辑后首个未变尾部行 + 净行增量。
         // （一次性消费；`Highlighter` 据此从 `line_a - 回看` 局部重解析并收敛早退。）
@@ -905,6 +1011,7 @@ impl CodeEditor {
         }
         // 整树交换 + 版本推进 + 行宽统计抽样占位（O(1)，无全行扫）。
         let edit = self.buffer.replace_text_full(payload.new_text, payload.start);
+        self.invalidate_long_hl();
         if let Some(t) = dbg {
             eprintln!("[RPX] replace_text_full {:?}ms", t.elapsed().as_secs_f64() * 1000.0);
         }

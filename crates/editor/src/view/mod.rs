@@ -29,6 +29,7 @@ mod document;
 mod editing;
 mod interaction;
 mod layout;
+mod long_hl;
 mod rows;
 // 模块级 allow（替代已删的 crate 级 `#![allow(dead_code)]`）：`find_goto.rs` 内唯一
 // 真死符号 = `test_find_tip_state`（pub(crate)，lib 非测试构建无消费点，仅
@@ -50,13 +51,18 @@ pub(crate) use render::RowCumWidths;
 // unused 警告 → 按测试门控（render.rs 内在用法直接引用同模块函数，不受影响）。
 #[cfg(test)]
 pub(crate) use render::char_align_highlights;
+// 字形前进宽持久缓存的测试计数探针（`cfg(test)`；供长行宽度缓存复用/失效断言）。
+#[cfg(test)]
+pub(crate) use render::{test_advance_cache_stats, test_reset_advance_cache};
 // `bracket_guide_color` 单源取色（E3 封口）：生产消费方经 `editing` 同模块/兄弟模块直接
 // 调用；仅测试封口经此路径消费 → 按测试门控（防非测试构建 unused 警告）。
 #[cfg(test)]
 pub(crate) use editing::bracket_guide_color;
+#[cfg(test)]
+pub(crate) use render::{LONG_LINE_DIRECT_SCAN_BUDGET_BYTES, LONG_LINE_WIDTH_INDEX_MAX_LINE_BYTES};
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     ops::Range,
     rc::Rc,
@@ -68,6 +74,7 @@ use gpui::{
     SharedString, Window, point, px,
 };
 
+use crate::editor::buffer::LineKey;
 use crate::editor::fold::{BracketChar, BracketPair, Fold, FoldMap};
 use crate::editor::highlight::Highlighter;
 use crate::editor::markdown::MarkdownDecor;
@@ -88,6 +95,11 @@ const HL_LOOKBACK_LINES: usize = 16;
 /// 滚动停住后由 `settle_pending` 一次有界重锚补齐整窗（含上方过扫）、清 pending，
 /// 全窗总耗落回 ~200-300ms 级（不再 1s 级死白）。
 const HL_FILL_BUDGET_ROWS: usize = 32;
+/// 语法高亮「分片补色」每帧**解析字节预算**（64 KiB；与行数预算同时生效，二者任一超限
+/// 即停止本帧推进）。只统计可进入 syntect 的 Long/Normal 行字节：Extreme opaque 行不解析、
+/// 计 0 字节（可廉价成批推进，不挤占普通行预算）。防「少行 + 巨型 Long 行」按行数放行
+/// 把整行/多行同步解析压到一帧。每步至少推进一行（即使单行超预算）避免游标不前进。
+const HL_FILL_BUDGET_BYTES: usize = 64 * 1024;
 /// 光标条宽（px）。
 const CARET_WIDTH_PX: f32 = 2.;
 /// 可见行数下限（首帧视口未知时也至少预取这么多）。
@@ -114,16 +126,248 @@ pub enum EditorEvent {
     Blur,
 }
 
-/// 行静态内容层（跨帧缓存，不可变）：buffer 文本 + 整窗批量解析的原始 runs + 无选区
+/// 不可变行样式段（单行最终样式，含括号字符覆色；跨帧 `Rc` 浅复用）。
+type StyleRuns = Rc<Vec<(Range<usize>, HighlightStyle)>>;
+
+/// 空样式段共享单例（占位/空行零分配）。
+fn empty_style_runs() -> StyleRuns {
+    thread_local! {
+        static EMPTY_STYLE_RUNS: StyleRuns = Rc::new(Vec::new());
+    }
+    EMPTY_STYLE_RUNS.with(|r| r.clone())
+}
+
+/// 行样式存储复合键：行身份（文档 id + 行修订戳）+ 基样式修订（syntect 行级修订 /
+/// markdown 滤镜 epoch）+ 括号字符覆色修订（仅本行有括号字符时取当前修订，否则 0）
+/// + 主题/明暗/语言/重置全局样式修订。
+///
+/// 语义：任一输入变化才换键 → 未受影响行跨编辑/分片补色/主题无变化帧命中复用；
+/// 延迟补色/括号扫描落地/主题切换不会命中旧样式。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct StyleLineKey {
+    line: LineKey,
+    base_rev: u64,
+    bracket_rev: u64,
+    theme_rev: u64,
+}
+
+/// 行级不可变样式存储（有界 FIFO）：键命中直接返回 `Rc`（零转换/零括号合并/零克隆）；
+/// 未命中才把该行 runs 转成 `HighlightStyle` 并按需做括号覆色合并一次。
+#[derive(Default)]
+struct StyleLineStore {
+    entries: HashMap<StyleLineKey, StyleRuns>,
+    order: VecDeque<StyleLineKey>,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    conversions: usize,
+    #[cfg(test)]
+    bracket_merges: usize,
+}
+
+impl StyleLineStore {
+    const CAP: usize = 2048;
+
+    fn get(&mut self, key: StyleLineKey) -> Option<StyleRuns> {
+        if let Some(runs) = self.entries.get(&key) {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            Some(runs.clone())
+        } else {
+            None
+        }
+    }
+
+    fn get_or_build(
+        &mut self,
+        key: StyleLineKey,
+        chars: &[BracketChar],
+        palette: &[Hsla; 3],
+        convert_base: impl FnOnce() -> Vec<(Range<usize>, HighlightStyle)>,
+    ) -> StyleRuns {
+        if let Some(runs) = self.get(key) {
+            return runs;
+        }
+        #[cfg(test)]
+        {
+            self.conversions += 1;
+        }
+        let base = convert_base();
+        let final_runs = if chars.is_empty() {
+            base
+        } else {
+            #[cfg(test)]
+            {
+                self.bracket_merges += 1;
+            }
+            render::merge_color_overrides(&base, chars, palette)
+        };
+        let runs = Rc::new(final_runs);
+        self.insert(key, runs.clone());
+        runs
+    }
+
+    fn insert(&mut self, key: StyleLineKey, runs: StyleRuns) {
+        if !self.entries.contains_key(&key) {
+            self.order.push_back(key);
+        }
+        self.entries.insert(key, runs);
+        while self.entries.len() > Self::CAP
+            && let Some(old) = self.order.pop_front()
+        {
+            self.entries.remove(&old);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (usize, usize, usize) {
+        (self.hits, self.conversions, self.bracket_merges)
+    }
+}
+
+/// Sticky 钉头行样式缓存键：行身份 + 上下文/样式修订。
+///
+/// - `line`：`LineKey`（文档 id + 行内容修订戳）——编辑该行 / 换文档即失配；
+/// - `base_rev`：语法模式的跨行解析上下文修订 = `buffer.version()`（任意编辑都可能
+///   改变块注释/多行字符串状态）；markdown 模式为 0（上下文由 `md_rev` 承担）；
+/// - `md_rev`：markdown 模式的围栏上下文修订 = `buffer.version()`（不采用
+///   `md_decor.style_epoch()`：后者在每次窗口重扫/滚动时推进，会把钉头缓存打成
+///   每帧 miss —— 稳定滚动帧必须命中）；
+/// - `bracket_rev`：本行括号字符覆色修订（无括号行=0，括号表变化不无效化无括号行）；
+/// - `theme_rev`：`global_style_rev`（主题/明暗/语言/整篇重置）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct StickyHlKey {
+    line: LineKey,
+    base_rev: u64,
+    md_rev: u64,
+    bracket_rev: u64,
+    theme_rev: u64,
+}
+
+/// Sticky 钉头最终样式缓存（有界 FIFO）：存**已合并/已括号覆色**的不可变 `Rc` 样式段。
+///
+/// 目的：稳定滚动帧的钉头祖先行直接命中（零主高亮器/md 缓存改动、零重解析、零
+/// `StyleLineStore` 转换/括号合并 churn）。未命中才用**隔离的临时 Highlighter /
+/// 临时 MarkdownDecor** 按有界回看计算，绝不碰可见窗口共用的主高亮器/md 滤镜缓存。
+#[derive(Default)]
+struct StickyHlCache {
+    entries: HashMap<StickyHlKey, StyleRuns>,
+    order: VecDeque<StickyHlKey>,
+    #[cfg(test)]
+    hits: usize,
+    #[cfg(test)]
+    misses: usize,
+}
+
+impl StickyHlCache {
+    /// 链长上限 ≤20；留出滚动/编辑换代余量，有界防常驻增长。
+    const CAP: usize = 64;
+
+    fn get(&mut self, key: StickyHlKey) -> Option<StyleRuns> {
+        if let Some(runs) = self.entries.get(&key) {
+            #[cfg(test)]
+            {
+                self.hits += 1;
+            }
+            Some(runs.clone())
+        } else {
+            None
+        }
+    }
+
+    fn put(&mut self, key: StickyHlKey, runs: StyleRuns) {
+        #[cfg(test)]
+        {
+            self.misses += 1;
+        }
+        if !self.entries.contains_key(&key) {
+            self.order.push_back(key);
+        }
+        self.entries.insert(key, runs);
+        while self.entries.len() > Self::CAP
+            && let Some(old) = self.order.pop_front()
+        {
+            self.entries.remove(&old);
+        }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (usize, usize, usize) {
+        (self.hits, self.misses, self.entries.len())
+    }
+}
+
+/// 逻辑行 `logical` 的括号字符在括号字符表（按 `(line, col)` 升序）中的下标段
+/// `[start, end)`；无 → 空 range。
+fn bracket_chars_range(chars: &[BracketChar], logical: usize) -> Range<usize> {
+    let start = chars.partition_point(|c| c.line < logical);
+    let end = chars.partition_point(|c| c.line <= logical);
+    start..end
+}
+
+/// 有括号字符的行按当前括号修订键控；无括号行覆色为恒等，键用 0 使括号表变化不
+/// 无效化无括号行（未受影响行复用）。
+fn effective_bracket_rev(chars: &[BracketChar], bracket_rev: u64) -> u64 {
+    if chars.is_empty() { 0 } else { bracket_rev }
+}
+
+/// 一行已解析样式（键 + 不可变样式段）。
+#[derive(Clone)]
+struct LineStyle {
+    key: StyleLineKey,
+    runs: StyleRuns,
+}
+
+/// 本帧高亮窗口结果：对齐 `[lo_l, hi_l]` 的逻辑行样式；`None` = 占位空样式
+/// （延迟补色尚未覆盖/首帧零解析），不得写入最终缓存。
+struct StyleWindow {
+    lo_l: usize,
+    lines: Vec<Option<LineStyle>>,
+}
+
+impl StyleWindow {
+    fn new(lo_l: usize, hi_l: usize) -> Self {
+        let len = hi_l.saturating_sub(lo_l).saturating_add(1);
+        let mut lines = Vec::with_capacity(len);
+        lines.resize_with(len, || None);
+        Self { lo_l, lines }
+    }
+
+    fn get(&self, logical: usize) -> Option<&LineStyle> {
+        logical
+            .checked_sub(self.lo_l)
+            .and_then(|i| self.lines.get(i))
+            .and_then(|o| o.as_ref())
+    }
+
+    fn runs(&self, logical: usize) -> &[(Range<usize>, HighlightStyle)] {
+        self.get(logical)
+            .map(|ls| ls.runs.as_slice())
+            .unwrap_or(&[])
+    }
+}
+
+/// 行静态内容层（跨帧缓存，不可变）：buffer 文本 + 行样式（不可变 `Rc` 共享）+ 无选区
 /// 合并结果。滚动帧命中直接 `Rc` 浅复用，零分配零合并。
 #[derive(Clone)]
 struct RowContent {
     /// 渲染窗口内的文本（`buffer.line_text(row)` 一次性物化，跨帧共享）。
     text: SharedString,
-    /// 行内原始样式段（syntect / md_decor 整窗批量解析的**选区合并前**快照）。
-    /// 既是缓存有效性校验基准（与本帧新鲜解析逐位比对，见 [`RowCache::probe`]），
+    /// 行内最终样式段（含括号字符覆色；不可变 `Rc`，与 [`StyleLineStore`] 共享）。
     /// 也是选区活动时动态重合并的输入（见 [`RowData::highlight_override`]）。
-    hl_styles: Vec<(Range<usize>, HighlightStyle)>,
+    hl_styles: StyleRuns,
     /// 无选区合并结果（= `merge_highlights(hl_styles, None, _)`，按当前代码合并语义
     /// 定格）：选区坍缩时直接复用，跳过每行 O(段²) 的合并与分配。
     highlights: Vec<(Range<usize>, HighlightStyle)>,
@@ -131,18 +375,14 @@ struct RowContent {
 
 impl RowContent {
     /// 物化一行内容：文本 + 样式定格。选区坍缩帧可直接复用 `highlights`。
-    fn materialize(
-        buffer: &Buffer,
-        row: usize,
-        hl_styles: &[(Range<usize>, HighlightStyle)],
-    ) -> Self {
+    fn materialize(buffer: &Buffer, row: usize, hl_styles: StyleRuns) -> Self {
         let text = buffer.line_text(row);
         // 无选区合并不使用 sel_bg（见 merge_highlights：仅选区覆盖段才上底色）；
         // 静态内容层不含同词高亮（那是动态层，见 row_highlight_override）。
-        let highlights = merge_highlights(hl_styles, None, Hsla::default(), &[]);
+        let highlights = merge_highlights(&hl_styles, None, Hsla::default(), &[]);
         Self {
             text,
-            hl_styles: hl_styles.to_vec(),
+            hl_styles,
             highlights,
         }
     }
@@ -150,7 +390,7 @@ impl RowContent {
     fn empty() -> Self {
         Self {
             text: SharedString::new_static(""),
-            hl_styles: Vec::new(),
+            hl_styles: empty_style_runs(),
             highlights: Vec::new(),
         }
     }
@@ -225,10 +465,12 @@ pub(crate) enum WordHlMode {
 ///
 /// 改型（2026-12-07 用户性能裁定）：**无全文扫描**。`word` = 钉住词的文本快照（同词判定
 /// 依据，钉期间不随编辑变化）；渲染期对每个可见逻辑行现扫该词的整词 run（O(可见字节)/帧、
-/// 与文档规模无关）。`line_matches` = 行级即时扫的 **memo**：键 `(buffer.version, 逻辑行)`，
-/// **每帧 `build_rows` 开头清空**（内存封顶「一帧可见行」条）——目的在于 wrap 多段本帧内
-/// 复用同一逻辑行（第 1 段扫、第 2+ 段命中），不做跨帧缓存；pin 换词 = 新 pin 换全新 memo，
-/// 编辑 = version+1 键失配。操作 O(1)、无扫描。
+/// 与文档规模无关）。`line_matches` = 行级即时扫的 **memo**：键 `LineKey`（文档 id + 行
+/// 修订戳，替代旧 `(buffer.version, 逻辑行)`），**跨帧保留**（同 pin 重叠可见行直接命中，
+/// 不再每帧重扫；容量封顶 `WORD_HL_MEMO_CAP` 防滚动无限累积）——pin 换词 = `set_word_hl`
+/// 换全新 pin（memo 随新 pin 清零），单击空白/三击/整篇换文档 = `self.word_hl = None`
+/// 丢弃整枚 pin；编辑只使受影响行戳变新（未受影响行 memo 保留命中，不再整表清空）。
+/// 操作 O(1)、无扫描。
 struct WordHlPin {
     mode: WordHlMode,
     /// 被点击/双击的「聚焦词」绝对字节范围（渲染时只对**可见**逻辑行内的命中做聚焦标记：
@@ -237,13 +479,12 @@ struct WordHlPin {
     /// 钉住词的文本快照（= `focus` 对应文本；同词判定的「词」定义，CJK/下划线同
     /// `movement::is_word_char`）。
     word: Arc<str>,
-    /// 行级即时扫 memo：`(buffer.version, 逻辑行) → 该行该词的全部整词 run`（行内相对字节、
-    /// 升序、含 focus 命中）。每帧 `build_rows` 开头清空；编辑 version+1 失配、pin 换词
-    /// 换新 pin 即全新 memo。
-    line_matches: HashMap<(u64, usize), Rc<Vec<Range<usize>>>>,
+    /// 行级即时扫 memo：`LineKey → 该行该词的全部整词 run`（行内相对字节、升序、含
+    /// focus 命中）。跨帧复用；编辑仅使受影响行键失配、pin 换词/清除随整枚 pin 换代。
+    line_matches: HashMap<LineKey, Rc<Vec<Range<usize>>>>,
 }
 
-/// 行级静态内容缓存：键 = `(buffer.version(), 逻辑行)`。
+/// 行级静态内容缓存：键 = `LineKey`（文档 id + 行修订戳，替代旧 `(buffer.version(), 逻辑行)`）。
 ///
 /// 目标：滚动帧把「整窗重物化（每行一次 String 分配 + 一次 O(段²) 样式合并）」降为
 /// 「只物化新进窗口的行」——命中行 `Rc` 浅复用，零分配零合并。
@@ -255,46 +496,46 @@ struct WordHlPin {
 ///   滚动只换窗，增删查 O(1)；有界封顶防大文档一路滚动把缓存涨到 O(全文)。
 /// - 有效性 = 键命中 **且** 缓存 raw runs 与本帧新鲜解析逐位相等（[`Self::probe`]）：
 ///   syntect/md 的重锚（滚动上移出缓存、大缺口下跳、回看上下文变化）会让同一
-///   `(version, row)` 产出不同 runs——逐位比对把这些行自动打回重物化并覆写，
+///   `LineKey` 产出不同 runs——逐位比对把这些行自动打回重物化并覆写，
 ///   保证「任意编辑 + 滚动序列下渲染结果与每帧全建逐位一致」。
 ///
 /// 失效语义：
-/// - 编辑 / 撤销 / 重做：`buffer.version()` +1 → 键失配，旧条目不可达（有界淘汰回收）。
-/// - 整篇替换（`reset_document`）：显式 `clear()`（`Buffer::new` 后 version 归零，
-///   防「新旧文档同 version=0」命中上一份文档的行）。
+/// - 编辑 / 撤销 / 重做：受影响行 `LineStamp` 换新代际 → 仅该行键失配；未受影响行
+///   （含行号平移的 suffix）键不变 → 继续命中复用（有界淘汰回收旧键）。
+/// - 整篇替换（`reset_document`）：显式 `clear()`；且 `LineKey.doc_id` 随新 Buffer id
+///   变化，即使未清也不会命中上一份文档。
 /// - 折叠变化：不失效（内容与折叠无关；折叠指示是动态层，不在缓存里）。
 /// - 字号 / 主题变化：不失效（内容 = 字节区间 + 样式，与字形/底色无关）。
 #[derive(Default)]
 struct RowCache {
-    /// 键命中（probe 校验通过）→ 浅复用；无效/未命中 → 重物化并覆写。
-    entries: HashMap<(u64, usize), Rc<RowContent>>,
+    /// 键 = 行键 + 样式修订（[`StyleLineKey`]）命中 → 浅复用；未命中 → 重物化并覆写。
+    /// 不再逐位比较样式段向量（样式修订由 [`StyleLineStore`] 保证内容一致，O(1) 查键）。
+    entries: HashMap<StyleLineKey, Rc<RowContent>>,
     /// FIFO 淘汰序（仅最旧回收；滚动访问近似单调，无需 LRU 晋升）。
-    order: VecDeque<(u64, usize)>,
+    order: VecDeque<StyleLineKey>,
     /// 命中计数（测试探针：滚动帧复用证明）。
     hits: usize,
+    /// 测试探针：RowCache 对样式段做整向量比较的次数（改键控修订后应恒 0）。
+    #[cfg(test)]
+    vector_compares: usize,
 }
 
 impl RowCache {
     const CAP: usize = 1024;
 
-    /// 命中判定：键命中 **且** 缓存 raw runs 与本帧新鲜解析逐位相等才复用。
-    fn probe(
-        &mut self,
-        ver: u64,
-        row: usize,
-        fresh: &[(Range<usize>, HighlightStyle)],
-    ) -> Option<Rc<RowContent>> {
-        match self.entries.get(&(ver, row)) {
-            Some(c) if c.hl_styles == fresh => {
+    /// 命中判定：行键 + 样式修订键命中即可复用（样式内容缓存由 [`StyleLineStore`]
+    /// 同键保证；不比较完整样式向量）。
+    fn probe(&mut self, key: StyleLineKey) -> Option<Rc<RowContent>> {
+        match self.entries.get(&key) {
+            Some(c) => {
                 self.hits += 1;
                 Some(c.clone())
             }
-            _ => None,
+            None => None,
         }
     }
 
-    fn put(&mut self, ver: u64, row: usize, content: Rc<RowContent>) {
-        let key = (ver, row);
+    fn put(&mut self, key: StyleLineKey, content: Rc<RowContent>) {
         if !self.entries.contains_key(&key) {
             self.order.push_back(key);
         }
@@ -316,70 +557,135 @@ impl RowCache {
     fn stats(&self) -> (usize, usize) {
         (self.hits, self.entries.len())
     }
+
+    #[cfg(test)]
+    fn vector_compares(&self) -> usize {
+        self.vector_compares
+    }
 }
 
 /// 超长行「每字符前缀真实宽」索引缓存（深横滚窗口化的宽度来源，见
-/// `render::RowCumWidths`）。键 = `(buffer.version(), 逻辑行)`，失效与 [`RowCache`]
-/// 同源（编辑 +1 / 整篇替换显式 clear）——宽度只随行文本变化；**字体/字号变化**
-/// （`refresh_metrics` 指纹变）由显式 clear 作废（宽度与字形挂钩，与 `RowCache` 的
-/// 「内容字形无关」语义正交，故二者独立缓存、不共享失效）。
+/// `render::RowCumWidths`）。键 = `LineKey`（文档 id + 行修订戳，替代旧 `(version,row)`），
+/// 失效与 [`RowCache`] 同源：编辑仅失效受影响行（未编辑 Long/Extreme 行宽索引跨编辑
+/// 复用） / 整篇替换显式 clear 且 doc_id 变化；**字体/字号变化**（`refresh_metrics`
+/// 指纹变）由显式 clear 作废（宽度与字形挂钩，与 `RowCache` 的「内容字形无关」语义
+/// 正交，故二者独立缓存、不共享失效）。
 ///
 /// 值 = 该行前缀宽索引（`Rc` 浅复用）；仅在「横滚中 + 超过
 /// [`render::LONG_LINE_HVIEW_MIN_CHARS`]」时建/取（短行/停行首零构建）。有界 FIFO
 /// 封顶防大文档一路横滚把缓存涨到 O(全文)（同 [`RowCache::CAP`] 的访问近似单调）。
 #[derive(Default)]
 struct RowWidthCache {
-    entries: HashMap<(u64, usize), Rc<RowCumWidths>>,
-    order: VecDeque<(u64, usize)>,
+    /// 内部可变：`row_x_for_byte`/`row_closest_index_for_x`/`offset_at_point` 等只读
+    /// 几何查询（`&self`）按需写入惰性索引，避免为缓存把整条命中/输入 API 改成
+    /// `&mut self` 引发大面积签名churn（单线程 UI 状态，RefCell 借用仅覆盖
+    /// HashMap 读写、不跨 `window.text_system()`/整形调用）。
+    inner: RefCell<RowWidthCacheInner>,
+}
+
+#[derive(Default)]
+struct RowWidthCacheInner {
+    entries: HashMap<LineKey, Rc<RowCumWidths>>,
+    order: VecDeque<LineKey>,
+    /// 当前缓存条目累计堆字节（`RowCumWidths::heap_bytes` 之和）：全局字节预算淘汰用。
+    total_bytes: usize,
+    /// 测试探针：实际建索引次数（验证 byte_col==0 快路径/命中不建索引）。
+    #[cfg(test)]
+    builds: usize,
 }
 
 impl RowWidthCache {
     // 每索引约 8B/字符（f32 前缀宽 + u32 字节偏移）；超长行单索引可达数百 KB~数 MB。
     // CAP 设小 + FIFO 最旧淘汰：防大文档一路横滚把缓存涨到 O(全文)级内存。
     const CAP: usize = 64;
+    /// 全局缓存字节预算（64 MiB）：条目数未到 CAP 时仍按累计堆字节 FIFO 淘汰，
+    /// 防多条接近行长度上限的索引叠加出数百 MB 常驻内存。
+    const BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
-    fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
+    fn clear(&self) {
+        let mut inner = self.inner.borrow_mut();
+        inner.entries.clear();
+        inner.order.clear();
+        inner.total_bytes = 0;
     }
 
-    /// 取或建某逻辑行的前缀宽索引。短行 / 空行 / 全零宽行 / 超 4GiB 行 → `None`
-    /// （不建）。首次为某 (version, row) 建 = O(字符数) 一次（摊销），此后每帧
-    /// O(1) Rc 命中。
-    fn get_or_build(
-        &mut self,
-        version: u64,
-        row: usize,
-        text: &str,
+    fn get(&self, key: LineKey) -> Option<Rc<RowCumWidths>> {
+        self.inner.borrow().entries.get(&key).cloned()
+    }
+
+    fn insert(&self, key: LineKey, value: Rc<RowCumWidths>) {
+        let mut inner = self.inner.borrow_mut();
+        let bytes = value.heap_bytes();
+        if !inner.entries.contains_key(&key) {
+            inner.order.push_back(key);
+        } else if let Some(old) = inner.entries.get(&key) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(old.heap_bytes());
+        }
+        inner.entries.insert(key, value);
+        inner.total_bytes = inner.total_bytes.saturating_add(bytes);
+        #[cfg(test)]
+        {
+            inner.builds += 1;
+        }
+        while (inner.entries.len() > Self::CAP || inner.total_bytes > Self::BYTE_BUDGET)
+            && let Some(old_key) = inner.order.pop_front()
+        {
+            if let Some(old) = inner.entries.remove(&old_key) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(old.heap_bytes());
+            }
+        }
+    }
+
+    /// 取或建某逻辑行的前缀宽索引。直接消费 `buffer.text().slice_line(row)` 的
+    /// `RopeSlice`（零拷贝、不物化整行 `String`），宽度口径与 `long_line_window` 的
+    /// `layout_width` + 同字备忘逐位一致。短行 / 空行 / 全零宽行 / 超 4GiB 行 /
+    /// **行长超过 [`render::LONG_LINE_WIDTH_INDEX_MAX_LINE_BYTES`]** → `None`（不建、
+    /// 不分配）。首次为某 LineKey 建 = O(字符数) 一次（摊销），此后 O(1) Rc 命中。
+    fn get_or_build_line(
+        &self,
+        key: LineKey,
+        line: ropey::RopeSlice<'_>,
         window: &mut Window,
         mono: &SharedString,
         font_size: Pixels,
     ) -> Option<Rc<RowCumWidths>> {
-        if let Some(v) = self.entries.get(&(version, row)) {
-            return Some(v.clone());
+        if let Some(v) = self.get(key) {
+            return Some(v);
         }
-        if text.len() <= render::LONG_LINE_HVIEW_MIN_CHARS {
+        // 行长上限门：在建索引/分配前早退（超大单行不得物化每字符稠密索引）。
+        if line.len() > render::LONG_LINE_WIDTH_INDEX_MAX_LINE_BYTES {
             return None;
         }
-        let built = render::build_row_cum_widths_real(text, mono, font_size, window)?;
+        if line.len() <= render::LONG_LINE_HVIEW_MIN_CHARS {
+            return None;
+        }
+        let built = render::build_row_cum_widths_real_slice(line, mono, font_size, window)?;
         if built.cum.len() <= 1 {
             return None; // 空 / 全零宽行无需索引
         }
+        // 同键可能被并发前一次查询抢先插入：以已存在者为准。
+        if let Some(v) = self.get(key) {
+            return Some(v);
+        }
         let v = Rc::new(built);
-        if !self.entries.contains_key(&(version, row)) {
-            self.order.push_back((version, row));
-        }
-        self.entries.insert((version, row), v.clone());
-        while self.entries.len() > Self::CAP
-            && let Some(old) = self.order.pop_front()
-        {
-            self.entries.remove(&old);
-        }
+        self.insert(key, v.clone());
         Some(v)
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (usize, usize) {
+        let inner = self.inner.borrow();
+        (inner.builds, inner.entries.len())
+    }
+
+    /// 测试探针：当前缓存条目累计堆字节数（全局预算淘汰观测）。
+    #[cfg(test)]
+    fn cached_bytes(&self) -> usize {
+        self.inner.borrow().total_bytes
     }
 }
 
-/// A1 WordWrap：单逻辑行断行结果缓存（键 = `(buffer.version(), 逻辑行, 断行宽 px)`）。
+/// A1 WordWrap：单逻辑行断行结果缓存（键 = `(LineKey, 断行宽 px)`）。
 ///
 /// 目标（R6 滚动零重排）：`build_rows` 每帧按「段」物化时，同一逻辑行同一断行宽下
 /// 的 gpui `WrappedLine` ℞ 浅复用——滚动只换窗，命中行零重 shape、零分配。
@@ -388,24 +694,24 @@ impl RowWidthCache {
 /// - 键含**断行宽**（`f32::to_bits()` 精确相等）：宽是 wrap 几何的事实源之一，
 ///   换宽（视口 resize / 字体变）即失效；不用近似键，避免「≈ 同宽却复用错几何」。
 /// - `HashMap` + 有界 FIFO 淘汰（`CAP` 同 [`RowCache`]，滚动访问近似单调）。
-/// - 编辑 / 整篇替换通过 `buffer.version()` 键失配（+1）自然失效；整篇替换由
-///   [`Self::clear`] 显式兜底（防「新旧文档同 version=0」命中上一份，同 `RowCache`）。
+/// - 编辑仅使受影响行 `LineKey` 失配（未受影响行断行结果跨编辑复用）；整篇替换由
+///   [`Self::clear`] 显式兜底且 `doc_id` 变化（防命中上一份，同 `RowCache`）。
 /// - wrap 开关（`set_soft_wrap`）显式 [`Self::clear`]（宽未变、只是档变 → 旧断行
 ///   结果不再可信）。
 #[derive(Default)]
 struct WrapCache {
-    entries: HashMap<(u64, usize, u32), Rc<gpui::WrappedLine>>,
-    order: VecDeque<(u64, usize, u32)>,
+    entries: HashMap<(LineKey, u32), Rc<gpui::WrappedLine>>,
+    order: VecDeque<(LineKey, u32)>,
 }
 
 impl WrapCache {
     const CAP: usize = 512;
 
-    fn get(&self, key: (u64, usize, u32)) -> Option<Rc<gpui::WrappedLine>> {
+    fn get(&self, key: (LineKey, u32)) -> Option<Rc<gpui::WrappedLine>> {
         self.entries.get(&key).cloned()
     }
 
-    fn put(&mut self, key: (u64, usize, u32), wl: Rc<gpui::WrappedLine>) {
+    fn put(&mut self, key: (LineKey, u32), wl: Rc<gpui::WrappedLine>) {
         if !self.entries.contains_key(&key) {
             self.order.push_back(key);
         }
@@ -502,27 +808,6 @@ impl HlFill {
     }
 }
 
-/// Sticky 钉头行高亮 runs 缓存（见 [`CodeEditor::sticky_hl`]）：钉头链行（块头祖先）
-/// 常位于视口上方、不在常规可见行窗口内，逐帧走主高亮器现取会反复触发整段重解析。
-/// 键 = `buffer.version()`（与 [`RowCache`] 同口径）：编辑 → 版本跳变 → 全清重取；
-/// 整篇换文档由 `reset_document_impl` 显式清空（防「新旧文档同 version=0」命中上一份，
-/// 同 [`RowCache`] 注释）。纯滚动不触版本 → 钉头链行恒命中复用。
-#[derive(Default)]
-struct StickyHlCache {
-    /// 缓存键（`Some` 后恒与 `rows` 同步有效；不匹配 → 全清重建）。
-    key: Option<u64>,
-    /// 逻辑行 → 该行语法/滤镜段（`Range` 相对行首字节，`HighlightStyle` 富样式，含色）。
-    rows: HashMap<usize, Vec<(Range<usize>, HighlightStyle)>>,
-}
-
-impl StickyHlCache {
-    /// 清空缓存（整篇换文档时调用；键与条目一并复位）。
-    fn clear(&mut self) {
-        self.key = None;
-        self.rows.clear();
-    }
-}
-
 /// 自研代码编辑器（首版）。
 pub struct CodeEditor {
     buffer: Buffer,
@@ -536,6 +821,9 @@ pub struct CodeEditor {
     list_state: ListState,
     h_handle: ScrollHandle,
     highlighter: Highlighter,
+    /// 背景 Long 行高亮（隔离 Highlighter 后台整窗解析 → 落地行级只读样式，
+    /// 见 [`long_hl::LongHlState`]）。
+    long_hl: long_hl::LongHlState,
     /// 最近一次编辑对高亮的影响范围（`(min_row, tail_new, delta)`，见
     /// [`Highlighter::set_dirty`]）：由 `apply_edit_synced` 写、`build_rows` 取走喂给
     /// `Highlighter` 做「局部重解析 + 收敛早退」，避免逐键把整窗重跑 syntect。
@@ -544,9 +832,19 @@ pub struct CodeEditor {
     /// 语法高亮「分片补色」进度（延后帧逐帧下刷，见 [`HlFill`]；滚动停稳 settle 后
     /// 复位为默认）。
     hl_fill: HlFill,
-    /// M5-B2-3 行级缓存：`build_rows` 按 `(buffer.version(), 逻辑行)` 复用行静态内容
-    /// （文本 + 合并后样式）。滚动帧只物化新进窗口的行；编辑/撤销/重做靠版本键失效，
-    /// 整篇替换由 [`Self::reset_document`] 显式清空。见 [`RowCache`]。
+    /// 行级不可变样式存储：按 `LineKey` + 样式修订复用每行最终样式段（含括号覆色），
+    /// 稳定帧零转换/零括号合并/零克隆；有界 FIFO。见 [`StyleLineStore`]。
+    style_store: StyleLineStore,
+    /// Sticky 钉头行最终样式缓存（独立于主高亮器/md 缓存与 `style_store`）：
+    /// 稳定滚动帧命中零解析/零转换/md 缓存零改动。见 [`StickyHlCache`]。
+    sticky_hl_cache: StickyHlCache,
+    /// 主题/明暗/语言/整篇重置等全局样式输入修订号（并入 [`StyleLineKey`]）。
+    global_style_rev: u64,
+    /// 括号字符覆色层修订号：括号字符表落地/清空、调色板变化时推进（并入键）。
+    bracket_style_rev: u64,
+    /// M5-B2-3 行级缓存：`build_rows` 按 `StyleLineKey` 复用行静态内容（文本 + 合并后
+    /// 样式）。滚动帧只物化新进窗口的行；编辑/撤销/重做仅失效受影响行，整篇替换由
+    /// [`Self::reset_document`] 显式清空。见 [`RowCache`]。
     row_cache: RowCache,
     /// 超长行「每字符前缀真实宽」索引缓存（深横滚窗口化快道的宽度来源，见
     /// [`RowWidthCache`]）；字体/字号变化与整篇替换显式清空。
@@ -582,7 +880,12 @@ pub struct CodeEditor {
     /// 守卫后恒 0；判别「false 编辑路径不调 wrap 同步」的探针）。
     #[cfg(test)]
     wrap_sync_calls: usize,
-    /// A1 WordWrap 断行缓存：`(buffer.version(), 逻辑行, 断行宽 px)` → `Rc<WrappedLine>`
+    /// 测试用：wrap 路径实际向 `TextSystem::shape_text` 发起断行整形的次数
+    /// （Extreme 单行横向策略应恒不增：`wrap_row_layout`/`row_wrap_layout_ref`
+    /// 在调用 shape 前按 `LinePolicy::wrap_single_row` 短路）。
+    #[cfg(test)]
+    wrap_shape_requests: Cell<usize>,
+    /// A1 WordWrap 断行缓存：`(LineKey, 断行宽 px)` → `Rc<WrappedLine>`
     /// （仿 [`RowCache`]：滚动帧命中 `Rc` 浅复用、零重 shape；见 [`WrapCache`]）。
     wrap_cache: WrapCache,
     /// Markdown「所见即所得」滤镜：.md 时替代 syntect 行高亮，把记号画淡、正文
@@ -685,6 +988,10 @@ pub struct CodeEditor {
     /// （仅测试）`flush_pending_drag` 落地次数（每帧至多一次）。
     #[cfg(test)]
     drag_flush_calls: Cell<usize>,
+    /// （仅测试）Long/Extreme 行请求整行 `row_layout` 的次数（应恒 0：新几何helper
+    /// 走 `RowCumWidths` / 窗口化路径，不整行 shape；撤防护即计数 > 0 判别）。
+    #[cfg(test)]
+    long_row_layout_requests: Cell<usize>,
     /// 横向内容的**尾部留白**（px；默认 0）：仅当最宽行**溢出**可视区时才追加到
     /// `content_w_px` 之后——滚到底后最后一个字符与右裁切缘之间留出该空隙，不再贴缘
     /// 被裁/难以点中（数学编辑卡长公式专用；主编辑器保持 0 = 行为不变）。
@@ -752,6 +1059,9 @@ pub struct CodeEditor {
     /// 后台补全是否已触发过（单次，防「已编辑守卫跳过 apply 后永久重试」）。
     /// 每次整篇替换（`reset_document_impl`）复位为 false，让新文档各获一次补全机会。
     stats_completion_attempted: bool,
+    /// （仅测试）后台统计/形状补全任务的 spawn 次数（防重复后台循环判别式）。
+    #[cfg(test)]
+    stats_completion_spawns: Cell<usize>,
     /// （增量用）自上落地后累计的**单个**受影响行段
     /// `(line_a 编辑前行号, min_stop 新坐标首个未受影响行, delta 净行增量)`；
     /// 多个编辑段累积时置 [`Self::scan_multi_edit`]（退整篇重扫），落地后清空。
@@ -833,11 +1143,8 @@ pub struct CodeEditor {
     /// 最近一帧算出的应钉**祖先链**（外层→内层块头行，见 [`Self::compute_sticky_chain`]；
     /// 渲染写入，命中换算 / 点击跳转 / DIAG 探针读）。空 = 不钉、不占高度。
     sticky_chain: Vec<usize>,
-    /// Sticky 钉头行**高亮 runs** 缓存（见 [`StickyHlCache`] / [`Self::sticky_row_styles`]）：
-    /// 钉头链行常在视口上方、不在常规可见行窗口内，逐帧现取会反复触发主高亮器整段
-    /// 重解析；按 `buffer.version()` 键控：版本不变（未编辑/纯滚动）复用，编辑/换文档
-    /// 键变全清重取。
-    sticky_hl: StickyHlCache,
+    /// 最近一次 render 同步观察到的主题明暗（变化 → 全局/括号样式修订 +1）。
+    last_theme_dark: Option<bool>,
     /// 查找输入框实体（`ui::InputState`，IME/编辑/焦点自理；首次打开懒创建）。
     find_input: Option<gpui::Entity<ui::input::InputState>>,
     /// find 卡片图标按钮的悬停提示状态（按钮内 hover + 卡片内小浮层）。
@@ -1001,6 +1308,19 @@ impl CodeEditor {
     #[cfg(test)]
     pub fn test_wrap_sync_calls(&self) -> usize {
         self.wrap_sync_calls
+    }
+
+    /// 测试用：wrap 断行 `shape_text` 实际调用次数（Extreme 行不应贡献增量）。
+    #[cfg(test)]
+    pub(crate) fn test_wrap_shape_requests(&self) -> usize {
+        self.wrap_shape_requests.get()
+    }
+
+    /// 测试用：逻辑行在当前 wrap 宽度下是否有 `WrappedLine` 缓存/整形结果
+    /// （Extreme 单行横向策略应返回 false：不走整行软折行 shape）。
+    #[cfg(test)]
+    pub(crate) fn test_wrap_layout_present(&mut self, window: &mut Window, logical: usize) -> bool {
+        self.wrap_row_layout(window, logical).is_some()
     }
 
     /// 测试用：撤销（文本变更 → 段表重同步，ISSUE#1 红测通道）。
@@ -1327,6 +1647,56 @@ impl CodeEditor {
         self.buffer.stats_pending()
     }
 
+    /// 测试用：当前缓冲 `DocumentShape` 是否仍为近似/漂移态。
+    pub fn test_buffer_shape_estimated(&self) -> bool {
+        self.buffer.shape().is_estimated()
+    }
+
+    /// 测试用：后台统计/形状补全任务的 spawn 次数（防重复后台循环判别式）。
+    #[cfg(test)]
+    pub(crate) fn test_stats_completion_spawns(&self) -> usize {
+        self.stats_completion_spawns.get()
+    }
+
+    /// 测试用：主高亮器 `full_reparse` 累计次数（Sticky 不得使其增长）。
+    #[cfg(test)]
+    pub(crate) fn test_highlighter_reparse_count(&self) -> usize {
+        self.highlighter.test_reparse_count()
+    }
+
+    /// 测试用：主高亮器 syntect `parse_line` 调用累计次数。
+    #[cfg(test)]
+    pub(crate) fn test_highlighter_parse_count(&self) -> usize {
+        self.highlighter.test_syntect_parse_count()
+    }
+
+    /// 测试用：清空主高亮器缓存（模拟整篇替换/换语言后的 `force_full` 空缓存态）。
+    #[cfg(test)]
+    pub(crate) fn test_invalidate_highlighter(&mut self) {
+        self.highlighter.invalidate();
+    }
+
+    /// 测试用：主 Markdown 滤镜样式修订号（Sticky/滚动不得使其 churn）。
+    #[cfg(test)]
+    pub(crate) fn test_md_style_epoch(&self) -> u64 {
+        self.md_decor.style_epoch()
+    }
+
+    /// 测试用：Sticky 钉头样式缓存统计 `(命中, 未命中, 条目数)`。
+    #[cfg(test)]
+    pub(crate) fn test_sticky_hl_cache_stats(&self) -> (usize, usize, usize) {
+        self.sticky_hl_cache.stats()
+    }
+
+    /// 测试用：走生产 `sticky_row_styles` 取某逻辑行钉头最终样式段。
+    #[cfg(test)]
+    pub(crate) fn test_sticky_row_styles(
+        &mut self,
+        row: usize,
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        self.sticky_row_styles(row).as_ref().clone()
+    }
+
     /// 测试用：当前缓冲整篇最宽行（宽度单位，直读 Buffer 行宽直方图 O(1) 真值——
     /// 占位态是采样估计、apply 后是精确值）。
     pub fn test_buffer_max_line_units(&self) -> usize {
@@ -1369,24 +1739,13 @@ impl CodeEditor {
         self.find_hit_lines()
     }
 
-    /// 逻辑行 `logical` 的括号字符在 [`Self::bracket_char_depths`] 中的下标段
-    /// `[start, end)`（表按 `(line, col)` 升序 ⇒ 同行字符连续一段）。无 → 空 range。
-    /// `build_rows` 用它按行 O(log n) 二分取出该行括号字符做前景覆色；无括号行零分配。
-    fn bracket_chars_on_line(&self, logical: usize) -> std::ops::Range<usize> {
-        let start = self
-            .bracket_char_depths
-            .partition_point(|c| c.line < logical);
-        let end = self
-            .bracket_char_depths
-            .partition_point(|c| c.line <= logical);
-        start..end
-    }
-
     /// 测试用：清空折叠候选与括号配对/字符（验证后台刷新会重新落地）。
     pub fn test_clear_fold_brackets(&mut self) {
         self.fold_candidates.clear();
         self.bracket_pairs.clear();
         self.bracket_char_depths.clear();
+        // 括号字符覆色输入变化（不涉及缓冲版本）→ 括号样式修订 +1。
+        self.bracket_style_rev = self.bracket_style_rev.wrapping_add(1);
         self.rebuild_sticky_headers();
     }
 
@@ -1502,12 +1861,61 @@ impl CodeEditor {
     }
 
     /// 测试用：`row` 行内 `byte_col`（行内字节列）字符边界在文本本地的 x（px）。
-    /// 与渲染/命中测试共用 `row_layout`，可用来构造"点到真实字符边界"的鼠标事件。
+    /// 与渲染/命中测试共用 `row_x_for_byte`（Normal = 整行 `row_layout`；Long/Extreme =
+    /// `RowCumWidths` 前缀宽索引，不整行 shape），可用来构造"点到真实字符边界"的鼠标事件。
     pub fn test_char_boundary_x(&self, window: &mut Window, row: usize, byte_col: usize) -> f32 {
         let byte_col = byte_col.min(self.buffer.line_len(row));
-        self.row_layout(window, row)
-            .map(|layout| layout.x_for_index(byte_col).as_f32())
-            .unwrap_or(0.)
+        self.row_x_for_byte(window, row, byte_col).unwrap_or(0.)
+    }
+
+    /// 测试用：走生产 `row_x_for_byte`（Long/Extreme 行不整行 shape/不物化字符串）。
+    #[cfg(test)]
+    pub(crate) fn test_row_x_for_byte(
+        &self,
+        window: &mut Window,
+        row: usize,
+        byte_col: usize,
+    ) -> Option<f32> {
+        self.row_x_for_byte(window, row, byte_col)
+    }
+
+    /// 测试用：走生产 `row_closest_index_for_x`（Long/Extreme 行只 shape 局部窗口）。
+    #[cfg(test)]
+    pub(crate) fn test_row_closest_index_for_x(
+        &self,
+        window: &mut Window,
+        row: usize,
+        x_px: f32,
+    ) -> Option<usize> {
+        self.row_closest_index_for_x(window, row, x_px)
+    }
+
+    /// 测试探针：宽索引缓存 `(构建次数, 条目数)`（验证 byte_col==0 快路径不建索引）。
+    #[cfg(test)]
+    pub(crate) fn test_row_width_cache_stats(&self) -> (usize, usize) {
+        self.row_width_cache.stats()
+    }
+
+    /// 测试探针：宽索引缓存当前累计堆字节数（全局字节预算观测）。
+    #[cfg(test)]
+    pub(crate) fn test_row_width_cache_bytes(&self) -> usize {
+        self.row_width_cache.cached_bytes()
+    }
+
+    /// 测试用：走生产 `row_total_width`（Long/Extreme 惰性建宽索引，供行级修订复用断言）。
+    #[cfg(test)]
+    pub(crate) fn test_row_total_width(
+        &self,
+        window: &mut Window,
+        row: usize,
+    ) -> Option<f32> {
+        self.row_total_width(window, row)
+    }
+
+    /// 测试探针：Long/Extreme 行整行 `row_layout` 请求次数（应恒 0）。
+    #[cfg(test)]
+    pub(crate) fn test_long_row_layout_requests(&self) -> usize {
+        self.long_row_layout_requests.get()
     }
 
     /// 测试用：当前横向滚动像素（断言横向滚动确实把内容推走了）。
@@ -1600,7 +2008,7 @@ impl CodeEditor {
         let Some(wh) = self.word_hl.as_ref() else {
             return Vec::new();
         };
-        let key = (self.buffer.version(), row);
+        let key = self.buffer.line_key(row);
         if let Some(m) = wh.line_matches.get(&key) {
             return m.as_ref().clone();
         }

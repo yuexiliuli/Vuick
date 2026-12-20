@@ -50,7 +50,7 @@
 pub use editor_core::*;
 #[allow(unused_imports)]
 pub use editor_core::{
-    buffer, find, fold, goto, highlight, markdown, movement, rope_ext, selection, undo,
+    buffer, find, fold, goto, highlight, line_stats, markdown, movement, rope_ext, selection, undo,
 };
 
 mod view;

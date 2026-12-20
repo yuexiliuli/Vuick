@@ -14,6 +14,7 @@ use crate::editor::Selection;
 use crate::editor::fold::{
     BracketPair, BracketPairLite, Fold, blank_guide_level, indent_guide_level, leading_indent,
 };
+use crate::editor::line_stats::LinePolicy;
 use crate::editor::movement;
 use crate::editor::undo::{EditIntent, Transaction};
 use config::layout::{
@@ -317,12 +318,10 @@ impl CodeEditor {
             self.bracket_snapshots.clear();
         } else {
             let rope = self.buffer.text();
-            // 整篇全扫：一次 chunk 扫描物化行序列 + 索引访问器，代替逐行 `line_shared`
-            // （每行 `slice_line` B-tree 下降税）；输出集合逐位不变（fold.rs 恒等测试护）。
-            let lines = crate::editor::rope_ext::rope_line_texts(rope);
-            let line = crate::editor::rope_ext::line_texts_accessor(&lines);
+            // 整篇全扫：借用型 Rope 行访问器（零拷贝借用/Extreme 只扫前缀），不物化
+            // Vec<LineText> 与逐行 String；输出集合与旧访问器逐位一致（fold.rs 恒等测试护）。
             let (folds, pairs, chars, fb, pb, fsnaps, bsnaps) =
-                crate::editor::fold::full_fold_brackets(line, self.row_count);
+                crate::editor::fold::full_fold_brackets_rope(rope, self.row_count);
             self.fold_candidates = folds;
             self.fold_candidates.sort_by_key(|f| f.start);
             self.bracket_pairs = pairs;
@@ -334,6 +333,8 @@ impl CodeEditor {
             self.fold_snapshots = fsnaps;
             self.bracket_snapshots = bsnaps;
         }
+        // 括号字符覆色输入变化（不涉及缓冲版本）→ 括号样式修订 +1。
+        self.bracket_style_rev = self.bracket_style_rev.wrapping_add(1);
         // Sticky Scroll 的块头缓存随折叠/括号落地重建（清空分支同样走到：缓存清空）。
         self.rebuild_sticky_headers();
         self.scan_pending_edit = None;
@@ -361,18 +362,51 @@ impl CodeEditor {
         cx.spawn(async move |this, cx| {
             loop {
                 // 快照：最新文档 Rope（O(1) COW）+ 上次落地结果（增量对拍基）+ 增量描述。
+                // 整篇兜底/超限清空时引擎不读 prev（多编辑段累积 / 无待编辑段 / row_count 超限），
+                // 跳过 prev 克隆，避免大结果集在整篇扫描前的无谓拷贝。
                 let snap = this.update(cx, |this, _| {
+                    let need_prev = this.scan_pending_edit.is_some()
+                        && !this.scan_multi_edit
+                        && this.row_count <= SCAN_LIMIT;
                     (
                         this.scan_epoch,
                         this.row_count,
                         this.buffer.text().clone(),
-                        this.fold_candidates.clone(),
-                        this.bracket_pairs.clone(),
-                        this.bracket_char_depths.clone(),
-                        this.fold_boundaries.clone(),
-                        this.bracket_boundaries.clone(),
-                        this.fold_snapshots.clone(),
-                        this.bracket_snapshots.clone(),
+                        if need_prev {
+                            this.fold_candidates.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        if need_prev {
+                            this.bracket_pairs.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        if need_prev {
+                            this.bracket_char_depths.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        if need_prev {
+                            this.fold_boundaries.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        if need_prev {
+                            this.bracket_boundaries.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        if need_prev {
+                            this.fold_snapshots.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        if need_prev {
+                            this.bracket_snapshots.clone()
+                        } else {
+                            Vec::new()
+                        },
                         this.scan_pending_edit,
                         this.scan_multi_edit,
                     )
@@ -397,29 +431,11 @@ impl CodeEditor {
                 let (folds, brackets, bracket_chars, nfb, npb, nfsnaps, nbsnaps, was_incremental) =
                     cx.background_executor()
                         .spawn(async move {
-                            // 访问器 gate（`use_chunked_full_accessor`，P2 + FOLDRX 扩展）：
-                            // 整篇扫描兜底（多编辑段累积 / 无编辑描述）或增量受影响包络
-                            // 巨大（大档替换后 dirty 覆盖大部分文档）时，一次 chunk 扫描
-                            // 物化行序列 + 索引访问器，消除逐行 `slice_line` B-tree 下降税
-                            // （大档 ≈4.9s→≈0.44s）；小增量包络走逐行 `line_shared`（只读
-                            // 几行，物化整档反而浪费）。行数 > 上限时引擎短路不读行，
-                            // gate 判不物化（物化白付）。输出集合逐位不变（fold.rs 恒等测护）。
-                            if crate::editor::fold::use_chunked_full_accessor(
-                                row_count,
-                                SCAN_LIMIT,
-                                pending,
-                                multi,
-                            ) {
-                                let lines = crate::editor::rope_ext::rope_line_texts(&rope);
-                                let line = crate::editor::rope_ext::line_texts_accessor(&lines);
-                                return crate::editor::fold::compute_fold_brackets(
-                                    line, row_count, SCAN_LIMIT, &folds, &pairs, &chars, &fb, &pb,
-                                    &fsnaps, &bsnaps, pending, multi,
-                                );
-                            }
-                            let line = |r: usize| crate::editor::buffer::line_shared(&rope, r);
-                            crate::editor::fold::compute_fold_brackets(
-                                line, row_count, SCAN_LIMIT, &folds, &pairs, &chars, &fb, &pb,
+                            // 统一走借用型 Rope 行访问器（`RopeLineAccess`）：整篇兜底与
+                            // 小增量段同一条访问路径，不物化 Vec<LineText>/逐行 String，
+                            // Extreme 行只扫行首前缀；输出集合与旧访问器逐位一致。
+                            crate::editor::fold::compute_fold_brackets_rope(
+                                &rope, row_count, SCAN_LIMIT, &folds, &pairs, &chars, &fb, &pb,
                                 &fsnaps, &bsnaps, pending, multi,
                             )
                         })
@@ -448,6 +464,8 @@ impl CodeEditor {
                             this.bracket_pairs.sort_by_key(|p| p.open_line);
                             this.bracket_char_depths = bracket_chars;
                             this.bracket_char_depths.sort_by_key(|c| (c.line, c.col));
+                            // 括号字符覆色输入变化（不涉及缓冲版本）→ 括号样式修订 +1。
+                            this.bracket_style_rev = this.bracket_style_rev.wrapping_add(1);
                             // Sticky Scroll 块头缓存随折叠/括号落地重建。
                             this.rebuild_sticky_headers();
                             // 增量边界更新为本次全景（供下一次增量续用），并消费
@@ -954,7 +972,10 @@ impl CodeEditor {
         };
 
         // 可视行 → 缩进 units（`None` = 空/纯空白行或越文档尾——空行与尾行都不直接产级，
-        // 空行改由可视邻居续线）。
+        // 空行改由可视邻居续线）。只用行首前缀扫描（`Buffer::line_prefix_info`：不分配/
+        // 不拷贝整行，长行不逐帧物化整行文本）；口径与旧 `trim_start().is_empty()` +
+        // `leading_indent(s).units()` 对齐（空格=1、Tab=4、CRLF 行尾 CR 不影响前缀、
+        // 空/纯空白行 is_blank → None）。
         let indent_of = |visual: usize| -> Option<i32> {
             if visual >= vcount {
                 return None;
@@ -963,12 +984,11 @@ impl CodeEditor {
             if logical >= total {
                 return None;
             }
-            let s = crate::editor::buffer::line_shared(self.buffer.text(), logical);
-            let s = s.as_ref();
-            if s.trim_start().is_empty() {
+            let prefix = self.buffer.line_prefix_info(logical);
+            if prefix.is_blank {
                 return None;
             }
-            Some(leading_indent(s).units() as i32)
+            Some(prefix.leading_ws_units as i32)
         };
 
         // 每可视行画列集 → 按列收集可视行（active 高亮在段化时按「带区间内全部连续段」定）。
@@ -1206,8 +1226,16 @@ impl CodeEditor {
             .min(self.row_count.saturating_sub(1));
         let vis = self.folds.visual_row(logical);
         let byte_col = head - self.buffer.line_start(logical);
+        let logical_extreme =
+            LinePolicy::wrap_single_row(LinePolicy::class_of(self.buffer.line_len(logical)));
         // 当前光标所在（全局段下标, 段内字符列）。
-        let (cur_global_seg, cur_goal) = if let Some(wl) = self.wrap_row_layout(window, logical) {
+        let (cur_global_seg, cur_goal) = if logical_extreme {
+            // Extreme 行恒单段（整行横向）：段起点 = 行首，段内列 = 行内字符列。
+            (
+                self.wrap_index.segment_of_visual(vis),
+                self.buffer.char_column(head) as u32,
+            )
+        } else if let Some(wl) = self.wrap_row_layout(window, logical) {
             let ranges = crate::editor::wrap::wrap_segment_ranges(&wl);
             let seg_i = match wl.position_for_index(byte_col, gpui::px(lh)) {
                 Some(p) => ((p.y.as_f32() / lh) as usize).min(ranges.len().saturating_sub(1)),
@@ -1222,7 +1250,7 @@ impl CodeEditor {
             (global, cur_goal)
         } else {
             // 空行/度量未就绪兜底：视为单段。
-            (vis, 0)
+            (self.wrap_index.segment_of_visual(vis), 0)
         };
         // 目标列：已有 `preferred_column`（跨段记忆）→ 沿用；无 → 当前段内列。
         let goal = self.selection.preferred_column.unwrap_or(cur_goal);
@@ -1235,6 +1263,15 @@ impl CodeEditor {
             .folds
             .logical_row(target_vis)
             .min(self.row_count.saturating_sub(1));
+        // 目标 Extreme 行（恒单段横向）：沿用水平几何列落点（不物化整行 / 不 shape）。
+        if LinePolicy::wrap_single_row(LinePolicy::class_of(
+            self.buffer.line_len(target_logical),
+        )) {
+            let off = self
+                .buffer
+                .offset_for_char_column(target_logical, goal as usize);
+            return (off, goal);
+        }
         // 目标行段切分（`wrap_row_layout` 缓存命中 ℞ 复用）。
         let target_ranges = if let Some(wl) = self.wrap_row_layout(window, target_logical) {
             crate::editor::wrap::wrap_segment_ranges(&wl)
@@ -1268,6 +1305,10 @@ impl CodeEditor {
             .buffer
             .line_of_offset(offset)
             .min(self.row_count.saturating_sub(1));
+        // Extreme 行恒单段横向：段内列即行内字符列（与水平几何/上下移动消费端同口径）。
+        if LinePolicy::wrap_single_row(LinePolicy::class_of(self.buffer.line_len(logical))) {
+            return self.buffer.char_column(offset) as u32;
+        }
         let Some(wl) = self.row_wrap_layout_ref(window, logical) else {
             return 0;
         };
@@ -1636,6 +1677,8 @@ impl CodeEditor {
         #[cfg(test)]
         let _t_undo = std::time::Instant::now();
         self.buffer.restore_rope_snapshot(target);
+        // 整树换回推进版本：背景 Long 行已落地结果与在途任务立即作废。
+        self.invalidate_long_hl();
         self.row_count = self.buffer.line_count().max(1);
         // sync_edit_lines 的 insert_lines（旧文在包络内换行数）从净行增量 O(1) 推导
         // （整树换回后真实行差 = 包络内换行差；免 undo 侧再扫 6MB `old_text`）。
@@ -1702,6 +1745,8 @@ impl CodeEditor {
         let line_a = self.buffer.line_of_offset(a_off);
         let line_b = self.buffer.line_of_offset(oe_off);
         self.buffer.restore_rope_snapshot(target);
+        // 整树换回推进版本：背景 Long 行已落地结果与在途任务立即作废（镜像 undo）。
+        self.invalidate_long_hl();
         self.row_count = self.buffer.line_count().max(1);
         // sync_edit_lines 的 insert_lines（新文在包络内换行数）从净行增量 O(1) 推导
         // （镜像 undo；免 redo 侧再扫 6MB `new_text`）。
@@ -1860,6 +1905,10 @@ impl CodeEditor {
             self.row_count = self.buffer.line_count().max(1);
             self.folds.sync_edit(la, lb, &edit.old_text, self.row_count);
         }
+        if !tx.edits.is_empty() {
+            // 逐编辑撤销同样推进缓冲版本：背景 Long 行结果与在途任务立即作废。
+            self.invalidate_long_hl();
+        }
         // 撤销整组：dirty 用覆盖所有编辑的最小−最大区间（bounding box，保守）。
         // 撤销把「已插入的新文本」替换回「旧文本」：被替换区（撤销前坐标）
         // = min start .. max(start + new_text.len)，恢复文本末 = start + 恢复字节和
@@ -1946,6 +1995,10 @@ impl CodeEditor {
             self.buffer.redo_edit(edit);
             self.row_count = self.buffer.line_count().max(1);
             self.folds.sync_edit(la, lb, &edit.new_text, self.row_count);
+        }
+        if !tx.edits.is_empty() {
+            // 逐编辑重做同样推进缓冲版本：背景 Long 行结果与在途任务立即作废。
+            self.invalidate_long_hl();
         }
         // 重做整组：把「旧文本」重新替换回「新文本」。被替换区（重做前坐标）
         // = min start .. max(start + old_text.len)，新文本末 = start + 新文本字节和。

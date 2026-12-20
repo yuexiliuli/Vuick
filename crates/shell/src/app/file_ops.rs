@@ -3,12 +3,14 @@
 use super::*;
 use ui::notification::{Notification, NotificationKind};
 
-use text_open::TextChunk;
+use editor::DocumentShape;
 use config::limits::EDITOR_WRAP_MAX_LINES;
 use config::timing::OPEN_FAILURE_AUTOHIDE_SECS;
-// file_ops 纯逻辑（prepare_text / is_large_path / PreparedText / set_tab_text）
-// 在 shell_core::file_ops，此处收敛为 `use` 引用（见下方 glue 转发）。
-use shell_core::file_ops::{prepare_text, PreparedText, is_large_path};
+// file_ops 纯逻辑（prepare_text / prepare_chunk_text / is_large_path / PreparedText /
+// set_tab_text）在 shell_core::file_ops，此处收敛为 `use` 引用（见下方 glue 转发）。
+use shell_core::file_ops::{
+    PreparedText, is_large_path, prepare_chunk_text, prepare_text,
+};
 use session_store::ReadingProgress;
 
 /// [`EditorApp::apply_open_chunk`] 的结果：一块被如何处理（消费者据此决定继续/中止）。
@@ -53,8 +55,9 @@ pub(crate) static PROGRESSIVE_OPEN_TICKS: std::sync::atomic::AtomicUsize =
 
 /// 生产者 → 消费者的消息（大文档分块打开的异步通道）。
 enum OpenMsg {
-    /// 仅首块（即位挂载：内容瞬时可见）；其余块不再逐块上屏。
-    Chunk(TextChunk),
+    /// 仅首块（即位挂载：内容瞬时可见）；其余块不再逐块上屏。生产端已在后台把首块
+    /// 建好 Rope / 行数 / 字符数 / 行宽统计 / 文档形状，消费端 O(1) 接管（无 UI 重扫）。
+    Chunk(PreparedText),
     /// 后续块的后台字节级统计（不携内容，主线程 O(1) 更新）：状态栏行/字数
     /// **随读随跳**——不再是「挂载小计数 → 整篇换装瞬间跳到终值」（P2）。
     Progress {
@@ -70,6 +73,9 @@ enum OpenMsg {
         full: ropey::Rope,
         hist: editor::buffer::LineWidthHistogram,
         max_line_chars: usize,
+        /// 整篇精确文档形状（后台 `DocumentShape::from_rope` 算好；EOF 换装直接接管，
+        /// 不在 UI 线程扫描/估计）。
+        shape: DocumentShape,
         /// 本文件探测出的源文本编码（None = 纯 UTF-8），消费端写回选项卡，保存按
         /// 此编码回写（见 [`text_open::encoding`]）。
         src_encoding: Option<&'static encoding_rs::Encoding>,
@@ -119,7 +125,16 @@ async fn read_chunks_async(
                 // 其余块只进 `full` 不再上主线程逐块 `Rope::insert`（→ 不冻结）。
                 full.push_str(&chunk.text);
                 if !first_sent {
-                    if prod_tx.send(OpenMsg::Chunk(chunk)).await.is_err() {
+                    // 首块挂载产物（Rope / 行数 / 字符数 / 形状）在后台一次建好，消费端
+                    // 只做所有权接管（消除 UI 线程 `Rope::from` / `lines().count()` /
+                    // `chars().count()` / 形状扫描）。
+                    let prep = prepare_chunk_text(
+                        chunk.text,
+                        chunk.hist,
+                        chunk.max_line_chars,
+                        chunk.chars,
+                    );
+                    if prod_tx.send(OpenMsg::Chunk(prep)).await.is_err() {
                         return; // 消费端已放弃 → 停止读盘
                     }
                     first_sent = true;
@@ -154,12 +169,15 @@ async fn read_chunks_async(
                         t_rope.elapsed().as_millis()
                     );
                 }
+                // 整篇文档形状也在后台精确算好（≤4MiB / 23MB+ 均零 UI 扫描）。
+                let shape = DocumentShape::from_rope(&rope);
                 let _ = prod_tx
                     .send(OpenMsg::Eof {
                         src_len: reader.total_bytes(),
                         full: rope,
                         hist: cum_hist,
                         max_line_chars: cum_mx,
+                        shape,
                         src_encoding: reader.source_encoding(),
                     })
                     .await;
@@ -173,12 +191,6 @@ async fn read_chunks_async(
             }
         }
     }
-}
-
-/// 首块挂载的行数提示（`str::lines()` 口径）。首块可能不含完整文件，这只是过渡值，
-/// 后续块追加后 [`CodeEditor::append_mounted_chunk`] 会经 `display_line_count()` 校正。
-fn prep_first_lines_hint(text: &str) -> usize {
-    text.lines().count().max(1)
 }
 
 /// 打开失败通知的 id 类型（配合唯一 key，便于 5 秒后精确移除）。
@@ -457,27 +469,39 @@ impl EditorApp {
             return;
         };
         let lang = Self::language_id(p);
-        let lines = prep.lines;
-        let chars = prep.chars;
-        let src_len = prep.src_len;
+        let PreparedText {
+            rope,
+            lines,
+            chars,
+            src_len,
+            max_line_chars,
+            line_width_histogram,
+            shape,
+        } = prep;
         if defer_preview {
             self.open_fast_count += 1; // 大文档两段式打开：快段（内容瞬时挂载）
         }
         // Markdown 文件编辑区默认软换行（其他文件默认不换行，见 make_tab 的 wrap_enabled）
         let is_md = Self::is_markdown_path(p);
         tab.payload.editor.update(cx, |ed, _cx| {
-            // O(1) 装配：行宽统计在后台算好（快速挂载时为占位，finish 再补真值），
+            // O(1) 装配：行宽统计与文档形状均在后台算好（直接接管，零 UI 重扫），
             // 不再 UI 线程 recompute_max_line（≈350ms）。
             // 大文档首块（defer_preview=true）：延后折叠/括号扫描到下一帧后台，
             // 首屏零同步重扫（首块 6561 行全行扫描 ≈146ms 挪出首帧临界路径）。
             if defer_preview {
-                ed.set_rope_with_stats_defer(
-                    prep.rope,
-                    prep.max_line_chars,
-                    prep.line_width_histogram,
+                ed.set_rope_with_stats_defer_with_shape(
+                    rope,
+                    max_line_chars,
+                    line_width_histogram,
+                    shape,
                 );
             } else {
-                ed.set_rope_with_stats(prep.rope, prep.max_line_chars, prep.line_width_histogram);
+                ed.set_rope_with_stats_with_shape(
+                    rope,
+                    max_line_chars,
+                    line_width_histogram,
+                    shape,
+                );
             }
             if is_md && lines <= EDITOR_WRAP_MAX_LINES {
                 // 自研编辑器尚不支持软换行（占位，API 一致；大文档无 DisplayMap 布局问题）
@@ -574,6 +598,7 @@ impl EditorApp {
         full: Option<ropey::Rope>,
         max_line_chars: usize,
         line_width_histogram: editor::buffer::LineWidthHistogram,
+        shape: Option<DocumentShape>,
         md_wy_open: Option<markdown_wysiwyg::WyOpenResult>,
         resume_version: Option<u64>,
         window: &mut Window,
@@ -625,12 +650,23 @@ impl EditorApp {
             // 大 `.rs` 整窗重解析（debug ~620ms）不再发生（「打开 .rs 会卡一下」根因）。
             let tail_row = tab.payload.editor.read(cx).line_count(); // 挂载首块行数 = 新内容起点
             tab.payload.editor.update(cx, |ed, _| {
-                ed.set_rope_with_stats_keep_highlight(
-                    full,
-                    max_line_chars,
-                    line_width_histogram,
-                    tail_row,
-                );
+                // 生产端后台已算好整篇精确形状 → 换装直接接管（≤4MiB / 23MB+ 均零 UI 扫描）。
+                if let Some(shape) = shape {
+                    ed.set_rope_with_stats_keep_highlight_with_shape(
+                        full,
+                        max_line_chars,
+                        line_width_histogram,
+                        tail_row,
+                        shape,
+                    );
+                } else {
+                    ed.set_rope_with_stats_keep_highlight(
+                        full,
+                        max_line_chars,
+                        line_width_histogram,
+                        tail_row,
+                    );
+                }
             });
             tab.payload.line_count = tab.payload.editor.read(cx).display_line_count();
             tab.payload.char_count = tab.payload.editor.read(cx).char_count();
@@ -743,6 +779,7 @@ impl EditorApp {
                 let mut full: Option<ropey::Rope> = None;
                 let mut full_hist = editor::buffer::LineWidthHistogram::new();
                 let mut full_mx = 0usize;
+                let mut full_shape: Option<DocumentShape> = None;
                 let mut src_len = 0u64;
                 let mut first = true;
                 let mut resume_version: Option<u64> = None;
@@ -798,22 +835,24 @@ impl EditorApp {
                             full: r,
                             hist,
                             max_line_chars,
+                            shape,
                             src_encoding,
                         } => {
                             src_len = s;
                             full = Some(r);
                             full_hist = hist;
                             full_mx = max_line_chars;
+                            full_shape = Some(shape);
                             src_enc = src_encoding; // 源编码写回选项卡（保存按此回写）
                             break 'consume;
                         }
-                        OpenMsg::Chunk(chunk) => {
+                        OpenMsg::Chunk(prep) => {
                             if first {
                                 let p_ch = p.clone();
                                 let r = cx.update_window_entity(
                                     &entity,
                                     move |this, window, cx| {
-                                        this.apply_open_chunk(idx, &p_ch, chunk, true, window, cx)
+                                        this.apply_open_chunk(idx, &p_ch, prep, true, window, cx)
                                     },
                                 );
                                 match r {
@@ -924,6 +963,7 @@ impl EditorApp {
                         full.take(),
                         full_mx,
                         full_hist,
+                        full_shape.take(),
                         md_wy_open,
                         resume_version,
                         window,
@@ -1000,26 +1040,15 @@ impl EditorApp {
         &mut self,
         idx: usize,
         p: &std::path::Path,
-        chunk: text_open::TextChunk,
+        prep: PreparedText,
         first: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> ChunkApply {
         if first {
             // 复用既有选项卡重开文件：file_path 此刻仍是旧文件，不拦截（首块即替换内容）。
-            let TextChunk { text, hist, max_line_chars, .. } = chunk;
-            let rope = Rope::from(text.as_str());
-            let lines = prep_first_lines_hint(&text);
-            let chars = text.chars().count();
-            let src_len = text.len();
-            let prep = PreparedText {
-                rope,
-                lines,
-                chars,
-                src_len,
-                max_line_chars,
-                line_width_histogram: hist,
-            };
+            // 首块 PreparedText（Rope / 行数 / 字符数 / 行宽统计 / 文档形状）由生产端在
+            // 后台建好 → 此处 O(1) 所有权移交，无 UI 重扫。
             self.load_file_text(idx, p, prep, window, cx, true);
             // Step2/3：md 大文档「打开即」后台整篇解析（与后续分块追加并行，不再等 EOF
             // 才开跑 Doc::open）——先**首块 prefix 首装**（编辑区 rope O(1) COW 快照 →

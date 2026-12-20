@@ -476,22 +476,22 @@ fn deferred_scroll_skips_syntect_until_settled() {
     // （先出纯文本、颜色逐帧从可见顶补，debug 整窗 ~500ms 冻结 → 首切片 ~50ms），
     // 亦不置 pending（避免下一帧 settle 整窗重锚把首帧冻结打回来）。直接整窗请求
     // 等价于补色完成后的 API（编辑器 `syntect_fill_deferred` 逐 32 行调用）。
-    assert!(!hl.accept_deferred(0, 108, 16), "大首窗应延后分片补色（不再同步整窗解析）");
+    assert!(!hl.accept_deferred(&b, 0, 108, 16), "大首窗应延后分片补色（不再同步整窗解析）");
     assert_eq!(hl.pending(), None, "延后首窗不登记 pending");
     let top = hl.highlight_window(&b, 0, 108, 16).to_vec();
     assert!(!top[0].is_empty(), "窗口从可见顶起有颜色");
     // 缓存就绪后，同窗口再次请求命中快速路径（覆盖 → 不登记 pending）。
-    assert!(hl.accept_deferred(0, 108, 16), "缓存命中应走快速路径");
+    assert!(hl.accept_deferred(&b, 0, 108, 16), "缓存命中应走快速路径");
     assert_eq!(hl.pending(), None, "快路径不登记 pending");
 
     // 大缺口：注册 pending，且**不**立刻重锚（本帧空样式渲染的前提）。
-    let quick = hl.accept_deferred(72_000, 72_108, 16);
+    let quick = hl.accept_deferred(&b, 72_000, 72_108, 16);
     assert!(!quick, "大缺口应延后（本帧跳过 syntect）");
     assert_eq!(hl.pending(), Some((72_000, 72_108, 16)));
 
     // 下一帧同一窗口 → 滚动已停 → settle 补重锚 → 之后有颜色且切片对齐。
     let prev = hl.pending();
-    let quick2 = hl.accept_deferred(72_000, 72_108, 16);
+    let quick2 = hl.accept_deferred(&b, 72_000, 72_108, 16);
     assert!(!quick2);
     assert_eq!(prev, Some((72_000, 72_108, 16)), "相邻帧窗口一致 → 满足 settle 前提");
     assert!(hl.settle_pending(&b), "settle 应补齐缓存");
@@ -502,10 +502,10 @@ fn deferred_scroll_skips_syntect_until_settled() {
 
     // 滚动停住后（缓存深锚在 71984）切回顶部小窗：上移越出缓存同样要重锚 → 一致延后
     //（不引入「上滚一键瞬卡」）。窗口稳定后 settle 同样能补齐。
-    assert!(!hl.accept_deferred(0, 60, 16), "上移出缓存应同样延后");
+    assert!(!hl.accept_deferred(&b, 0, 60, 16), "上移出缓存应同样延后");
     assert_eq!(hl.pending(), Some((0, 60, 16)));
     let prev2 = hl.pending();
-    assert!(!hl.accept_deferred(0, 60, 16));
+    assert!(!hl.accept_deferred(&b, 0, 60, 16));
     assert_eq!(prev2, Some((0, 60, 16)));
     assert!(hl.settle_pending(&b), "上移的 settle 也应补齐缓存");
     assert_eq!(hl.highlight_window(&b, 0, 60, 16).len(), 61);
@@ -531,14 +531,14 @@ fn medium_gap_scroll_defers_until_settled() {
     let mut hl = Highlighter::new();
     hl.set_language(Some("rust"));
     // 首屏（P5：大首窗延后分片补色；直接整窗请求等价于补色完成后的 API）。
-    assert!(!hl.accept_deferred(0, 108, 16), "大首窗应延后分片补色");
+    assert!(!hl.accept_deferred(&b, 0, 108, 16), "大首窗应延后分片补色");
     let top = hl.highlight_window(&b, 0, 108, 16).to_vec();
     assert!(!top[0].is_empty(), "首屏顶部应有颜色");
 
     // 中速大缺口（~500 行，落在 100-900 中速带、且 < 旧 1024 阈值）：应延后而非同步扩展。
     let (lo, hi) = (500usize, 608usize);
     assert!(
-        !hl.accept_deferred(lo, hi, 16),
+        !hl.accept_deferred(&b, lo, hi, 16),
         "缺口 500 行（> 单帧预算）应走延后，不再每帧同步逐行扩展"
     );
     assert_eq!(hl.pending(), Some((lo, hi, 16)), "延后应登记 pending 供 settle");
@@ -546,7 +546,7 @@ fn medium_gap_scroll_defers_until_settled() {
     assert_eq!(hl.base(), 0, "settle 前不得提前重锚（本帧空样式渲染的前提）");
 
     // 相邻帧窗口一致（滚动已停）→ settle 一次有界重锚即补齐，且只付一屏解析。
-    assert!(!hl.accept_deferred(lo, hi, 16), "次帧同一窗口仍延后（满足 settle 前提）");
+    assert!(!hl.accept_deferred(&b, lo, hi, 16), "次帧同一窗口仍延后（满足 settle 前提）");
     assert_eq!(hl.pending(), Some((lo, hi, 16)), "相邻帧窗口一致 → 满足 settle 前提");
     assert!(hl.settle_pending(&b), "settle 应补齐缓存");
     assert_eq!(hl.base(), lo - 16, "settle 有界重锚到 lo − lookback，而非逐行扫缺口");
@@ -569,15 +569,15 @@ fn small_gap_scroll_stays_sync_path() {
     hl.set_language(Some("rust"));
     // 首屏（P5：大首窗延后分片补色；直接整窗请求等价于补色完成后的 API）。无预热 →
     // 缓存仅止于请求窗 [0,108]（不再是旧 160 行预热后的 [0,~268]）。
-    assert!(!hl.accept_deferred(0, 108, 16), "大首窗应延后分片补色");
+    assert!(!hl.accept_deferred(&b, 0, 108, 16), "大首窗应延后分片补色");
     let _ = hl.highlight_window(&b, 0, 108, 16).to_vec();
     // 把缓存前缀扩到 268（gap 160 ≤ 预算 → 同步扩展，等价于补色自尊完成后的一次滚动）。
-    assert!(hl.accept_deferred(160, 268, 16), "≤预算缺口应同步扩展");
+    assert!(hl.accept_deferred(&b, 160, 268, 16), "≤预算缺口应同步扩展");
     let _ = hl.highlight_window(&b, 160, 268, 16).to_vec();
 
     // 小缺口下滚：窗口 [260,380] 越出缓存上界 112 行（≤ 预算）→ 同步扩展、颜色即时。
     let (lo, hi) = (260usize, 380usize);
-    assert!(hl.accept_deferred(lo, hi, 16), "小缺口应走同步快路径（不延后）");
+    assert!(hl.accept_deferred(&b, lo, hi, 16), "小缺口应走同步快路径（不延后）");
     assert_eq!(hl.pending(), None, "同步路径不登记 pending");
     assert_eq!(hl.base(), 0, "同步扩展保持 base 不动（作用域栈连续）");
     let rows = hl.highlight_window(&b, lo, hi, 16).to_vec();
@@ -1296,7 +1296,7 @@ fn empty_cache_with_syntax_colors_first_frame_sync() {
     hl.set_language(Some("rust"));
     // 空缓存 + 语法 → 首屏同步（本帧不延后、不登记 pending）。
     assert!(
-        hl.accept_deferred(0, 10, 16),
+        hl.accept_deferred(&b, 0, 10, 16),
         ".rs 首屏（空缓存）应同步立即上色，不在首帧延后"
     );
     assert_eq!(hl.pending(), None, "首屏同步上色不登记 pending");
@@ -1308,7 +1308,7 @@ fn empty_cache_with_syntax_colors_first_frame_sync() {
     // 对照：`.txt`（无语法）首屏空缓存仍走快路径，且首帧填空样式代价≈0。
     let mut hl_txt = Highlighter::new();
     assert!(
-        hl_txt.accept_deferred(0, 10, 16),
+        hl_txt.accept_deferred(&b, 0, 10, 16),
         "无语法（.txt）首屏走快路径（与方案 A 一致）"
     );
     let txt_rows = hl_txt.highlight_window(&b, 0, 10, 16).to_vec();
@@ -1496,7 +1496,7 @@ fn bench_medium_gap_scroll_frames() {
         lo += GAP;
         let hi = lo + 108;
         let t = Instant::now();
-        if hl.accept_deferred(lo, hi, 16) {
+        if hl.accept_deferred(&b, lo, hi, 16) {
             sync_n += 1; // 同步路径（旧行为）：本帧整段扩展缺口。
             let _ = hl.highlight_window(&b, lo, hi, 16).to_vec();
         } // 延后路径（本改动）：本帧 0 syntect，颜色缺席由 settle 补。
@@ -1548,7 +1548,7 @@ fn bench_scroll_frame_histogram() {
         lo += GAP;
         let hi = lo + 108;
         let t = Instant::now();
-        if hl.accept_deferred(lo, hi, 16) {
+        if hl.accept_deferred(&b, lo, hi, 16) {
             let _ = hl.highlight_window(&b, lo, hi, 16).to_vec();
         }
         frame_ms.push(t.elapsed().as_secs_f64() * 1000.0);
@@ -1608,7 +1608,7 @@ fn bench_first_frame_coloring() {
     let mut cache_len = 0usize;
     for _ in 0..RUNS {
         let mut hl = fresh();
-        let quick = hl.accept_deferred(0, W, 16);
+        let quick = hl.accept_deferred(&b, 0, W, 16);
         if first_quick.is_none() {
             first_quick = Some(quick);
         }
@@ -1626,7 +1626,7 @@ fn bench_first_frame_coloring() {
                 frames_first = Some(2usize);
             }
             let prev = hl.pending();
-            let quick2 = hl.accept_deferred(0, W, 16);
+            let quick2 = hl.accept_deferred(&b, 0, W, 16);
             assert!(!quick2 && prev == Some((0, W, 16)), "次帧仍延后 → 满足 settle 前提");
             assert!(hl.settle_pending(&b), "settle 应补齐缓存");
             let rows = hl.highlight_window(&b, 0, W, 16).to_vec();

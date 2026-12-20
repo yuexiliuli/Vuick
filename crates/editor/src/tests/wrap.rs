@@ -1269,6 +1269,426 @@ fn a1_wrap_p4_large_doc_converge_no_stall(cx: &mut gpui::TestAppContext) {
 }
 
 // ---------------------------------------------------------------------------
+// Extreme 行软折行单行横向策略（LinePolicy::wrap_single_row）：
+// - 1 段/行（不参与普通软折行）；wrap 估计/收敛/渲染均不 shape 整行；
+// - Normal/Long 行保持既有 wrap 行为（多段照常）。
+// 判别式：撤 `wrap_row_layout` 的 Extreme 短路 → 极端行被 shape、shape 计数增量多 1；
+// 撤 `estimate_wrap_segments` 的 Extreme 短路 → 估计/段表可能 >1 或触发整行扫描。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn extreme_line_wrap_is_single_row_and_never_shapes(cx: &mut gpui::TestAppContext) {
+    // Extreme 行（≈20KB > 16384B）+ 可折行 Normal 行 + 短行。
+    let extreme = mixed_long_line(1000);
+    assert!(
+        extreme.len() > 16384,
+        "夹具应为 Extreme 行（实际 {} B）",
+        extreme.len()
+    );
+    let normal_long = grow_long_line(1200);
+    let text = format!("{extreme}\n{normal_long}\nshort");
+    let (host, mut cx) = open(cx, &text);
+
+    // wrap=false 基线：3 逻辑行 = 3 段；wrap 路径尚未触碰 → shape 计数 0。
+    let (base_total, shape0) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.test_wrap_total_rows(), ed.test_wrap_shape_requests())
+    });
+    assert_eq!(base_total, 3, "wrap=false 基线 3 逻辑行 = 3 段");
+    assert_eq!(shape0, 0, "wrap=false 不应发起 wrap shape");
+
+    // 同步 `set_soft_wrap(true)`（尚未 notify/渲染）：仅段表估计，不得触发任何 shape
+    // （Extreme 短路 + 估计走零拷贝 RopeSlice 字符计数）。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.set_soft_wrap(true));
+    });
+    let shape_sync = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_shape_requests()
+    });
+    assert_eq!(
+        shape_sync, 0,
+        "set_soft_wrap(true) 同步阶段不得 shape 任何行（实得 {shape_sync}）"
+    );
+
+    // 触发渲染：Normal 长行正常断行（多段）、Extreme 行恒 1 段。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |_, cx| cx.notify());
+    });
+    settle(&mut cx);
+
+    let expected_normal_segs = expected_segments(&mut cx, &host, &normal_long);
+    assert!(
+        expected_normal_segs > 1,
+        "Normal 长行夹具须真折行，实得 {expected_normal_segs}"
+    );
+    let expected_total = expected_normal_segs + 1 /* extreme */ + 1 /* short */;
+
+    let (total, seg0, converged, shape1) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (
+            ed.test_wrap_total_rows(),
+            ed.test_wrap_segment_count(0),
+            ed.test_wrap_is_converged(),
+            ed.test_wrap_shape_requests(),
+        )
+    });
+    assert_eq!(
+        total, expected_total,
+        "Extreme 行恒 1 段：总段数 = Normal 折行段数 {expected_normal_segs} + 1 + 1（实得 {total}）"
+    );
+    assert_eq!(seg0, 1, "Extreme 可视行段数必须恰为 1");
+    assert!(converged, "小档段表应已收敛");
+
+    // 仅两条非空 Normal 行被 shape；Extreme 行（即使经 converge/build_rows）不贡献。
+    let shape_delta = shape1.saturating_sub(shape_sync);
+    assert_eq!(
+        shape_delta, 2,
+        "wrap shape 只应发生在两条 Normal 行（extreme 不 shape），实得增量 {shape_delta}"
+    );
+
+    // 显式断言：Extreme 行无 wrap_layout；段区间为整行单段。
+    let (extreme_present, normal_present, extreme_ranges) = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| {
+            (
+                ed.test_wrap_layout_present(window, 0),
+                ed.test_wrap_layout_present(window, 1),
+                ed.test_wrap_ranges(window, 0),
+            )
+        })
+    });
+    assert!(
+        !extreme_present,
+        "Extreme 行 wrap_row_layout 必须返回 None（不走软折行整形）"
+    );
+    assert!(normal_present, "Normal 长行应正常有 WrappedLine");
+    assert_eq!(
+        extreme_ranges,
+        vec![0..extreme.len()],
+        "Extreme 行应恰为整行单段 [0..len]"
+    );
+
+    // build_rows：Extreme 行恰产出 1 个 RowData（整行文本走横向窗口化路径）。
+    let texts = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| {
+            ed.test_build_rows_snapshot(window, 0, expected_total.saturating_sub(1))
+        })
+    });
+    assert_eq!(
+        texts.len(),
+        expected_total,
+        "build_rows 产出项数 == 总段数（Extreme 1 项）"
+    );
+    assert_eq!(
+        texts[0].0, extreme,
+        "Extreme 单段 RowData 文本 == 整行（未被切段/截断）"
+    );
+
+    // wrap off：恢复 3 逻辑行 3 段；wrap on：段数复原。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.set_soft_wrap(false);
+            cx.notify();
+        });
+    });
+    settle(&mut cx);
+    let total_off = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert_eq!(total_off, 3, "toggle wrap off 恢复原始 3 行/段");
+
+    toggle_wrap_on(&host, &mut cx);
+    let total_on = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert_eq!(total_on, expected_total, "再次 wrap on 段数复原");
+}
+
+// ---------------------------------------------------------------------------
+// Extreme 行 wrap 下几何一致：点击/光标 x 走既有长行水平 helper，与 wrap=false
+// 同点同字节；水平滚动、跨行选区、跨行上下移动均保持正确。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn extreme_line_wrap_geometry_caret_selection_move_scroll(cx: &mut gpui::TestAppContext) {
+    let extreme = mixed_long_line(1000);
+    assert!(extreme.len() > 16384, "夹具应为 Extreme 行");
+    let text = format!("{extreme}\nshort one\nshort two");
+    let (host, mut cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (cw, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    assert!(cw > 0. && lh > 0., "度量应就绪");
+
+    // wrap=false 参照：若干 x 的点击结果 + 光标字节 x。
+    let probe_xs = [cw * 0.5, cw * 10.0, cw * 100.0, cw * 500.0];
+    let caret_byte = extreme.floor_char_boundary(901);
+    let (expected_clicks, caret_x_ref) = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        let clicks: Vec<usize> = {
+            let e = ed.read(cx);
+            probe_xs
+                .iter()
+                .map(|&x| e.test_offset_at_point(window, gutter + x, lh * 0.5))
+                .collect()
+        };
+        ed.update(cx, |ed, _| ed.set_caret_to(caret_byte));
+        let carets = ed.update(cx, |ed, _| ed.test_build_rows_carets(window, 0, 2));
+        (
+            clicks,
+            carets[0].expect("wrap=false extreme 行首段应有光标 x"),
+        )
+    });
+
+    toggle_wrap_on(&host, &mut cx);
+    let total = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert_eq!(total, 3, "短行文档 wrap on 总段数 = extreme 1 + 2 = 3");
+
+    // 点击命中：同一 x 在 wrap on 下与 wrap off 完全一致（水平窗口化命中）。
+    let got_clicks = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        probe_xs
+            .iter()
+            .map(|&x| ed.test_offset_at_point(window, gutter + x, lh * 0.5))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        got_clicks, expected_clicks,
+        "Extreme 行 wrap on 点击命中应与 wrap off 水平几何同字节"
+    );
+
+    // 光标 x：wrap on 走 row_caret 水平几何（RowCumWidths x_at_byte），与 row_x_for_byte 一致。
+    let (caret_x_on, caret_x_helper) = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        let carets = ed.update(cx, |ed, _| {
+            ed.test_build_rows_carets(window, 0, total - 1)
+        });
+        let helper = ed
+            .read(cx)
+            .test_row_x_for_byte(window, 0, caret_byte)
+            .expect("Extreme row_x_for_byte 应可用");
+        (
+            carets[0].expect("wrap on extreme 单段应有光标 x"),
+            helper,
+        )
+    });
+    assert_eq!(
+        caret_x_on, caret_x_helper,
+        "wrap on 极端行光标 x 应与水平几何 helper 一致"
+    );
+    assert!(
+        (caret_x_on - caret_x_ref).abs() < 0.01,
+        "wrap on 极端行光标 x 应与 wrap off 参照一致（on={caret_x_on} off={caret_x_ref}）"
+    );
+    assert!(caret_x_on > 0., "非行首光标 x 应 > 0");
+
+    // 水平滚动：Extreme 单行应保留水平量程并随 hscroll 命中共字节。
+    let max_px = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_hscroll_max_px()
+    });
+    assert!(
+        max_px > 0.,
+        "wrap on 下 Extreme 单行应保留横向可滚量程（实得 {max_px}）"
+    );
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_set_hscroll(600));
+    });
+    settle(&mut cx);
+    let hscroll = cx.update(|_, cx| ed.read(cx).test_hscroll_px());
+    assert!(hscroll > 0., "应已横向滚动（实得 {hscroll}）");
+    let scrolled_hit = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        let x_text = hscroll + cw * 15.0;
+        let expected = ed
+            .test_row_closest_index_for_x(window, 0, x_text)
+            .expect("hscroll 深滚命中应有结果");
+        let got = ed.test_offset_at_point(window, gutter + cw * 15.0, lh * 0.5);
+        (got, expected)
+    });
+    assert_eq!(
+        scrolled_hit.0, scrolled_hit.1,
+        "hscroll>0 时 Extreme 行 wrap 点击应补偿横滚命中同字节"
+    );
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_set_hscroll(0));
+    });
+    settle(&mut cx);
+
+    // 上下移动跨 Extreme 行：col 5 向下到下一逻辑行同列、再向下到第三行、向上回 Extreme。
+    let col5_byte = extreme
+        .char_indices()
+        .nth(5)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, _| ed.set_caret_to(col5_byte));
+    });
+    let move_down = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |ed, cx| ed.test_arrow(false, 0, 1, window, cx));
+        });
+        settle(cx);
+        cx.update(|_, cx| host.read(cx).ed.read(cx).selection().head)
+    };
+    let line1_start = extreme.len() + 1;
+    let line2_start = line1_start + "short one".len() + 1;
+    let head1 = move_down(&mut cx);
+    assert_eq!(
+        head1,
+        line1_start + 5,
+        "Extreme 行 Down 应落下一逻辑行同列（期望 {}，实得 {head1}）",
+        line1_start + 5
+    );
+    let head2 = move_down(&mut cx);
+    assert_eq!(
+        head2,
+        line2_start + 5,
+        "再 Down 应落第三行同列（期望 {}，实得 {head2}）",
+        line2_start + 5
+    );
+    // 向上两次回到 Extreme 行 col 5。
+    for _ in 0..2 {
+        cx.update(|window, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |ed, cx| ed.test_arrow(false, 0, -1, window, cx));
+        });
+        settle(&mut cx);
+    }
+    let head_back = cx.update(|_, cx| host.read(cx).ed.read(cx).selection().head);
+    assert_eq!(
+        head_back, col5_byte,
+        "两次 Up 应回到 Extreme 行原列（期望 {col5_byte}，实得 {head_back}）"
+    );
+
+    // 跨 Extreme 行→下一行的选区：两行各段均产出选区底色（不丢/不越界）。
+    let sel_a = extreme.floor_char_boundary(extreme.len() - 20);
+    let sel_b = line1_start + 3;
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| ed.set_selection_range(sel_a..sel_b, cx));
+    });
+    settle(&mut cx);
+    let sel_range = cx.update(|_, cx| host.read(cx).ed.read(cx).selection().range());
+    assert_eq!(sel_range, sel_a..sel_b, "跨行选区字节范围保持");
+    let snaps = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 2))
+    });
+    assert_eq!(snaps.len(), 3, "三视觉行快照");
+    assert!(
+        snaps[0].1.iter().any(|(r, s)| {
+            s.background_color.is_some() && r.start <= sel_a && r.end >= extreme.len()
+        }),
+        "Extreme 行选区底色应覆盖 [sel_a..line_len)"
+    );
+    assert!(
+        snaps[1].1.iter().any(|(r, s)| {
+            s.background_color.is_some() && r.start == 0 && r.end == 3
+        }),
+        "下一行选区底色应覆盖 [0..3)"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Extreme 行换行/折叠/编辑交互：折叠隐藏/展开、Normal 行插入换行后段表与
+// Extreme 单段身份保持稳定（wrap_index 前缀与段边界一致）。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn extreme_line_wrap_fold_and_edit_consistency(cx: &mut gpui::TestAppContext) {
+    let extreme = mixed_long_line(1000);
+    let text = format!("top\n{extreme}\nmiddle\nbottom\nlast");
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+
+    let (total, seg1) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.test_wrap_total_rows(), ed.test_wrap_segment_count(1))
+    });
+    assert_eq!(total, 5, "5 逻辑行（含 Extreme 1 段）总段数 5");
+    assert_eq!(seg1, 1, "Extreme 段数 = 1");
+
+    // 折叠 [2, 4)：隐藏 bottom（逻辑行 3），Extreme 仍单段且总段数 -1。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.test_set_fold(2, 4);
+            cx.notify();
+        });
+    });
+    settle(&mut cx);
+    let (folded_total, folded_ranges) = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (
+            ed.test_wrap_total_rows(),
+            ed.test_wrap_ranges(window, 1),
+        )
+    });
+    assert_eq!(folded_total, 4, "折叠隐藏 1 行后总段数 4");
+    assert_eq!(
+        folded_ranges,
+        vec![0..extreme.len()],
+        "折叠后 Extreme 行仍为整行单段"
+    );
+
+    // 展开恢复。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.test_set_fold(2, 4);
+            cx.notify();
+        });
+    });
+    settle(&mut cx);
+    let restored = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_wrap_total_rows()
+    });
+    assert_eq!(restored, 5, "展开后恢复 5 段");
+
+    // 在 Normal 行 "top" 末尾插入 "\nnext" → 新增一短行；Extreme 行下移到逻辑行 2，
+    // 仍是 1 段，总段数 +1。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.set_caret_to(3);
+            ed.insert_text("\nnext", cx);
+        });
+    });
+    settle(&mut cx);
+    let (after_total, extreme_ranges, extreme_seg) = cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (
+            ed.test_wrap_total_rows(),
+            ed.test_wrap_ranges(window, 2),
+            ed.test_wrap_segment_count(2),
+        )
+    });
+    assert_eq!(after_total, 6, "插入 1 行后总段数 6");
+    assert_eq!(extreme_seg, 1, "编辑后 Extreme 行仍 1 段");
+    assert_eq!(
+        extreme_ranges,
+        vec![0..extreme.len()],
+        "编辑后 Extreme 行段区间仍为整行单段"
+    );
+}
+
+// ---------------------------------------------------------------------------
 // 同词高亮 × WordWrap：行级 memo 命中态（改型 2026-12-07「可见逻辑行即时扫」，见
 // `WordHlPin::line_matches`）。wrap 把同一逻辑行切成 N 段 → 同一 `build_rows` 帧内该
 // 行被消费 N 次：第 1 段现扫写 memo、第 2..N 段命中（`row_word_layers` 只扫一次）。

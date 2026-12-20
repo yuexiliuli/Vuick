@@ -302,9 +302,10 @@ impl EntityInputHandler for CodeEditor {
         let vis = self.folds.visual_row(row);
         let y = (vis as f32 - top_abs as f32) * lh - off_px;
         // 字形真实宽度（IME 组合窗口/预选高亮定位不能再用等宽列近似，否则中文错位）。
+        // Normal = 既有整行 row_layout；Long/Extreme = RowCumWidths 前缀宽索引
+        // （`row_x_for_byte`，byte_col==0 快路径 0.0，不物化/不整行 shape）。
         let x_text = self
-            .row_layout(window, row)
-            .map(|layout| layout.x_for_index(byte_col).as_f32())
+            .row_x_for_byte(window, row, byte_col)
             .unwrap_or_else(|| byte_col as f32 * self.char_width.as_f32().max(1.));
         let x = self.gutter_width_px.as_f32() + x_text - self.hscroll_px();
         Some(Bounds::new(

@@ -47,6 +47,7 @@ use syntect::parsing::{ParseState, Scope, ScopeStackOp, SyntaxReference};
 use syntax::{SemanticStyleResolver, find_syntax, github_theme_cached, semantic_name_cached, syntax_set};
 
 use crate::editor::buffer::Buffer;
+use crate::line_stats::{LineClass, LinePolicy};
 
 /// 单帧**同步**逐行扩展（`extend_down`）的行数预算（≈ 1.5× 典型视口行数）：滚动缺口
 /// （目标窗口底 − 缓存上界 + 1）不超过此值时允许 UI 线程同步逐行续解析——滚轮/惯性微跳
@@ -57,6 +58,11 @@ use crate::editor::buffer::Buffer;
 /// 百 ms 级（debug），是「中速拖动不跟手」的根因。**注意**：首屏（缓存为空）不走此延后
 /// 路径——打开/首帧同步上色（见 [`Self::accept_deferred`]），否则大文档先出纯文本再补色。
 const EXTEND_SYNC_BUDGET_ROWS: usize = 160;
+/// 单帧同步向下扩展的**解析字节预算**（128 KiB；与行数预算同时生效，二者任一超限即延后）。
+/// 只统计可进入 syntect 的行字节：Extreme opaque 行计 0（规则见 [`LinePolicy`]）——否则
+/// 「少行 + 巨型行」窗口（如若干 260k/214k 行）会按行数放行同步扩展，在 UI 线程整行
+/// 解析巨型行。与 `EXTEND_SYNC_BUDGET_ROWS` 共用「超出即 pending + settle」语义。
+const EXTEND_SYNC_BUDGET_BYTES: usize = 128 * 1024;
 
 /// 首屏「空缓存」拆分的窗口行数门限：有语法文档首窗逻辑行 ≤ 此值时仍**同步整窗上色**
 /// （小文档/小视口，解析快，首屏即全彩）；超过此值（大视口或大文档，debug ~1.5ms/行 →
@@ -64,6 +70,10 @@ const EXTEND_SYNC_BUDGET_ROWS: usize = 160;
 /// 纯文本、颜色逐帧从可见顶往下补，根除「打开大 .rs 先空白/被冻结几百 ms」。txt 无语法
 /// 恒同步（填空==0ms），不受影响。
 const HL_OPEN_FIRST_SYNC_MAX_ROWS: usize = 48;
+/// 首屏同步整窗上色的**解析字节预算**（64 KiB，与行数门限同时生效）：首个窗口行数再少，
+/// 只要可解析行字节合计超此值（例如小行数窗口里混入 Long 行）也不得在 UI 线程同步整窗
+/// 解析，改写 `deferred_first` 走分片补色。Extreme opaque 行计 0 字节（不解析，可廉价覆盖）。
+const HL_OPEN_FIRST_SYNC_MAX_BYTES: usize = 64 * 1024;
 /// 首帧「预热 160 行」的**文档行数上限**：仅小文档（≤此值）首帧空缓存整窗解析时做预热
 /// （促进打开后首次下滚平滑）；大文档走分片补色，预热会一次性多解析 160 行（~240ms）
 /// 把首帧又冻结回白屏，故不做。
@@ -92,6 +102,55 @@ const HL_SNAPSHOT_MAX_ROWS: usize = 2048;
 #[doc(hidden)]
 pub fn syntax_set_ref() -> &'static syntect::parsing::SyntaxSet {
     syntax_set()
+}
+
+/// 行的长行分级（集中走 [`LinePolicy`]，消费方不散写阈值）。
+fn line_class_of_row(buffer: &Buffer, row: usize) -> LineClass {
+    LinePolicy::class_of(buffer.line_len(row))
+}
+
+/// 该行是否为 syntect opaque（Extreme）：不进入 syntect 解析，产出空样式并构成
+/// 解析状态屏障（见 [`Highlighter`] 各顺序解析循环）。
+fn row_is_opaque(buffer: &Buffer, row: usize) -> bool {
+    !LinePolicy::can_parse_syntect(line_class_of_row(buffer, row))
+}
+
+/// 统计 `[lo, hi]` 内「可进入 syntect 解析」的行字节总数（Extreme opaque 行计 0）。
+/// **双上限**：`bytes > cap` 或已扫描行数达到 `max_rows` 即提前停止——防止空白/1 字节
+/// 行让预算统计本身遍历 100k+ 行（调用方须另行按行数门限判定跨度超预算，见
+/// [`accept_deferred`]/[`prepare_window`] 的「先判 gap_rows 再算字节」）。
+/// 返回值仅保证：在扫描上限内累计的可解析字节数（超过 `cap` 时 > `cap`）。
+fn parse_bytes_in_window(
+    buffer: &Buffer,
+    lo: usize,
+    hi: usize,
+    cap: usize,
+    max_rows: usize,
+) -> usize {
+    if lo > hi || buffer.line_count() == 0 || max_rows == 0 {
+        return 0;
+    }
+    let last = buffer.line_count() - 1;
+    if lo > last {
+        return 0;
+    }
+    let hi = hi.min(last);
+    let mut bytes = 0usize;
+    let mut scanned_rows = 0usize;
+    for row in lo..=hi {
+        if scanned_rows >= max_rows {
+            break;
+        }
+        scanned_rows += 1;
+        let len = buffer.line_len(row);
+        if !LinePolicy::is_extreme(len) {
+            bytes = bytes.saturating_add(len);
+            if bytes > cap {
+                break;
+            }
+        }
+    }
+    bytes
 }
 
 /// 语义名 → 配色（单源：syntax crate 的 `GitHubTheme`，编辑器只取颜色分量——产出的段
@@ -132,6 +191,17 @@ pub struct Highlighter {
     lines: Vec<Vec<(Range<usize>, Hsla)>>,
     /// 每行的 syntect 解析状态保存点（`saves[i]` = 解析完 `base + i` 行后的状态）。
     saves: Vec<ParseState>,
+    /// 逐行样式修订戳（与 `lines` 逐行同步）：视图层按「行键 + 行样式修订」复用不可变
+    /// 行样式，只有样式内容真正变化/重建的行才换新修订；未受影响行跨编辑/分片补色保持
+    /// 同一修订 → 复用（行级失效而非全局整窗失效）。
+    line_revs: Vec<u64>,
+    /// 全局样式修订号：任何可能改变缓存行样式内容的操作（invalidate / set_language /
+    /// set_dark / 整段重解析 / 延伸 / 编辑重解析 / 快照恢复 / 清空）都 +1，作为视图层
+    /// 「样式内容可能已变」的可靠信号（独立于 `buffer.version`——延迟补色等样式输入
+    /// 变化不推进 buffer 版本）。
+    style_epoch: u64,
+    /// 下一个行级样式修订号（单调递增，不复用）。
+    next_line_rev: u64,
     /// 缓存建立时的 `buffer.version`；版本变 = 有编辑。
     gated_version: u64,
     /// 缓存建立时的文档 id（与 `gated_version` 一起判别「是否同一份文档」：换 Buffer 后
@@ -175,6 +245,9 @@ pub struct Highlighter {
     /// 测试探针（常编译）：回跳「命中快照半程续栈」累计次数（恢复自快照而非整段
     /// 重解析；「回跳命中快照次数 vs 整窗重解析次数」对比用）。
     test_snapshot_hit_count: usize,
+    /// 测试探针（常编译）：真正调用 syntect `ParseState::parse_line` 的次数（Extreme
+    /// opaque 行被跳过时不计）。用于断言「巨型行窗口同步路径不触发 syntect 解析」。
+    test_syntect_parse_count: usize,
 }
 
 impl Highlighter {
@@ -185,6 +258,9 @@ impl Highlighter {
             base: 0,
             lines: Vec::new(),
             saves: Vec::new(),
+            line_revs: Vec::new(),
+            style_epoch: 0,
+            next_line_rev: 1,
             gated_version: 0,
             gated_id: 0,
             snapshots: Vec::new(),
@@ -197,6 +273,7 @@ impl Highlighter {
             test_reparse_count: 0,
             test_append_gate_disabled: false,
             test_snapshot_hit_count: 0,
+            test_syntect_parse_count: 0,
         }
     }
 
@@ -216,6 +293,12 @@ impl Highlighter {
     #[doc(hidden)]
     pub fn test_reparse_count(&self) -> usize {
         self.test_reparse_count
+    }
+
+    /// 测试探针：本实例真正调用 syntect `parse_line` 的累计次数（opaque 跳过不计）。
+    #[doc(hidden)]
+    pub fn test_syntect_parse_count(&self) -> usize {
+        self.test_syntect_parse_count
     }
 
     /// 测试探针：回跳「命中快照半程续栈」累计次数（与 [`Self::test_reparse_count`] 对照：
@@ -253,6 +336,32 @@ impl Highlighter {
             .unwrap_or(0)
     }
 
+    /// 样式修订号：任何可能改变缓存行样式内容的操作都会递增（独立于 buffer 版本，
+    /// 延迟补色/主题/语言等样式输入变化同样推进）。
+    pub fn style_epoch(&self) -> u64 {
+        self.style_epoch
+    }
+
+    /// 逻辑行 `logical` 的行级样式修订戳（`None` = 该行当前不在缓存内）。
+    /// 视图层不可变行样式存储以此为键的一部分：未受影响行跨编辑/延伸保持同修订，
+    /// 只有重建/内容变化行换新修订。
+    pub fn line_style_rev(&self, logical: usize) -> Option<u64> {
+        if self.lines.is_empty() || logical < self.base {
+            return None;
+        }
+        self.line_revs.get(logical - self.base).copied()
+    }
+
+    fn alloc_line_rev(&mut self) -> u64 {
+        let rev = self.next_line_rev;
+        self.next_line_rev = self.next_line_rev.wrapping_add(1).max(1);
+        rev
+    }
+
+    fn bump_style_epoch(&mut self) {
+        self.style_epoch = self.style_epoch.wrapping_add(1);
+    }
+
     /// 累计一次 `full_reparse`（返回给 `test_reparse_count` 探针读取）。常编译：
     /// 依赖方（editor 视图层）测试构建里本 crate 以普通依赖编译、cfg(test) 关闭，
     /// 计数必须在此处累积否则探针永远为 0；生产侧不读该字段，仅一个 usize 自增。
@@ -277,6 +386,7 @@ impl Highlighter {
     pub fn invalidate(&mut self) {
         self.lines.clear();
         self.saves.clear();
+        self.line_revs.clear();
         self.dirty = None;
         self.pending = None;
         self.deferred_first = false;
@@ -285,6 +395,7 @@ impl Highlighter {
         self.snapshots.clear();
         self.snapshot_clock = 0;
         self.force_full = true;
+        self.bump_style_epoch();
     }
 
     /// 高亮缓存是否完全为空（首帧 / 整篇替换后；供 `build_rows` 的 P6「首帧零解析」
@@ -308,6 +419,25 @@ impl Highlighter {
         }
     }
 
+    /// 当前是否配置了语法高亮（无语法如 .txt 时为 false）。
+    pub fn has_syntax(&self) -> bool {
+        self.syntax.is_some()
+    }
+
+    /// 当前明暗色板配置（后台长行镜像高亮器按同配置构造）。
+    pub fn is_dark(&self) -> bool {
+        self.dark
+    }
+
+    /// 派生一个**隔离的空缓存高亮器**（沿用当前语言/明暗配置）：
+    /// 后台长行解析使用，绝不共享/修改本实例的可见窗口缓存、行修订与回跳快照。
+    pub fn fork_isolated(&self) -> Self {
+        let mut fork = Self::new();
+        fork.syntax = self.syntax;
+        fork.dark = self.dark;
+        fork
+    }
+
     /// 切换明/暗色板（拖主题时调用）。快照存的 `Hsla` 依赖 `dark`，切色板一律作废
     /// （`force_full` 之外再加 `dark` 身份校验双保险）。
     pub fn set_dark(&mut self, dark: bool) {
@@ -316,6 +446,12 @@ impl Highlighter {
             self.snapshots.clear();
             self.snapshot_clock = 0;
             self.force_full = true;
+            // 旧缓存行仍是旧色板颜色：全部行修订归零（标陈旧），下一次请求 force_full
+            // 整段重解析落到新修订；全局 epoch 同步推进，任何样式缓存/存储都不会误命中。
+            for rev in &mut self.line_revs {
+                *rev = 0;
+            }
+            self.bump_style_epoch();
         }
     }
 
@@ -434,31 +570,49 @@ impl Highlighter {
         let s_end = snap.base + snap.lines.len();
         let mut lines: Vec<Vec<(Range<usize>, Hsla)>> = Vec::with_capacity(hi + 1 - snap.base);
         let mut saves: Vec<ParseState> = Vec::with_capacity(hi + 1 - snap.base);
+        let mut revs: Vec<u64> = Vec::with_capacity(hi + 1 - snap.base);
         // 1) 快照前缀直接复用（零 syntect；base 对齐到快照锚点，`covered` 提前量在其内）。
         let copy_hi = s_end.min(hi + 1);
         for i in 0..(copy_hi - snap.base) {
             lines.push(snap.lines[i].clone());
             saves.push(snap.saves[i].clone());
+            revs.push(self.alloc_line_rev());
         }
         // 2) 快照末端 → 请求窗底：从快照最后保存点续解析（`cov > 0` ⇒ 快照非空 → `last()`
         //    恒 Some；同快照世界连续续栈，输出与「回看时所见」+「冷整段重解析」逐位一致）。
         if s_end <= hi {
             let dark = self.dark;
+            let reset_syntax = self.syntax;
             let mut parser = snap
                 .saves
                 .last()
                 .cloned()
                 .unwrap_or_else(|| ParseState::new(syntax_set().find_syntax_plain_text()));
             for r in s_end..=hi {
+                let rev = self.alloc_line_rev();
+                // Extreme opaque 行：空样式 + 解析状态重置为全新 `ParseState`（确定性状态屏障，
+                // 与 `full_reparse`/`extend_down`/`reparse_after_edit` 同口径）。
+                if row_is_opaque(buffer, r) {
+                    lines.push(Vec::new());
+                    parser = ParseState::new(
+                        reset_syntax.unwrap_or_else(|| syntax_set().find_syntax_plain_text()),
+                    );
+                    saves.push(parser.clone());
+                    revs.push(rev);
+                    continue;
+                }
                 let text = buffer.line_text(r);
                 let mut style: Vec<(Range<usize>, Hsla)> = Vec::new();
                 self.parse_line(&mut parser, text.as_ref(), &mut style, dark);
                 lines.push(style);
                 saves.push(parser.clone());
+                revs.push(rev);
             }
         }
         self.lines = lines;
         self.saves = saves;
+        self.line_revs = revs;
+        self.bump_style_epoch();
         self.base = snap.base;
         self.gated_id = buffer.id();
         self.gated_version = version;
@@ -505,25 +659,51 @@ impl Highlighter {
     /// `extend_down` 即可（廉价且作用域栈完整）→ 返回 `true`，调用方继续走
     /// `highlight_window`（命中/小扩展两路径）。
     ///
+    /// 预算双闸（行数 + 解析字节，二者任一超限即延后）：Extreme opaque 行不计解析字节
+    /// （不调用 syntect，可直接填空覆盖），Long/Normal 行按其行字节计入——防「少行 +
+    /// 巨型行」窗口绕过行数门限把整行解析压到 UI 线程。
+    ///
     /// 否则（缺口超单帧预算下跳 / 上移越过 base，需要有界重锚 `full_reparse`）→ 返回
     /// `false`，并把窗口登记为 `pending`（本帧不重锚，帧廉价）；滚动停住后由
     /// [`Self::settle_pending`] 补一次重锚。见 [`Self::pending`] 字段说明。
-    pub fn accept_deferred(&mut self, lo: usize, hi: usize, lookback: usize) -> bool {
+    pub fn accept_deferred(
+        &mut self,
+        buffer: &Buffer,
+        lo: usize,
+        hi: usize,
+        lookback: usize,
+    ) -> bool {
         if self.covered(lo, hi) {
             self.pending = None;
             return true;
         }
         // 首屏（缓存为空）：
         // - 无语法（.txt）→ 同步立即上色（建缓存只是填空样式，代价≈0）；
-        // - 有语法但首窗小（≤ HL_OPEN_FIRST_SYNC_MAX_ROWS 行）→ 同步整窗上色（快、首屏全彩）；
-        // - 有语法且首窗大（debug ~1.5ms/行 → 整窗几百 ms）→ **延后分片补色**：本帧先出
-        //   纯文本（不空白），颜色由宿主 `syntect_fill_deferred` 每帧 32 行从可见顶往下补。
-        //   **不置 pending**：置了会让下一帧 `settle` 对整窗同步重锚，又把首帧冻结打回来。
-        //   （原实现此处恒同步——「打开大 .rs 先空白/冻结几百 ms」根因。）
+        // - 有语法但首窗小（≤ HL_OPEN_FIRST_SYNC_MAX_ROWS 行且解析字节 ≤
+        //   HL_OPEN_FIRST_SYNC_MAX_BYTES）→ 同步整窗上色（快、首屏全彩）；
+        // - 有语法且首窗大/字节超预算 → **延后分片补色**：本帧先出纯文本（不空白），颜色由
+        //   宿主 `syntect_fill_deferred` 每帧按预算从可见顶往下补。**不置 pending**：置了会让
+        //   下一帧 `settle` 对整窗同步重锚，又把首帧冻结打回来。
         if self.lines.is_empty() {
             let window_rows = hi.saturating_sub(lo).saturating_add(1);
-            if self.syntax.is_none() || window_rows <= HL_OPEN_FIRST_SYNC_MAX_ROWS {
-                // 首屏走快路径（建缓存只是填空样式，代价≈0）
+            let rows_ok = window_rows <= HL_OPEN_FIRST_SYNC_MAX_ROWS;
+            // 行数已超预算时不再做字节统计（远窗/大窗避免遍历整个窗口）；有语法且行数
+            // 在门内才需字节预算判定（无语法直接同步）。
+            let window_bytes = if rows_ok && self.syntax.is_some() {
+                parse_bytes_in_window(
+                    buffer,
+                    lo,
+                    hi,
+                    HL_OPEN_FIRST_SYNC_MAX_BYTES,
+                    HL_OPEN_FIRST_SYNC_MAX_ROWS,
+                )
+            } else {
+                0
+            };
+            if self.syntax.is_none()
+                || (rows_ok && window_bytes <= HL_OPEN_FIRST_SYNC_MAX_BYTES)
+            {
+                // 首屏走快路径（建缓存只是填空样式/opaque 行，代价≈0）
                 return true;
             }
             // 延后分片补色：首帧先出纯文本、颜色逐帧补（不置 pending，避免 settle 整窗重锚）。
@@ -532,8 +712,21 @@ impl Highlighter {
         }
         let needs_reanchor = if lo >= self.base {
             let cached_end = self.base + self.lines.len();
-            hi.saturating_add(1) > cached_end
-                && hi.saturating_sub(cached_end).saturating_add(1) > EXTEND_SYNC_BUDGET_ROWS
+            if hi.saturating_add(1) > cached_end {
+                let gap_rows = hi.saturating_sub(cached_end).saturating_add(1);
+                // 先判行数门限（短路）：远跳 gap_rows 超预算时绝不调用字节统计遍历整个缺口。
+                let over_budget = gap_rows > EXTEND_SYNC_BUDGET_ROWS
+                    || parse_bytes_in_window(
+                        buffer,
+                        cached_end,
+                        hi,
+                        EXTEND_SYNC_BUDGET_BYTES,
+                        EXTEND_SYNC_BUDGET_ROWS,
+                    ) > EXTEND_SYNC_BUDGET_BYTES;
+                over_budget
+            } else {
+                false
+            }
         } else {
             // 上移出缓存：`highlight_window` 也会走整段重解析，同样贵 → 同样延后。
             true
@@ -583,14 +776,47 @@ impl Highlighter {
         hi: usize,
         lookback: usize,
     ) -> &[Vec<(Range<usize>, Hsla)>] {
+        self.highlight_window_impl(buffer, lo, hi, lookback).0
+    }
+
+    /// 同 [`Self::highlight_window`]，但同时返回与窗口对齐的**行级样式修订**切片
+    /// （供视图层不可变行样式存储按行修订复用，避免整窗克隆/转换）。
+    #[doc(hidden)]
+    pub fn highlight_window_with_revs(
+        &mut self,
+        buffer: &Buffer,
+        lo: usize,
+        hi: usize,
+        lookback: usize,
+    ) -> (&[Vec<(Range<usize>, Hsla)>], &[u64]) {
+        self.highlight_window_impl(buffer, lo, hi, lookback)
+    }
+
+    fn highlight_window_impl(
+        &mut self,
+        buffer: &Buffer,
+        lo: usize,
+        hi: usize,
+        lookback: usize,
+    ) -> (&[Vec<(Range<usize>, Hsla)>], &[u64]) {
         let line_count = buffer.line_count();
         if line_count == 0 {
+            let changed = !self.lines.is_empty()
+                || !self.saves.is_empty()
+                || !self.line_revs.is_empty()
+                || self.base != 0
+                || self.gated_version != 0
+                || self.dirty.is_some();
             self.lines.clear();
             self.saves.clear();
+            self.line_revs.clear();
             self.base = 0;
             self.gated_version = 0;
             self.dirty = None;
-            return &self.lines;
+            if changed {
+                self.bump_style_epoch();
+            }
+            return (&self.lines, &self.line_revs);
         }
         let lo = lo.min(line_count - 1);
         let hi = hi.min(line_count - 1);
@@ -618,7 +844,7 @@ impl Highlighter {
                 _t0.elapsed().as_secs_f64() * 1000.0
             );
         }
-        &self.lines[rel..rel + need]
+        (&self.lines[rel..rel + need], &self.line_revs[rel..rel + need])
     }
 
     /// 确保缓存覆盖 `[lo, hi]`（做一些可变重建）。见 [`Self::highlight_window`] 的
@@ -644,6 +870,7 @@ impl Highlighter {
                 // lines 不填 saves，导致 `saves.drain(..drop)` 越界 panic）。debug 下
                 // 断言不变量；release 下 `drop` 同时按 `saves.len()` 钳位防越界再现。
                 debug_assert_eq!(self.lines.len(), self.saves.len());
+                debug_assert_eq!(self.lines.len(), self.line_revs.len());
                 let new_base = lo.saturating_sub(lookback).max(self.base);
                 let drop = new_base
                     .saturating_sub(self.base)
@@ -656,7 +883,11 @@ impl Highlighter {
                     self.snapshot_current(buffer.id(), version);
                     self.lines.drain(..drop);
                     self.saves.drain(..drop);
+                    self.line_revs.drain(..drop.min(self.line_revs.len()));
                     self.base = new_base;
+                    // 缓存覆盖范围/内容被裁剪（`base` 前移、被丢弃行不再可见）→ 全局样式
+                    // 代际推进，避免视图层按旧 epoch 误判行样式/覆盖未变。
+                    self.bump_style_epoch();
                 }
             }
         }
@@ -694,11 +925,20 @@ impl Highlighter {
             if lo >= self.base {
                 let cached_end = self.base + self.lines.len();
                 if hi + 1 > cached_end {
-                    // 缺口超过单帧同步预算（拖滚动条/中速大跳）→ 有界重锚（O(窗口+回看)），
-                    // 避免逐行解析整个缺口卡死 UI 线程；缺口 ≤ 预算则正常向下扩展
-                    //（滚轮/惯性微跳，作用域栈完整）。
+                    // 缺口超过单帧同步预算（行数或解析字节，Extreme opaque 行计 0 字节）
+                    // → 有界重锚（O(窗口+回看)），避免逐行解析整个缺口卡死 UI 线程；
+                    // 缺口 ≤ 预算则正常向下扩展（滚轮/惯性微跳，作用域栈完整）。
                     let gap = hi.saturating_sub(cached_end).saturating_add(1);
-                    if gap > EXTEND_SYNC_BUDGET_ROWS {
+                    // 行数超预算短路（不扫整个缺口做字节统计）；行数合规才看字节预算。
+                    let gap_over_budget = gap > EXTEND_SYNC_BUDGET_ROWS
+                        || parse_bytes_in_window(
+                            buffer,
+                            cached_end,
+                            hi,
+                            EXTEND_SYNC_BUDGET_BYTES,
+                            EXTEND_SYNC_BUDGET_ROWS,
+                        ) > EXTEND_SYNC_BUDGET_BYTES;
+                    if gap_over_budget {
                         // 有界重锚（O(窗口+回看)）：先试快照半程续栈（命中回跳区域则零/少
                         // syntect），否则整段重解析——避免逐行解析整个缺口卡死 UI 线程。
                         self.reparse_or_restore(buffer, lo, hi, lookback, version, line_count);
@@ -774,7 +1014,7 @@ impl Highlighter {
         // 补色，若继续预热会一次性多解析 160 行（~240ms）把首帧又冻结回白屏（违背
         // 「先出纯文本」意图），故跳过——分片补色本身逐帧从保存点续栈，滚进新行等价平滑。
         let requested_hi = hi;
-        let warm_rows = if self.lines.is_empty()
+        let mut warm_rows = if self.lines.is_empty()
             && lo == 0
             && !self.deferred_first
             && line_count <= HL_OPEN_FIRST_SYNC_WARM_MAX_DOC
@@ -793,10 +1033,30 @@ impl Highlighter {
         } else {
             line_count.saturating_sub(1)
         };
+        // 预热同样受解析字节预算约束（Extreme opaque 行计 0）：避免小文档/少行窗口里
+        // Long 行密集时预热一次性同步解析数百 KiB。
+        if warm_rows > 0 {
+            let cap_end = requested_hi
+                .saturating_add(warm_rows)
+                .min(line_count.saturating_sub(1));
+            let mut allowed = 0usize;
+            let mut bytes = 0usize;
+            for row in (requested_hi.saturating_add(1))..=cap_end {
+                let len = buffer.line_len(row);
+                let add = if LinePolicy::is_extreme(len) { 0 } else { len };
+                if add > 0 && bytes.saturating_add(add) > EXTEND_SYNC_BUDGET_BYTES {
+                    break;
+                }
+                bytes = bytes.saturating_add(add);
+                allowed += 1;
+            }
+            warm_rows = allowed;
+        }
         let warm_ceiling = last_real.max(requested_hi);
         let hi = requested_hi.saturating_add(warm_rows).min(warm_ceiling);
         let mut lines: Vec<Vec<(Range<usize>, Hsla)>> = Vec::with_capacity(hi - start + 1);
         let mut saves: Vec<ParseState> = Vec::with_capacity(hi - start + 1);
+        let mut revs: Vec<u64> = Vec::with_capacity(hi - start + 1);
         let Some(syntax) = self.syntax else {
             // 无语法（.txt 等）：每行填空样式即可，但必须同步 push 一个「纯文本解析器」
             // 占位保存点，恢复 `saves.len() == lines.len()` 不变量——否则深跳触发容量
@@ -807,9 +1067,14 @@ impl Highlighter {
             for _ in start..=hi {
                 lines.push(Vec::new());
                 saves.push(fresh.clone());
+                // 无语法行样式恒为空（与行内容无关）：用固定修订 1，编辑未受影响行仍可
+                // 跨编辑复用样式/行缓存（行键本身已含行内容修订）。
+                revs.push(1);
             }
             self.lines = lines;
             self.saves = saves;
+            self.line_revs = revs;
+            self.bump_style_epoch();
             self.base = start;
             self.gated_version = version;
             self.gated_id = buffer.id();
@@ -821,14 +1086,28 @@ impl Highlighter {
         let dark = self.dark;
         let mut parser = ParseState::new(syntax);
         for row in start..=hi {
+            let rev = self.alloc_line_rev();
+            // Extreme opaque 行：不调用 syntect，产出空样式（视为最终结果/可缓存），并把
+            // 解析状态重置为全新 `ParseState` 作为**确定性状态屏障**——块注释/多行字符串等
+            // 跨行作用域不得从 opaque 行漏进后续行，opaque 行也不会继承前文作用域。
+            if row_is_opaque(buffer, row) {
+                lines.push(Vec::new());
+                parser = ParseState::new(syntax);
+                saves.push(parser.clone());
+                revs.push(rev);
+                continue;
+            }
             let text = buffer.line_text(row);
             let mut runs: Vec<(Range<usize>, Hsla)> = Vec::new();
             self.parse_line(&mut parser, text.as_ref(), &mut runs, dark);
             lines.push(runs);
             saves.push(parser.clone());
+            revs.push(rev);
         }
         self.lines = lines;
         self.saves = saves;
+        self.line_revs = revs;
+        self.bump_style_epoch();
         self.base = start;
         self.gated_version = version;
         self.gated_id = buffer.id();
@@ -849,12 +1128,30 @@ impl Highlighter {
             .last()
             .cloned()
             .unwrap_or_else(|| ParseState::new(syntax));
+        let mut appended = false;
         for row in from..=hi {
+            let rev = self.alloc_line_rev();
+            // Extreme opaque 行：空样式 + 状态屏障（重置为全新 `ParseState`），保存点与
+            // `full_reparse` 一致（`saves[i]` = 解析完该行后的状态，此处即全新状态）。
+            if row_is_opaque(buffer, row) {
+                self.lines.push(Vec::new());
+                parser = ParseState::new(syntax);
+                self.saves.push(parser.clone());
+                self.line_revs.push(rev);
+                appended = true;
+                continue;
+            }
             let text = buffer.line_text(row);
             let mut runs: Vec<(Range<usize>, Hsla)> = Vec::new();
             self.parse_line(&mut parser, text.as_ref(), &mut runs, dark);
             self.lines.push(runs);
             self.saves.push(parser.clone());
+            self.line_revs.push(rev);
+            appended = true;
+        }
+        if appended {
+            // 只推进已有行之外的尾部新行（已有行修订不变 → 视图层分片补色可复用旧行）。
+            self.bump_style_epoch();
         }
     }
 
@@ -867,11 +1164,17 @@ impl Highlighter {
     ///   （尾部，内容同位移旧行）。
     /// - 收敛是**充分**的：编辑跨已全重解析（`r+1 ≥ tail_new`）⇒ 其下全是内容未变的
     ///   尾部行；本行与旧缓存一致 ⇒ 同解析器 + 相同后续行 → 输出逐行确定，故下方不变。
-    /// - **两守卫（`mem::take` 之前，返回 false 时状态未动）**：增量需逐行跨越整段
-    ///   才能到窗口（编辑点远离 `lo`）或收敛判据不可达（最早可判定行越出 `hi` /
-    ///   `shift` 越出旧缓存）时**放弃增量**，返回 false 让上层落 D 有界重锚——否则
-    ///   一直重解析到 `hi`（整篇替换下 hi = 全档底，find 全部替换真机卡死根因）。
+    /// - **全部守卫（`mem::take` 之前先验证）**：增量需逐行跨越整段才能到窗口（编辑点
+    ///   远离 `lo`）、收敛判据不可达（最早可判定行越出 `hi` / `shift` 越出旧缓存）、
+    ///   重解析行数/字节超单帧预算、或旧缓存不变量/恢复保存点缺失时**放弃增量**，
+    ///   返回 false 让上层落 D 有界重锚——否则一直重解析到 `hi`（整篇替换下 hi = 全档底，
+    ///   find 全部替换真机卡死根因）。
     /// - `lo`：当前请求可视窗顶（仅守卫 1 距离判定用，与增量本身无关）。
+    ///
+    /// **状态不变式**：返回 false 时缓存三段（`lines`/`saves`/`line_revs`）与 `base`/
+    /// `gated_version`/`dirty`/`style_epoch` 必须原样保持（上层会落 D 重解析）。因此
+    /// 所有可预判的早退都在 `mem::take` 之前；`mem::take` 之后唯一的早退是尾部行映射
+    /// 越界，必须先把旧三段缓存原样归还再返回 false（绝不留空缓存 + 旧 base）。
     fn reparse_after_edit(
         &mut self,
         buffer: &Buffer,
@@ -899,6 +1202,10 @@ impl Highlighter {
         // `hi`（整篇替换下 hi = 全档底 = 142s 卡死，探针 507.8×）。
         let old_base = self.base;
         let old_len = self.lines.len();
+        // 旧缓存不变量：三段逐行同步。破坏时直接放弃（不 take，状态不动）。
+        if self.saves.len() != old_len || self.line_revs.len() != old_len {
+            return false;
+        }
         let r_first = reenter.max(tail_new.saturating_sub(1));
         if r_first > hi {
             return false;
@@ -911,26 +1218,55 @@ impl Highlighter {
         if shift_r_first >= old_base as i64 + old_len as i64 {
             return false;
         }
+        // 恢复保存点的可达性守卫（在 `mem::take` 之前预检）：`reenter == base` 用全新
+        // ParseState；否则需 `old_saves[reenter - 1 - base]` 存在（reenter ≥ base 且不越过
+        // 旧缓存上界）。
+        let save_idx = if reenter == old_base {
+            None
+        } else {
+            if reenter < old_base {
+                return false;
+            }
+            let idx = reenter - 1 - old_base;
+            if idx >= old_len {
+                return false;
+            }
+            Some(idx)
+        };
+        // 行数守卫 + 字节守卫：增量将扫描 `reenter..=hi`；行数超单帧预算（远窗/空白行
+        // 长跨度）或可解析行字节超预算（Long 行密集）都放弃增量，让上层落 D 有界重锚
+        // （O(窗口+回看)）。Extreme opaque 行计 0 字节（不进入 syntect）。
+        if hi.saturating_sub(reenter).saturating_add(1) > EXTEND_SYNC_BUDGET_ROWS {
+            return false;
+        }
+        let edit_bytes = parse_bytes_in_window(
+            buffer,
+            reenter,
+            hi,
+            EXTEND_SYNC_BUDGET_BYTES,
+            EXTEND_SYNC_BUDGET_ROWS,
+        );
+        if edit_bytes > EXTEND_SYNC_BUDGET_BYTES {
+            return false;
+        }
 
         let dark = self.dark;
-        // 整体取出旧缓存（重建期间不能借用 self）。
+        // 整体取出旧缓存（重建期间不能借用 self）。以下任何早退须先归还。
         let old_lines = std::mem::take(&mut self.lines);
         let old_saves = std::mem::take(&mut self.saves);
+        let old_line_revs = std::mem::take(&mut self.line_revs);
 
-        // 恢复 `reenter` 前一行的解析状态（reenter == base → 全新状态）。
-        let mut parser = if reenter == old_base {
-            ParseState::new(syntax)
-        } else {
-            match old_saves.get(reenter - 1 - old_base) {
-                Some(s) => s.clone(),
-                None => return false, // 不应发生（调用方已保证 reenter ≥ base）
-            }
+        // 恢复 `reenter` 前一行的解析状态（reenter == base → 全新状态；save_idx 已预检）。
+        let mut parser = match save_idx {
+            Some(idx) => old_saves[idx].clone(),
+            None => ParseState::new(syntax),
         };
 
         // 编辑线之前（未受影响）部分直接沿用旧缓存。
         let prefix = (reenter - old_base).min(old_len);
         let mut lines: Vec<Vec<(Range<usize>, Hsla)>> = old_lines[..prefix].to_vec();
         let mut saves: Vec<ParseState> = old_saves[..prefix].to_vec();
+        let mut revs: Vec<u64> = old_line_revs[..prefix.min(old_line_revs.len())].to_vec();
 
         // 新行 r → 旧缓存行（恒等 / 位移）。
         let shift = |r: usize| -> i64 {
@@ -944,50 +1280,81 @@ impl Highlighter {
         let mut r = reenter;
         let mut converged_at = None;
         while r <= hi {
-            let text = buffer.line_text(r);
-            let mut style: Vec<(Range<usize>, Hsla)> = Vec::new();
-            self.parse_line(&mut parser, text.as_ref(), &mut style, dark);
-            let save = parser.clone();
-            let idx = r - old_base;
-            if idx == lines.len() {
-                lines.push(style);
-                saves.push(save);
+            let rev_new = self.alloc_line_rev();
+            // Extreme opaque 行：不调用 syntect（空样式）+ 状态屏障（重置为全新
+            // `ParseState`）；收敛比较用同一空样式/全新保存点口径，旧缓存同源。
+            let (style, save) = if row_is_opaque(buffer, r) {
+                parser = ParseState::new(syntax);
+                (Vec::new(), parser.clone())
             } else {
-                lines[idx] = style;
-                saves[idx] = save;
-            }
+                let text = buffer.line_text(r);
+                let mut style: Vec<(Range<usize>, Hsla)> = Vec::new();
+                self.parse_line(&mut parser, text.as_ref(), &mut style, dark);
+                (style, parser.clone())
+            };
+            let idx = r - old_base;
             // 收敛判定：编辑新文本跨已全重解析，且本行与旧缓存位移对应行一致。
+            let mut converged_oi = None;
             if r + 1 >= tail_new {
                 let or = shift(r);
                 if or >= old_base as i64 && (or as usize) - old_base < old_len {
                     let oi = (or as usize) - old_base;
-                    if lines[idx] == old_lines[oi] && saves[idx] == old_saves[oi] {
-                        converged_at = Some(r);
-                        break;
+                    if style == old_lines[oi] && save == old_saves[oi] {
+                        converged_oi = Some(oi);
                     }
                 }
+            }
+            // 收敛行样式/解析状态都与旧行一致 → 沿用旧行修订（未变化行复用行样式存储）。
+            let rev = match converged_oi {
+                Some(oi) if oi < old_line_revs.len() => old_line_revs[oi],
+                _ => rev_new,
+            };
+            if idx == lines.len() {
+                lines.push(style);
+                saves.push(save);
+                revs.push(rev);
+            } else if idx < lines.len() {
+                lines[idx] = style;
+                saves[idx] = save;
+                if idx < revs.len() {
+                    revs[idx] = rev;
+                }
+            }
+            if converged_oi.is_some() {
+                converged_at = Some(r);
+                break;
             }
             r += 1;
         }
 
         // 收敛 → 尾部（r+1..=hi）从旧缓存按位移复制（内容与解析状态都没变）。
         // 每行都做界校验：若某尾部行映射到旧缓存之外（例如编辑与滚动在同一帧
-        // 合并、请求窗口底超出旧缓存上界），说明尾部不再能安全复用 → 放弃增量，
-        // 返回 false 让上层整段重解析（杜绝越界 panic）。
+        // 合并、请求窗口底超出旧缓存上界），说明尾部不再能安全复用 → 归还旧缓存后
+        // 放弃增量，返回 false 让上层整段重解析（杜绝越界 panic 与空缓存残留）。
         if let Some(cr) = converged_at {
             for rr in (cr + 1)..=hi {
                 let or = shift(rr);
                 if or < old_base as i64 || (or as usize) - old_base >= old_len {
+                    self.lines = old_lines;
+                    self.saves = old_saves;
+                    self.line_revs = old_line_revs;
                     return false;
                 }
                 let oi = (or as usize) - old_base;
                 lines.push(old_lines[oi].clone());
                 saves.push(old_saves[oi].clone());
+                if let Some(&old_rev) = old_line_revs.get(oi) {
+                    revs.push(old_rev);
+                } else {
+                    revs.push(self.alloc_line_rev());
+                }
             }
         }
 
         self.lines = lines;
         self.saves = saves;
+        self.line_revs = revs;
+        self.bump_style_epoch();
         // base 保持 old_base（前缀沿用，切片仍对齐）。
         true
     }
@@ -999,6 +1366,13 @@ impl Highlighter {
         out: &mut Vec<(Range<usize>, Hsla)>,
         dark: bool,
     ) {
+        // 防御护栏：Extreme opaque 行绝不进入 syntect（调用方顺序循环应先按行策略跳过并
+        // 重置 parser；此处兜底防任何路径漏判把巨型行送进 `parse_line`）。
+        if LinePolicy::is_extreme(text.len()) {
+            out.clear();
+            return;
+        }
+        self.test_syntect_parse_count += 1;
         let Ok(operations) = parser.parse_line(text, syntax_set()) else {
             return;
         };
@@ -1289,7 +1663,7 @@ static _S: &str = \"多行
         hl.set_language(Some("rust"));
         // 大首窗（200 行 > 48）→ 延后分片补色；不置 pending（防 settle 整窗重锚）。
         assert!(
-            !hl.accept_deferred(0, 199, 16),
+            !hl.accept_deferred(&buffer, 0, 199, 16),
             "大文档首帧应延后分片补色（不整窗同步解析）"
         );
         assert!(hl.pending().is_none(), "延后首窗不得置 pending");
@@ -1305,12 +1679,15 @@ static _S: &str = \"多行
         let mut small = Highlighter::new();
         small.set_language(Some("rust"));
         assert!(
-            small.accept_deferred(0, 30, 16),
+            small.accept_deferred(&buffer, 0, 30, 16),
             "小首窗应保持同步整窗上色"
         );
         // txt（无语法）恒同步（填空==0ms）。
         let mut txt = Highlighter::new();
-        assert!(txt.accept_deferred(0, 199, 16), "txt 无语法应同步");
+        assert!(
+            txt.accept_deferred(&buffer, 0, 199, 16),
+            "txt 无语法应同步"
+        );
     }
 
     /// P1 回归：`settle_pending` 未 clamp hi（highlight.rs:550-558）——大文档滚动登记
@@ -1329,7 +1706,7 @@ static _S: &str = \"多行
         // 先给大文档建缓存（顶部 0..100），再登记一个缓存外大缺口的 pending。
         let _ = hl.highlight_window(&big, 0, 100, 16).to_vec();
         assert!(
-            !hl.accept_deferred(0, 1999, 16),
+            !hl.accept_deferred(&big, 0, 1999, 16),
             "缓存外大缺口应登记 pending（延后有界重锚）"
         );
         // Buffer 换成只有 4 行的小文档（行数远小于 pending 的 hi=1999）。
@@ -1386,5 +1763,200 @@ static _S: &str = \"多行
                 );
             }
         }
+    }
+
+    /// (a) Extreme 行 opaque：产出空 runs 且绝不调用 syntect parse_line，前后普通行照常着色。
+    #[test]
+    fn extreme_line_yields_empty_runs_while_neighbors_parse() {
+        let huge = format!("let big = \"{}\";", "a".repeat(20_000));
+        let doc = format!("let before: u32 = 1;\n{huge}\nlet after: u32 = 2;\n");
+        let buffer = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        let rows = hl.highlight_window(&buffer, 0, 2, 0).to_vec();
+        assert!(!rows[0].is_empty(), "opaque 前行（Normal）应正常着色");
+        assert!(rows[1].is_empty(), "Extreme 行应产出空 runs（opaque）");
+        assert!(!rows[2].is_empty(), "opaque 后行（Normal）应正常着色");
+        assert_eq!(
+            hl.test_syntect_parse_count(),
+            2,
+            "仅解析两条 Normal 行；Extreme 行不得调用 syntect parse_line"
+        );
+    }
+
+    /// (b) 解析状态屏障：opaque 行开启的跨行构造不得漏进后续普通行；普通行开启的块注释
+    /// 在遇到 opaque 行后同样被重置（后续行按全新 ParseState 解析）。
+    #[test]
+    fn opaque_line_resets_parser_state_barrier() {
+        let normal = "let after: u32 = 2;";
+        let baseline_buffer = Buffer::new(normal);
+        let mut baseline = Highlighter::new();
+        baseline.set_language(Some("rust"));
+        let expected = baseline.highlight_window(&baseline_buffer, 0, 0, 0).to_vec();
+
+        // 情形 1：opaque 行自身写多行块注释起始 → 状态不得泄漏到下一普通行。
+        let opened_on_opaque = format!("/* {}", "x".repeat(20_000));
+        let doc1 = format!("{opened_on_opaque}\n{normal}\n");
+        let b1 = Buffer::new(&doc1);
+        let mut h1 = Highlighter::new();
+        h1.set_language(Some("rust"));
+        let rows1 = h1.highlight_window(&b1, 0, 1, 0).to_vec();
+        assert!(rows1[0].is_empty(), "opaque 行空样式");
+        assert_eq!(
+            rows1[1], expected[0],
+            "opaque 行开启的跨行块注释状态不得漏进后续普通行"
+        );
+
+        // 情形 2：普通行正常开启块注释，中间夹 Extreme opaque 行 → opaque 行重置状态，
+        // 后一行按全新状态解析（不被前文块注释染色）。
+        let doc2 = format!("/* open block\n/* {}\n{normal}\n", "y".repeat(20_000));
+        let b2 = Buffer::new(&doc2);
+        let mut h2 = Highlighter::new();
+        h2.set_language(Some("rust"));
+        let rows2 = h2.highlight_window(&b2, 0, 2, 0).to_vec();
+        assert!(!rows2[0].is_empty(), "开启块注释的普通行应正常着色");
+        assert!(rows2[1].is_empty(), "块内 Extreme 行 opaque 空样式");
+        assert_eq!(
+            rows2[2], expected[0],
+            "opaque 行应将解析状态重置为全新 ParseState，后续行按全新状态解析"
+        );
+    }
+
+    /// (c) 小行数窗口含 200k 字符行：解析字节超预算时不得走同步整窗解析（accept_deferred
+    /// false、不置 pending、零 syntect parse）；纯 Extreme 窗口按空样式廉价覆盖、零 parse，
+    /// 且缓存视为已覆盖（后续 accept_deferred 命中快速路径）。
+    #[test]
+    fn huge_line_window_not_sync_parsed_and_no_syntect_parse() {
+        let huge = "a".repeat(200_000);
+        let long = format!("// {}", "b".repeat(10_000)); // Long（>4096 且 ≤16384）
+        let doc = format!(
+            "{huge}\n{long}\n{long}\n{long}\n{long}\n{long}\n{long}\n{long}\n"
+        );
+        let buffer = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        assert!(
+            !hl.accept_deferred(&buffer, 0, 7, 0),
+            "8 行窗口但 Long 行解析字节超 64 KiB 预算 → 不得同步整窗解析"
+        );
+        assert_eq!(hl.pending(), None, "首窗延后走分片补色、不登记 pending");
+        assert_eq!(
+            hl.test_syntect_parse_count(),
+            0,
+            "延后判定本身不得触发 syntect 解析"
+        );
+
+        let only_huge = "c".repeat(200_000);
+        let b_big = Buffer::new(&only_huge);
+        let mut h_big = Highlighter::new();
+        h_big.set_language(Some("rust"));
+        let _ = h_big.accept_deferred(&b_big, 0, 0, 0);
+        let rows = h_big.highlight_window(&b_big, 0, 0, 0).to_vec();
+        assert_eq!(rows.len(), 1, "窗口应对齐单行");
+        assert!(rows[0].is_empty(), "Extreme 行应返回空 runs（ready/opaque）");
+        assert_eq!(
+            h_big.test_syntect_parse_count(),
+            0,
+            "Extreme 行绝不调用 syntect parse_line"
+        );
+        assert!(
+            h_big.accept_deferred(&b_big, 0, 0, 0),
+            "Extreme 行空样式是最终结果 → 缓存应视为已覆盖（accept_deferred 快速路径）"
+        );
+        assert_eq!(
+            h_big.test_syntect_parse_count(),
+            0,
+            "缓存覆盖命中也不得触发解析"
+        );
+    }
+
+    /// 回归：`reparse_after_edit` 的失败守卫（尾部映射越界 / 恢复保存点缺失）返回 false
+    /// 时必须原样保留旧缓存（lines/saves/line_revs/base/style_epoch），绝不能把三段缓存
+    /// take 走后空着返回（旧实现会让 base 指向空缓存，且上层若未落 D 会直接空样式）。
+    #[test]
+    fn reparse_after_edit_failed_guards_leave_cache_intact() {
+        let doc = (0..80)
+            .map(|i| format!("fn f_{i}() {{ let x = {i}; }}\n"))
+            .collect::<String>();
+        let mut buffer = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        let _ = hl.highlight_window(&buffer, 0, 10, 0).to_vec();
+        let old_len = hl.test_cache_len();
+        let old_base = hl.base();
+        assert!(old_len >= 20, "应已建起顶部缓存（实际 {old_len} 行）");
+        let snapshot_state = |hl: &Highlighter| -> (usize, usize, u64, Vec<Option<u64>>, usize) {
+            (
+                hl.test_cache_len(),
+                hl.base(),
+                hl.style_epoch(),
+                (0..hl.test_cache_len())
+                    .map(|r| hl.line_style_rev(r))
+                    .collect(),
+                hl.test_saves_len(),
+            )
+        };
+        let before = snapshot_state(&hl);
+
+        // 场景 A：编辑第 5 行并请求远超旧缓存上界的窗口 → 收敛后尾部映射越界，
+        // 走 `mem::take` 之后的归还分支 → 缓存必须完整归还。
+        let row = 5usize;
+        buffer.apply_edit(
+            buffer.line_start(row)..buffer.line_start(row + 1),
+            "fn changed() { let y = 9; }\n",
+        );
+        let far_hi = old_base + old_len + 2;
+        let ok = hl.reparse_after_edit(&buffer, row, row, far_hi, row, row + 1, 0);
+        assert!(!ok, "尾部映射越界应放弃增量");
+        assert_eq!(snapshot_state(&hl), before, "失败守卫必须保持缓存原样");
+
+        // 场景 B：reenter 越过旧缓存上界（save_idx 缺失）→ take 之前的预检直接拒绝。
+        let far_row = old_base + old_len + 2;
+        let delta = (far_row as i64) - (old_base as i64 + 1);
+        let ok = hl.reparse_after_edit(
+            &buffer,
+            far_row,
+            far_row,
+            far_row,
+            far_row,
+            far_row + 1,
+            delta,
+        );
+        assert!(!ok, "恢复保存点缺失应放弃增量");
+        assert_eq!(snapshot_state(&hl), before, "保存点缺失不得破坏缓存");
+    }
+
+    /// 容量自愈裁剪（`prepare_window` 前移 base、drain 顶部旧行）改变缓存覆盖范围 →
+    /// 必须推进 `style_epoch`；被丢弃行不再有行修订，保留行仍可读。
+    #[test]
+    fn cache_trim_bumps_style_epoch_and_updates_coverage() {
+        let doc = (0..400)
+            .map(|i| format!("fn f_{i}() {{ let x = {i}; }}\n"))
+            .collect::<String>();
+        let buffer = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        let _ = hl.highlight_window(&buffer, 0, 120, 16).to_vec();
+        let old_len = hl.test_cache_len();
+        assert!(old_len > 100, "初始缓存应覆盖窗口+预热（实际 {old_len}）");
+        assert_eq!(hl.base(), 0);
+        assert!(hl.line_style_rev(0).is_some());
+        let epoch_before = hl.style_epoch();
+        // 请求靠近顶部的小窗口：缓存行数远超 2×needed+余量 → 触发前移裁剪。
+        let _ = hl.highlight_window(&buffer, 100, 110, 0).to_vec();
+        assert_eq!(hl.base(), 100, "裁剪后 base 应前移到 100");
+        assert!(
+            hl.test_cache_len() < old_len,
+            "裁剪后缓存行数应减少（{} → {}）",
+            old_len,
+            hl.test_cache_len()
+        );
+        assert_eq!(
+            hl.style_epoch(),
+            epoch_before.wrapping_add(1),
+            "缓存覆盖裁剪必须推进 style_epoch"
+        );
+        assert!(hl.line_style_rev(0).is_none(), "被丢弃行不再在缓存内");
+        assert!(hl.line_style_rev(100).is_some(), "保留窗口行仍可读");
     }
 }

@@ -4,8 +4,13 @@
 // 阴影/描边绘制与排版类型 → 放行
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
+use std::sync::{Arc, Weak};
+
+use ropey::RopeSlice;
 
 use crate::actions::{
     Backspace, Copy, Cut, Delete, DeleteToNextWordEnd, DeleteToPreviousWordStart, IndentInline,
@@ -28,7 +33,7 @@ use ui::scrollbar::{Scrollbar, ScrollbarHandle, ScrollbarMarker, ScrollbarMode};
 use super::editing::bracket_guide_color;
 use super::{
     CARET_WIDTH_PX, CodeEditor, EditorEvent, FOLD_ARROW_SLOT_PX, FindBtn, FindToggle,
-    GUTTER_LEFT_PAD_PX, GUTTER_RIGHT_PAD_PX, HL_LOOKBACK_LINES, MIN_VISIBLE_ROWS, RowData, RowView,
+    GUTTER_LEFT_PAD_PX, GUTTER_RIGHT_PAD_PX, MIN_VISIBLE_ROWS, RowData, RowView,
 };
 use config::layout::{
     BRACKET_GUIDE_ACTIVE_WIDTH, BRACKET_GUIDE_WIDTH, BRACKET_GUIDES_MODE, BracketGuidesMode,
@@ -84,7 +89,15 @@ impl Render for CodeEditor {
                 .min(self.folds.visual_line_count().saturating_sub(1))
         };
         let show_caret = self.caret.caret_shown_now();
-        let rows = self.build_rows(window, lo, hi, vis_top, show_caret, self.caret.focused);
+        let rows = self.build_rows_with_cx(
+            window,
+            lo,
+            hi,
+            vis_top,
+            show_caret,
+            self.caret.focused,
+            cx,
+        );
 
         let (content_w_px, harea_w) = self.compute_content_width(avail_w);
 
@@ -163,8 +176,9 @@ impl Render for CodeEditor {
         let sticky_chain = self.compute_sticky_chain(view_h);
         self.sticky_chain = sticky_chain.clone();
         let sticky_px = self.sticky_px();
-        let sticky_el = (!sticky_chain.is_empty())
-            .then(|| self.sticky_chain_element(&sticky_chain, view_h, entity.clone(), window, cx));
+        let sticky_el = (!sticky_chain.is_empty()).then(|| {
+            self.sticky_chain_element(&sticky_chain, view_h, harea_w, entity.clone(), window, cx)
+        });
 
         // 概览标尺已并入竖向滚动条轨道内（VSCode 同款：`vscrollbar_overlay` 在
         // `OVERVIEW_RULER` 开启时把 find 命中标记喂给 `Scrollbar::track_markers`）。
@@ -705,6 +719,15 @@ impl CodeEditor {
 
         // 高亮语言（主题明暗同步）
         let dark = ui::theme::Theme::global(cx).is_dark();
+        if self.last_theme_dark != Some(dark) {
+            self.last_theme_dark = Some(dark);
+            // 明暗切换改变高亮/滤镜/括号色板（不涉及缓冲版本）→ 全局/括号样式修订推进
+            // 并清样式存储（旧色板条目不再命中，回收内存）。
+            self.global_style_rev = self.global_style_rev.wrapping_add(1);
+            self.bracket_style_rev = self.bracket_style_rev.wrapping_add(1);
+            self.style_store.clear();
+            self.invalidate_long_hl();
+        }
         self.highlighter.set_dark(dark);
         self.md_decor.set_dark(dark);
 
@@ -1082,6 +1105,7 @@ impl CodeEditor {
         &mut self,
         chain: &[usize],
         view_h: f32,
+        harea_w: f32,
         entity: Entity<CodeEditor>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1095,6 +1119,7 @@ impl CodeEditor {
         let border_col: Hsla = nav_colors.border.into();
         let mono = self.mono.clone();
         let font_size = self.font_size;
+        let char_width = self.char_width.as_f32().max(1.);
         let gutter_w = self.gutter_width_px.as_f32();
         let gv = GutterView {
             line_height: self.line_height,
@@ -1104,24 +1129,46 @@ impl CodeEditor {
             active_fg: text_fg,
         };
         let total_h = chain.len() as f32 * lh;
-        // 整链一次性取好「行号 + 文本 + 语法段」（`&mut self`；完成后只读 self 建树）。
-        let prepared: Vec<(usize, String, Vec<(Range<usize>, HighlightStyle)>)> = chain
+        // Sticky Long 块头：未落地时调度背景高亮（有主窗口任务在途则本轮跳过，避免互相顶替）。
+        for &h in chain {
+            self.schedule_long_hl_sticky_if_idle(h, cx);
+        }
+        // 整链一次性取好「行号 + 文本 + 语法段」（`&mut self`；完成后只读局部建树）。
+        // 超长钉头行：走与普通行同一横向窗口化（`long_line_window`，视口宽 = 文本区
+        // 可视宽、hscroll=0）→ 只裁剪可见子串 + 样式段同步裁剪/平移后再 char_align，
+        // 绝不让整行 100k+ 文本进 `StyledText` 整形；短行（window=None）原样整行直送。
+        let prepared: Vec<(usize, SharedString, Vec<(Range<usize>, HighlightStyle)>)> = chain
             .iter()
             .map(|&h| {
-                let text = self.buffer.line_text(h).to_string();
                 let styles = self.sticky_row_styles(h);
-                (h, text, styles)
+                let line = self.buffer.line_view(h);
+                let line_ref = line.as_ref();
+                let (text, aligned) = if let Some(win) = long_line_window(
+                    line_ref,
+                    0.0,
+                    harea_w.max(0.),
+                    char_width,
+                    &mono,
+                    font_size,
+                    None,
+                    window,
+                ) {
+                    let LongLineWindow { bytes, .. } = win;
+                    let cropped = SharedString::from(&line_ref[bytes.clone()]);
+                    let aligned = crop_highlights_to_window(line_ref, styles.as_slice(), &bytes);
+                    (cropped, aligned)
+                } else {
+                    let aligned = char_align_highlights(line_ref, styles.as_slice());
+                    (SharedString::from(line_ref), aligned)
+                };
+                (h, text, aligned)
             })
             .collect();
         let rows = prepared
-            .iter()
+            .into_iter()
             .enumerate()
-            .map(|(i, (header, text, styles))| {
-                // 高亮段钳到字符边界（与 `styled_row_text` 同款咽喉点兜底，防 dev
-                // `is_char_boundary` 断言崩）。
-                let aligned = char_align_highlights(text.as_str(), styles);
-                let styled =
-                    StyledText::new(SharedString::from(text.as_str())).with_highlights(aligned);
+            .map(|(i, (header, text, aligned))| {
+                let styled = StyledText::new(text).with_highlights(aligned);
                 div()
                     .id(format!("ce-sticky-row-{i}"))
                     .debug_selector(move || format!("ce-sticky-row-{i}"))
@@ -1146,7 +1193,7 @@ impl CodeEditor {
                         div()
                             .debug_selector(|| "ce-sticky-row-number".into())
                             .w(px(gutter_w))
-                            .child(number_element(Some(*header), None, None, false, &gv)),
+                            .child(number_element(Some(header), None, None, false, &gv)),
                     )
                     .child(
                         // 文本区：行号列之后开始（= 正文内容列起点），语法 token 配色。
@@ -1187,66 +1234,6 @@ impl CodeEditor {
                     .h(px(0.5))
                     .bg(border_col),
             )
-    }
-
-    /// Sticky 钉头行 `row` 的**真实语法/滤镜配色段**（对齐普通行 `build_rows` 的取色
-    /// 通道）：非 Markdown → `Highlighter::highlight_window`（syntect token runs，
-    /// `(Range, Hsla)` 只取色）；Markdown → `MarkdownDecor::scan_window`（所见即所得
-    /// 滤镜富样式）。结果经 [`merge_color_overrides`] 施加该行括号字符前景覆色
-    /// （`palette[depth % 3]`，与 `build_rows` 同口径）。
-    ///
-    /// 按 `buffer.version()` 缓存于 [`CodeEditor::sticky_hl`]：钉头行常在视口上方、不在
-    /// 常规可见行窗口内，逐帧现取会反复触发主高亮器整段重解析；版本/文档不变则命中复用
-    /// （编辑 → 版本跳变 → `sticky_row_styles` 首行即键失配全清重取；整篇换文档由
-    /// `reset_document_impl` 显式清空）。
-    fn sticky_row_styles(&mut self, row: usize) -> Vec<(Range<usize>, HighlightStyle)> {
-        let version = self.buffer.version();
-        if self.sticky_hl.key != Some(version) {
-            self.sticky_hl.key = Some(version);
-            self.sticky_hl.rows.clear();
-        }
-        if let Some(runs) = self.sticky_hl.rows.get(&row) {
-            return runs.clone();
-        }
-        let base: Vec<(Range<usize>, HighlightStyle)> = if self.md_mode {
-            self.md_decor
-                .scan_window(&self.buffer, row, row, HL_LOOKBACK_LINES)
-                .first()
-                .cloned()
-                .unwrap_or_default()
-        } else {
-            self.highlighter
-                .highlight_window(&self.buffer, row, row, HL_LOOKBACK_LINES)
-                .first()
-                .map(|runs| {
-                    runs.iter()
-                        .cloned()
-                        .map(|(r, c)| {
-                            (
-                                r,
-                                HighlightStyle {
-                                    color: Some(c),
-                                    ..Default::default()
-                                },
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default()
-        };
-        // 括号字符前景覆色（普通行 `build_rows` 同口径：`palette[depth % 3]`）。
-        let chars = self.bracket_chars_on_line(row);
-        let styles = if chars.is_empty() {
-            base
-        } else {
-            merge_color_overrides(
-                &base,
-                &self.bracket_char_depths[chars],
-                &self.bracket_guide_palette,
-            )
-        };
-        self.sticky_hl.rows.insert(row, styles.clone());
-        styles
     }
 
     /// 点击第 `index` 层钉头：跳回该层块头起始行（滚到视口顶 + 光标移到块头行首）——
@@ -1912,6 +1899,7 @@ fn attach_input_actions(
 
 /// 行元素：文本 + 光标。行号 gutter 已是编辑区左侧固定叠层（见 render `gutter`），
 /// 不放进本行，否则会跟随横向滚动容器一起被推走；文本从行左缘（叠层右缘）开始。
+/// （超长行先经 `styled_row_text` 横向窗口化裁剪，再交 gpui 整形。）
 /// 折叠行/光标行的整行底色**不在本行**——已拆到独立背景叠层
 /// `CodeEditor::row_bg_overlay`（层级 = 标尺 < 行底色 < 括号竖线 < 文字/选区 < 行号，
 /// 否则不透明整行底色会把跨行括号竖线盖住，见 `bracket_guides_stay_visible_...`）。
@@ -1976,11 +1964,33 @@ fn row_element(rd: &RowData, rv: &RowView, window: &mut Window) -> gpui::Div {
 /// pub(crate)：`rows::build_rows` 用它预筛「可能深横滚的超长行」才建宽度索引。
 pub(crate) const LONG_LINE_HVIEW_MIN_CHARS: usize = 128;
 
+/// 渲染期「浅横滚不建整行宽度索引」的阈值（宽度单位，× 当前格宽 = px）。
+///
+/// 未达此阈值且该行尚无已缓存索引时，`build_rows` 不把 `RowData.widths` 传给
+/// `long_line_window`，改走从行首扫描到 `x_right = hscroll + 可视宽 + 两侧余量`
+/// 的有界路径（扫描字符数 ≈ 阈值 + 视口字符 + 2×余量，与整行长度无关）；避免
+/// 小横移就同步物化每字符索引（超长行 O(行内字符数)）。超过阈值（深横滚）仍按
+/// 原路径建/取 `RowWidthCache`；**已缓存索引无论 hscroll 大小都继续复用**
+/// （`RowWidthCache` 语义不变，回到浅横滚也不丢深滚快道）。256 格 ≈ 默认字号下
+/// ~2k px，仍远小于典型整行字符数。
+pub(crate) const LONG_LINE_WIDTH_INDEX_MIN_HSCROLL_UNITS: f32 = 256.0;
+
 /// 超长行「横向窗口化」的可视窗两侧**过扫余量**（宽度单位，× 格宽 = px）：
 /// 裁剪左/右缘都取「可视窗 ± 余量」，再按**真实字形宽**（`layout_width`）落字符边界。
 /// 作用：①横滚时新字符提前入窗被整形（不出现“滚到边缘才突然出现”）；②Tab/emoji
 /// 等真实宽度大于单位估算的字符不会被边界截缺；③边界上的亚像素字形足够充裕。
 pub(crate) const LONG_LINE_HVIEW_MARGIN_UNITS: usize = 32;
+
+/// 整行前缀宽索引的**行长上限**（字节）：超过此长度的行拒绝物化稠密索引
+/// （`RowWidthCache::get_or_build_line` 在建之前早退），防超大单行按每字节 ~8B
+/// 物化索引造成数百 MB 分配；此类行走有界前缀扫描 / O(1) 估算回退。
+pub(crate) const LONG_LINE_WIDTH_INDEX_MAX_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Long/Extreme 行前缀**直接扫描**的字节预算：`row_x_for_byte` /
+/// `row_closest_index_for_x` 从行首扫描时最多消费这么多字节；预算内不建/不取稠密
+/// 索引（防点击浅列或计算浅光标触发整行索引分配），超出预算且行在上限内才回退到
+/// `RowWidthCache` 的整行索引。
+pub(crate) const LONG_LINE_DIRECT_SCAN_BUDGET_BYTES: usize = 64 * 1024;
 
 /// 超长行横滚窗口的截取结果（见 [`window_bytes_and_offset`]）。
 #[derive(Clone, PartialEq, Debug)]
@@ -2009,13 +2019,10 @@ pub(crate) struct LongLineWindow {
 ///   （minified JS/JSON 等的每帧 O(前缀) 扫描，见 `window_bytes_and_offset_with_widths`）。
 /// - 返回 `(StyledText, 左偏移 px)`；`row_element` 用偏移定位子串，保持滚动几何。
 fn styled_row_text(rd: &RowData, rv: &RowView, window: &mut Window) -> (StyledText, f32) {
-    // 咽喉点兜底：`rd.highlights()` 是行内字节区间（md 滤镜 / syntect 缓存 / 选区合并
-    // 后），编辑→重析后行文本变短或区间按字节切进 CJK/emoji 多字节字符内部时，gpui
-    // `StyledText::with_highlights` 的 `is_char_boundary(run.end)` debug_assert 会崩
-    // （`elements/text.rs`，dev 构建 panic）。这里把每个段吸收到行文本的字符边界、
-    // 钳入行尾、空段丢弃、段间不重叠——`StyledText` 永不看到坏区间。
     let text = rd.content.text.as_ref();
-    let highlights = char_align_highlights(text, rd.highlights());
+    // 超长行先算横向窗口再处理样式：窗口命中时只对**裁剪后的子串 + 相交的少量样式段**
+    // 做字符边界对齐（`crop_highlights_to_window`），避免先对整行（可能 200k+ 字节、
+    // 大量 run）排序/全量对齐的每帧成本；短行/未超窗（window=None）保持原整行路径。
     if let Some(win) = long_line_window(
         text,
         rv.hscroll_px,
@@ -2026,12 +2033,24 @@ fn styled_row_text(rd: &RowData, rv: &RowView, window: &mut Window) -> (StyledTe
         rd.widths.as_deref(),
         window,
     ) {
-        let LongLineWindow { bytes, offset_px } = win;
+        let (bytes, offset_px) = tab_safe_crop_for_render(
+            text,
+            win,
+            rd.widths.as_deref(),
+            &rv.mono,
+            rv.font_size,
+            window,
+        );
         let cropped = SharedString::from(&text[bytes.clone()]);
-        let shifted = shift_highlights(&highlights, bytes.start, cropped.len());
-        let aligned = char_align_highlights(cropped.as_ref(), &shifted);
+        let aligned = crop_highlights_to_window(text, rd.highlights(), &bytes);
         return (StyledText::new(cropped).with_highlights(aligned), offset_px);
     }
+    // 咽喉点兜底：`rd.highlights()` 是行内字节区间（md 滤镜 / syntect 缓存 / 选区合并
+    // 后），编辑→重析后行文本变短或区间按字节切进 CJK/emoji 多字节字符内部时，gpui
+    // `StyledText::with_highlights` 的 `is_char_boundary(run.end)` debug_assert 会崩
+    // （`elements/text.rs`，dev 构建 panic）。这里把每个段吸收到行文本的字符边界、
+    // 钳入行尾、空段丢弃、段间不重叠——`StyledText` 永不看到坏区间。
+    let highlights = char_align_highlights(text, rd.highlights());
     (
         StyledText::new(rd.content.text.clone()).with_highlights(highlights),
         0.,
@@ -2061,24 +2080,441 @@ pub(crate) fn long_line_window(
     let margin_px = LONG_LINE_HVIEW_MARGIN_UNITS as f32 * char_width;
     let x_left = (hscroll_px - margin_px).max(0.);
     let x_right = (hscroll_px + harea_w + margin_px).max(x_left + 1.);
-    let ts = window.text_system();
-    let font_id = ts.resolve_font(&gpui::font(mono.clone()));
-    // 逐字真实宽（TextSystem 单字整形缓存命中即 O(1)）；同字符连续段用备忘短路，
-    // 长同质行（minified "xxx…"）每帧只查一次字体。
-    let mut char_w = {
-        let mut last: Option<(char, f32)> = None;
-        move |ch: char| -> f32 {
-            if let Some((lc, lw)) = last
-                && lc == ch
-            {
-                return lw;
-            }
-            let w = ts.layout_width(font_id, font_size, ch).as_f32();
-            last = Some((ch, w));
-            w
+    let mut char_w = real_char_width_memo(window, mono, font_size);
+    window_bytes_and_offset_with_widths(text, x_left, x_right, &mut char_w, widths)
+}
+
+/// 超长行裁剪窗口若含 `\t`，DirectWrite 在裁剪子串内从 0 重置制表位，会丢失窗口
+/// 起点的行绝对制表位相位。返回「安全前缀」起点：行首，或窗口起点前最后一个 Tab
+/// 的结束字节（该处绝对 x 必为 tab_advance 整数倍，子串内 Tab 展开相位与整行一致）。
+/// 无 Tab / 起点已在行首或紧邻 Tab 后（相位天然对齐）→ None。
+pub(crate) fn tab_safe_crop_start(text: &str, bytes: &Range<usize>) -> Option<usize> {
+    let start = bytes.start.min(text.len());
+    let end = bytes.end.min(text.len()).max(start);
+    if start == 0 || !text[start..end].contains('\t') {
+        return None;
+    }
+    match text[..start].rfind('\t') {
+        Some(tab) => {
+            let safe = tab + 1;
+            (safe < start).then_some(safe)
+        }
+        None => Some(0),
+    }
+}
+
+/// [`tab_safe_crop_start`] 的 RopeSlice 版：零拷贝反向扫窗口起点前的最后一个 Tab
+/// （只扫到上一个 Tab/行首为止，不物化整行字符串）。
+pub(crate) fn tab_safe_crop_start_rope(line: RopeSlice<'_>, bytes: &Range<usize>) -> Option<usize> {
+    let start = bytes.start.min(line.len());
+    let end = bytes.end.min(line.len()).max(start);
+    if start == 0 || !line.slice(start..end).chars().any(|ch| ch == '\t') {
+        return None;
+    }
+    let mut pos = start;
+    let mut rev = line.chars_at(start).reversed();
+    while let Some(ch) = rev.next() {
+        pos -= ch.len_utf8();
+        if ch == '\t' {
+            let safe = pos + 1;
+            return (safe < start).then_some(safe);
+        }
+    }
+    Some(0)
+}
+
+/// 扫描 `line[..end_byte]` 的行本地前缀真实宽（Tab 走行绝对制表位；与 `RowCumWidths`
+/// 逐位同口径）。仅在裁剪窗口含 Tab 且尚无宽度索引时可忽略地补算安全前缀偏移。
+pub(crate) fn line_prefix_x_scan(
+    line: &str,
+    end_byte: usize,
+    mut char_w: impl FnMut(char) -> f32,
+) -> f32 {
+    let end_byte = end_byte.min(line.len());
+    let mut x = 0.0f32;
+    let mut base = 0.0f64;
+    let mut tab_advance: Option<f32> = None;
+    for (byte, ch) in line.char_indices() {
+        if byte >= end_byte {
+            break;
+        }
+        let w = if ch == '\t' {
+            let ta = match tab_advance {
+                Some(ta) => ta,
+                None => {
+                    let ta = char_w('\t');
+                    tab_advance = Some(ta);
+                    ta
+                }
+            };
+            char_advance_at(ch, base, ta, ta)
+        } else {
+            char_w(ch)
+        };
+        if w > 0.0 {
+            x += w;
+            base += w as f64;
+        }
+    }
+    x
+}
+
+/// 渲染侧裁剪窗口的 Tab 相位修正：窗口含 Tab 时把裁剪起点前推到安全前缀并返回
+/// 该前缀的行本地 x（`StyledText` 从该处整形后 Tab 展开与整行绝对列一致）；
+/// 无 Tab/已对齐时原样返回 `win`。正常无 Tab 超长行零额外扫描。
+pub(crate) fn tab_safe_crop_for_render(
+    text: &str,
+    win: LongLineWindow,
+    widths: Option<&RowCumWidths>,
+    mono: &SharedString,
+    font_size: Pixels,
+    window: &mut Window,
+) -> (Range<usize>, f32) {
+    let LongLineWindow { bytes, offset_px } = win;
+    let Some(safe) = tab_safe_crop_start(text, &bytes) else {
+        return (bytes, offset_px);
+    };
+    let safe_offset = match widths {
+        Some(w) => w.x_at_byte(safe),
+        None => {
+            let mut char_w = real_char_width_memo(window, mono, font_size);
+            line_prefix_x_scan(text, safe, &mut char_w)
         }
     };
-    window_bytes_and_offset_with_widths(text, x_left, x_right, &mut char_w, widths)
+    (safe..bytes.end, safe_offset)
+}
+
+/// 持久字形前进宽缓存的键空间上限：每项 = (WindowTextSystem 身份, 字体族, 字号,
+/// FontId) → 一张字符宽表。窗口/测试常新建 WindowTextSystem，FIFO/LRU 封顶防跨会话
+/// 无界累积；每项内 ASCII 128 槽 + 非 ASCII 有界 HashMap（见 [`AdvanceTable`]）。
+const ADVANCE_CACHE_MAX_KEYS: usize = 8;
+/// 单键非 ASCII 字符宽表条目上限（防极端多语言语料把 thread-local 表撑大；超限后
+/// 仅当前闭包内局部缓存，见 [`real_char_width_memo`]，数值语义不变）。
+const ADVANCE_CACHE_MAX_NON_ASCII: usize = 8192;
+
+/// 字符 → 前进宽持久表。ASCII 用定长数组（热路径零哈希），非 ASCII 用 HashMap。
+/// 未计算槽为 `None`；写入值严格等于 `TextSystem::layout_width(font_id, font_size, ch)`
+/// （含 Tab/CJK/emoji/组合符/零宽字符的真实字形宽，不做单位估算）。
+struct AdvanceTable {
+    ascii: [Option<f32>; 128],
+    non_ascii: HashMap<char, f32>,
+}
+
+impl AdvanceTable {
+    fn new() -> Self {
+        Self {
+            ascii: [None; 128],
+            non_ascii: HashMap::new(),
+        }
+    }
+
+    fn get(&self, ch: char) -> Option<f32> {
+        if ch.is_ascii() {
+            self.ascii[ch as usize]
+        } else {
+            self.non_ascii.get(&ch).copied()
+        }
+    }
+
+    fn insert(&mut self, ch: char, w: f32) {
+        if ch.is_ascii() {
+            self.ascii[ch as usize] = Some(w);
+        } else if self.non_ascii.len() < ADVANCE_CACHE_MAX_NON_ASCII
+            || self.non_ascii.contains_key(&ch)
+        {
+            self.non_ascii.insert(ch, w);
+        }
+    }
+}
+
+/// 一项缓存条目：`ts` 以 `Weak` 持有旧 WindowTextSystem 的分配（保持地址唯一、防
+/// ABA 复用；淘汰时随条目释放），比较身份用 `Weak::as_ptr == Arc::as_ptr`。任何
+/// 键分量变化（不同窗口/TextSystem、字体族字符串、字号 bits、解析后的 FontId）都
+/// 不命中 → 自动新建条目，杜绝跨字体/跨字号/跨窗口陈旧命中。
+struct AdvanceCacheEntry {
+    ts: Weak<gpui::WindowTextSystem>,
+    mono: SharedString,
+    font_size_bits: u32,
+    font_id: gpui::FontId,
+    table: Rc<RefCell<AdvanceTable>>,
+    last_used: u64,
+}
+
+impl AdvanceCacheEntry {
+    fn matches(
+        &self,
+        ts_ptr: *const gpui::WindowTextSystem,
+        mono: &SharedString,
+        font_size_bits: u32,
+        font_id: gpui::FontId,
+    ) -> bool {
+        self.font_size_bits == font_size_bits
+            && self.font_id == font_id
+            && self.mono == *mono
+            && Weak::as_ptr(&self.ts) == ts_ptr
+    }
+}
+
+struct AdvanceCacheStore {
+    entries: Vec<AdvanceCacheEntry>,
+    clock: u64,
+}
+
+impl Default for AdvanceCacheStore {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            clock: 0,
+        }
+    }
+}
+
+thread_local! {
+    /// 单线程 UI 路径的持久字符宽表（按窗口 TextSystem 指针 + 字体族 + 字号 + FontId
+    /// 区分，有界）；跨线程互不共享，窗口/测试间不串用。键变化即不命中重建。
+    static ADVANCE_CACHE: RefCell<AdvanceCacheStore> =
+        RefCell::new(AdvanceCacheStore::default());
+}
+
+// 测试计数：(实际调用 `layout_width` 的次数, 命中持久表次数)。
+#[cfg(test)]
+thread_local! {
+    static ADVANCE_CACHE_TEST_COUNTS: Cell<(u64, u64)> = Cell::new((0, 0));
+}
+
+#[cfg(test)]
+fn advance_test_note_layout_call() {
+    ADVANCE_CACHE_TEST_COUNTS.with(|c| {
+        let (calls, hits) = c.get();
+        c.set((calls + 1, hits));
+    });
+}
+
+#[cfg(test)]
+fn advance_test_note_cache_hit() {
+    ADVANCE_CACHE_TEST_COUNTS.with(|c| {
+        let (calls, hits) = c.get();
+        c.set((calls, hits + 1));
+    });
+}
+
+/// 测试探针：返回本线程 `(layout_width 实际调用次数, 持久表命中次数)`。
+#[cfg(test)]
+pub(crate) fn test_advance_cache_stats() -> (u64, u64) {
+    ADVANCE_CACHE_TEST_COUNTS.with(|c| c.get())
+}
+
+/// 测试探针：清空本线程持久字符宽表并复位计数（隔离各测试/强制重新验证 miss）。
+#[cfg(test)]
+pub(crate) fn test_reset_advance_cache() {
+    ADVANCE_CACHE.with(|c| c.borrow_mut().entries.clear());
+    ADVANCE_CACHE_TEST_COUNTS.with(|c| c.set((0, 0)));
+}
+
+fn advance_table_for(
+    ts: &Arc<gpui::WindowTextSystem>,
+    mono: &SharedString,
+    font_size: Pixels,
+    font_id: gpui::FontId,
+) -> Rc<RefCell<AdvanceTable>> {
+    let font_size_bits = font_size.as_f32().to_bits();
+    let ts_ptr = Arc::as_ptr(ts);
+    ADVANCE_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        // 清掉已销毁窗口的条目（Weak 仅用于钉住地址身份与防 ABA；窗口已死即可释放）。
+        cache.entries.retain(|e| e.ts.strong_count() > 0);
+        cache.clock = cache.clock.wrapping_add(1);
+        let tick = cache.clock;
+        if let Some(entry) = cache
+            .entries
+            .iter_mut()
+            .find(|e| e.matches(ts_ptr, mono, font_size_bits, font_id))
+        {
+            entry.last_used = tick;
+            return entry.table.clone();
+        }
+        let table = Rc::new(RefCell::new(AdvanceTable::new()));
+        cache.entries.push(AdvanceCacheEntry {
+            ts: Arc::downgrade(ts),
+            mono: mono.clone(),
+            font_size_bits,
+            font_id,
+            table: table.clone(),
+            last_used: tick,
+        });
+        while cache.entries.len() > ADVANCE_CACHE_MAX_KEYS {
+            let oldest = cache
+                .entries
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            cache.entries.remove(oldest);
+        }
+        table
+    })
+}
+
+/// DirectWrite 制表位推进纯函数（与 `expand_tab_stops_in_layout` 同一公式）：
+/// `next_stop = ceil(base / tab_advance) * tab_advance`，`push = next_stop - base`；
+/// 已恰在档位（`push <= 1e-3`）仍强制前进一整档。内部用 f64 累加基数，避免长行
+/// f32 前缀累加漂移把「恰在档位」误判成越过档位。`tab_advance <= 0`/非有限 → 0。
+pub(crate) fn tab_stop_advance(base: f64, tab_advance: f64) -> f64 {
+    if !(tab_advance > 0.0) || !tab_advance.is_finite() || !base.is_finite() {
+        return 0.0;
+    }
+    let next_stop = (base / tab_advance).ceil() * tab_advance;
+    let mut push = next_stop - base;
+    if push <= 1e-3 {
+        push = tab_advance;
+    }
+    push
+}
+
+/// 单字符在行内位置 `base` 处的横向前进量：普通字符 = `char_width`（`layout_width`
+/// 真实宽）；Tab 走 [`tab_stop_advance`]（`tab_advance` 来自 `layout_width('\t')`）。
+/// `tab_advance <= 0`/非有限时回落普通字符宽（通常同为 0 → 不推进，保持 cum 单调）。
+pub(crate) fn char_advance_at(
+    ch: char,
+    base: f64,
+    char_width: f32,
+    tab_advance: f32,
+) -> f32 {
+    if ch != '\t' {
+        return char_width;
+    }
+    if !(tab_advance > 0.0) || !tab_advance.is_finite() {
+        return char_width.max(0.0);
+    }
+    tab_stop_advance(base, tab_advance as f64) as f32
+}
+
+/// 生产侧「逐字真实宽」oracle（`long_line_window` / [`RowCumWidths`] 构建 / 浅滚扫描
+/// 共用同一 `TextSystem::layout_width` 口径；[`real_char_width_memo`] 是其闭包外壳）。
+/// 首次遇到某字符才调用 `layout_width`（不预计算未用字符），值逐位等于旧实现。
+/// 内部两级缓存：
+/// - `table`：跨闭包/跨帧持久表（键 = WindowTextSystem 身份 + `mono` + `font_size`
+///   + `FontId`，有界；任一分量变化即不命中新表）；
+/// - `local_ascii` / `local_other` / `last`：闭包/本次构建局部快表，使一次构建内每个
+///   不同字符最多触碰一次持久表、重复字符零 `RefCell` 借用/零查表。
+struct RealCharWidth {
+    ts: Arc<gpui::WindowTextSystem>,
+    font_id: gpui::FontId,
+    font_size: Pixels,
+    table: Rc<RefCell<AdvanceTable>>,
+    local_ascii: [Option<f32>; 128],
+    local_other: HashMap<char, f32>,
+    last: Option<(char, f32)>,
+}
+
+impl RealCharWidth {
+    fn new(window: &mut Window, mono: &SharedString, font_size: Pixels) -> Self {
+        let ts = window.text_system().clone();
+        let font_id = ts.resolve_font(&gpui::font(mono.clone()));
+        let table = advance_table_for(&ts, mono, font_size, font_id);
+        Self {
+            ts,
+            font_id,
+            font_size,
+            table,
+            local_ascii: [None; 128],
+            local_other: HashMap::new(),
+            last: None,
+        }
+    }
+
+    /// ASCII 字节的前进宽（局部表命中零借表；未命中查持久表/必要时调用 layout_width）。
+    fn width_ascii(&mut self, byte: u8) -> f32 {
+        let idx = byte as usize;
+        if let Some(w) = self.local_ascii[idx] {
+            return w;
+        }
+        let cached = self.table.borrow().ascii[idx];
+        let w = match cached {
+            Some(w) => {
+                #[cfg(test)]
+                advance_test_note_cache_hit();
+                w
+            }
+            None => {
+                let w = self
+                    .ts
+                    .layout_width(self.font_id, self.font_size, byte as char)
+                    .as_f32();
+                #[cfg(test)]
+                advance_test_note_layout_call();
+                self.table.borrow_mut().ascii[idx] = Some(w);
+                w
+            }
+        };
+        self.local_ascii[idx] = Some(w);
+        w
+    }
+
+    fn width(&mut self, ch: char) -> f32 {
+        if ch == '\t' {
+            // Tab 的横向推进取决于当前位置（制表位），不是固定逐字宽；这里只取持久表里的
+            // `layout_width('\t')` 作为 tab_advance，绕过 `last` 连续同字备忘。
+            return self.width_ascii(b'\t');
+        }
+        if let Some((lc, lw)) = self.last
+            && lc == ch
+        {
+            return lw;
+        }
+        let w = if ch.is_ascii() {
+            self.width_ascii(ch as u8)
+        } else if let Some(&w) = self.local_other.get(&ch) {
+            w
+        } else {
+            let cached = self.table.borrow().get(ch);
+            let w = match cached {
+                Some(w) => {
+                    #[cfg(test)]
+                    advance_test_note_cache_hit();
+                    w
+                }
+                None => {
+                    let w = self
+                        .ts
+                        .layout_width(self.font_id, self.font_size, ch)
+                        .as_f32();
+                    #[cfg(test)]
+                    advance_test_note_layout_call();
+                    self.table.borrow_mut().insert(ch, w);
+                    w
+                }
+            };
+            self.local_other.insert(ch, w);
+            w
+        };
+        self.last = Some((ch, w));
+        w
+    }
+
+    /// 行内位置 `base` 处的单字符前进量：Tab 直接查持久表 `layout_width('\t')` 作
+    /// tab_advance（绕过 `last` 连续同字备忘）并走位置相关制表位推进；其余同 `width`。
+    fn advance_at(&mut self, ch: char, base: f64) -> f32 {
+        if ch == '\t' {
+            let tab_advance = self.width_ascii(b'\t');
+            char_advance_at(ch, base, tab_advance, tab_advance)
+        } else {
+            self.width(ch)
+        }
+    }
+}
+
+/// 生产侧「逐字真实宽」闭包（`long_line_window` / 命中窗口扫描等共用同一 `RealCharWidth`
+/// oracle）：持有的 `Arc<WindowTextSystem>` 克隆与 `window` 借用解耦，返回后调用方
+/// 仍可继续用 `&mut Window` 做 `shape_line` 等操作。
+pub(crate) fn real_char_width_memo(
+    window: &mut Window,
+    mono: &SharedString,
+    font_size: Pixels,
+) -> impl FnMut(char) -> f32 + use<> {
+    let mut oracle = RealCharWidth::new(window, mono, font_size);
+    move |ch: char| -> f32 { oracle.width(ch) }
 }
 
 /// 深横滚快道的「每字符前缀真实宽」扁平索引（由 [`build_row_cum_widths`] 一次物化，
@@ -2098,6 +2534,117 @@ pub(crate) struct RowCumWidths {
     pub(crate) byte_offs: Vec<u32>,
 }
 
+impl RowCumWidths {
+    /// 行总真实宽（px）。
+    pub(crate) fn total_width(&self) -> f32 {
+        self.cum.last().copied().unwrap_or(0.0)
+    }
+
+    /// 行内容字节长（索引末尾的字节偏移）。
+    pub(crate) fn line_byte_len(&self) -> usize {
+        self.byte_offs.last().copied().unwrap_or(0) as usize
+    }
+
+    /// 索引常驻堆内存估算（字节）：`RowWidthCache` 全局字节预算淘汰使用。
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.cum.len() * std::mem::size_of::<f32>()
+            + self.byte_offs.len() * std::mem::size_of::<u32>()
+    }
+
+    /// 行内字节列 → 该字节起点的前缀真实宽（px）。
+    ///
+    /// - `byte_col <= 0` → `0`；`byte_col >= 行字节长` → 行总宽；
+    /// - 字符边界 → 对应字符起点前缀宽（与整行 `x_for_index` 同值）；
+    /// - 落在多字节字符内部 → 取所在字符起点（向下对齐字符边界，不劈字）。
+    pub(crate) fn x_at_byte(&self, byte_col: usize) -> f32 {
+        let Some(&total) = self.cum.last() else {
+            return 0.0;
+        };
+        if byte_col == 0 {
+            return self.cum[0];
+        }
+        let line_len = self.line_byte_len();
+        if byte_col >= line_len {
+            return total;
+        }
+        // 最后一个 `byte_offs <= byte_col` 的下标 = 所在字符起点下标。
+        let idx = self
+            .byte_offs
+            .partition_point(|&off| off as usize <= byte_col)
+            .saturating_sub(1);
+        self.cum[idx.min(self.cum.len().saturating_sub(1))]
+    }
+
+    /// 行本地 x（px）→ 最近字符边界的字节偏移（与整行 `closest_index_for_x` 同口径：
+    /// 边界中点平局取左；零宽字符同 x 取序列中最左的边界；越过行尾 → 行字节长）。
+    pub(crate) fn byte_at_x(&self, x_px: f32) -> usize {
+        let n = self.cum.len().saturating_sub(1);
+        if n == 0 {
+            return 0;
+        }
+        let idx = self.cum.partition_point(|&c| c < x_px);
+        if idx == 0 {
+            return 0;
+        }
+        if idx >= self.cum.len() {
+            return self.line_byte_len();
+        }
+        let choose = if self.cum[idx] - x_px < x_px - self.cum[idx - 1] {
+            idx
+        } else {
+            idx - 1
+        };
+        self.byte_offs
+            .get(choose)
+            .copied()
+            .unwrap_or(0) as usize
+    }
+}
+
+/// 按「字节偏移 + 字符」迭代器物化前缀宽索引（`&str::char_indices` / `RopeSlice` 共用）。
+fn build_row_cum_widths_iter(
+    line_len: usize,
+    char_indices: impl Iterator<Item = (usize, char)>,
+    char_w: &mut impl FnMut(char) -> f32,
+) -> Option<RowCumWidths> {
+    if line_len > u32::MAX as usize {
+        return None; // u32 字节偏移溢出 → 回落逐字扫描
+    }
+    let mut cum = Vec::with_capacity(line_len.saturating_add(1));
+    let mut byte_offs = Vec::with_capacity(cum.capacity());
+    cum.push(0.0);
+    byte_offs.push(0);
+    let mut x = 0.0f32;
+    // f64 精确前缀位置：用于制表位基数，避免长行 f32 累加漂移误判档位；cum 仍保持
+    // 原 f32 逐字符累加顺序（与整行 shape/既有测试逐位一致）。
+    let mut base = 0.0f64;
+    let mut tab_advance: Option<f32> = None;
+    for (byte, ch) in char_indices {
+        let w = if ch == '\t' {
+            // 泛型闭包可能把 '\t' 当固定单位宽（如 char_width_units=4）：此处取
+            // char_w('\t') 作 tab_advance，再按当前位置算真实制表位推进。
+            let char_width = char_w(ch);
+            let ta = match tab_advance {
+                Some(ta) => ta,
+                None => {
+                    tab_advance = Some(char_width);
+                    char_width
+                }
+            };
+            char_advance_at(ch, base, char_width, ta)
+        } else {
+            char_w(ch)
+        };
+        if w > 0.0 {
+            x += w;
+            base += w as f64;
+        }
+        cum.push(x);
+        byte_offs.push((byte + ch.len_utf8()) as u32);
+    }
+    Some(RowCumWidths { cum, byte_offs })
+}
+
 /// 物化一行的前缀宽索引：按行文本逐字符用 `char_w`（生产 = TextSystem 真实字形宽，
 /// 测试 = `char_width_units` 等宽度函数）累加一次，O(字符数)。偶发性的一次成本，
 /// 之后深横滚窗口化每帧只 O(log + 视窗) 消费本索引。`None` = 行超 4GiB（u32 偏移
@@ -2106,49 +2653,105 @@ pub(crate) fn build_row_cum_widths(
     text: &str,
     char_w: &mut impl FnMut(char) -> f32,
 ) -> Option<RowCumWidths> {
-    if text.len() > u32::MAX as usize {
-        return None; // u32 字节偏移溢出 → 回落逐字扫描
+    build_row_cum_widths_iter(text.len(), text.char_indices(), char_w)
+}
+
+/// slice/迭代器版物化：直接消费 `RopeSlice`（零拷贝、不物化整行 `String`），语义与
+/// [`build_row_cum_widths`] 逐位一致（同一 `char_w` 与累加顺序）。
+#[allow(dead_code)] // 保留既有 API；生产真实宽快路径走 `build_row_cum_widths_real_chunks`
+pub(crate) fn build_row_cum_widths_slice(
+    line: RopeSlice<'_>,
+    char_w: &mut impl FnMut(char) -> f32,
+) -> Option<RowCumWidths> {
+    build_row_cum_widths_iter(line.len(), line.char_indices(), char_w)
+}
+
+/// 生产侧真实宽快路径建索引：与 [`build_row_cum_widths_iter`] 同累加顺序/同
+/// 字节偏移语义，但对 UTF-8 块走「ASCII 字节直查 [`RealCharWidth::width_ascii`]」，
+/// 非 ASCII 才解码字符查同一 oracle（Tab/控制符/组合符/零宽字符等仍逐字取
+/// `layout_width` 精确值，不做等宽/单位估算）。`line_len > u32::MAX` 时回落 `None`。
+fn build_row_cum_widths_real_chunks<'a>(
+    line_len: usize,
+    chunks: impl Iterator<Item = &'a str>,
+    oracle: &mut RealCharWidth,
+) -> Option<RowCumWidths> {
+    if line_len > u32::MAX as usize {
+        return None;
     }
-    let mut cum = Vec::with_capacity(text.len().saturating_add(1));
+    let mut cum = Vec::with_capacity(line_len.saturating_add(1));
     let mut byte_offs = Vec::with_capacity(cum.capacity());
     cum.push(0.0);
     byte_offs.push(0);
     let mut x = 0.0f32;
+    let mut base = 0.0f64;
     let mut byte = 0usize;
-    for ch in text.chars() {
-        let w = char_w(ch);
-        if w > 0.0 {
-            x += w;
+    for chunk in chunks {
+        let bytes = chunk.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                let w = if b == b'\t' {
+                    // ASCII 快路径特判 Tab：按当前位置走制表位推进（tab_advance 由持久
+                    // 字形宽表 width_ascii(b'\t') 给出，不当固定逐字宽累加）。
+                    oracle.advance_at('\t', base)
+                } else {
+                    oracle.width_ascii(b)
+                };
+                if w > 0.0 {
+                    x += w;
+                    base += w as f64;
+                }
+                byte += 1;
+                cum.push(x);
+                byte_offs.push(byte as u32);
+                i += 1;
+            } else {
+                let ch = chunk[i..]
+                    .chars()
+                    .next()
+                    .expect("RopeSlice/&str chunk 必为合法 UTF-8");
+                let w = oracle.advance_at(ch, base);
+                if w > 0.0 {
+                    x += w;
+                    base += w as f64;
+                }
+                let clen = ch.len_utf8();
+                byte += clen;
+                cum.push(x);
+                byte_offs.push(byte as u32);
+                i += clen;
+            }
         }
-        byte += ch.len_utf8();
-        cum.push(x);
-        byte_offs.push(byte as u32);
     }
     Some(RowCumWidths { cum, byte_offs })
 }
 
 /// 生产侧建索引（`build_rows` 用）：等宽字体族 + 字号解析真实字形宽后建
 /// [`RowCumWidths`]。与 `long_line_window` 的 `char_w` 同一 `layout_width` 口径；
-/// 同字符连续段用备忘短路，长同质行（minified "xxx…"）只查一次字体。
+/// ASCII 走字节快路径（同一持久字形宽 oracle），非 ASCII 仍逐字真实取宽。
+#[allow(dead_code)] // 保留既有 API（测试/外部消费方）；生产路径走 RopeSlice 版
 pub(crate) fn build_row_cum_widths_real(
     text: &str,
     mono: &SharedString,
     font_size: Pixels,
     window: &mut Window,
 ) -> Option<RowCumWidths> {
-    let ts = window.text_system();
-    let font_id = ts.resolve_font(&gpui::font(mono.clone()));
-    let mut last: Option<(char, f32)> = None;
-    build_row_cum_widths(text, &mut |ch| {
-        if let Some((lc, lw)) = last
-            && lc == ch
-        {
-            return lw;
-        }
-        let w = ts.layout_width(font_id, font_size, ch).as_f32();
-        last = Some((ch, w));
-        w
-    })
+    let mut oracle = RealCharWidth::new(window, mono, font_size);
+    build_row_cum_widths_real_chunks(text.len(), std::iter::once(text), &mut oracle)
+}
+
+/// [`build_row_cum_widths_real`] 的 `RopeSlice` 版：不物化整行 `String`，直接按
+/// `buffer.text().slice_line(row)` 的 UTF-8 块与字节偏移建索引（ASCII 快路径 +
+/// 同一持久字形宽 oracle；非 ASCII 精确逐字宽）。
+pub(crate) fn build_row_cum_widths_real_slice(
+    line: RopeSlice<'_>,
+    mono: &SharedString,
+    font_size: Pixels,
+    window: &mut Window,
+) -> Option<RowCumWidths> {
+    let mut oracle = RealCharWidth::new(window, mono, font_size);
+    build_row_cum_widths_real_chunks(line.len(), line.chunks(), &mut oracle)
 }
 
 /// 用 [`RowCumWidths`] 的二分路径定位横向窗口（结果与逐字扫描逐位等价，见
@@ -2201,6 +2804,9 @@ fn window_by_width_index(
 /// 生产用 `text_system.layout_width` 真实字形宽；测试可用 `char_width_units` 等
 /// 宽度函数驱动，验证 CJK/emoji/短行/空行等边界（字符列↔字节换算沿用
 /// [`crate::buffer::char_width_units`] 同一宽度口径）。
+// 仅测试直接消费（生产统一经 `window_bytes_and_offset_with_widths`）→ 按测试门控，
+// 防非测试构建 dead_code 警告。
+#[cfg(test)]
 pub(crate) fn window_bytes_and_offset(
     text: &str,
     x_left: f32,
@@ -2238,8 +2844,10 @@ pub(crate) fn window_bytes_and_offset_with_widths(
     {
         return window_by_width_index(x_left, x_right, w);
     }
-    // —— 逐字扫描（未深滚 / 无索引时语义不变）——
+    // —— 逐字扫描（未深滚 / 无索引时语义不变；Tab 走位置相关制表位推进）——
     let mut x = 0.0f32;
+    let mut base = 0.0f64;
+    let mut tab_advance: Option<f32> = None;
     let mut byte = 0usize;
     let mut start_byte = 0usize;
     let mut start_x = 0.0f32;
@@ -2262,7 +2870,21 @@ pub(crate) fn window_bytes_and_offset_with_widths(
                 })
             };
         }
-        let w = char_w(ch);
+        let w = if ch == '\t' {
+            // 泛型闭包（含 real_char_width_memo）对 '\t' 返回 tab_advance；按当前位置
+            // 换算制表位推进（与 build_row_cum_widths_iter/real_chunks 同一 helper）。
+            let ta = match tab_advance {
+                Some(ta) => ta,
+                None => {
+                    let ta = char_w('\t');
+                    tab_advance = Some(ta);
+                    ta
+                }
+            };
+            char_advance_at(ch, base, ta, ta)
+        } else {
+            char_w(ch)
+        };
         if w <= 0.0 {
             continue;
         }
@@ -2287,8 +2909,44 @@ pub(crate) fn window_bytes_and_offset_with_widths(
             };
         }
         x = x_after;
+        base += w as f64;
     }
     None
+}
+
+/// 长行横向窗口的样式段裁剪 + 对齐：给定整行文本、整行样式段（`RowData.highlights()`
+/// 产出的升序、非重叠区间）与窗口字节区间，只取与窗口相交的段、收窄并平移到窗口子串
+/// 坐标系，最后只对**裁剪子串 + 裁剪段**调用 [`char_align_highlights`]（吸收多字节
+/// 字符内部边界、去重/不重叠）。
+///
+/// 与旧「先整行 `char_align_highlights`（排序/全量对齐）再 `shift_highlights`」相比：
+/// 长行每帧不再对整行 run 排序/扫描——升序非重叠前提下 `partition_point` 二分定位首个
+/// `end > window.start` 的段，只迭代与窗口相交的段（`start >= window.end` 即停）。
+/// 窗口端点由 [`long_line_window`] 保证落在 UTF-8 字符边界；段端点若切进字符内部，
+/// 由末尾 `char_align_highlights` 按裁剪子串吸收。
+pub(crate) fn crop_highlights_to_window(
+    text: &str,
+    highlights: &[(Range<usize>, HighlightStyle)],
+    window: &Range<usize>,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let crop_start = window.start.min(text.len());
+    let crop_end = window.end.min(text.len()).max(crop_start);
+    if crop_start >= crop_end {
+        return Vec::new();
+    }
+    let first = highlights.partition_point(|(r, _)| r.end <= crop_start);
+    let mut shifted: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+    for (r, style) in &highlights[first..] {
+        if r.start >= crop_end {
+            break;
+        }
+        let rs = r.start.max(crop_start) - crop_start;
+        let re = r.end.min(crop_end) - crop_start;
+        if re > rs {
+            shifted.push((rs..re, *style));
+        }
+    }
+    char_align_highlights(&text[crop_start..crop_end], &shifted)
 }
 
 /// 把整行（已对齐）样式段按窗口截取**平移收窄**：与 `[start, start+len)` 无关的段
@@ -3207,5 +3865,214 @@ mod tests {
             );
             assert_eq!(fast, scan, "快道与扫描对 x_left={xl} 应等价");
         }
+    }
+
+    /// 合成宽度闭包：ASCII/空格=10、CJK=20、emoji=25、Tab=40（tab_advance 非单位整数倍）。
+    fn synthetic_tab_w(ch: char) -> f32 {
+        match ch {
+            '\t' => 40.0,
+            '中' => 20.0,
+            '😀' => 25.0,
+            _ => 10.0,
+        }
+    }
+
+    /// 制表位推进公式与 DirectWrite `expand_tab_stops_in_layout` 一致（文档/纯函数断言）：
+    /// `"a\tb"`（空格宽 8.8、tab_advance 35.2）b @ 35.2、push=26.4（非固定 35.2）。
+    #[test]
+    fn tab_stop_advance_matches_direct_write_formula() {
+        assert!((tab_stop_advance(8.8, 35.2) - 26.4).abs() < 1e-3);
+        assert_eq!(tab_stop_advance(0.0, 35.2), 35.2);
+        assert_eq!(tab_stop_advance(35.2, 35.2), 35.2);
+        assert!((tab_stop_advance(44.0, 35.2) - 26.4).abs() < 1e-3);
+        assert_eq!(tab_stop_advance(10.0, 0.0), 0.0);
+        assert_eq!(tab_stop_advance(10.0, f32::NAN as f64), 0.0);
+    }
+
+    /// Long/Extreme 前缀宽索引的 Tab 制表位语义（合成宽度，逐字面期望值）：
+    /// `"a\tb"` b@40 总宽 50、`"\tkilo"` k@40、`"a\t\tb"` b@80、`"abc\t"` 总宽 40、
+    /// CJK/emoji/非整数倍位置后的 Tab 推进。
+    #[test]
+    fn row_cum_widths_tab_stops_are_position_aware() {
+        let mut w = synthetic_tab_w;
+        let widths = build_row_cum_widths("a\tb", &mut w).unwrap();
+        assert_eq!(widths.cum, vec![0.0, 10.0, 40.0, 50.0], "\"a\\tb\" b@40 总宽 50");
+        assert_eq!(widths.total_width(), 50.0);
+        assert_eq!(widths.x_at_byte(2), 40.0, "b 起点 @40");
+
+        let widths = build_row_cum_widths("\tkilo", &mut w).unwrap();
+        assert_eq!(widths.cum, vec![0.0, 40.0, 50.0, 60.0, 70.0, 80.0]);
+        assert_eq!(widths.x_at_byte(1), 40.0, "k @40");
+        assert_eq!(widths.total_width(), 80.0);
+
+        let widths = build_row_cum_widths("a\t\tb", &mut w).unwrap();
+        assert_eq!(widths.cum, vec![0.0, 10.0, 40.0, 80.0, 90.0]);
+        assert_eq!(widths.x_at_byte(3), 80.0, "b @80");
+
+        let widths = build_row_cum_widths("abc\t", &mut w).unwrap();
+        assert_eq!(widths.cum, vec![0.0, 10.0, 20.0, 30.0, 40.0]);
+        assert_eq!(widths.total_width(), 40.0, "行尾 tab 补齐到 40");
+
+        // CJK/emoji/非整数倍 x：中(20)→下一档 40 push20；😀(25)→push15；ab(20)→push20；
+        // a中b=40 恰在档位 → push 仍一整档 40。
+        let widths = build_row_cum_widths("中\tX", &mut w).unwrap();
+        assert_eq!(widths.cum, vec![0.0, 20.0, 40.0, 50.0]);
+        assert_eq!(widths.x_at_byte(4), 40.0);
+        let widths = build_row_cum_widths("😀\tX", &mut w).unwrap();
+        assert_eq!(widths.cum, vec![0.0, 25.0, 40.0, 50.0]);
+        assert_eq!(widths.x_at_byte(5), 40.0);
+        let widths = build_row_cum_widths("ab\tc", &mut w).unwrap();
+        assert_eq!(widths.cum, vec![0.0, 10.0, 20.0, 40.0, 50.0]);
+        assert_eq!(widths.x_at_byte(3), 40.0);
+        let widths = build_row_cum_widths("a中b\tc", &mut w).unwrap();
+        assert_eq!(widths.cum, vec![0.0, 10.0, 30.0, 40.0, 80.0, 90.0]);
+        assert_eq!(widths.x_at_byte(5), 40.0, "Tab 起点在 40");
+        assert_eq!(widths.x_at_byte(6), 80.0, "恰在档位仍前进一整档");
+
+        // 泛型闭包把 Tab 当单位宽（4）也可用：tab_advance=4，普通宽=1。
+        let widths = build_row_cum_widths("a\tb", &mut units_w).unwrap();
+        assert_eq!(widths.cum, vec![0.0, 1.0, 4.0, 5.0]);
+
+        // tab_advance<=0 的闭包：回落普通宽（0 → 不推进），cum 仍单调不减。
+        let widths = build_row_cum_widths("a\tb", &mut |ch| {
+            if ch == '\t' {
+                0.0
+            } else {
+                10.0
+            }
+        })
+        .unwrap();
+        assert_eq!(widths.cum, vec![0.0, 10.0, 10.0, 20.0]);
+    }
+
+    /// Tab 感知的宽索引 vs 窗口逐字扫描逐位一致；x_at_byte/byte_at_x 字符边界往返。
+    #[test]
+    fn row_cum_widths_tab_scan_paths_bit_identical_and_roundtrip() {
+        let texts = [
+            "a\tb",
+            "\tkilo",
+            "a\t\tb",
+            "abc\t",
+            "中\tX",
+            "😀\tX",
+            "ab\tc",
+            "a中b\tc",
+            "a\t中\t😀\tbc\t",
+        ];
+        let windows = [
+            (0.0, 10.0),
+            (5.0, 45.0),
+            (15.0, 70.0),
+            (30.0, 45.0),
+            (40.0, 60.0),
+            (39.0, 41.0),
+            (45.0, 100.0),
+        ];
+        for text in texts {
+            let widths = build_row_cum_widths(text, &mut synthetic_tab_w).unwrap();
+            // 不变式：cum 单调不减、byte_offs 全部落 UTF-8 字符边界。
+            assert!(
+                widths.cum.windows(2).all(|pair| pair[1] >= pair[0]),
+                "{text:?} cum 必须单调不减"
+            );
+            for &off in &widths.byte_offs {
+                let off = off as usize;
+                assert!(
+                    text.is_char_boundary(off),
+                    "{text:?} byte_offs={off} 应落字符边界"
+                );
+            }
+            // 每个字符边界（含行尾）：x_at_byte → byte_at_x 往返一致。
+            for (byte_idx, _) in text.char_indices() {
+                let x = widths.x_at_byte(byte_idx);
+                assert_eq!(
+                    widths.byte_at_x(x),
+                    byte_idx,
+                    "{text:?} byte={byte_idx} x={x} 往返应返回同一字节"
+                );
+            }
+            let end = text.len();
+            assert_eq!(widths.byte_at_x(widths.x_at_byte(end)), end);
+
+            // 逐字扫描路径（widths=None）与宽索引二分/快道（widths=Some）必须逐位一致。
+            for (xl, xr) in windows {
+                let scan = window_bytes_and_offset_with_widths(
+                    text,
+                    xl,
+                    xr,
+                    synthetic_tab_w,
+                    None,
+                );
+                let fast = window_bytes_and_offset_with_widths(
+                    text,
+                    xl,
+                    xr,
+                    synthetic_tab_w,
+                    Some(&widths),
+                );
+                assert_eq!(
+                    fast, scan,
+                    "{text:?} 窗 [{xl},{xr}) 快道与扫描应逐位一致"
+                );
+            }
+        }
+    }
+
+    /// 长行样式裁剪回归：窗口字节区间落在 ASCII/CJK 边界、样式段跨窗口左/右缘时，
+    /// 只保留与窗口相交的段并平移到裁剪子串坐标，段端切进多字节字符内部由
+    /// `char_align_highlights` 吸收；窗口外段被丢弃。
+    #[test]
+    fn crop_highlights_across_ascii_cjk_window_edges() {
+        // 文本 "a中b中c"：a=0..1、中=1..4、b=4..5、中=5..8、c=8..9。
+        // 窗口 1..8 = "中b中"（裁剪子串边界：中 0..3、b 3..4、中 4..7）。
+        let text = "a中b中c";
+        let s0 = HighlightStyle {
+            color: Some(gpui::hsla(0.0, 1.0, 0.5, 1.0)),
+            ..Default::default()
+        };
+        let s1 = HighlightStyle {
+            color: Some(gpui::hsla(0.6, 1.0, 0.5, 1.0)),
+            ..Default::default()
+        };
+        let s2 = HighlightStyle {
+            color: Some(gpui::hsla(0.3, 1.0, 0.5, 1.0)),
+            ..Default::default()
+        };
+        // 段（升序非重叠）：
+        // - 0..3 跨左缘（始在窗前，止于首「中」内部 2）→ 平移后 0..2，字符边界吸收到 0..3；
+        // - 3..5 起于首「中」内部、跨 b → 平移后 2..4，起点吸收到 3 → 3..4；
+        // - 5..9 跨右缘（止于窗口外 c 之后）→ 平移后 4..7（裁到窗口尾），覆盖第二「中」。
+        let runs = vec![(0..3, s0), (3..5, s1), (5..9, s2)];
+        let got = crop_highlights_to_window(text, &runs, &(1..8));
+        assert_eq!(
+            got,
+            vec![(0..3, s0), (3..4, s1), (4..7, s2)],
+            "跨窗段应裁剪/平移/字符边界吸收且不劈开 CJK"
+        );
+
+        // 纯窗外段（左端完全在窗前 / 右端完全在窗后）被丢弃；窗口尾恰为边界时保留。
+        let runs_outer = vec![(0..1, s0), (1..4, s1), (5..8, s2), (8..9, s0)];
+        let got = crop_highlights_to_window(text, &runs_outer, &(1..8));
+        assert_eq!(
+            got,
+            vec![(0..3, s1), (4..7, s2)],
+            "窗外段应丢弃（仅保留与窗口相交段）"
+        );
+
+        // 空/反向窗口 → 空样式段。
+        assert!(crop_highlights_to_window(text, &runs, &(4..4)).is_empty());
+    }
+
+    /// ASCII 内普通窗口裁剪（无多字节吸收）：段端点保持原字节相对窗口平移。
+    #[test]
+    fn crop_highlights_ascii_window_translates_sorted_runs() {
+        let text = "0123456789";
+        let s = HighlightStyle {
+            color: Some(gpui::hsla(0.0, 0.0, 0.0, 1.0)),
+            ..Default::default()
+        };
+        let runs = vec![(0..4, s), (4..9, s), (10..12, s)];
+        let got = crop_highlights_to_window(text, &runs, &(2..8));
+        assert_eq!(got, vec![(0..2, s), (2..6, s)]);
     }
 }

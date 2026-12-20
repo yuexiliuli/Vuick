@@ -505,6 +505,9 @@ pub struct MarkdownDecor {
     /// 扫描起始行（含回看前缀）。
     base_row: usize,
     lines: Vec<Vec<(Range<usize>, HighlightStyle)>>,
+    /// 样式修订号：缓存命中不推进；重扫/清空/切明暗推进。视图层不可变行样式存储以
+    /// 此为 markdown 基样式修订（`scan_window` 命中帧零变化 → 全部行复用）。
+    style_epoch: u64,
     /// 命中计数（测试探针：命中 = 静止帧直接复用缓存切片，零重扫零重哈希）。
     #[cfg(test)]
     pub(crate) hits: usize,
@@ -520,6 +523,7 @@ impl MarkdownDecor {
             key: None,
             base_row: 0,
             lines: Vec::new(),
+            style_epoch: 0,
             #[cfg(test)]
             hits: 0,
             #[cfg(test)]
@@ -533,7 +537,13 @@ impl MarkdownDecor {
         if self.dark != dark {
             self.dark = dark;
             self.key = None;
+            self.style_epoch = self.style_epoch.wrapping_add(1);
         }
+    }
+
+    /// 当前 markdown 装饰样式修订号（缓存命中帧不变；重扫/清空/切明暗推进）。
+    pub fn style_epoch(&self) -> u64 {
+        self.style_epoch
     }
 
     /// 请求可见行窗口 `[lo, hi]`（含两端）的装饰样式。返回**与请求窗口对齐**的
@@ -547,12 +557,25 @@ impl MarkdownDecor {
         hi: usize,
         lookback: usize,
     ) -> &[Vec<(Range<usize>, HighlightStyle)>] {
+        self.scan_window_with_epoch(buffer, lo, hi, lookback).0
+    }
+
+    /// 同 [`Self::scan_window`]，并同时返回当前样式修订号（供视图层按修订复用
+    /// 不可变行样式，避免整窗克隆/转换）。
+    pub fn scan_window_with_epoch(
+        &mut self,
+        buffer: &Buffer,
+        lo: usize,
+        hi: usize,
+        lookback: usize,
+    ) -> (&[Vec<(Range<usize>, HighlightStyle)>], u64) {
         let line_count = buffer.line_count();
         if line_count == 0 {
             self.lines.clear();
             self.base_row = 0;
             self.key = None;
-            return &self.lines;
+            self.style_epoch = self.style_epoch.wrapping_add(1);
+            return (&self.lines, self.style_epoch);
         }
         let lo = lo.min(line_count - 1);
         let hi = hi.min(line_count - 1);
@@ -573,7 +596,10 @@ impl MarkdownDecor {
                     {
                         self.hits += 1;
                     }
-                    return &self.lines[rel..rel + (hi - lo) + 1];
+                    return (
+                        &self.lines[rel..rel + (hi - lo) + 1],
+                        self.style_epoch,
+                    );
                 }
             }
 
@@ -613,11 +639,15 @@ impl MarkdownDecor {
         self.lines = lines;
         self.base_row = start;
         self.key = Some((buffer.id(), version, lo, hi, self.dark));
+        self.style_epoch = self.style_epoch.wrapping_add(1);
         #[cfg(test)]
         {
             self.rescans += 1;
         }
-        &self.lines[lo - start..lo - start + (hi - lo) + 1]
+        (
+            &self.lines[lo - start..lo - start + (hi - lo) + 1],
+            self.style_epoch,
+        )
     }
 }
 

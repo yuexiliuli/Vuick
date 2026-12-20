@@ -22,6 +22,10 @@
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
 use gpui::SharedString;
+use ropey::Rope;
+
+use crate::line_stats::{LineClass, LinePolicy};
+use crate::rope_ext::{LineText, RopeExt};
 
 #[cfg(test)]
 thread_local! {
@@ -31,6 +35,28 @@ thread_local! {
     /// 未走增量路径（整篇兜底 / 超大文档清空）。
     static LAST_INCREMENTAL_SPANS: std::cell::Cell<[usize; 4]> =
         const { std::cell::Cell::new([0, 0, 0, 0]) };
+    /// （仅测试）物化访问器 / Rope 借用访问器 `scan_line` 的调用计数：供生产包装
+    /// 函数的 gate 选择回归测试判别「到底走了哪条访问路径」。
+    static MATERIALIZED_SCAN_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    static ROPE_SCAN_CALLS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// （仅测试）重置访问器探针计数。
+#[cfg(test)]
+fn reset_accessor_probe() {
+    MATERIALIZED_SCAN_CALLS.with(|c| c.set(0));
+    ROPE_SCAN_CALLS.with(|c| c.set(0));
+}
+
+/// （仅测试）读取 `(物化访问器 scan_line 调用数, RopeLineAccess scan_line 调用数)`。
+#[cfg(test)]
+fn accessor_probe_counts() -> (usize, usize) {
+    (
+        MATERIALIZED_SCAN_CALLS.with(|c| c.get()),
+        ROPE_SCAN_CALLS.with(|c| c.get()),
+    )
 }
 
 /// （仅测试）最近一次 [`incremental_fold_brackets`] 的重扫包络 `(fold_from, fold_stop,
@@ -226,6 +252,238 @@ pub fn blank_guide_level(prev: Option<i32>, next: Option<i32>, indent_size: i32)
     }
 }
 
+// ---------------------------------------------------------------------------
+// 扫描用行访问抽象（借用优先，避免 SharedString/整行 String 拷贝）：
+// - 后台生产路径走 [`RopeLineAccess`]：行落在单块内零拷贝借用，跨块行才 Owned 拼接；
+//   Extreme 行只按 chunk 扫描行首前缀，不物化整行文本；
+// - 既有公开闭包 API（`Fn(usize) -> SharedString`）由 [`FnLineAccess`] 适配，语义不变。
+// ---------------------------------------------------------------------------
+
+/// 扫描器拿到的行文本视图（单块借用 / 跨块 Owned / 旧闭包 SharedString）。
+pub enum LineRef<'a> {
+    Borrowed(&'a str),
+    Owned(String),
+    Shared(SharedString),
+}
+
+impl LineRef<'_> {
+    pub fn as_str(&self) -> &str {
+        match self {
+            LineRef::Borrowed(s) => s,
+            LineRef::Owned(s) => s,
+            LineRef::Shared(s) => s.as_ref(),
+        }
+    }
+}
+
+/// 行首前缀信息（只读行首空白 + 首个非空白字符，不物化整行）：
+/// - `indent_bytes`/`indent_units`：行首连续 ASCII 空格/Tab（[`leading_indent`] 口径；
+///   U+3000/NBSP/`'\r'` 等不计）；
+/// - `first_non_ws`：首个非空白字符（`trim_start`/`char::is_whitespace` 口径；整行空白为 `None`）；
+/// - `is_blank`：空串/纯空白（与 `trim_start().is_empty()` 一致）；
+/// - `truncated`：Extreme 行（>16384B）前缀扫描到
+///   [`crate::line_stats::LINE_PREFIX_SCAN_CAP_BYTES`] 仍全空白 → 确定性降级为 blank +
+///   `truncated = true`（不继续读余下字节）；Normal/Long 行恒 `false`（精确全扫）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinePrefixScan {
+    pub indent_bytes: usize,
+    pub indent_units: usize,
+    pub first_non_ws: Option<char>,
+    pub is_blank: bool,
+    pub truncated: bool,
+}
+
+impl LinePrefixScan {
+    /// 扫描行首前缀；`len` = 整行字节数（用于判定 Extreme 与上限）。Extreme 行最多
+    /// 读 [`crate::line_stats::LINE_PREFIX_SCAN_CAP_BYTES`] 字节，Normal/Long 行精确全扫。
+    pub(crate) fn from_chunks<'a>(
+        chunks: impl Iterator<Item = &'a str>,
+        len: usize,
+    ) -> Self {
+        let limit = if LinePolicy::is_extreme(len) {
+            crate::line_stats::LINE_PREFIX_SCAN_CAP_BYTES
+        } else {
+            usize::MAX
+        };
+        let mut indent_bytes = 0usize;
+        let mut indent_units = 0usize;
+        let mut indent_open = true;
+        let mut byte = 0usize;
+        for chunk in chunks {
+            for ch in chunk.chars() {
+                let ch_bytes = ch.len_utf8();
+                if byte.saturating_add(ch_bytes) > limit {
+                    // Extreme 行到达前缀上限：确定性降级（不续读余下字节）。
+                    return Self {
+                        indent_bytes,
+                        indent_units,
+                        first_non_ws: None,
+                        is_blank: true,
+                        truncated: true,
+                    };
+                }
+                if ch.is_whitespace() {
+                    if indent_open {
+                        match ch {
+                            ' ' => {
+                                indent_bytes += 1;
+                                indent_units += 1;
+                            }
+                            '\t' => {
+                                indent_bytes += 1;
+                                indent_units += 4;
+                            }
+                            _ => indent_open = false,
+                        }
+                    }
+                    byte += ch_bytes;
+                } else {
+                    return Self {
+                        indent_bytes,
+                        indent_units,
+                        first_non_ws: Some(ch),
+                        is_blank: false,
+                        truncated: false,
+                    };
+                }
+            }
+        }
+        Self {
+            indent_bytes,
+            indent_units,
+            first_non_ws: None,
+            is_blank: true,
+            truncated: false,
+        }
+    }
+
+    fn from_str(s: &str) -> Self {
+        Self::from_chunks(std::iter::once(s), s.len())
+    }
+}
+
+/// 扫描器看到的一行：Normal/Long 给出文本视图；Extreme 只给出行首前缀（不读全文）。
+pub enum ScanLine<'a> {
+    Text(LineRef<'a>),
+    Extreme(LinePrefixScan),
+}
+
+/// 扫描器行访问抽象（纯只读；调用方保证逐行借用在本次消费内结束）。
+pub trait LineAccess {
+    /// 取一行（按 [`LinePolicy`] 分级：Extreme 行只返回行首前缀，不物化整行）。
+    fn scan_line(&self, row: usize) -> ScanLine<'_>;
+
+    /// 只扫描行首前缀（guide 体摘要用；不物化整行）。
+    fn line_prefix(&self, row: usize) -> LinePrefixScan {
+        match self.scan_line(row) {
+            ScanLine::Text(t) => LinePrefixScan::from_str(t.as_str()),
+            ScanLine::Extreme(p) => p,
+        }
+    }
+}
+
+/// Rope 借用访问器（后台折叠/括号扫描生产路径；O(1) COW 快照内逐行借用）。
+#[derive(Clone, Copy, Debug)]
+pub struct RopeLineAccess<'a> {
+    rope: &'a Rope,
+}
+
+impl<'a> RopeLineAccess<'a> {
+    pub fn new(rope: &'a Rope) -> Self {
+        Self { rope }
+    }
+}
+
+impl LineAccess for RopeLineAccess<'_> {
+    fn scan_line(&self, row: usize) -> ScanLine<'_> {
+        #[cfg(test)]
+        ROPE_SCAN_CALLS.with(|c| c.set(c.get() + 1));
+        if row >= self.rope.lines_len() {
+            return ScanLine::Text(LineRef::Borrowed(""));
+        }
+        let slice = self.rope.slice_line(row);
+        let len = slice.len();
+        if LinePolicy::class_of(len) == LineClass::Extreme {
+            // Extreme：只按 chunk 扫行首前缀（带上限），不拼接整行。
+            return ScanLine::Extreme(LinePrefixScan::from_chunks(slice.chunks(), len));
+        }
+        match slice.as_str() {
+            Some(s) => ScanLine::Text(LineRef::Borrowed(s)),
+            None => ScanLine::Text(LineRef::Owned(slice.to_string())),
+        }
+    }
+
+    fn line_prefix(&self, row: usize) -> LinePrefixScan {
+        if row >= self.rope.lines_len() {
+            return LinePrefixScan {
+                is_blank: true,
+                ..Default::default()
+            };
+        }
+        let slice = self.rope.slice_line(row);
+        LinePrefixScan::from_chunks(slice.chunks(), slice.len())
+    }
+}
+
+/// 物化行序列访问器（chunked 顺序物化路径）：借自 [`crate::rope_ext::rope_line_texts`]
+/// 的一次性顺序扫描结果（单块行零拷贝、跨块行自持拼接），逐行访问 O(1) 下标而非
+/// `slice_line` 的 B-tree 下降；Extreme 行仍返回 [`ScanLine::Extreme`] 前缀语义
+/// （只扫行首前缀、不整行扫描/shaping），文本/UTF-8/CRLF/行尾幻影空行口径与
+/// [`RopeLineAccess`] 逐位一致。
+#[derive(Clone, Copy, Debug)]
+pub struct MaterializedLineAccess<'a, 'r> {
+    lines: &'a [LineText<'r>],
+}
+
+impl<'a, 'r> MaterializedLineAccess<'a, 'r> {
+    /// 从物化行序列构造访问器。
+    pub fn new(lines: &'a [LineText<'r>]) -> Self {
+        Self { lines }
+    }
+}
+
+impl LineAccess for MaterializedLineAccess<'_, '_> {
+    fn scan_line(&self, row: usize) -> ScanLine<'_> {
+        #[cfg(test)]
+        MATERIALIZED_SCAN_CALLS.with(|c| c.set(c.get() + 1));
+        let Some(lt) = self.lines.get(row) else {
+            return ScanLine::Text(LineRef::Borrowed(""));
+        };
+        let s = lt.as_str();
+        if LinePolicy::class_of(s.len()) == LineClass::Extreme {
+            // Extreme：与 RopeLineAccess 同口径按 chunk/前缀上限扫描（不整行塑形）。
+            return ScanLine::Extreme(LinePrefixScan::from_str(s));
+        }
+        ScanLine::Text(LineRef::Borrowed(s))
+    }
+
+    fn line_prefix(&self, row: usize) -> LinePrefixScan {
+        match self.lines.get(row) {
+            Some(lt) => LinePrefixScan::from_str(lt.as_str()),
+            None => LinePrefixScan {
+                is_blank: true,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// 既有 `Fn(usize) -> SharedString` 闭包访问器的适配（保持旧公开 API 语义）。
+pub struct FnLineAccess<F>(pub F);
+
+impl<F> LineAccess for FnLineAccess<F>
+where
+    F: Fn(usize) -> SharedString,
+{
+    fn scan_line(&self, row: usize) -> ScanLine<'_> {
+        let s = (self.0)(row);
+        if LinePolicy::class_of(s.len()) == LineClass::Extreme {
+            return ScanLine::Extreme(LinePrefixScan::from_str(s.as_str()));
+        }
+        ScanLine::Text(LineRef::Shared(s))
+    }
+}
+
 /// 跨行括号配对的**段扫描**结果。
 #[derive(Debug, Default)]
 pub(crate) struct BracketScanReport {
@@ -245,6 +503,8 @@ pub(crate) struct BracketScanReport {
     /// 扫描预算耗尽（病理文档：单行密括号 / 超深缩进）→ true：输出可能不全，上层应
     /// **整体返回空表**（宁缺毋残，避免「有开无闭」的残缺高亮），见 `BRACKET_*_MAX`。
     pub truncated: bool,
+    /// 段内遇到的 Extreme 屏障行（升序；供增量合并过滤「跨 Extreme 屏障」的旧括对）。
+    pub extreme_rows: Vec<usize>,
 }
 
 // ---------------------------------------------------------------------------
@@ -267,22 +527,162 @@ pub(crate) const BRACKET_UNCLOSED_MAX: usize = 1 << 20;
 /// （正常代码缩进深度远小于 4096；视觉上也不存在 4096 层竖线）。
 pub(crate) const BRACKET_DEPTH_MAX: usize = 4096;
 
-/// 体内（`开+1 .. 闭−1`）最小「非闭行缩进 units」**落地区间扫描**（语义 = 旧视图层运行时
-/// `guide_inner_min_noncloser` 逐字节复刻，K153/K160 单源）：跳过空行与「首非空白为
-/// `} ) ]`」的行（closer，不参与列下吸）；跨度 > `INNER_SCAN_CAP`（1024 行，防退化）
-/// 或无合格行 → `None`（= +∞，调用方退化为取 `min(开,闭)` 项）。
-/// 返回 u32（缩进 units，见 [`crate::editor::buffer::char_width_units`]）。
-///
-/// 用途：**落地期预存**（[`scan_bracket_segment`] 闭号处 / 增量「跨包络平移」处重算），
-/// 帧内 `guide_pair_column*` 只读字段、不再逐内行 `line_shared` 堆扫。全扫描期逐对
-/// 内扫有界：单对 ≤ 1024 行读（跨度超限即返回 None、零读）；病理深嵌套文档（栈永不
-/// 清空型）的对数 × 每对体长在预算内，且运行在后台线程、非帧热路径（代价转移是目标）。
-fn compute_guide_body_min_units<F>(line: &F, open: usize, close: usize) -> Option<u32>
+/// 体内（`开+1 .. 闭−1`）最小「非闭行缩进 units」的跨度上限（1024 行，防退化）：
+/// 跨度 > 上限或无合格行 → `None`（= +∞，调用方退化为取 `min(开,闭)` 项）。
+const GUIDE_INNER_SCAN_CAP: usize = 1024;
+/// 段最小值表的哨兵（`None` = 空行/closer，不参与 min；u32::MAX 不可能作为缩进 units）。
+const GUIDE_MIN_NONE: u32 = u32::MAX;
+
+/// 每行 guide 体摘要（None = 空行 / 首非空白为 `} ) ]` 的 closer 行）。
+/// 语义严格逐字节复刻旧逐内行 `trim_start` 检查（K153/K160 单源）。
+fn guide_row_summary_from_str(s: &str) -> u32 {
+    let t = s.trim_start();
+    if t.is_empty() {
+        return GUIDE_MIN_NONE;
+    }
+    let first = t.as_bytes()[0];
+    if first == b'}' || first == b')' || first == b']' {
+        return GUIDE_MIN_NONE;
+    }
+    leading_indent(s).units() as u32
+}
+
+fn guide_row_summary_from_prefix(p: &LinePrefixScan) -> u32 {
+    if p.is_blank {
+        return GUIDE_MIN_NONE;
+    }
+    if matches!(p.first_non_ws, Some('}') | Some(')') | Some(']')) {
+        return GUIDE_MIN_NONE;
+    }
+    p.indent_units as u32
+}
+
+fn guide_row_summary<A: LineAccess + ?Sized>(access: &A, row: usize) -> u32 {
+    let p = access.line_prefix(row);
+    guide_row_summary_from_prefix(&p)
+}
+
+/// 哨兵数组上的静态区间最小值表（线段树；O(log n)/次查询）。
+struct GuideMinTable {
+    base: usize,
+    size: usize,
+    tree: Vec<u32>,
+}
+
+impl GuideMinTable {
+    fn build(values: &[u32], base: usize) -> Self {
+        let n = values.len();
+        let mut size = 1usize;
+        while size < n {
+            size <<= 1;
+        }
+        let mut tree = vec![GUIDE_MIN_NONE; 2 * size];
+        tree[size..size + n].copy_from_slice(values);
+        for i in (1..size).rev() {
+            tree[i] = tree[2 * i].min(tree[2 * i + 1]);
+        }
+        Self { base, size, tree }
+    }
+
+    /// 查询绝对行区间 `[start, end)` 的最小合格缩进 units（空/全跳过 → None）。
+    fn query(&self, start: usize, end: usize) -> Option<u32> {
+        if end <= start || start < self.base {
+            return None;
+        }
+        let len = self.tree.len() / 2;
+        let lo = start - self.base;
+        let hi = (end - self.base).min(len);
+        if lo >= hi {
+            return None;
+        }
+        let (mut l, mut r) = (lo + self.size, hi + self.size);
+        let mut res = GUIDE_MIN_NONE;
+        while l < r {
+            if l & 1 != 0 {
+                res = res.min(self.tree[l]);
+                l += 1;
+            }
+            if r & 1 != 0 {
+                r -= 1;
+                res = res.min(self.tree[r]);
+            }
+            l >>= 1;
+            r >>= 1;
+        }
+        (res != GUIDE_MIN_NONE).then_some(res)
+    }
+}
+
+/// 段扫描结束 / 增量重算共用的 guide 体最小值回填：`requests` = `(pair_idx, open, close)`。
+/// 只对**待查区间并集**预扫摘要并建线段树（稀疏括对不再为整段扫描区间付 O(段长)
+/// 摘要/树内存与构建成本——如 200k 行仅 1 对时，表只覆盖该对 [open+1, close) 并集，
+/// ≤ [`GUIDE_INNER_SCAN_CAP`] 行）；查询语义与旧整段表逐位一致。
+fn apply_guide_body_requests<A: LineAccess + ?Sized>(
+    access: &A,
+    pairs: &mut [BracketPair],
+    requests: &[(usize, usize, usize)],
+) {
+    // (start, end, pair_idx)：只收跨度在 cap 内的；超 cap 保持 None。
+    let mut items: Vec<(usize, usize, usize)> = requests
+        .iter()
+        .copied()
+        .filter(|&(_, open, close)| {
+            close.saturating_sub(open).saturating_sub(1) <= GUIDE_INNER_SCAN_CAP
+        })
+        .map(|(idx, open, close)| (open + 1, close, idx))
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    items.sort_by_key(|&(start, end, _)| (start, end));
+    let mut i = 0usize;
+    while i < items.len() {
+        let start = items[i].0;
+        let mut end = items[i].1;
+        let mut j = i + 1;
+        while j < items.len() && items[j].0 < end {
+            end = end.max(items[j].1);
+            j += 1;
+        }
+        if end > start {
+            // 同一合并区间内每行摘要只预扫一次（prefix-only，不物化整行）。
+            let mut values = Vec::with_capacity(end - start);
+            for r in start..end {
+                values.push(guide_row_summary(access, r));
+            }
+            let table = GuideMinTable::build(&values, start);
+            for &(s, e, idx) in &items[i..j] {
+                if let Some(p) = pairs.get_mut(idx) {
+                    p.guide_body_min_units = table.query(s, e);
+                }
+            }
+        } else {
+            for &(_, _, idx) in &items[i..j] {
+                if let Some(p) = pairs.get_mut(idx) {
+                    p.guide_body_min_units = None;
+                }
+            }
+        }
+        i = j;
+    }
+}
+
+/// 增量「跨包络平移」括对的 guide 体重算：按请求区间并集预扫一次摘要并用线段树回填。
+fn recompute_guide_bodies<A: LineAccess + ?Sized>(
+    access: &A,
+    pairs: &mut [BracketPair],
+    requests: &[(usize, usize, usize)],
+) {
+    apply_guide_body_requests(access, pairs, requests);
+}
+
+/// 旧逐内行 brute-force 参考实现（仅测试：parity oracle）。
+#[cfg(test)]
+fn brute_force_guide_body_min_units<F>(line: &F, open: usize, close: usize) -> Option<u32>
 where
     F: Fn(usize) -> SharedString,
 {
-    const INNER_SCAN_CAP: usize = 1024;
-    if close.saturating_sub(open).saturating_sub(1) > INNER_SCAN_CAP {
+    if close.saturating_sub(open).saturating_sub(1) > GUIDE_INNER_SCAN_CAP {
         return None;
     }
     let mut min: Option<u32> = None;
@@ -339,10 +739,10 @@ pub struct FoldSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 #[doc(hidden)]
 pub struct BracketSnapshot {
-    /// 各缩进层的花括号 LIFO 栈 `(开行, 开列, depth)`。
-    pub brace_stack: Vec<Vec<(usize, usize, usize)>>,
-    /// 全局圆括号/方括号 LIFO 栈 `(开行, 开列, 字符, depth)`。
-    pub paren_stack: Vec<(usize, usize, char, usize)>,
+    /// 各缩进层的花括号 LIFO 栈 `(开行, 开列, depth, 开行缩进 units)`。
+    pub brace_stack: Vec<Vec<(usize, usize, usize, usize)>>,
+    /// 全局圆括号/方括号 LIFO 栈 `(开行, 开列, 字符, depth, 开行缩进 units)`。
+    pub paren_stack: Vec<(usize, usize, char, usize, usize)>,
     /// 是否正处块注释内。
     pub in_block_comment: bool,
     /// 纯 DFS 嵌套深度。
@@ -386,6 +786,27 @@ pub(crate) fn scan_bracket_segment<F>(
 where
     F: Fn(usize) -> SharedString,
 {
+    scan_bracket_segment_with(
+        &FnLineAccess(line),
+        row_count,
+        from,
+        stop_after,
+        init,
+        merge_snaps,
+    )
+}
+
+pub(crate) fn scan_bracket_segment_with<A>(
+    access: &A,
+    row_count: usize,
+    from: usize,
+    stop_after: Option<usize>,
+    init: Option<BracketSnapshot>,
+    merge_snaps: &[(usize, &BracketSnapshot)],
+) -> BracketScanReport
+where
+    A: LineAccess + ?Sized,
+{
     let mut out = BracketScanReport::default();
     if row_count == 0 {
         return out;
@@ -393,12 +814,14 @@ where
     let from = from.min(row_count);
     // C4 缩进感知配对：
     // - 花括号按「开行缩进 units」分层，每层独立 LIFO；`}` 只查**本行**缩进层栈，
-    //   命中最近未配 `{`；该层空 → 丢弃（绝不跨层偷配）。栈项 = (开括号行, 开括号字节列, depth)。
-    // - 圆括号/方括号保留全局 LIFO（不变）。栈项 = (开括号行, 开括号字节列, 字符, depth)。
+    //   命中最近未配 `{`；该层空 → 丢弃（绝不跨层偷配）。
+    //   栈项 = (开括号行, 开括号字节列, depth, 开行缩进 units)。
+    // - 圆括号/方括号保留全局 LIFO（不变）。
+    //   栈项 = (开括号行, 开括号字节列, 字符, depth, 开行缩进 units)。
     // - `nest_depth` = 与分层栈解耦的**纯 DFS 嵌套深度**：每个开括号压入时记录当前
     //   nest_depth 后 +1；闭括号**成功配对弹出**时 −1（坏代码下可偏差，见 `BracketPair::depth`）。
-    let mut brace_stack: Vec<Vec<(usize, usize, usize)>> = Vec::new();
-    let mut paren_stack: Vec<(usize, usize, char, usize)> = Vec::new();
+    let mut brace_stack: Vec<Vec<(usize, usize, usize, usize)>> = Vec::new();
+    let mut paren_stack: Vec<(usize, usize, char, usize, usize)> = Vec::new();
     let mut nest_depth = 0usize;
     let mut in_block_comment = false;
     // 起始态：空栈（from=0 / 空栈边界）或由快照还原（「栈永不清空」文档断点，含残差开口）。
@@ -408,6 +831,9 @@ where
         in_block_comment = s.in_block_comment;
         nest_depth = s.nest_depth;
     }
+    // guide 体摘要不再随扫描逐行累积（稀疏括对会白占 O(段长) 内存）：扫描结束/截断时
+    // 仅按 pending 查询区间的并集惰性预扫摘要并建表（见 `apply_guide_body_requests`）。
+    let mut pending_guides: Vec<(usize, usize, usize)> = Vec::new();
     // 预算护栏状态：`truncated` = 预算耗尽（停止一切追加、返回截断报告）；
     // `unclosed` = 未闭栈项数（paren_stack.len() + Σ brace 各层 len，压栈 +1 / 弹出 −1），
     // 与字符上限联动约束「只开不闭」型病理输入的栈无界增长。
@@ -420,6 +846,9 @@ where
     // 超限不再落新快照，该行退化非快照点）；`merge_cur` 为汇聚检查点游标。
     let mut snap_items_budget = SNAPSHOT_STATE_ITEMS_BUDGET;
     let mut merge_cur = 0usize;
+    // 段内是否遇到 Extreme 屏障：屏障会改写跨行状态，旧尾段（平移保留）可能依赖被屏障
+    // 清掉的旧开口 → 不允许在「空栈边界」提前停（继续扫到快照汇聚或文末，保证与整篇一致）。
+    let mut saw_extreme = false;
     let mut line_ix = from;
     while line_ix < row_count {
         // ——— 处理本行之前：快照落点 + 汇聚检查点（都看「入口态」）———
@@ -449,131 +878,184 @@ where
             }
             merge_cur += 1;
         }
-        let text: SharedString = line(line_ix);
-        let s = text.as_ref();
-        let mut col = 0usize;
-        while col < s.len() {
-            if truncated {
-                break; // 预算耗尽：本行剩余不再扫描，返回截断报告
+        match access.scan_line(line_ix) {
+            ScanLine::Extreme(_) => {
+                // Extreme 行（>16384B）= 不透明状态屏障（有意的确定性语义损失）：
+                // - 不扫描行内容 → 不产出任何括号字符、不产生任何配对（bracket char 表无该行项，
+                //   帧内 merge_color_overrides 直接跳过）；
+                // - 清空跨行括号栈/块注释位/嵌套深度，旧开口不得穿透屏障与之后行错配；
+                // - 仍按行首前缀记一行 guide 摘要（供括对体最小值查询，不读全文）。
+                saw_extreme = true;
+                out.extreme_rows.push(line_ix);
+                brace_stack.clear();
+                paren_stack.clear();
+                in_block_comment = false;
+                nest_depth = 0;
+                unclosed = 0;
             }
-            let ch = s[col..].chars().next().unwrap_or('\0');
-            if in_block_comment {
-                if s[col..].starts_with("*/") {
-                    in_block_comment = false;
-                    col += 2;
-                } else {
-                    col += ch.len_utf8();
-                }
-                continue;
-            }
-            match ch {
-                '/' if s[col..].starts_with("//") => break,
-                '/' if s[col..].starts_with("/*") => {
-                    in_block_comment = true;
-                    col += 2;
-                }
-                '"' => {
-                    // 跳过字符串字面量（`\"` 转义）。
-                    col += 1;
-                    while col < s.len() {
-                        let c = s[col..].chars().next().unwrap_or('\0');
-                        col += c.len_utf8();
-                        if c == '\\' && col < s.len() {
-                            let e = s[col..].chars().next().unwrap_or('\0');
-                            col += e.len_utf8();
-                        } else if c == '"' {
-                            break;
-                        }
+            ScanLine::Text(text) => {
+                let s = text.as_str();
+                let mut line_units: Option<usize> = None;
+                let mut col = 0usize;
+                while col < s.len() {
+                    if truncated {
+                        break; // 预算耗尽：本行剩余不再扫描，返回截断报告
                     }
-                }
-                '{' => {
-                    if out.chars.len() >= BRACKET_CHAR_MAX || unclosed >= BRACKET_UNCLOSED_MAX {
-                        // 字符/未闭预算耗尽 → 截断（停止一切后续追加）。
-                        truncated = true;
-                    } else {
-                        let k = leading_indent(s).units();
-                        if k >= BRACKET_DEPTH_MAX {
-                            // 超深缩进：resize 空层会随缩进 depth 无界膨胀 → 截断。
-                            truncated = true;
+                    let ch = s[col..].chars().next().unwrap_or('\0');
+                    if in_block_comment {
+                        if s[col..].starts_with("*/") {
+                            in_block_comment = false;
+                            col += 2;
                         } else {
-                            if brace_stack.len() <= k {
-                                brace_stack.resize(k + 1, Vec::new());
-                            }
-                            out.chars.push(BracketChar { line: line_ix, col, depth: nest_depth });
-                            brace_stack[k].push((line_ix, col, nest_depth));
-                            unclosed += 1;
-                            nest_depth += 1;
+                            col += ch.len_utf8();
                         }
+                        continue;
                     }
-                    col += ch.len_utf8();
-                }
-                '(' | '[' => {
-                    if out.chars.len() >= BRACKET_CHAR_MAX || unclosed >= BRACKET_UNCLOSED_MAX {
-                        // 字符/未闭预算耗尽 → 截断（停止一切后续追加）。
-                        truncated = true;
-                    } else {
-                        out.chars.push(BracketChar { line: line_ix, col, depth: nest_depth });
-                        paren_stack.push((line_ix, col, ch, nest_depth));
-                        unclosed += 1;
-                        nest_depth += 1;
-                    }
-                    col += ch.len_utf8();
-                }
-                '}' | ')' | ']' => {
-                    if ch == '}' {
-                        // `}` 只查本行缩进层栈；该层空 → 丢弃（不跨层回退、不跨层偷配）。
-                        let k = leading_indent(s).units();
-                        if let Some(level) = brace_stack.get_mut(k)
-                            && let Some((ol, oc, od)) = level.pop() {
-                                // pop 恒执行（防空栈/budget 会计），追加仅在未截断时。
-                                unclosed = unclosed.saturating_sub(1);
-                                if !truncated {
-                                    out.chars.push(BracketChar { line: line_ix, col, depth: od });
-                                    nest_depth = nest_depth.saturating_sub(1);
-                                    if line_ix > ol {
-                                        // 竖线列 = 开括号行的缩进宽（块首缩进，兼容字段）。
-                                        let guide_units = leading_indent(line(ol).as_ref()).units();
-                                        out.pairs.push(BracketPair {
-                                            open_line: ol,
-                                            open_col: oc,
-                                            close_line: line_ix,
-                                            close_col: col,
-                                            guide_units,
-                                            guide_body_min_units: compute_guide_body_min_units(&line, ol, line_ix),
+                    match ch {
+                        '/' if s[col..].starts_with("//") => break,
+                        '/' if s[col..].starts_with("/*") => {
+                            in_block_comment = true;
+                            col += 2;
+                        }
+                        '"' => {
+                            // 跳过字符串字面量（`\"` 转义）。
+                            col += 1;
+                            while col < s.len() {
+                                let c = s[col..].chars().next().unwrap_or('\0');
+                                col += c.len_utf8();
+                                if c == '\\' && col < s.len() {
+                                    let e = s[col..].chars().next().unwrap_or('\0');
+                                    col += e.len_utf8();
+                                } else if c == '"' {
+                                    break;
+                                }
+                            }
+                        }
+                        '{' => {
+                            if out.chars.len() >= BRACKET_CHAR_MAX
+                                || unclosed >= BRACKET_UNCLOSED_MAX
+                            {
+                                // 字符/未闭预算耗尽 → 截断（停止一切后续追加）。
+                                truncated = true;
+                            } else {
+                                let k = *line_units
+                                    .get_or_insert_with(|| leading_indent(s).units());
+                                if k >= BRACKET_DEPTH_MAX {
+                                    // 超深缩进：resize 空层会随缩进 depth 无界膨胀 → 截断。
+                                    truncated = true;
+                                } else {
+                                    if brace_stack.len() <= k {
+                                        brace_stack.resize(k + 1, Vec::new());
+                                    }
+                                    out.chars.push(BracketChar {
+                                        line: line_ix,
+                                        col,
+                                        depth: nest_depth,
+                                    });
+                                    // 开行缩进存入栈项：闭号处不再回读开行。
+                                    brace_stack[k].push((line_ix, col, nest_depth, k));
+                                    unclosed += 1;
+                                    nest_depth += 1;
+                                }
+                            }
+                            col += ch.len_utf8();
+                        }
+                        '(' | '[' => {
+                            if out.chars.len() >= BRACKET_CHAR_MAX
+                                || unclosed >= BRACKET_UNCLOSED_MAX
+                            {
+                                // 字符/未闭预算耗尽 → 截断（停止一切后续追加）。
+                                truncated = true;
+                            } else {
+                                let gu = *line_units
+                                    .get_or_insert_with(|| leading_indent(s).units());
+                                out.chars.push(BracketChar {
+                                    line: line_ix,
+                                    col,
+                                    depth: nest_depth,
+                                });
+                                paren_stack.push((line_ix, col, ch, nest_depth, gu));
+                                unclosed += 1;
+                                nest_depth += 1;
+                            }
+                            col += ch.len_utf8();
+                        }
+                        '}' | ')' | ']' => {
+                            if ch == '}' {
+                                // `}` 只查本行缩进层栈；该层空 → 丢弃（不跨层回退、不跨层偷配）。
+                                let k = *line_units
+                                    .get_or_insert_with(|| leading_indent(s).units());
+                                if let Some(level) = brace_stack.get_mut(k)
+                                    && let Some((ol, oc, od, ou)) = level.pop()
+                                {
+                                    // pop 恒执行（防空栈/budget 会计），追加仅在未截断时。
+                                    unclosed = unclosed.saturating_sub(1);
+                                    if !truncated {
+                                        out.chars.push(BracketChar {
+                                            line: line_ix,
+                                            col,
                                             depth: od,
                                         });
+                                        nest_depth = nest_depth.saturating_sub(1);
+                                        if line_ix > ol {
+                                            let idx = out.pairs.len();
+                                            out.pairs.push(BracketPair {
+                                                open_line: ol,
+                                                open_col: oc,
+                                                close_line: line_ix,
+                                                close_col: col,
+                                                guide_units: ou,
+                                                guide_body_min_units: None,
+                                                depth: od,
+                                            });
+                                            if line_ix.saturating_sub(ol).saturating_sub(1)
+                                                <= GUIDE_INNER_SCAN_CAP
+                                            {
+                                                pending_guides.push((idx, ol, line_ix));
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                let want = if ch == ')' { '(' } else { '[' };
+                                while let Some((ol, oc, och, od, ou)) = paren_stack.pop() {
+                                    unclosed = unclosed.saturating_sub(1);
+                                    if och == want {
+                                        if !truncated {
+                                            out.chars.push(BracketChar {
+                                                line: line_ix,
+                                                col,
+                                                depth: od,
+                                            });
+                                            nest_depth = nest_depth.saturating_sub(1);
+                                            if line_ix > ol {
+                                                let idx = out.pairs.len();
+                                                out.pairs.push(BracketPair {
+                                                    open_line: ol,
+                                                    open_col: oc,
+                                                    close_line: line_ix,
+                                                    close_col: col,
+                                                    guide_units: ou,
+                                                    guide_body_min_units: None,
+                                                    depth: od,
+                                                });
+                                                if line_ix.saturating_sub(ol).saturating_sub(1)
+                                                    <= GUIDE_INNER_SCAN_CAP
+                                                {
+                                                    pending_guides.push((idx, ol, line_ix));
+                                                }
+                                            }
+                                        }
+                                        break;
                                     }
                                 }
                             }
-                    } else {
-                        let want = if ch == ')' { '(' } else { '[' };
-                        while let Some((ol, oc, och, od)) = paren_stack.pop() {
-                            unclosed = unclosed.saturating_sub(1);
-                            if och == want {
-                                if !truncated {
-                                    out.chars.push(BracketChar { line: line_ix, col, depth: od });
-                                    nest_depth = nest_depth.saturating_sub(1);
-                                    if line_ix > ol {
-                                        let guide_units = leading_indent(line(ol).as_ref()).units();
-                                        out.pairs.push(BracketPair {
-                                            open_line: ol,
-                                            open_col: oc,
-                                            close_line: line_ix,
-                                            close_col: col,
-                                            guide_units,
-                                            guide_body_min_units: compute_guide_body_min_units(&line, ol, line_ix),
-                                            depth: od,
-                                        });
-                                    }
-                                }
-                                break;
-                            }
+                            col += ch.len_utf8();
+                        }
+                        _ => {
+                            col += ch.len_utf8();
                         }
                     }
-                    col += ch.len_utf8();
-                }
-                _ => {
-                    col += ch.len_utf8();
                 }
             }
         }
@@ -581,12 +1063,20 @@ where
             // 预算耗尽 → 截断报告（上层据此整体返回空表）。
             out.stop = line_ix;
             out.truncated = true;
+            apply_guide_body_requests(access, &mut out.pairs, &pending_guides);
             return out;
         }
         if snap_stop {
             // 汇聚检查点命中：入口态 == 旧快照态 → 本行产出照常落入，尾部平移等价
-            // （K160）。快照行不一定是空栈边界，不必 push boundaries。
+            // （K160）。本行处理后若栈空仍须记入边界（与整篇扫描同行后判边界一致；
+            // 不记的话合并侧只平移严格 > stop_old 的旧边界，会漏掉 stop 行边界）。
+            let stack_empty = paren_stack.is_empty()
+                && brace_stack.iter().all(|level| level.is_empty());
+            if stack_empty && !in_block_comment {
+                out.boundaries.push(line_ix);
+            }
             out.stop = line_ix;
+            apply_guide_body_requests(access, &mut out.pairs, &pending_guides);
             return out;
         }
         let stack_empty = paren_stack.is_empty()
@@ -596,15 +1086,19 @@ where
             // 从该行以全新状态续扫与整篇扫描在 `≥ 该行` 逐位一致）。
             out.boundaries.push(line_ix);
             if let Some(m) = stop_after
-                && line_ix >= m {
-                    out.stop = line_ix;
-                    return out;
-                }
+                && line_ix >= m
+                && !saw_extreme
+            {
+                out.stop = line_ix;
+                apply_guide_body_requests(access, &mut out.pairs, &pending_guides);
+                return out;
+            }
         }
         line_ix += 1;
     }
     out.stop = row_count;
     out.truncated = truncated;
+    apply_guide_body_requests(access, &mut out.pairs, &pending_guides);
     out
 }
 
@@ -620,6 +1114,19 @@ where
     } else {
         r.pairs
     }
+}
+
+/// 扫描全文的跨行括号配对（Rope 借用访问器，后台生产路径）。
+pub fn scan_bracket_pairs_rope(rope: &Rope, row_count: usize) -> Vec<BracketPair> {
+    let r = scan_bracket_segment_with(
+        &RopeLineAccess::new(rope),
+        row_count,
+        0,
+        None,
+        None,
+        &[],
+    );
+    if r.truncated { Vec::new() } else { r.pairs }
 }
 
 /// 折叠候选的**段扫描**结果。
@@ -666,6 +1173,27 @@ pub(crate) fn scan_fold_segment<F>(
 where
     F: Fn(usize) -> SharedString,
 {
+    scan_fold_segment_with(
+        &FnLineAccess(line),
+        row_count,
+        from,
+        stop_after,
+        init,
+        merge_snaps,
+    )
+}
+
+pub(crate) fn scan_fold_segment_with<A>(
+    access: &A,
+    row_count: usize,
+    from: usize,
+    stop_after: Option<usize>,
+    init: Option<FoldSnapshot>,
+    merge_snaps: &[(usize, &FoldSnapshot)],
+) -> FoldScanReport
+where
+    A: LineAccess + ?Sized,
+{
     let mut out = FoldScanReport::default();
     if row_count == 0 {
         return out;
@@ -697,14 +1225,41 @@ where
             }
             merge_cur += 1;
         }
-        let text = line(r);
-        let trimmed = text.trim_start();
-        if !trimmed.is_empty() {
-            let indent = leading_indent(text.as_ref()).bytes();
-            let closing = matches!(
-                trimmed.chars().next(),
-                Some('}') | Some(')') | Some(']') | Some('#') | Some('`')
-            );
+        // 行分级：Extreme 只读行首空白/首个非空白前缀（不物化整行）；Long 在有界范围内
+        // 照常扫描（不因长行改变折叠启发式）；Normal 与历史逐位一致。
+        let (is_blank, indent, closing) = match access.scan_line(r) {
+            ScanLine::Extreme(p) => {
+                if p.is_blank {
+                    (true, 0usize, false)
+                } else {
+                    (
+                        false,
+                        p.indent_bytes,
+                        matches!(
+                            p.first_non_ws,
+                            Some('}') | Some(')') | Some(']') | Some('#') | Some('`')
+                        ),
+                    )
+                }
+            }
+            ScanLine::Text(text) => {
+                let s = text.as_str();
+                let trimmed = s.trim_start();
+                if trimmed.is_empty() {
+                    (true, 0usize, false)
+                } else {
+                    (
+                        false,
+                        leading_indent(s).bytes(),
+                        matches!(
+                            trimmed.chars().next(),
+                            Some('}') | Some(')') | Some(']') | Some('#') | Some('`')
+                        ),
+                    )
+                }
+            }
+        };
+        if !is_blank {
             if let Some((ps, pi)) = pending {
                 // 上一行是块起点 ⟺ 当前行缩进更深。
                 if indent > pi {
@@ -727,10 +1282,11 @@ where
                 // 栈清空 = 安全断点（此后从空栈继续与整篇扫描逐位一致）。
                 out.boundaries.push(r);
                 if let Some(m) = stop_after
-                    && r >= m {
-                        out.stop = r;
-                        return out;
-                    }
+                    && r >= m
+                {
+                    out.stop = r;
+                    return out;
+                }
             }
         }
         if snap_stop {
@@ -762,12 +1318,13 @@ where
     scan_fold_segment(line, row_count, 0, None, None, &[]).folds
 }
 
-/// 整篇扫描折叠候选 + 括号配对 + 括号字符 + 各自「栈清空边界」+ 各自**入口栈快照网格**
-/// （打开/整篇替换路径用，一次性把七份结果全部落地；快照见 [`SNAPSHOT_SPACING`] /
-/// ⑦ 打字卡顿修复，供后续编辑的增量起点/汇聚复用）。
-/// 可见性：`editor`（视图层）的 `editing.rs` 跨 crate 消费 → 转 pub。
-pub fn full_fold_brackets<F>(
-    line: F,
+/// 全篇扫描折叠候选（Rope 借用访问器）。
+pub fn scan_fold_candidates_rope(rope: &Rope, row_count: usize) -> Vec<Fold> {
+    scan_fold_segment_with(&RopeLineAccess::new(rope), row_count, 0, None, None, &[]).folds
+}
+
+pub(crate) fn full_fold_brackets_with<A>(
+    access: &A,
     row_count: usize,
 ) -> (
     Vec<Fold>,
@@ -779,10 +1336,10 @@ pub fn full_fold_brackets<F>(
     Vec<(usize, BracketSnapshot)>,
 )
 where
-    F: Fn(usize) -> SharedString + Copy,
+    A: LineAccess + ?Sized,
 {
-    let fr = scan_fold_segment(line, row_count, 0, None, None, &[]);
-    let br = scan_bracket_segment(line, row_count, 0, None, None, &[]);
+    let fr = scan_fold_segment_with(access, row_count, 0, None, None, &[]);
+    let br = scan_bracket_segment_with(access, row_count, 0, None, None, &[]);
     // 括号扫描预算耗尽（安全护栏）→ 括对/字符/括对边界整体返回空表（消费者 partition_point
     // 空表 → None → 该文件不渲染括对/高亮，宁缺毋残）；折叠候选（缩进启发式、有界）不受影响。
     if br.truncated {
@@ -805,6 +1362,51 @@ where
         fr.snapshots,
         br.snapshots,
     )
+}
+
+/// 整篇扫描折叠候选 + 括号配对 + 括号字符 + 各自「栈清空边界」+ 各自**入口栈快照网格**
+/// （打开/整篇替换路径用，一次性把七份结果全部落地；快照见 [`SNAPSHOT_SPACING`] /
+/// ⑦ 打字卡顿修复，供后续编辑的增量起点/汇聚复用）。
+/// 可见性：`editor`（视图层）的 `editing.rs` 跨 crate 消费 → 转 pub。
+pub fn full_fold_brackets<F>(
+    line: F,
+    row_count: usize,
+) -> (
+    Vec<Fold>,
+    Vec<BracketPair>,
+    Vec<BracketChar>,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<(usize, FoldSnapshot)>,
+    Vec<(usize, BracketSnapshot)>,
+)
+where
+    F: Fn(usize) -> SharedString + Copy,
+{
+    full_fold_brackets_with(&FnLineAccess(line), row_count)
+}
+
+/// 整篇扫描（Rope 生产路径）：由 [`use_chunked_full_accessor`] gate 选择访问器——
+/// 整篇全扫走 chunked 顺序物化访问器（消除逐行 `slice_line` B-tree 下降税），
+/// 超限/不适用时退回 [`RopeLineAccess`] 借用访问器；两者输出逐位恒等。
+pub fn full_fold_brackets_rope(
+    rope: &Rope,
+    row_count: usize,
+) -> (
+    Vec<Fold>,
+    Vec<BracketPair>,
+    Vec<BracketChar>,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<(usize, FoldSnapshot)>,
+    Vec<(usize, BracketSnapshot)>,
+) {
+    if use_chunked_full_accessor(row_count, usize::MAX, None, false) {
+        let lines = crate::rope_ext::rope_line_texts(rope);
+        full_fold_brackets_with(&MaterializedLineAccess::new(&lines), row_count)
+    } else {
+        full_fold_brackets_with(&RopeLineAccess::new(rope), row_count)
+    }
 }
 
 /// 单个受影响行段的**增量重算**（整篇扫描的等价替代，纯函数、可在后台线程跑，
@@ -881,6 +1483,47 @@ pub(crate) fn incremental_fold_brackets<F>(
 where
     F: Fn(usize) -> SharedString + Copy,
 {
+    incremental_fold_brackets_with(
+        &FnLineAccess(line),
+        row_count,
+        full_limit,
+        prev_folds,
+        prev_pairs,
+        prev_chars,
+        prev_fb,
+        prev_pb,
+        prev_fsnaps,
+        prev_bsnaps,
+        edit,
+        multi,
+    )
+}
+
+pub(crate) fn incremental_fold_brackets_with<A>(
+    access: &A,
+    row_count: usize,
+    full_limit: usize,
+    prev_folds: &[Fold],
+    prev_pairs: &[BracketPair],
+    prev_chars: &[BracketChar],
+    prev_fb: &[usize],
+    prev_pb: &[usize],
+    prev_fsnaps: &[(usize, FoldSnapshot)],
+    prev_bsnaps: &[(usize, BracketSnapshot)],
+    edit: Option<(usize, usize, i64)>,
+    multi: bool,
+) -> (
+    Vec<Fold>,
+    Vec<BracketPair>,
+    Vec<BracketChar>,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<(usize, FoldSnapshot)>,
+    Vec<(usize, BracketSnapshot)>,
+)
+where
+    A: LineAccess + ?Sized,
+{
     // 超大文档（行数 > full_limit）保持「按需折叠」语义：候选/配对/字符/边界/快照一并清空，
     // 由手动折叠/点击按需提供（避免病理文档的 O(全文) 后台扫描与增量兜底退化）。
     if row_count > full_limit {
@@ -900,7 +1543,7 @@ where
     let Some((line_a, min_stop, delta)) = edit.filter(|_| !multi) else {
         #[cfg(test)]
         LAST_INCREMENTAL_SPANS.with(|c| c.set([0, row_count, 0, row_count]));
-        return full_fold_brackets(line, row_count);
+        return full_fold_brackets_with(access, row_count);
     };
 
     // —— fold 候选 ——
@@ -923,7 +1566,7 @@ where
         .filter(|(l, _)| (*l as i64 + delta) >= min_stop as i64)
         .map(|(l, s)| ((*l as i64 + delta) as usize, s))
         .collect();
-    let fr = scan_fold_segment(line, row_count, bf, Some(min_stop), fr_init, &merge_fs);
+    let fr = scan_fold_segment_with(access, row_count, bf, Some(min_stop), fr_init, &merge_fs);
     let stop_old_f = (fr.stop as i64 - delta).max(0) as usize;
     let mut folds: Vec<Fold> = Vec::with_capacity(prev_folds.len());
     if bf_is_snapshot {
@@ -947,19 +1590,27 @@ where
             // 其余（end ∈ [bf, stop_old]）由重扫重发。
         }
     } else {
-        // 空栈边界起点：无跨包络项（start < bf 的块必在 bf 前解析）→ 既有语义。
+        // 空栈边界起点：扫描仍可能在「栈非空」的快照汇聚点停（段扫描不产出仍挂在
+        // 栈上的未闭块）→ 与快照起点同口径保留跨包络项：end > stop_old（尾段或跨
+        // 包络）平移保留、start < bf 的编辑前旧块原样保留，仅 `[bf, stop_old)` 内
+        // 完全闭合的旧项交给重扫重发（避免静默丢项）。
         for &f in prev_folds {
-            if f.start < bf {
-                folds.push(f); // 完全在编辑之前：原样保留
-            } else if f.start >= stop_old_f {
-                // 完全在受影响段之后：尾部行号平移
-                let ns = (f.start as i64 + delta).max(0) as usize;
+            if f.end > stop_old_f {
+                // end 在尾段：整块在尾（start ≥ stop_old → 起止都平移）或开在包络内
+                // /编辑前、闭在尾段（start 不变，end 按 delta 平移）。
+                let ns = if f.start >= stop_old_f {
+                    (f.start as i64 + delta).max(0) as usize
+                } else {
+                    f.start
+                };
                 let ne = ((f.end as i64 + delta) as usize).min(row_count);
                 if ns < row_count && ne > ns + 1 {
                     folds.push(Fold { start: ns, end: ne });
                 }
+            } else if f.start < bf {
+                folds.push(f); // 完全在编辑之前：原样保留
             }
-            // [bf, stop_old_f) 内的旧项被重扫结果替换（下面并入）。
+            // 其余（start ∈ [bf, stop_old_f) 且 end ≤ stop_old_f）由重扫重发。
         }
     }
     folds.extend_from_slice(&fr.folds);
@@ -1010,7 +1661,7 @@ where
         .filter(|(l, _)| (*l as i64 + delta) >= min_stop as i64)
         .map(|(l, s)| ((*l as i64 + delta) as usize, s))
         .collect();
-    let br = scan_bracket_segment(line, row_count, bb, Some(min_stop), br_init, &merge_bs);
+    let br = scan_bracket_segment_with(access, row_count, bb, Some(min_stop), br_init, &merge_bs);
     if br.truncated {
         // 括号扫描预算耗尽（安全护栏）→ 整体返回空括对/字符/边界（消费者 partition_point
         // 空表 → None → 无高亮，宁缺毋残）；折叠候选不受括对截断影响。
@@ -1028,6 +1679,15 @@ where
     }
     let stop_old_b = (br.stop as i64 - delta).max(0) as usize;
     let mut pairs: Vec<BracketPair> = Vec::with_capacity(prev_pairs.len());
+    // 跨包络平移括对需重算 guide 体的请求 `(pair_idx, new_open, new_close)`：
+    // 扫描结束后按合并区间一次预扫摘要 + RMQ 回填（不逐对重读中间行）。
+    let mut pending_guide_recompute: Vec<(usize, usize, usize)> = Vec::new();
+    // 新文档段内出现的 Extreme 屏障行（br.extreme_rows）会切断跨屏障的旧括对：
+    // 平移保留前逐对过滤（区间含 Extreme 行 → 屏障语义下该对不再有效）。
+    let crosses_extreme_barrier = |start: usize, end: usize| -> bool {
+        let i = br.extreme_rows.partition_point(|&row| row < start);
+        i < br.extreme_rows.len() && br.extreme_rows[i] <= end
+    };
     if bb_is_snapshot {
         // 快照起点（入口态非空）：同 folds——按闭号落点精确合并（K160）。
         for &p in prev_pairs {
@@ -1040,47 +1700,77 @@ where
                     p.open_line
                 };
                 let nc = ((p.close_line as i64 + delta) as usize).min(row_count);
-                if no < row_count && nc > no {
-                    let mut np = BracketPair {
+                if no < row_count && nc > no && !crosses_extreme_barrier(no, nc) {
+                    let np = BracketPair {
                         open_line: no,
                         close_line: nc,
+                        // 跨包络平移的 guide 体需按新文档重算（稍后统一 RMQ 回填）；
+                        // 不跨包络（整对在尾）沿用旧值。
+                        guide_body_min_units: if p.open_line < stop_old_b {
+                            None
+                        } else {
+                            p.guide_body_min_units
+                        },
                         ..p
                     };
-                    // 跨包络平移（open < stop_old、开行未变、闭行平移）：体内行含受影响段、
-                    // 内容已受编辑影响 → `guide_body_min_units` 旧值可能陈旧，须用**新文档**
-                    // 行内容重算（与整篇扫描对新增字段逐位一致，K160；其余字段只依赖开/闭
-                    // 行内容与列、平移下不变，无需重算）。空栈起点无跨包络项（§上文），不涉及。
-                    if p.open_line < stop_old_b {
-                        np.guide_body_min_units = compute_guide_body_min_units(&line, no, nc);
-                    }
+                    let idx = pairs.len();
                     pairs.push(np);
+                    if p.open_line < stop_old_b {
+                        pending_guide_recompute.push((idx, no, nc));
+                    }
                 }
             } else if p.close_line < bb {
-                pairs.push(p); // 完全在编辑前解析（重扫首态不含其闭号）→ 原样保留
+                let no = p.open_line;
+                let nc = p.close_line;
+                if !crosses_extreme_barrier(no, nc) {
+                    pairs.push(p); // 完全在编辑前解析（重扫首态不含其闭号）→ 原样保留
+                }
             }
             // 其余（闭 ∈ [bb, stop_old]）由重扫重发。
         }
     } else {
-        // 空栈边界起点：无跨包络括对 → 既有语义。
+        // 空栈边界起点：扫描仍可能在「栈非空」的快照汇聚点停 → 与快照起点同口径
+        // 保留跨包络括对（闭号 > stop_old 的尾段/跨包络项平移保留并过 Extreme 屏障
+        // 过滤，跨包络项重算 guide 体），仅替换完全落在包络内的旧项。
         for &p in prev_pairs {
-            if p.open_line < bb {
-                pairs.push(p); // 完全在编辑之前：原样保留
-            } else if p.open_line >= stop_old_b {
-                // 完全在受影响段之后：尾部行号平移（开/闭行一起移）
-                let no = (p.open_line as i64 + delta).max(0) as usize;
+            if p.close_line > stop_old_b {
+                // 闭号在尾段：整对在尾（open ≥ stop_old → 开/闭都平移）或开在包络内
+                // /编辑前、闭在尾段（open 不变、close 按 delta 平移）。
+                let no = if p.open_line >= stop_old_b {
+                    (p.open_line as i64 + delta).max(0) as usize
+                } else {
+                    p.open_line
+                };
                 let nc = ((p.close_line as i64 + delta) as usize).min(row_count);
-                if no < row_count && nc > no {
-                    pairs.push(BracketPair {
+                if no < row_count && nc > no && !crosses_extreme_barrier(no, nc) {
+                    let np = BracketPair {
                         open_line: no,
                         close_line: nc,
+                        // 跨包络平移的 guide 体需按新文档重算（稍后统一 RMQ 回填）；
+                        // 不跨包络（整对在尾）沿用旧值。
+                        guide_body_min_units: if p.open_line < stop_old_b {
+                            None
+                        } else {
+                            p.guide_body_min_units
+                        },
                         ..p
-                    });
+                    };
+                    let idx = pairs.len();
+                    pairs.push(np);
+                    if p.open_line < stop_old_b {
+                        pending_guide_recompute.push((idx, no, nc));
+                    }
+                }
+            } else if p.open_line < bb {
+                if !crosses_extreme_barrier(p.open_line, p.close_line) {
+                    pairs.push(p); // 完全在编辑之前 / 闭于边界行：原样保留
                 }
             }
-            // [bb, stop_old_b) 内的旧项被重扫结果替换（下面并入）。
+            // 其余（open ∈ [bb, stop_old_b) 且 close ≤ stop_old_b）由重扫重发。
         }
     }
     pairs.extend_from_slice(&br.pairs);
+    recompute_guide_bodies(access, &mut pairs, &pending_guide_recompute);
     let mut new_pb: Vec<usize> = Vec::with_capacity(prev_pb.len());
     new_pb.extend(prev_pb.iter().copied().filter(|&b| b < bb));
     new_pb.extend_from_slice(&br.boundaries);
@@ -1191,6 +1881,50 @@ pub fn use_chunked_full_accessor(
 /// `was_incremental` = 本次是否走了增量路径（受影响段局部重扫 + 尾部平移），`false`
 /// 表示整篇扫描兜底（多编辑段累积 / 无编辑描述 / 超行数清空）。
 /// 可见性：`editor`（视图层）的 `document.rs`/`editing.rs` 跨 crate 消费 → 转 pub。
+fn compute_fold_brackets_with<A>(
+    access: &A,
+    row_count: usize,
+    full_limit: usize,
+    prev_folds: &[Fold],
+    prev_pairs: &[BracketPair],
+    prev_chars: &[BracketChar],
+    prev_fb: &[usize],
+    prev_pb: &[usize],
+    prev_fsnaps: &[(usize, FoldSnapshot)],
+    prev_bsnaps: &[(usize, BracketSnapshot)],
+    pending: Option<(usize, usize, i64)>,
+    multi: bool,
+) -> (
+    Vec<Fold>,
+    Vec<BracketPair>,
+    Vec<BracketChar>,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<(usize, FoldSnapshot)>,
+    Vec<(usize, BracketSnapshot)>,
+    bool,
+)
+where
+    A: LineAccess + ?Sized,
+{
+    let was_incremental = pending.is_some() && !multi && row_count <= full_limit;
+    let (folds, pairs, chars, fb, pb, fsnaps, bsnaps) = incremental_fold_brackets_with(
+        access,
+        row_count,
+        full_limit,
+        prev_folds,
+        prev_pairs,
+        prev_chars,
+        prev_fb,
+        prev_pb,
+        prev_fsnaps,
+        prev_bsnaps,
+        pending,
+        multi,
+    );
+    (folds, pairs, chars, fb, pb, fsnaps, bsnaps, was_incremental)
+}
+
 pub fn compute_fold_brackets<F>(
     line: F,
     row_count: usize,
@@ -1217,9 +1951,8 @@ pub fn compute_fold_brackets<F>(
 where
     F: Fn(usize) -> SharedString + Copy,
 {
-    let was_incremental = pending.is_some() && !multi && row_count <= full_limit;
-    let (folds, pairs, chars, fb, pb, fsnaps, bsnaps) = incremental_fold_brackets(
-        line,
+    compute_fold_brackets_with(
+        &FnLineAccess(line),
         row_count,
         full_limit,
         prev_folds,
@@ -1231,8 +1964,67 @@ where
         prev_bsnaps,
         pending,
         multi,
-    );
-    (folds, pairs, chars, fb, pb, fsnaps, bsnaps, was_incremental)
+    )
+}
+
+/// 统一计算入口（Rope 生产路径）：由 [`use_chunked_full_accessor`] gate 选择访问器——
+/// 整篇兜底与「受影响包络 ≥ 半档」的大增量段走 chunked 顺序物化访问器；小增量段
+/// 保留 [`RopeLineAccess`] 逐行借用（只读几行、不物化整档）；两者输出逐位恒等。
+pub fn compute_fold_brackets_rope(
+    rope: &Rope,
+    row_count: usize,
+    full_limit: usize,
+    prev_folds: &[Fold],
+    prev_pairs: &[BracketPair],
+    prev_chars: &[BracketChar],
+    prev_fb: &[usize],
+    prev_pb: &[usize],
+    prev_fsnaps: &[(usize, FoldSnapshot)],
+    prev_bsnaps: &[(usize, BracketSnapshot)],
+    pending: Option<(usize, usize, i64)>,
+    multi: bool,
+) -> (
+    Vec<Fold>,
+    Vec<BracketPair>,
+    Vec<BracketChar>,
+    Vec<usize>,
+    Vec<usize>,
+    Vec<(usize, FoldSnapshot)>,
+    Vec<(usize, BracketSnapshot)>,
+    bool,
+) {
+    if use_chunked_full_accessor(row_count, full_limit, pending, multi) {
+        let lines = crate::rope_ext::rope_line_texts(rope);
+        compute_fold_brackets_with(
+            &MaterializedLineAccess::new(&lines),
+            row_count,
+            full_limit,
+            prev_folds,
+            prev_pairs,
+            prev_chars,
+            prev_fb,
+            prev_pb,
+            prev_fsnaps,
+            prev_bsnaps,
+            pending,
+            multi,
+        )
+    } else {
+        compute_fold_brackets_with(
+            &RopeLineAccess::new(rope),
+            row_count,
+            full_limit,
+            prev_folds,
+            prev_pairs,
+            prev_chars,
+            prev_fb,
+            prev_pb,
+            prev_fsnaps,
+            prev_bsnaps,
+            pending,
+            multi,
+        )
+    }
 }
 
 /// 平坦（互不相交、按 `start` 升序）折叠集合 + 视觉↔逻辑映射。
@@ -2144,6 +2936,440 @@ mod tests {
         );
     }
 
+    /// Extreme 行（>16384B）括号语义：不贡献任何括号字符/配对，且作为状态屏障清空
+    /// 跨行括号栈（屏障前开口不得与屏障后闭号错配；结构行自身/之后的正常行仍正确配对）。
+    #[test]
+    fn extreme_line_is_bracket_barrier_and_has_no_chars() {
+        let extreme = format!("    let x = \"{}\"; {{ (", "a".repeat(17_000));
+        let lines = [
+            "fn a() {",   // 0：层-0 开（屏障前，永不闭）
+            "    if x {", // 1：层-4 开
+            "    }",      // 2：层-4 闭 → pair (1,2)
+            "    call(",  // 3：跨行 paren 开（屏障前）
+            extreme.as_str(), // 4：Extreme 不透明屏障
+            "    );",     // 5：屏障后闭号 → 栈已清，不得配对/记字符
+            "fn b() {",   // 6：层-0 开
+            "    y();",   // 7
+            "}",          // 8：层-0 闭 → pair (6,8)
+        ];
+        let lf = line_fn(&lines);
+        let report = scan_bracket_segment(lf, lines.len(), 0, None, None, &[]);
+        assert!(!report.truncated, "Extreme 屏障不在预算截断路径");
+        let got: Vec<(usize, usize)> = report
+            .pairs
+            .iter()
+            .map(|p| (p.open_line, p.close_line))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(1, 2), (6, 8)],
+            "屏障前仅已闭合的 (1,2) 保留，屏障后 (6,8) 正常配对；跨屏障旧开口全部作废"
+        );
+        assert!(
+            report.chars.iter().all(|c| c.line != 4),
+            "Extreme 行不得有任何括号字符表项: {:?}",
+            report.chars
+        );
+        assert!(
+            report.chars.iter().all(|c| c.line != 5),
+            "屏障后未匹配闭号跳过（块注释/栈已清），不得记字符"
+        );
+        assert!(
+            report.chars.iter().any(|c| c.line == 3),
+            "屏障前正常行的开口字符照常记录"
+        );
+        assert!(
+            report
+                .pairs
+                .iter()
+                .all(|p| !(p.open_line <= 4 && p.close_line > 4)),
+            "不得有跨 Extreme 屏障的配对: {:?}",
+            report.pairs
+        );
+        assert_eq!(report.extreme_rows, vec![4]);
+    }
+
+    /// Extreme 行折叠扫描：只依赖行首前缀（空白缩进 + 首个非空白闭记号），不物化整行；
+    /// 无换行单行文档不产 bogus folds；普通行前后折叠语义保持一致。
+    #[test]
+    fn extreme_line_fold_uses_prefix_only_and_stays_sane() {
+        // 单行无换行 Extreme：内容含大量括号/缩进字符也不得产生折叠或 panic。
+        let one = format!("    {{}}{}", "a".repeat(17_000));
+        let rope = ropey::Rope::from_str(&one);
+        let n = rope.lines_len().max(1);
+        assert_eq!(n, 1);
+        match RopeLineAccess::new(&rope).scan_line(0) {
+            ScanLine::Extreme(p) => {
+                assert_eq!(p.indent_bytes, 4);
+                assert_eq!(p.indent_units, 4);
+                assert_eq!(p.first_non_ws, Some('{'));
+                assert!(!p.is_blank);
+            }
+            ScanLine::Text(_) => panic!(">16384B 行必须判 Extreme（只扫前缀）"),
+        }
+        assert!(scan_fold_candidates_rope(&rope, n).is_empty());
+        assert!(scan_bracket_pairs_rope(&rope, n).is_empty());
+
+        // 普通行 + Extreme + 普通行：indent 由前缀决定（4），块仍按 0..2 折叠（内容里的
+        // `{ { {` 不参与逐字符扫描），括号扫描则被 Extreme 屏障清空、不产配对。
+        let text = format!(
+            "fn a() {{\n    {} {{ {{ {{\n}}",
+            "b".repeat(17_000)
+        );
+        let rope = ropey::Rope::from_str(&text);
+        let n = rope.lines_len();
+        assert_eq!(
+            scan_fold_candidates_rope(&rope, n),
+            vec![Fold { start: 0, end: 2 }],
+            "Extreme 行的缩进前缀驱动折叠，内部内容不产生 bogus folds"
+        );
+        let br = scan_bracket_segment_with(&RopeLineAccess::new(&rope), n, 0, None, None, &[]);
+        assert!(br.chars.iter().all(|c| c.line != 1), "Extreme 行不记括号字符");
+        assert!(br.pairs.is_empty(), "屏障清空 line0 开口，line2 不得跨屏障配对");
+
+        // 全空白 Extreme 行：前缀判 blank（跳过该行折叠语义，不读/不物化全文内容）。
+        let blank_text = format!("fn a() {{\n{}\n}}", " ".repeat(17_000));
+        let rope = ropey::Rope::from_str(&blank_text);
+        let n = rope.lines_len();
+        let p = RopeLineAccess::new(&rope).line_prefix(1);
+        assert!(p.is_blank, "全空白 Extreme 前缀判 blank");
+        assert_eq!(p.first_non_ws, None);
+        assert!(
+            scan_fold_candidates_rope(&rope, n).is_empty(),
+            "全空白 Extreme 行按空行处理，不产生 bogus folds"
+        );
+    }
+
+    /// Extreme 纯空白行（>100k 字节）前缀扫描有界：只扫前缀上限并标记 truncated，
+    /// 不挂起/不扫整行；Normal/Long 前缀保持精确。
+    #[test]
+    fn extreme_whitespace_line_prefix_scan_is_bounded() {
+        let huge = " ".repeat(100_000);
+        let rope = ropey::Rope::from_str(&huge);
+        let access = RopeLineAccess::new(&rope);
+        let ScanLine::Extreme(p) = access.scan_line(0) else {
+            panic!(">16384B 行必须判 Extreme");
+        };
+        assert!(p.truncated, "Extreme 纯空白行前缀扫描应标记截断");
+        assert!(p.is_blank, "已扫描段全空白 → 确定性降级为 blank");
+        assert_eq!(p.first_non_ws, None);
+        assert_eq!(
+            p.indent_bytes,
+            crate::line_stats::LINE_PREFIX_SCAN_CAP_BYTES
+        );
+        assert_eq!(
+            p.indent_units,
+            crate::line_stats::LINE_PREFIX_SCAN_CAP_BYTES
+        );
+
+        // 前缀上限内出现非空白 → 精确返回、不截断。
+        let mut text = " ".repeat(8);
+        text.push('x');
+        text.push_str(&" ".repeat(20_000));
+        let rope = ropey::Rope::from_str(&text);
+        let p = RopeLineAccess::new(&rope).line_prefix(0);
+        assert!(!p.truncated);
+        assert!(!p.is_blank);
+        assert_eq!(p.indent_bytes, 8);
+        assert_eq!(p.first_non_ws, Some('x'));
+
+        // 非 ASCII 空白（U+3000）与前缀扫描的语义一致性：不计入 indent，但判空白。
+        let rope = ropey::Rope::from_str("  \u{3000}x");
+        let p = RopeLineAccess::new(&rope).line_prefix(0);
+        assert_eq!(p.indent_bytes, 2);
+        assert_eq!(p.indent_units, 2);
+        assert_eq!(p.first_non_ws, Some('x'));
+        assert!(!p.is_blank);
+    }
+
+    /// `compute_guide_body_min_units` RMQ 与旧逐内行 brute-force 实现逐位 parity：
+    /// 覆盖空行/closer/嵌套/混合缩进，以及跨度 > 1024 的 None 语义。
+    #[test]
+    fn guide_body_min_units_rmq_matches_brute_force_reference() {
+        let lines = [
+            "fn a() {",
+            "    x();",
+            "",
+            "    } // closer",
+            "        y();",
+            "\t\tz();",
+            "    }",
+            "  w();",
+            "}",
+            "fn b() {",
+            "  )",
+            "   q();",
+            "}",
+        ];
+        let n = lines.len();
+        let lf = line_fn(&lines);
+        let report = scan_bracket_segment(lf, n, 0, None, None, &[]);
+        assert!(!report.pairs.is_empty(), "fixture 应产生跨行配对");
+        for p in &report.pairs {
+            assert_eq!(
+                p.guide_body_min_units,
+                brute_force_guide_body_min_units(&lf, p.open_line, p.close_line),
+                "pair ({}, {}) guide body min 应与旧实现一致",
+                p.open_line,
+                p.close_line
+            );
+        }
+        // 直接对全部 `[open+1, close)` 区间做表查询 vs 旧实现 parity。
+        let values: Vec<u32> = lines
+            .iter()
+            .map(|s| guide_row_summary_from_str(s))
+            .collect();
+        let table = GuideMinTable::build(&values, 0);
+        for open in 0..n {
+            for close in (open + 1)..=n {
+                assert_eq!(
+                    table.query(open + 1, close),
+                    brute_force_guide_body_min_units(&lf, open, close),
+                    "open={open} close={close}"
+                );
+            }
+        }
+        // 跨度 > 1024 行：两端都返回 None（防退化 cap 语义不变）。
+        let mut big = vec!["fn big() {".to_string()];
+        big.extend((0..1100).map(|_| "    x();".to_string()));
+        big.push("}".to_string());
+        let big_refs: Vec<&str> = big.iter().map(String::as_str).collect();
+        let blf = line_fn(&big_refs);
+        let brep = scan_bracket_segment(blf, big_refs.len(), 0, None, None, &[]);
+        let bp = brep
+            .pairs
+            .iter()
+            .find(|p| p.open_line == 0 && p.close_line == 1101)
+            .expect("应有 (0,1101) 跨行括对");
+        assert_eq!(bp.guide_body_min_units, None, "跨度 1100 > 1024 → None");
+        assert_eq!(
+            bp.guide_body_min_units,
+            brute_force_guide_body_min_units(&blf, 0, 1101)
+        );
+    }
+
+    /// 跨 chunk 长行（Long，≤16384B）的新借用访问器全扫输出与旧 `line_shared` 闭包
+    /// 逐位一致（Normal/Long 语义不变；跨块 Owned 拼接口径一致）。
+    #[test]
+    fn cross_chunk_long_line_parity_with_line_shared() {
+        let long_line = format!(
+            "    let x = {{ {} }};",
+            "a".repeat(15_000)
+        );
+        let text = format!(
+            "fn a() {{\n{}\n    if y {{\n        z();\n    }}\n}}\n",
+            long_line
+        );
+        let rope = ropey::Rope::from_str(&text);
+        let n = rope.lines_len().max(1);
+        assert!(
+            rope.slice_line(1).len() > crate::line_stats::LONG_LINE_MIN_BYTES,
+            "fixture 行应为 Long"
+        );
+        assert!(
+            rope.slice_line(1).chunks().count() > 1,
+            "fixture 行应跨多个 rope chunk（覆盖跨块 Owned 路径）"
+        );
+        let old_acc = |r: usize| crate::buffer::line_shared(&rope, r);
+        assert_eq!(
+            full_fold_brackets(old_acc, n),
+            full_fold_brackets_rope(&rope, n),
+            "Long 跨块行全扫七份输出应逐位一致"
+        );
+        assert_eq!(
+            scan_fold_candidates(old_acc, n),
+            scan_fold_candidates_rope(&rope, n)
+        );
+        assert_eq!(
+            scan_bracket_pairs(old_acc, n),
+            scan_bracket_pairs_rope(&rope, n)
+        );
+    }
+
+    /// 增量编辑在受影响段内造出 Extreme 屏障时，增量输出仍与整篇扫描逐位一致
+    /// （屏障语义 + 跨屏障旧括对过滤）。
+    #[test]
+    fn incremental_extreme_barrier_matches_full_scan() {
+        let src = "fn outer() {\n    let a = {\n        x();\n    };\n    tail();\n}\nfn after() {\n    y();\n}";
+        let n = src.split('\n').count();
+        let prev = full_fold_brackets(text_line_fn(src), n);
+        let extreme = format!("        let s = \"{}\";", "a".repeat(17_000));
+        let new = src.replacen("        x();", &extreme, 1);
+        assert_incremental_matches_full(&prev, &new, 2, 3, 0, false, usize::MAX);
+    }
+
+    /// Finding 2 回归（probe4 形态）：空栈边界起点（`pick_start` 选到边界而非快照）时，
+    /// 段扫描仍能在「栈非空」的快照汇聚点停（512）——旧文档开在 `[bf, stop_old)`、闭在
+    /// 尾段的跨包络 fold 必须平移保留，旧实现只保留 `start < bf` / `start >= stop_old`
+    /// 两支而静默丢弃 `(3,606)`（增量 1 条 ≠ 整篇 2 条）。
+    #[test]
+    fn incremental_boundary_start_keeps_cross_envelope_fold() {
+        let mut lines: Vec<String> = Vec::new();
+        for _ in 0..3 {
+            lines.push(String::new()); // 0..3 空行（不产生 fold 边界）
+        }
+        lines.push("fn big() {".to_string()); // 3：空栈边界 + 跨包络 fold 起点
+        for i in 4..606 {
+            lines.push(format!("    x{i}();")); // 4..606 体内行
+        }
+        lines.push("}".to_string()); // 606：跨包络 fold 终点
+        lines.push("fn second() {".to_string()); // 607
+        lines.push("    y();".to_string()); // 608
+        lines.push("}".to_string()); // 609
+        while lines.len() < 1101 {
+            lines.push(String::new()); // 尾部空行，凑出 512/1024 快照网格
+        }
+        let old = lines.join("\n");
+        let n = old.split('\n').count();
+        assert_eq!(n, 1101);
+        let prev = full_fold_brackets(text_line_fn(&old), n);
+        assert!(
+            prev.3.contains(&3) && !prev.5.iter().any(|(l, _)| *l == 3),
+            "前置：行 3 应为空栈边界而非快照起点：fb={:?} snaps={:?}",
+            prev.3,
+            prev.5.iter().map(|(l, _)| *l).collect::<Vec<_>>()
+        );
+        assert!(
+            prev.5.iter().any(|(l, _)| *l == 512),
+            "前置：512 应在 fold 快照网格上"
+        );
+        assert!(
+            prev.0.iter().any(|f| f.start == 3 && f.end == 606),
+            "前置：旧整篇应含跨包络 fold (3,606): {:?}",
+            prev.0
+        );
+        let mut new_lines = lines.clone();
+        new_lines[5] = "    x5(); // edited".to_string();
+        let new = new_lines.join("\n");
+        let full = full_fold_brackets(text_line_fn(&new), n);
+        let state = assert_incremental_matches_full(&prev, &new, 5, 6, 0, false, usize::MAX);
+        assert!(
+            state.0.iter().any(|f| f.start == 3 && f.end == 606),
+            "跨包络 fold (3,606) 不得丢失: {:?}",
+            state.0
+        );
+        let [ff, fstop, ..] = last_incremental_spans();
+        assert_eq!(ff, 3, "起点应为空栈边界 3");
+        assert_eq!(fstop, 512, "应在栈非空快照汇聚点 512 停（复现前置）");
+        assert_eq!(state.5, full.5, "fold 快照网格应与整篇逐位一致");
+        assert_eq!(state.6, full.6, "括号快照网格应与整篇逐位一致");
+    }
+
+    /// Finding 2 回归（probe3 形态）：1101 行文档含 Extreme 屏障行 261；整行编辑
+    /// `[122,125) → 3 行`（delta=0）。增量从空栈边界 `bb=121` 重扫，在栈非空快照
+    /// 汇聚点 512 停；跨包络括对 `(482,525)` / `(483,524)` 闭号 > stop_old 必须平移
+    /// 保留（并重算 guide 体），输出与整篇逐位一致（含快照网格）。
+    #[test]
+    fn incremental_boundary_start_keeps_cross_envelope_brackets_with_extreme() {
+        let mut lines: Vec<String> = (0..1101).map(|_| "plain".to_string()).collect();
+        lines[261] = format!("    let e = \"{}\";", "a".repeat(17_000)); // Extreme 屏障
+        // 行 122 开一个括号跨到 Extreme（屏障清栈）→ 使重扫在到达 261 前不因
+        // 空栈边界在 min_stop=125 提前收尾（到 261 后 `saw_extreme` 又抑制边界停），
+        // 从而复现「在栈非空快照汇聚点 512 停」的路径。
+        lines[122] = "persist(".to_string();
+        lines[482] = "outer(".to_string();
+        lines[483] = "inner(".to_string();
+        for i in 484..524 {
+            lines[i] = "    body();".to_string();
+        }
+        lines[524] = ")".to_string();
+        lines[525] = ")".to_string();
+        let old = lines.join("\n");
+        let n = 1101;
+        let prev = full_fold_brackets(text_line_fn(&old), n);
+        assert!(
+            prev.1
+                .iter()
+                .any(|p| p.open_line == 482 && p.close_line == 525),
+            "前置：旧整篇应含 (482,525): {:?}",
+            prev.1
+        );
+        assert!(
+            prev.1
+                .iter()
+                .any(|p| p.open_line == 483 && p.close_line == 524),
+            "前置：旧整篇应含 (483,524): {:?}",
+            prev.1
+        );
+        assert!(
+            prev.4.contains(&121) && !prev.4.contains(&122),
+            "前置：行 121 应为括号空栈边界、行 122 开括号非边界: pb={:?}",
+            prev.4
+        );
+        let mut new_lines = lines.clone();
+        new_lines[122] = "persist(".to_string();
+        new_lines[123] = "// edited".to_string();
+        new_lines[124] = "// edited".to_string();
+        let new = new_lines.join("\n");
+        let full = full_fold_brackets(text_line_fn(&new), n);
+        let state = assert_incremental_matches_full(&prev, &new, 122, 125, 0, false, usize::MAX);
+        assert!(
+            state
+                .1
+                .iter()
+                .any(|p| p.open_line == 482 && p.close_line == 525),
+            "跨包络括对 (482,525) 不得丢失: {:?}",
+            state.1
+        );
+        assert!(
+            state
+                .1
+                .iter()
+                .any(|p| p.open_line == 483 && p.close_line == 524),
+            "跨包络括对 (483,524) 不得丢失: {:?}",
+            state.1
+        );
+        let [_, _, bb, bstop] = last_incremental_spans();
+        assert_eq!(bb, 121, "起点应为前一边界 121（行 122 开括号非边界）");
+        assert_eq!(bstop, 512, "应在栈非空快照汇聚点 512 停（复现前置）");
+        assert_eq!(state.5, full.5, "fold 快照网格应与整篇逐位一致");
+        assert_eq!(state.6, full.6, "括号快照网格应与整篇逐位一致");
+    }
+
+    /// Finding 2 边界起点 + 新 Extreme 屏障组合：旧文档含跨行括对 `(122,525)`；
+    /// 编辑 `[122,125) → 3 行` 在行 123 插入 Extreme 屏障（清空行 122 开口）。
+    /// 增量在 125 停（close > stop_old 跨包络），平移保留旧括对前必须过屏障过滤
+    /// （否则产出整篇不存在的伪括对 (122,525)）。
+    #[test]
+    fn incremental_boundary_start_cross_envelope_filters_new_extreme_barrier() {
+        let mut lines: Vec<String> = (0..1101).map(|_| "plain".to_string()).collect();
+        lines[122] = "keep(".to_string();
+        lines[525] = ")".to_string();
+        let old = lines.join("\n");
+        let n = 1101;
+        let prev = full_fold_brackets(text_line_fn(&old), n);
+        assert!(
+            prev.1
+                .iter()
+                .any(|p| p.open_line == 122 && p.close_line == 525),
+            "前置：旧整篇应含 (122,525): {:?}",
+            prev.1
+        );
+        let mut new_lines = lines.clone();
+        new_lines[122] = "keep(".to_string();
+        new_lines[123] = format!("    let e = \"{}\";", "a".repeat(17_000));
+        new_lines[124] = "plain".to_string();
+        let new = new_lines.join("\n");
+        let full = full_fold_brackets(text_line_fn(&new), n);
+        let state = assert_incremental_matches_full(&prev, &new, 122, 125, 0, false, usize::MAX);
+        assert!(
+            !full.1
+                .iter()
+                .any(|p| p.open_line == 122 && p.close_line == 525),
+            "前置：新整篇 Extreme 屏障应清空开口、无 (122,525)"
+        );
+        assert!(
+            !state
+                .1
+                .iter()
+                .any(|p| p.open_line == 122 && p.close_line == 525),
+            "跨新 Extreme 屏障的旧括对必须被过滤: {:?}",
+            state.1
+        );
+        assert_eq!(state.5, full.5, "fold 快照网格应与整篇逐位一致");
+        assert_eq!(state.6, full.6, "括号快照网格应与整篇逐位一致");
+    }
+
     /// FOLDRX gate 判别式：受影响包络巨大（覆盖大部分文档）→ 选 chunked 物化访问器；
     /// 小增量段 → 逐行 `line_shared`；整篇兜底恒 chunked；超限短路清空不物化。
     /// 撤掉「大包络也走 chunked」的 gate 扩展 → 本测试的第一组 assert 即红（K201 判别）。
@@ -2177,6 +3403,108 @@ mod tests {
         assert!(!use_chunked_full_accessor(300_000, limit, Some((0, 200_000, 0)), false));
         // 小文档（< limit）整篇仍物化（物化成本可忽略）。
         assert!(use_chunked_full_accessor(1_000, limit, None, false));
+    }
+
+    /// 生产包装函数访问器选择判别式（Finding 1 回归）：`full_fold_brackets_rope` 整篇
+    /// 恒走 chunked 物化访问器；`compute_fold_brackets_rope` 按 `use_chunked_full_accessor`
+    /// gate——小增量段走 `RopeLineAccess` 借用访问、大增量段/整篇兜底走物化访问器。
+    /// 撤掉生产包装里的 gate 恢复 → 物化计数断言即红。
+    #[test]
+    fn production_rope_wrappers_select_accessor_by_gate() {
+        let src = "fn a() {\n    x();\n}\nfn b() {\n    y();\n}\n";
+        let rope = ropey::Rope::from_str(src);
+        let n = rope.lines_len().max(1);
+
+        // ① 整篇扫描：物化访问器（不再逐行 slice_line 下降）。
+        reset_accessor_probe();
+        let full = full_fold_brackets_rope(&rope, n);
+        let (m_full, r_full) = accessor_probe_counts();
+        assert!(
+            m_full > 0 && r_full == 0,
+            "full_fold_brackets_rope 应走物化访问器: materialized={m_full} rope={r_full}"
+        );
+        assert_eq!(
+            full,
+            full_fold_brackets(|r| crate::buffer::line_shared(&rope, r), n),
+            "物化访问器输出须与旧 line_shared 逐位一致"
+        );
+
+        // ② 小增量段（span < 半档）：保留 RopeLineAccess 借用访问。
+        let pending_small = Some((1usize, 2usize, 0i64));
+        assert!(
+            !use_chunked_full_accessor(n, usize::MAX, pending_small, false),
+            "前置：小增量段 gate 应为 false"
+        );
+        reset_accessor_probe();
+        let out_small = compute_fold_brackets_rope(
+            &rope,
+            n,
+            usize::MAX,
+            &full.0,
+            &full.1,
+            &full.2,
+            &full.3,
+            &full.4,
+            &full.5,
+            &full.6,
+            pending_small,
+            false,
+        );
+        let (m_small, r_small) = accessor_probe_counts();
+        assert!(
+            m_small == 0 && r_small > 0,
+            "小增量段应走 RopeLineAccess: materialized={m_small} rope={r_small}"
+        );
+        assert!(out_small.7, "小增量段应标记为增量路径");
+
+        // ③ 大增量段（span ≥ 半档）：走物化访问器。
+        let pending_big = Some((0usize, n, 0i64));
+        assert!(
+            use_chunked_full_accessor(n, usize::MAX, pending_big, false),
+            "前置：大增量段 gate 应为 true"
+        );
+        reset_accessor_probe();
+        let _ = compute_fold_brackets_rope(
+            &rope,
+            n,
+            usize::MAX,
+            &full.0,
+            &full.1,
+            &full.2,
+            &full.3,
+            &full.4,
+            &full.5,
+            &full.6,
+            pending_big,
+            false,
+        );
+        let (m_big, r_big) = accessor_probe_counts();
+        assert!(
+            m_big > 0 && r_big == 0,
+            "大增量段应走物化访问器: materialized={m_big} rope={r_big}"
+        );
+
+        // ④ multi 整篇兜底：同样走物化访问器。
+        reset_accessor_probe();
+        let _ = compute_fold_brackets_rope(
+            &rope,
+            n,
+            usize::MAX,
+            &full.0,
+            &full.1,
+            &full.2,
+            &full.3,
+            &full.4,
+            &full.5,
+            &full.6,
+            pending_small,
+            true,
+        );
+        let (m_multi, r_multi) = accessor_probe_counts();
+        assert!(
+            m_multi > 0 && r_multi == 0,
+            "multi 整篇兜底应走物化访问器: materialized={m_multi} rope={r_multi}"
+        );
     }
 
     /// FOLDRX gate 恒等判别式：同一「受影响包络巨大」的增量描述 + 同一 prev 落地结果，
@@ -2681,10 +4009,13 @@ fn after() {
     /// 整体不渲染括对/高亮，视觉降级可接受），折叠候选不受影响。纯内存构造、无文件 IO。
     #[test]
     fn dense_bracket_input_bounded() {
-        let opens = "(".repeat(BRACKET_CHAR_MAX + 1000);
-        let closes = ")".repeat(BRACKET_CHAR_MAX + 1000);
-        let lines: &[&str] = &[opens.as_str(), closes.as_str()];
-        let lf = line_fn(lines);
+        // 极端行（>16384B）现由 LinePolicy 短路为不透明屏障（不产字符/配对、不耗预算），
+        // 因此超预算路径改用 Normal 行（每行 1000B ≤ 4096B）铺满 > BRACKET_CHAR_MAX 个括号：
+        // 仍覆盖「单行走不到 200k 行守卫、靠 BRACKET_CHAR_MAX 截断」的安全护栏。
+        let dense_open = "(".repeat(1000);
+        let open_rows: Vec<String> = (0..1100).map(|_| dense_open.clone()).collect();
+        let lines: Vec<&str> = open_rows.iter().map(String::as_str).collect();
+        let lf = line_fn(&lines);
         let (folds, pairs, chars, fb, pb, _fs, _bs) = full_fold_brackets(lf, lines.len());
         assert!(pairs.is_empty(), "截断后配对应为空: len={}", pairs.len());
         assert!(chars.len() <= BRACKET_CHAR_MAX, "chars 必须 ≤ 预算: {}", chars.len());
@@ -2695,13 +4026,20 @@ fn after() {
         assert!(report.truncated, "超预算输入必须置 truncated");
         assert!(report.chars.len() <= BRACKET_CHAR_MAX);
         assert!(report.pairs.is_empty(), "截断中途的配对同样不应流出");
-        // 单行 `{`（缩进 0，花括号栈同层爆长度）同样受未闭预算约束。
-        let braces = "{".repeat(BRACKET_CHAR_MAX + 1000);
-        let blines: &[&str] = &[braces.as_str()];
-        let blf = line_fn(blines);
+        // 花括号同层密集堆栈：同样受字符/未闭预算约束。
+        let dense_brace = "{".repeat(1000);
+        let brace_rows: Vec<String> = (0..1100).map(|_| dense_brace.clone()).collect();
+        let blines: Vec<&str> = brace_rows.iter().map(String::as_str).collect();
+        let blf = line_fn(&blines);
         let breport = scan_bracket_segment(blf, blines.len(), 0, None, None, &[]);
-        assert!(breport.truncated, "单行密 `{{` 也应置 truncated");
+        assert!(breport.truncated, "密 `{{` 行集也应置 truncated");
         assert!(breport.chars.len() <= BRACKET_CHAR_MAX);
+        // 单条 Extreme 密括号行不再扫描内容：无字符/配对、不触发 truncated（屏障语义）。
+        let extreme_dense = "{".repeat(20_000);
+        let elines: &[&str] = &[extreme_dense.as_str()];
+        let ereport = scan_bracket_segment(line_fn(elines), elines.len(), 0, None, None, &[]);
+        assert!(!ereport.truncated, "Extreme 行短路为屏障，不进预算路径");
+        assert!(ereport.chars.is_empty() && ereport.pairs.is_empty());
     }
 
     /// 增量前提缺失的兜底路径：`multi` / 无编辑描述 → 整篇扫描；超行数阈值 →

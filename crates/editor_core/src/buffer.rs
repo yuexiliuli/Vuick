@@ -40,7 +40,37 @@ use gpui::SharedString;
 use ropey::LineType;
 use ropey::Rope;
 
+use super::line_stats::{
+    for_each_str_line, DocumentShape, LineMetrics, LinePolicy, LINE_PREFIX_SCAN_CAP_BYTES,
+};
 use super::rope_ext::{Bias, RopeExt};
+pub use super::line_stats::LinePrefixInfo;
+
+/// `from_parts` 精确形状（`DocumentShape::from_rope`）扫描的字节上限（2 MiB）：
+/// 超过则改用 O(1) 近似估计，避免大文档装配路径退化为全量扫描。
+const FROM_PARTS_EXACT_SHAPE_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// `replace_text_keep_id` 精确形状扫描的字节上限（4 MiB）：超过则改用 O(1) 近似估计。
+const REPLACE_KEEP_ID_EXACT_SHAPE_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// [`sample_line_stats`] 单条采样行的前缀扫描字节上限（64 KiB）：≤ 上限的行保持既有
+/// 逐字符精确统计；超长行只扫前缀（裁到字符边界）并按字节比例外推整行，保证整树换装 /
+/// 撤销时 `sample_line_stats` 的最坏成本为 O(采样行数 × 64 KiB)，不被超大单行拖成同步全扫。
+const LINE_SAMPLE_LINE_SCAN_CAP_BYTES: usize = 64 * 1024;
+
+/// 将前缀指标按字节比例外推到整行并向上取整（乘除走 u128 防溢出；超过 usize 上界饱和）。
+fn scale_prefix_metric(prefix_value: usize, prefix_bytes: usize, full_bytes: usize) -> usize {
+    let den = (prefix_bytes.max(1)) as u128;
+    let num = (prefix_value as u128).saturating_mul(full_bytes as u128);
+    usize::try_from(num.div_ceil(den)).unwrap_or(usize::MAX)
+}
+
+/// 测试探针（常编译：跨 crate 测试如 shell 构建时 `editor_core` 的 `cfg(test)` 关闭）：
+/// [`Buffer::from_parts`] / [`Buffer::replace_text_keep_id`] / [`Buffer::swap_rope`] 自行
+/// 精确全扫 `DocumentShape::from_rope` 的次数。打开流水线携带后台算好的形状后应保持
+/// 零增量（由 `from_parts_with_shape` / `replace_text_keep_id_with_shape` 接管）。
+#[doc(hidden)]
+pub static SHAPE_EXACT_SCANS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
 /// `Buffer` 实例唯一 id 发号器（1 起，永不回退）。
 ///
@@ -49,6 +79,11 @@ use super::rope_ext::{Bias, RopeExt};
 /// 后必为新 id → 旧缓存必 miss → 自愈重扫，无需调用方显式清缓存、也无需每帧对
 /// 窗口文本重哈希撞键防护（见 `crate::editor::markdown::MarkdownDecor::scan_window`）。
 static NEXT_BUFFER_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// 行修订代际发号器（全局单调、0 保留给越界空戳）：每次整树 reset / 受影响行 splice
+/// 取一个新代际。全局发号使 `Buffer::clone` 后两条分支独立编辑（同 doc_id）或不同
+/// Buffer 的初始代际也不会撞 generation（LineKey 仍带 doc_id 兜底文档身份）。
+static NEXT_LINE_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// 一条已应用的文本编辑（可逆），撤销/重做的原子单位。
 ///
@@ -166,6 +201,25 @@ pub fn compute_line_stats(rope: &Rope) -> (usize, LineWidthHistogram) {
     (mx_chars, hist)
 }
 
+/// 单趟 `ChunkCursor` 同时产出 `(max_line_chars, 行宽直方图, DocumentShape)`：
+/// - `(max_line_chars, 直方图)` 与 [`compute_line_stats`] 逐位一致；
+/// - `DocumentShape` 与 [`DocumentShape::from_rope`] 逐位一致；
+/// - 供后台 shape/stats healing 一次扫描补齐两份派生状态（避免分别扫两遍）。
+pub fn compute_line_stats_and_shape(
+    rope: &Rope,
+) -> (usize, LineWidthHistogram, DocumentShape) {
+    let mut hist = LineWidthHistogram::new();
+    let mut mx_chars = 0usize;
+    let mut shape = DocumentShape::empty();
+    for (_, _, line) in crate::rope_ext::ChunkCursor::new(rope, 0, 0) {
+        let m = LineMetrics::from_str(line.as_str());
+        *hist.entry(m.units).or_insert(0) += 1;
+        mx_chars = mx_chars.max(m.chars);
+        shape.record_metrics(m);
+    }
+    (mx_chars, hist, shape)
+}
+
 /// 大文档「先瞬时显示」的**占位横向量程**：均匀采样 [`LINE_SAMPLE_STRIDE`] 行算
 /// 行宽，取最大值 × [`LINE_SAMPLE_SAFETY`] 作为估计放入直方图（单条目的「伪计数」——
 /// 只服务于 [`Buffer::max_line_units`] 的 O(1) 最宽行查询）。真统计由后台
@@ -179,6 +233,10 @@ pub fn compute_line_stats(rope: &Rope) -> (usize, LineWidthHistogram) {
 /// 到达后才可滚到尾部——×[`LINE_SAMPLE_SAFETY`] 只缓解常见情况，不保证覆盖最坏样本。
 /// 若编辑发生在真统计到达前，`apply_stats` 会被「已编辑」守卫跳过，占位估计保持
 /// （作为近似值，配合行宽直方图增量维护仍稳健）。
+///
+/// 单行成本有界：≤ [`LINE_SAMPLE_LINE_SCAN_CAP_BYTES`]（64 KiB）的行保持逐字符精确统计；
+/// 更长的采样行只扫 64 KiB 前缀（裁到字符边界）后按字节比例外推，见函数内公式注释，
+/// 总成本 O(采样行数 × 64 KiB)，避免 20 MB 单行在整树换装/撤销时触发同步全扫。
 /// 可见性：`editor`（视图层）的 `tests/logic.rs` 跨 crate 引用，按「测试支撑 doc(hidden) pub」暴露。
 #[doc(hidden)]
 pub fn sample_line_stats(rope: &Rope) -> (usize, LineWidthHistogram) {
@@ -188,9 +246,46 @@ pub fn sample_line_stats(rope: &Rope) -> (usize, LineWidthHistogram) {
     let mut i = 0usize;
     while i < n {
         let line = rope.slice_line(i);
-        let units = line.chars().map(char_width_units).sum::<usize>();
+        let line_bytes = line.len();
+        let (units, chars) = if line_bytes <= LINE_SAMPLE_LINE_SCAN_CAP_BYTES {
+            // 小/中行：保持既有逐字符精确口径（既有测试与语义零回归）。
+            let units = line.chars().map(char_width_units).sum::<usize>();
+            let chars = line.chars().count();
+            (units, chars)
+        } else {
+            // 超长行：只扫 64 KiB 前缀（`floor_char_boundary` 裁到字符边界），再按字节比例
+            // 外推整行。估算公式（均向上取整、非空行至少 1，避免为 0 导致横向量程坍缩）：
+            //   单位数 = max(ceil(prefix_units × line_bytes / prefix_bytes),
+            //               prefix_units + (line_bytes - prefix_bytes))
+            //   字符数 = max(ceil(prefix_chars × line_bytes / prefix_bytes),
+            //               prefix_chars + (line_bytes - prefix_bytes))
+            // 第二项是保守下界补偿：剩余每个字节至少按 1 格 ASCII 计（防「前缀全 CJK
+            // 单位密度低、余下全是 ASCII」时低估横向量程）；字符数同项为 UTF-8 上界
+            // （每个字符 ≥1 字节 ⇒ 剩余字节数 ≥ 剩余字符数）。单位数随后还会统一乘
+            // LINE_SAMPLE_SAFETY。单行扫描量 ≤ 上限字节。
+            let prefix_end = line.floor_char_boundary(LINE_SAMPLE_LINE_SCAN_CAP_BYTES);
+            let prefix = line.slice(..prefix_end);
+            let prefix_bytes = prefix.len();
+            if prefix_bytes == 0 {
+                // 理论兜底（64 KiB 远大于单个 UTF-8 字符最长 4 字节）：按 1 字节 1 格估。
+                let est = line_bytes.max(1);
+                (est, est)
+            } else {
+                let prefix_units = prefix.chars().map(char_width_units).sum::<usize>();
+                let prefix_chars = prefix.chars().count();
+                let rem_bytes = line_bytes.saturating_sub(prefix_bytes);
+                let units_by_bytes = scale_prefix_metric(prefix_units, prefix_bytes, line_bytes);
+                let tail_min_units = prefix_units.saturating_add(rem_bytes);
+                let chars_by_bytes = scale_prefix_metric(prefix_chars, prefix_bytes, line_bytes);
+                let tail_max_chars = prefix_chars.saturating_add(rem_bytes);
+                (
+                    units_by_bytes.max(tail_min_units).max(1),
+                    chars_by_bytes.max(tail_max_chars).max(1),
+                )
+            }
+        };
         mx_units = mx_units.max(units);
-        mx_chars = mx_chars.max(line.chars().count());
+        mx_chars = mx_chars.max(chars);
         i += LINE_SAMPLE_STRIDE;
     }
     let est = ((mx_units as f32 * LINE_SAMPLE_SAFETY).ceil() as usize).max(mx_units);
@@ -201,6 +296,208 @@ pub fn sample_line_stats(rope: &Rope) -> (usize, LineWidthHistogram) {
         LineWidthHistogram::new()
     };
     (mx_chars, hist)
+}
+
+/// 行级修订戳：一行内容的「身份」。编辑其它行不会改变未受影响行的戳。
+///
+/// - `generation`：该行最近一次被写入/新建的编辑代际（新 Buffer/整树换装/编辑受影响行
+///   分配新代际；`0` 保留给越界行的确定性空戳，永不与真实行相等）。
+/// - `ordinal`：同代际内的行序号（初始文档/新建 run 从 base 递增；行号平移时保持原值）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LineStamp {
+    pub generation: u64,
+    pub ordinal: u64,
+}
+
+/// 行缓存键：文档身份（[`Buffer::id`]）+ 行级修订戳。
+///
+/// 键包含 `doc_id` 使整篇换文档（新 id）天然不与旧文档条目撞键；`stamp` 使编辑其它行
+/// 时未受影响的 prefix/suffix 行（即使行号平移）保持同一键，行级缓存得以跨编辑复用。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct LineKey {
+    pub doc_id: u64,
+    pub stamp: LineStamp,
+}
+
+/// 行修订索引的一段「同代际连续行」：
+/// `stamp(row) = (generation, ordinal_base + (row - start))`（`start <= row < end`）。
+///
+/// 行号平移时只改 `start/end`，`ordinal_base` 保持不变（原戳随行平移），因此 suffix 行
+/// 移动后戳逐位不变；范围切在 run 中间时 suffix 新 run 的 `ordinal_base` 取被切首行的旧戳。
+#[derive(Clone, Copy, Debug)]
+struct LineRun {
+    start: usize,
+    end: usize,
+    generation: u64,
+    ordinal_base: u64,
+}
+
+impl LineRun {
+    fn stamp(&self, row: usize) -> LineStamp {
+        LineStamp {
+            generation: self.generation,
+            ordinal: self.ordinal_base + (row - self.start) as u64,
+        }
+    }
+}
+
+/// 行级修订索引：按行号维护 `LineRun` 序列（按 `start` 升序、连续覆盖 `0..line_count`）。
+///
+/// 查找 O(log runs)（二分）；编辑 splice 只重建受影响的 prefix/fresh/suffix 段（suffix 段
+/// 行号整体平移 `delta`）。初始文档/整树换装分配新 generation 覆盖全部行（保守作废）。
+#[derive(Clone, Debug)]
+struct LineRevisionIndex {
+    runs: Vec<LineRun>,
+    line_count: usize,
+}
+
+impl LineRevisionIndex {
+    fn new(line_count: usize) -> Self {
+        let mut idx = Self {
+            runs: Vec::new(),
+            line_count: 0,
+        };
+        idx.reset(line_count);
+        idx
+    }
+
+    fn alloc_generation() -> u64 {
+        // 0 保留给越界空戳：正常从 1 起单调递增，绝不发 0（回绕兜底跳过）。
+        let mut g = NEXT_LINE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if g == 0 {
+            g = NEXT_LINE_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        g
+    }
+
+    /// 整树重置：所有行分配同一新代际（保守作废全部行身份）。
+    fn reset(&mut self, line_count: usize) {
+        let generation = Self::alloc_generation();
+        self.runs.clear();
+        if line_count > 0 {
+            self.runs.push(LineRun {
+                start: 0,
+                end: line_count,
+                generation,
+                ordinal_base: 0,
+            });
+        }
+        self.line_count = line_count;
+    }
+
+    fn stamp_at(&self, row: usize) -> Option<LineStamp> {
+        if row >= self.line_count || self.runs.is_empty() {
+            return None;
+        }
+        let idx = self.runs.partition_point(|r| r.start <= row);
+        let run = self.runs.get(idx.checked_sub(1)?)?;
+        (row < run.end).then(|| run.stamp(row))
+    }
+
+    /// 相邻 run 若同代际且 ordinal 连续则合并（空 splice / 边界切割后保持 run 数最小）。
+    fn push_run(runs: &mut Vec<LineRun>, run: LineRun) {
+        if run.start >= run.end {
+            return;
+        }
+        if let Some(last) = runs.last_mut()
+            && last.end == run.start
+            && last.generation == run.generation
+            && last.ordinal_base + (last.end - last.start) as u64 == run.ordinal_base
+        {
+            last.end = run.end;
+            return;
+        }
+        runs.push(run);
+    }
+
+    /// 用 `new_count` 个新代际行替换旧行区间 `[old_a, old_b)`（`old_a..=old_b` 半开）：
+    /// - `[0, old_a)` 各行戳不变；
+    /// - 新行 `[old_a, old_a + new_count)` 分配同一新代际；
+    /// - 旧行 `[old_b, line_count)` 平移 `delta = new_count - (old_b - old_a)` 行，戳逐位不变
+    ///   （suffix run 的 `start/end` 平移、`ordinal_base` 保持被切处旧戳）。
+    fn splice(&mut self, old_a: usize, old_b: usize, new_count: usize) {
+        let old_a = old_a.min(self.line_count);
+        let old_b = old_b.min(self.line_count).max(old_a);
+        let removed = old_b - old_a;
+        let delta = new_count as isize - removed as isize;
+        let new_line_count = self.line_count - removed + new_count;
+        let fresh_generation = (new_count > 0).then(Self::alloc_generation);
+        let mut rebuilt: Vec<LineRun> = Vec::with_capacity(self.runs.len() + 2);
+        // prefix：完全在 old_a 之前的 run + 跨 old_a 的 run 的前半段。
+        for run in &self.runs {
+            if run.end <= old_a {
+                Self::push_run(&mut rebuilt, *run);
+            } else if run.start < old_a {
+                Self::push_run(
+                    &mut rebuilt,
+                    LineRun {
+                        start: run.start,
+                        end: old_a,
+                        generation: run.generation,
+                        ordinal_base: run.ordinal_base,
+                    },
+                );
+                break;
+            } else {
+                break;
+            }
+        }
+        // fresh：受影响/新建行统一一个全新代际。
+        if let Some(generation) = fresh_generation {
+            Self::push_run(
+                &mut rebuilt,
+                LineRun {
+                    start: old_a,
+                    end: old_a + new_count,
+                    generation,
+                    ordinal_base: 0,
+                },
+            );
+        }
+        // suffix：跨 old_b 的 run 后半段（ordinal_base 取被切首行旧戳）+ 其后整段平移。
+        for run in &self.runs {
+            if run.end <= old_b {
+                continue;
+            }
+            if run.start < old_b {
+                let ordinal_base = run.ordinal_base + (old_b - run.start) as u64;
+                let new_start = (old_b as isize + delta) as usize;
+                let new_end = (run.end as isize + delta) as usize;
+                Self::push_run(
+                    &mut rebuilt,
+                    LineRun {
+                        start: new_start,
+                        end: new_end,
+                        generation: run.generation,
+                        ordinal_base,
+                    },
+                );
+            } else {
+                let new_start = (run.start as isize + delta) as usize;
+                let new_end = (run.end as isize + delta) as usize;
+                Self::push_run(
+                    &mut rebuilt,
+                    LineRun {
+                        start: new_start,
+                        end: new_end,
+                        generation: run.generation,
+                        ordinal_base: run.ordinal_base,
+                    },
+                );
+            }
+        }
+        self.runs = rebuilt;
+        self.line_count = new_line_count;
+        debug_assert_eq!(
+            self.runs.first().map(|r| r.start),
+            (new_line_count > 0).then_some(0)
+        );
+        debug_assert_eq!(
+            self.runs.last().map(|r| r.end),
+            (new_line_count > 0).then_some(new_line_count)
+        );
+        debug_assert!(self.runs.windows(2).all(|w| w[0].end == w[1].start));
+    }
 }
 
 /// 文本缓冲：Rope 全文 + 版本号（供缓存失效判断）。
@@ -243,6 +540,16 @@ pub struct Buffer {
     /// find 大档后台整档扫描的「无 ſ/K」惰性 memo（见 [`FindSpecialFoldMemo`]）：
     /// 键 = `self.id`（Buffer 身份）+ 写入时 `version`；换文档/编辑自动失效。
     find_no_special_fold: Option<FindSpecialFoldMemo>,
+    /// 文档形状（行数、最长行字节/字符数、各类行计数）：编辑路径增量精确维护；
+    /// 超大文档经 `from_parts`/`replace_text_keep_id` 装配时可能为 O(1) 近似估计
+    /// （`DocumentShape::is_estimated() == true`），后续由后台精确实测结果经
+    /// [`Self::apply_shape`]/[`Self::apply_stats_with_shape`]（不推进版本）无缝替换。
+    /// 注意：近似形状在 heal 之前发生增量编辑会继续漂移且仍保持 estimated 标记
+    /// （见 [`DocumentShape::estimate_for_parts`]）；不在大档打开路径引入同步全扫。
+    shape: DocumentShape,
+    /// 行级修订索引：维护逐行 [`LineStamp`]（行缓存键的失效粒度；见 [`LineKey`]）。
+    /// 与 `version` 并存：`version` 仍是高亮/find/全局会话的版本门控，行级缓存改用本索引。
+    line_revision: LineRevisionIndex,
 }
 
 /// find 大档后台整档扫描的「文档无 ſ/K」惰性 memo（P2：从 CodeEditor 迁入 Buffer）：
@@ -261,8 +568,10 @@ pub struct FindSpecialFoldMemo {
 
 impl Default for Buffer {
     fn default() -> Self {
+        let text = Rope::from("");
+        let line_revision = LineRevisionIndex::new(text.lines_len());
         Self {
-            text: Rope::from(""),
+            text,
             version: 0,
             id: NEXT_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             max_line_chars: 0,
@@ -270,6 +579,9 @@ impl Default for Buffer {
             tail_append: None,
             stats_pending: false,
             find_no_special_fold: None,
+            // 空 Rope 按行口径含 1 个空行（与 `DocumentShape::from_rope(&Rope::from(""))` 一致）。
+            shape: DocumentShape::from_str(""),
+            line_revision,
         }
     }
 }
@@ -279,8 +591,10 @@ impl Buffer {
     /// `stats_pending`，真统计由后台 `compute_line_stats → apply_stats` 校正——不再在
     /// 构造线程同步全量扫描（126MB/3.29M 行 open 卡死根因，见 [`recompute_max_line`]）。
     pub fn new(source: impl AsRef<str>) -> Self {
+        let text = Rope::from(source.as_ref());
+        let line_revision = LineRevisionIndex::new(text.lines_len());
         let mut b = Self {
-            text: Rope::from(source.as_ref()),
+            text,
             version: 0,
             id: NEXT_BUFFER_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             max_line_chars: 0,
@@ -288,6 +602,8 @@ impl Buffer {
             tail_append: None,
             stats_pending: false,
             find_no_special_fold: None,
+            shape: DocumentShape::empty(),
+            line_revision,
         };
         b.recompute_max_line();
         b
@@ -296,6 +612,7 @@ impl Buffer {
     /// 已经存在 Rope 时直接接管（避免一次整篇拷贝）。大文档同 [`Self::new`] 的抽样占位
     /// 口径（构造线程零全量扫描）。
     pub fn from_rope(text: Rope) -> Self {
+        let line_revision = LineRevisionIndex::new(text.lines_len());
         let mut b = Self {
             text,
             version: 0,
@@ -305,6 +622,8 @@ impl Buffer {
             tail_append: None,
             stats_pending: false,
             find_no_special_fold: None,
+            shape: DocumentShape::empty(),
+            line_revision,
         };
         b.recompute_max_line();
         b
@@ -319,6 +638,26 @@ impl Buffer {
         max_line_chars: usize,
         line_width_histogram: LineWidthHistogram,
     ) -> Self {
+        // 小文档精确全扫形状；大文档（>2 MiB）走 O(1) 近似估计，保持装配路径零全扫。
+        let shape = if text.len() <= FROM_PARTS_EXACT_SHAPE_MAX_BYTES {
+            SHAPE_EXACT_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            DocumentShape::from_rope(&text)
+        } else {
+            DocumentShape::estimate_for_parts(text.lines_len(), max_line_chars)
+        };
+        Self::from_parts_with_shape(text, max_line_chars, line_width_histogram, shape)
+    }
+
+    /// 同 [`Self::from_parts`]，但**直接接管调用方提供的文档形状**（不再在构造线程
+    /// 扫描/估计）：供打开流水线把后台算好的 `DocumentShape` 带到 `Buffer`。
+    /// 要求 `shape` 与 `text` 严格对应（否则长行分类/行数查询失真）。
+    pub fn from_parts_with_shape(
+        text: Rope,
+        max_line_chars: usize,
+        line_width_histogram: LineWidthHistogram,
+        shape: DocumentShape,
+    ) -> Self {
+        let line_revision = LineRevisionIndex::new(text.lines_len());
         Self {
             text,
             version: 0,
@@ -328,6 +667,8 @@ impl Buffer {
             tail_append: None,
             stats_pending: false,
             find_no_special_fold: None,
+            shape,
+            line_revision,
         }
     }
 
@@ -338,6 +679,32 @@ impl Buffer {
         self.max_line_chars = max_line_chars;
         self.line_width_histogram = line_width_histogram;
         self.stats_pending = false;
+    }
+
+    /// 后台精确实测完成后替换文档形状（**不推进版本**、不影响撤销栈/行宽统计）。
+    /// 供打开流水线在 `from_parts`/`replace_text_keep_id` 的近似形状之后补齐真值，
+    /// 也用于 heal 近似形状经增量编辑后的漂移（精确形状 `is_estimated() == false`）。
+    pub fn apply_shape(&mut self, shape: DocumentShape) {
+        self.shape = shape;
+    }
+
+    /// 一次性应用后台真统计（行宽 + 文档形状）：等价先 [`Self::apply_stats`] 再
+    /// [`Self::apply_shape`]，语义与原子性一致（不推进版本）。
+    pub fn apply_stats_with_shape(
+        &mut self,
+        max_line_chars: usize,
+        line_width_histogram: LineWidthHistogram,
+        shape: DocumentShape,
+    ) {
+        self.apply_stats(max_line_chars, line_width_histogram);
+        self.apply_shape(shape);
+    }
+
+    /// 文档形状（行数、最长行字节/字符数、各类行计数）。
+    /// 若 `shape().is_estimated()` 为真，说明当前为 O(1) 近似/增量漂移值，可由后台
+    /// 精确统计经 [`Self::apply_stats_with_shape`] heal（不推进版本）。
+    pub fn shape(&self) -> &DocumentShape {
+        &self.shape
     }
 
     /// 大文档打开「整篇换装」专用（`CodeEditor::set_rope_with_stats_keep_highlight` 的
@@ -358,8 +725,46 @@ impl Buffer {
         line_width_histogram: LineWidthHistogram,
         tail_append_row: usize,
     ) {
+        // 形状：≤4 MiB 精确全扫；超过则 O(1) 近似估计（后续可由 `apply_shape` 替换真值）。
+        let shape = if text.len() <= REPLACE_KEEP_ID_EXACT_SHAPE_MAX_BYTES {
+            SHAPE_EXACT_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            DocumentShape::from_rope(&text)
+        } else {
+            DocumentShape::estimate_for_parts(text.lines_len(), max_line_chars)
+        };
+        self.replace_text_keep_id_with_shape(
+            text,
+            max_line_chars,
+            line_width_histogram,
+            tail_append_row,
+            shape,
+        );
+    }
+
+    /// 同 [`Self::replace_text_keep_id`]，但**直接接管调用方提供的文档形状**（不再在
+    /// 换装线程扫描/估计）：供打开流水线把后台算好的 EOF 精确 `DocumentShape` 带入
+    /// `Buffer`（包括 1MiB/23MB/24MB 等大文件，UI 线程零形状扫描）。
+    /// 要求 `shape` 与 `text` 严格对应。
+    pub fn replace_text_keep_id_with_shape(
+        &mut self,
+        text: Rope,
+        max_line_chars: usize,
+        line_width_histogram: LineWidthHistogram,
+        tail_append_row: usize,
+        shape: DocumentShape,
+    ) {
+        let old_line_count = self.line_count();
         self.text = text;
         self.version += 1;
+        // 行级修订：整篇换装但保留 id（尾追加语义）——仅保留前缀已知未变行：
+        // `[0, min(tail_append_row, old_line_count-1))` 保持原戳；其余行（含必被续写/替换的
+        // 旧末行与全部新增行）分配新代际。新行数更短时按新行数截断保留前缀。
+        let new_line_count = self.text.lines_len();
+        let preserved = tail_append_row
+            .min(old_line_count.saturating_sub(1))
+            .min(new_line_count);
+        self.line_revision
+            .splice(preserved, old_line_count, new_line_count - preserved);
         self.max_line_chars = max_line_chars;
         self.line_width_histogram = line_width_histogram;
         // 视作「纯尾追加运行」（与 `append_chunk` 同款语义，供高亮器 A0 门控）：
@@ -367,6 +772,7 @@ impl Buffer {
         self.tail_append = Some((self.version, tail_append_row));
         // 换装整篇时统计由调用方（后台算好）精确提供 → 退出占位态。
         self.stats_pending = false;
+        self.shape = shape;
     }
 
     /// 大文档「分块渐进装配」用：把后台已归一化的一块文本追到全文末尾（ropey
@@ -391,11 +797,34 @@ impl Buffer {
             // 首次的——高亮器用 `start_version ≤ gated_version+1` 判定本次版本推进是否
             // 完全由尾追加造成（中间夹编辑会让起点版本前移被重置逻辑排除）。
             let start_row = self.line_count();
+            // 形状增量更新：受影响行 = 旧末行（可能被续写）..新末行。先移除旧末行度量，
+            // 再把新块首行与旧末行度量相加（字节/字符/宽度单位可加），其余新行直接测量。
+            let old_last_row = start_row.saturating_sub(1);
+            let prev_last = LineMetrics::from_rope_line(&self.text, old_last_row);
+            self.shape.remove_metrics(prev_last);
             self.text.insert(self.text.len(), text);
             self.version += 1;
+            // 行级修订：尾部追加只影响「旧末行（被续写或原幻影空行）+ 新增行」。
+            // 行号 < old_last_row 的行戳全部保留；旧末行与追加新行分配新代际。
+            let new_line_count = self.text.lines_len();
+            self.line_revision.splice(
+                old_last_row,
+                start_row,
+                new_line_count.saturating_sub(old_last_row),
+            );
             self.tail_append = Some(match self.tail_append {
                 Some((sv, sr)) => (sv, sr.min(start_row)),
                 None => (self.version, start_row),
+            });
+            let mut first = true;
+            for_each_str_line(text, |line| {
+                if first {
+                    first = false;
+                    self.shape
+                        .record_metrics(prev_last.concat(LineMetrics::from_str(line)));
+                } else {
+                    self.shape.record_line(line);
+                }
             });
         }
         self.max_line_chars = self.max_line_chars.max(chunk_max_chars);
@@ -442,9 +871,12 @@ impl Buffer {
         self.text.slice_line(i).chars().map(char_width_units).sum()
     }
 
-    /// `[a, b]` 各行的宽度 collect（替换前捕获旧行宽用；注意替换后这些行可能消失）。
-    fn line_widths_in(&self, a: usize, b: usize) -> Vec<usize> {
-        (a..=b).map(|i| self.line_units(i)).collect()
+    /// `[a, b]` 各行的度量 collect（替换前捕获旧行度量：同时服务行宽直方图与文档形状；
+    /// 注意替换后这些行可能消失）。
+    fn line_metrics_in(&self, a: usize, b: usize) -> Vec<LineMetrics> {
+        (a..=b)
+            .map(|i| LineMetrics::from_rope_line(&self.text, i))
+            .collect()
     }
 
     /// 从直方图减一行宽度；计数归零则移除键。
@@ -462,24 +894,26 @@ impl Buffer {
         *self.line_width_histogram.entry(w).or_insert(0) += 1;
     }
 
-    /// 编辑后的行宽直方图维护 + `max_line_chars`（只增不减）：先减被替换旧行的
-    /// 整行宽（`old_widths` 须在替换前捕获），再加新行 `[old_line_a, new_line_b]`
-    /// 的整行宽。行宽全用**整行**口径（边界被部分覆盖的行也要整体换新）。
-    fn refresh_lines(&mut self, old_widths: Vec<usize>, old_line_a: usize, new_line_b: usize) {
-        for w in old_widths {
-            self.remove_line_width(w);
+    /// 编辑后的行宽直方图 / 文档形状维护 + `max_line_chars`（只增不减）：先减被替换
+    /// 旧行的整行度量（`old_metrics` 须在替换前捕获），再加新行
+    /// `[old_line_a, new_line_b]` 的整行度量。行宽全用**整行**口径（边界被部分覆盖
+    /// 的行也要整体换新）；单次行扫描同时更新直方图与形状（避免二次扫描）。
+    fn refresh_lines(
+        &mut self,
+        old_metrics: Vec<LineMetrics>,
+        old_line_a: usize,
+        new_line_b: usize,
+    ) {
+        for m in &old_metrics {
+            self.remove_line_width(m.units);
+            self.shape.remove_metrics(*m);
         }
         let mut mx_chars = self.max_line_chars;
         for i in old_line_a..=new_line_b {
-            let (units, chars) = {
-                let line = self.text.slice_line(i);
-                (
-                    line.chars().map(char_width_units).sum::<usize>(),
-                    line.chars().count(),
-                )
-            };
-            self.add_line_width(units);
-            mx_chars = mx_chars.max(chars);
+            let m = LineMetrics::from_rope_line(&self.text, i);
+            self.add_line_width(m.units);
+            mx_chars = mx_chars.max(m.chars);
+            self.shape.record_metrics(m);
         }
         self.max_line_chars = mx_chars;
     }
@@ -495,11 +929,14 @@ impl Buffer {
             let (mx, hist) = sample_line_stats(&self.text);
             self.line_width_histogram = hist;
             self.max_line_chars = mx;
+            // 大文档抽样路径：形状用 O(1) 近似估计（精确形状由后续后台结果经 apply_shape 补）。
+            self.shape = DocumentShape::estimate_for_parts(self.text.lines_len(), mx);
             self.stats_pending = true;
         } else {
-            let (mx, hist) = compute_line_stats(&self.text);
+            let (mx, hist, shape) = compute_line_stats_and_shape(&self.text);
             self.line_width_histogram = hist;
             self.max_line_chars = mx;
+            self.shape = shape;
             self.stats_pending = false;
         }
         if std::env::var_os("MD_OPEN_DEBUG").is_some() {
@@ -526,6 +963,29 @@ impl Buffer {
     /// 的「同一文档」守卫（跨文档误 apply 会污染行宽直方图），见 [`NEXT_BUFFER_ID`]。
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// 某逻辑行的修订戳（O(log runs)）。编辑其它行时未受影响行（含行号平移的 suffix）
+    /// 保持原戳；受影响/新建行分配新代际。
+    ///
+    /// 越界行返回确定性空戳 `LineStamp { generation: 0, ordinal: row as u64 }`（generation
+    /// 0 永不分配给真实行，故与任何真实行键失配；调用方正常只传有效行）。
+    pub fn line_stamp(&self, row: usize) -> LineStamp {
+        self.line_revision
+            .stamp_at(row)
+            .unwrap_or(LineStamp {
+                generation: 0,
+                ordinal: row as u64,
+            })
+    }
+
+    /// 某逻辑行的行级缓存键（文档 id + 行修订戳，O(log runs)）。行级缓存（行内容/行宽/
+    /// 断行/同词 memo/sticky）用它替代全局 `version()` 作键，使编辑一行只失效受影响行。
+    pub fn line_key(&self, row: usize) -> LineKey {
+        LineKey {
+            doc_id: self.id,
+            stamp: self.line_stamp(row),
+        }
     }
 
     /// find 大档「无 ſ/K」惰性 memo（见 [`FindSpecialFoldMemo`]）：版本已推进（编辑/换档）
@@ -604,6 +1064,12 @@ impl Buffer {
         self.text.line_len(line)
     }
 
+    /// 行内容字符数（Unicode 标量，零拷贝遍历 `RopeSlice`，不物化整行 `String`；
+    /// 越界行按空行计 0）。
+    pub fn line_char_count(&self, line: usize) -> usize {
+        self.text.slice_line(line).chars().count()
+    }
+
     /// 字节偏移所在行。
     pub fn line_of_offset(&self, offset: usize) -> usize {
         let offset = self.clip(offset);
@@ -641,19 +1107,16 @@ impl Buffer {
             .sum()
     }
 
-    /// 把「行内字符列」换算回字节偏移（越界夹到行尾；O(行)）。
+    /// 把「行内字符列」换算回字节偏移（越界夹到行尾；O(log n) ropey 字符↔字节换算）。
+    /// 语义与逐字符累加完全一致：列落在行内字符数内 → 该字符起点的行内字节偏移；
+    /// 列 ≥ 行字符数 → 行尾字节偏移（不含换行符）。
     pub fn offset_for_char_column(&self, line: usize, column: usize) -> usize {
         let line = line.min(self.line_count().saturating_sub(1));
         let ls = self.line_start(line);
         let le = self.line_end(line);
-        let mut bytes = 0usize;
-        for (n, ch) in self.text.slice(ls..le).chars().enumerate() {
-            if n >= column {
-                break;
-            }
-            bytes += ch.len_utf8();
-        }
-        ls + bytes
+        let slice = self.text.slice(ls..le);
+        let column = column.min(slice.len_chars());
+        ls + slice.char_to_byte_idx(column)
     }
 
     /// 某行的文本（不含换行符；越界返回空）。
@@ -670,6 +1133,108 @@ impl Buffer {
         match self.text.slice(ls..le).as_str() {
             Some(s) => Cow::Borrowed(s),
             None => Cow::Owned(self.text.slice(ls..le).to_string()),
+        }
+    }
+
+    /// 截取某行内字节区间 `range` 的文本（行内容口径：含 `\r`、不含 `\n`）。
+    ///
+    /// 语义：行越界返回空串；区间端点先夹到 `[0, line_len]`，再裁到字符边界
+    /// （start 向下取整、end 向上取整，使用 `RopeSlice::floor/ceil_char_boundary`），
+    /// 起止相交/为空返回空串。只切片请求区间，不物化整行 `String`（先 `slice_line`
+    /// 再按区间切片）。
+    pub fn line_text_range(&self, row: usize, range: Range<usize>) -> SharedString {
+        if row >= self.text.lines_len() {
+            return SharedString::new_static("");
+        }
+        let line = self.text.slice_line(row);
+        let len = line.len();
+        let start = range.start.min(len);
+        let end = range.end.min(len);
+        if start >= end {
+            return SharedString::new_static("");
+        }
+        let start = line.floor_char_boundary(start);
+        let end = line.ceil_char_boundary(end);
+        if start >= end {
+            return SharedString::new_static("");
+        }
+        SharedString::from(line.slice(start..end).to_string())
+    }
+
+    /// 行首信息（不分配整行 `String`：直接在 `slice_line` 上按字符扫描）。
+    ///
+    /// 语义与旧 `fold::leading_indent` + `str::trim_start` 对齐（见 [`LinePrefixInfo`]）：
+    /// - `leading_ws_bytes`/`leading_ws_units`：**只统计行首连续 ASCII 空格/Tab**
+    ///   （`' '`、`'\t'`；U+3000、NBSP、`'\r'` 等不计），units 按空格=1、Tab=4；
+    /// - `first_non_ws_byte`/`is_blank`：按 `char::is_whitespace`（与 `trim_start` 一致；
+    ///   `'\r'` 计入空白，CRLF 空行内容 `"\r"` 为 blank），`first_non_ws_byte` 为首个
+    ///   非空白字符的字节偏移；
+    /// - Extreme 行（> [`LinePolicy::EXTREME_LINE_MIN_BYTES`] 字节）只扫描前
+    ///   [`LINE_PREFIX_SCAN_CAP_BYTES`] 字节；到上限仍全为空白 → `truncated = true`、
+    ///   `is_blank = true`、`first_non_ws_byte = None`（确定性降级，计数据实停在上限），
+    ///   不再扫描整行。Normal/Long 行始终精确全扫（`truncated = false`）。
+    /// 越界行按空行处理（blank）。
+    pub fn line_prefix_info(&self, row: usize) -> LinePrefixInfo {
+        if row >= self.text.lines_len() {
+            return LinePrefixInfo {
+                is_blank: true,
+                ..Default::default()
+            };
+        }
+        let line = self.text.slice_line(row);
+        let len = line.len();
+        let limit = if LinePolicy::is_extreme(len) {
+            LINE_PREFIX_SCAN_CAP_BYTES
+        } else {
+            usize::MAX
+        };
+        let mut leading_ws_bytes = 0usize;
+        let mut leading_ws_units = 0usize;
+        let mut indent_open = true;
+        let mut byte = 0usize;
+        for ch in line.chars() {
+            let ch_bytes = ch.len_utf8();
+            if byte.saturating_add(ch_bytes) > limit {
+                // Extreme 行到达前缀上限：确定性降级（不继续读剩余字节）。
+                return LinePrefixInfo {
+                    leading_ws_bytes,
+                    leading_ws_units,
+                    first_non_ws_byte: None,
+                    is_blank: true,
+                    truncated: true,
+                };
+            }
+            if ch.is_whitespace() {
+                if indent_open {
+                    match ch {
+                        ' ' => {
+                            leading_ws_bytes += 1;
+                            leading_ws_units += 1;
+                        }
+                        '\t' => {
+                            leading_ws_bytes += 1;
+                            leading_ws_units += 4;
+                        }
+                        _ => indent_open = false,
+                    }
+                }
+                byte += ch_bytes;
+            } else {
+                return LinePrefixInfo {
+                    leading_ws_bytes,
+                    leading_ws_units,
+                    first_non_ws_byte: Some(byte),
+                    is_blank: false,
+                    truncated: false,
+                };
+            }
+        }
+        LinePrefixInfo {
+            leading_ws_bytes,
+            leading_ws_units,
+            first_non_ws_byte: None,
+            is_blank: true,
+            truncated: false,
         }
     }
 
@@ -733,18 +1298,34 @@ impl Buffer {
     }
 
     /// 整树换装共同内核（前向替换 / 撤销 Rope 回退共用）：O(1) 字段交换 + 版本推进 +
-    /// 清「纯尾追加」+ 行宽统计转抽样占位（真全量由后台 `compute_line_stats → apply_stats`
-    /// 补齐）。
+    /// 清「纯尾追加」+ 行宽统计转**有界**抽样占位（单采样行最多扫 64 KiB 前缀外推，
+    /// 真全量由后台 `compute_line_stats → apply_stats` 补齐）；形状扫描同时受行数阈值
+    /// 与 4 MiB 字节上限约束，避免超大单行同步全扫。
     fn swap_rope(&mut self, new_text: Rope) {
         self.text = new_text;
         self.version += 1;
         self.tail_append = None; // 整树换装 = 非尾部追加变更（同 `replace_region` 语义）
+        // 整树换装（restore_rope_snapshot / replace_text_full）无编辑元数据可定位未变行 →
+        // 保守作废全部行身份：全部行分配新代际（含内容逐位相同的情况）。
+        self.line_revision.reset(self.text.lines_len());
         // 行宽统计：新全文未做全量重扫 → 抽样占位（O(行数/256)）+ stats_pending，
         // 真全量由后台 `compute_line_stats → apply_stats`（已编辑守卫）O(1) 校正。
         let (mx, hist) = sample_line_stats(&self.text);
         self.max_line_chars = mx;
         self.line_width_histogram = hist;
         self.stats_pending = true;
+        // 形状：仅「行数 ≤ 全量阈值 且 总字节 ≤ 4 MiB」才精确全扫；任一越限即 O(1) 近似
+        // 估计（后台可 apply_shape/stats heal）。字节上限与 replace_text_keep_id 对齐，
+        // 堵住「单行超大（如 20 MB 单行）行数=1 过阈值却仍触发 from_rope 全扫」的同步卡顿。
+        let lines = self.text.lines_len();
+        self.shape = if lines <= LINE_STATS_FULL_MAX_LINES
+            && self.text.len() <= REPLACE_KEEP_ID_EXACT_SHAPE_MAX_BYTES
+        {
+            SHAPE_EXACT_SCANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            DocumentShape::from_rope(&self.text)
+        } else {
+            DocumentShape::estimate_for_parts(lines, mx)
+        };
     }
 
     /// 大档「find 全部替换」撤销的 **O(1) 整树回退**：把全文直接换回事务保存的旧 Rope
@@ -795,14 +1376,22 @@ impl Buffer {
     fn replace_region(&mut self, range: Range<usize>, new_text: &str) -> Edit {
         let old_line_a = self.line_of_offset(range.start.min(self.text.len()));
         let old_line_b = self.line_of_offset(range.end.min(self.text.len()));
-        // 先捕获受影响旧行的整行宽（行宽直方图需要，替换后这些行可能消失）。
-        let old_widths = self.line_widths_in(old_line_a, old_line_b);
+        // 先捕获受影响旧行的整行度量（行宽直方图/文档形状都需要，替换后这些行可能消失）。
+        let old_metrics = self.line_metrics_in(old_line_a, old_line_b);
         let old = SharedString::from(self.text.slice(range.clone()).to_string());
         self.text.replace(range.clone(), new_text);
         self.version += 1;
         self.tail_append = None; // 编辑/撤销/重做 = 非尾部追加变更，清掉「纯尾追加」标记
         let new_line_b = self.line_of_offset((range.start + new_text.len()).min(self.text.len()));
-        self.refresh_lines(old_widths, old_line_a, new_line_b);
+        // 行级修订：旧受影响行 `[old_line_a, old_line_b]` 被新行 `[old_line_a, new_line_b]`
+        // 替换——prefix 行戳保留；suffix 行（> old_line_b）随行号整体平移但戳逐位保留；
+        // 受影响/新建行分配新代际。
+        self.line_revision.splice(
+            old_line_a,
+            old_line_b + 1,
+            new_line_b.saturating_sub(old_line_a) + 1,
+        );
+        self.refresh_lines(old_metrics, old_line_a, new_line_b);
         Edit {
             start: range.start,
             old_text: old,
@@ -851,6 +1440,68 @@ mod tests {
         assert_eq!(b.to_string(), "ab!");
     }
 
+    /// 单趟 `compute_line_stats_and_shape` 与独立参照 `compute_line_stats` +
+    /// `DocumentShape::from_rope` 逐位一致。
+    #[test]
+    fn compute_line_stats_and_shape_matches_separate_references() {
+        let long = "长".repeat(3000);
+        let cases: Vec<String> = [
+            "",
+            "a\nb",
+            "a\n",
+            "中文\r\n尾行\n",
+            "hello\tworld\nsecond",
+            "\n\n",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .chain([format!("{long}\n尾行"), long.clone()])
+        .collect();
+        for text in &cases {
+            let rope = Rope::from_str(text.as_str());
+            let (mx, hist, shape) = compute_line_stats_and_shape(&rope);
+            assert_eq!(
+                (mx, hist),
+                compute_line_stats(&rope),
+                "stats 应与 compute_line_stats 逐位一致: {text:.60}"
+            );
+            assert_eq!(
+                shape,
+                DocumentShape::from_rope(&rope),
+                "shape 应与 DocumentShape::from_rope 逐位一致: {text:.60}"
+            );
+            assert!(!shape.is_estimated());
+        }
+    }
+
+    /// 近似形状带 estimated 标记；增量编辑保持标记（可能漂移）；精确统计经
+    /// apply_stats_with_shape 后标记清除且与 from_rope 一致（heal 路径）。
+    #[test]
+    fn estimated_shape_flag_survives_edit_and_heals_with_exact_stats() {
+        assert!(!DocumentShape::from_str("a").is_estimated());
+        assert!(DocumentShape::estimate_for_parts(3, 10).is_estimated());
+
+        let big = "x".repeat(FROM_PARTS_EXACT_SHAPE_MAX_BYTES + 1);
+        let rope = Rope::from(big.as_str());
+        let (mx, hist) = compute_line_stats(&rope);
+        let mut b = Buffer::from_parts(rope.clone(), mx, hist);
+        assert!(
+            b.shape().is_estimated(),
+            ">2MiB from_parts 走 O(1) 近似估计形状"
+        );
+        let e = b.apply_edit(0..1, "y");
+        assert!(
+            b.shape().is_estimated(),
+            "近似形状经增量编辑后仍保持 estimated（漂移由 heal 修正）"
+        );
+        b.undo_edit(&e);
+
+        let (mx2, hist2, exact_shape) = compute_line_stats_and_shape(&rope);
+        b.apply_stats_with_shape(mx2, hist2, exact_shape);
+        assert!(!b.shape().is_estimated(), "精确形状 heal 后清除 estimated");
+        assert_eq!(b.shape(), &DocumentShape::from_rope(&rope));
+    }
+
     #[test]
     fn compute_line_stats_matches_slice_line_reference() {
         // P2 判别式：共享骨架流式行迭代 == 既有「每行 slice_line」参照（撤迁移 = 红）。
@@ -888,6 +1539,875 @@ mod tests {
                 "行宽统计应与 slice_line 参照逐位一致: {text:.60}"
             );
         }
+    }
+
+    fn assert_shape_matches_fresh(b: &Buffer) {
+        assert_eq!(
+            b.shape(),
+            &DocumentShape::from_rope(b.text()),
+            "增量形状应与精确全扫逐位一致: {:?}",
+            b.to_string()
+        );
+    }
+
+    #[test]
+    fn shape_matches_fresh_across_mutation_paths() {
+        let b = Buffer::default();
+        assert_shape_matches_fresh(&b);
+
+        let mut b = Buffer::new("first\n中文行\r\nlast");
+        assert_shape_matches_fresh(&b);
+
+        let e = b.apply_edit(0..5, "changed\nwith\nnewlines");
+        assert_shape_matches_fresh(&b);
+        b.undo_edit(&e);
+        assert_shape_matches_fresh(&b);
+        b.redo_edit(&e);
+        assert_shape_matches_fresh(&b);
+
+        // 删除整篇（范围越界夹取）/ 撤销
+        let end = b.len();
+        let e2 = b.apply_edit(0..end, "");
+        assert_shape_matches_fresh(&b);
+        b.undo_edit(&e2);
+        assert_shape_matches_fresh(&b);
+
+        // 多字节/emoji + 改行
+        let e3 = b.apply_edit(0..10, "😀\r\n新");
+        assert_shape_matches_fresh(&b);
+        b.undo_edit(&e3);
+        assert_shape_matches_fresh(&b);
+
+        // replace_text_keep_id：保留 id、版本 +1、形状精确
+        let mut k = Buffer::new("x");
+        let id = k.id();
+        let rope = Rope::from("keep\nid\n形状");
+        let (mx, hist) = compute_line_stats(&rope);
+        k.replace_text_keep_id(rope, mx, hist, 1);
+        assert_eq!(k.id(), id);
+        assert_eq!(k.version(), 1);
+        assert_shape_matches_fresh(&k);
+
+        // restore_rope_snapshot / replace_text_full
+        let mut s = Buffer::new("orig\nlines");
+        s.restore_rope_snapshot(Rope::from("restored\n中文\n"));
+        assert_shape_matches_fresh(&s);
+        let _ = s.replace_text_full(Rope::from("full\nreplace\nshape"), 0);
+        assert_shape_matches_fresh(&s);
+    }
+
+    #[test]
+    fn append_chunk_updates_shape_incrementally() {
+        let mut b = Buffer::new("abc");
+        assert_shape_matches_fresh(&b);
+
+        b.append_chunk("def\nghi", 0, LineWidthHistogram::new());
+        assert_eq!(b.to_string(), "abcdef\nghi");
+        assert_shape_matches_fresh(&b);
+
+        b.append_chunk("\n", 0, LineWidthHistogram::new());
+        assert_shape_matches_fresh(&b);
+
+        b.append_chunk("next\nlines\n", 0, LineWidthHistogram::new());
+        assert_shape_matches_fresh(&b);
+
+        // 旧尾行是尾幻影空行时追加
+        let mut b2 = Buffer::new("head\n");
+        assert_shape_matches_fresh(&b2);
+        b2.append_chunk("tail\n", 0, LineWidthHistogram::new());
+        assert_shape_matches_fresh(&b2);
+        // 空块不改内容/形状
+        b2.append_chunk("", 0, LineWidthHistogram::new());
+        assert_shape_matches_fresh(&b2);
+
+        // 空文档追加
+        let mut b3 = Buffer::new("");
+        b3.append_chunk("abc", 0, LineWidthHistogram::new());
+        assert_shape_matches_fresh(&b3);
+    }
+
+    #[test]
+    fn from_parts_shape_exact_for_small_and_estimated_for_large() {
+        let rope = Rope::from("small\n中文\r\n");
+        let (mx, hist) = compute_line_stats(&rope);
+        let b = Buffer::from_parts(rope, mx, hist);
+        assert_shape_matches_fresh(&b);
+
+        let big_chars = FROM_PARTS_EXACT_SHAPE_MAX_BYTES + 1;
+        let big = "x".repeat(big_chars);
+        let rope = Rope::from(big.as_str());
+        let b = Buffer::from_parts(rope, big_chars, LineWidthHistogram::new());
+        let expected = DocumentShape::estimate_for_parts(1, big_chars);
+        assert_eq!(b.shape(), &expected);
+        assert!(b.shape().has_extreme_lines());
+    }
+
+    /// 整树换装（replace_text_full / restore_rope_snapshot）对 >4 MiB 单行：
+    /// 走 O(1) 近似形状（estimated=true、stats_pending=true、横向量程非 0），
+    /// 不得触发 DocumentShape::from_rope 精确全扫（SHAPE_EXACT_SCANS 零增量）。
+    #[test]
+    fn swap_rope_large_single_line_uses_estimated_shape_without_exact_scan() {
+        let big = "a".repeat(REPLACE_KEEP_ID_EXACT_SHAPE_MAX_BYTES + 1);
+        let rope = Rope::from(big.as_str());
+        let mut b = Buffer::new("x");
+        let scans_before = SHAPE_EXACT_SCANS.load(std::sync::atomic::Ordering::Relaxed);
+
+        let _ = b.replace_text_full(rope.clone(), 0);
+        assert_eq!(b.line_count(), 1, "单行 Rope 行数为 1");
+        assert!(b.shape().is_estimated(), ">4 MiB 整树换装必须走近似形状");
+        assert!(b.stats_pending(), "统计保持抽样占位待后台补齐");
+        assert!(b.max_line_units() > 0, "横向量程估计必须非 0");
+        assert_eq!(
+            SHAPE_EXACT_SCANS.load(std::sync::atomic::Ordering::Relaxed),
+            scans_before,
+            "replace_text_full 不得触发精确形状全扫"
+        );
+
+        b.restore_rope_snapshot(rope);
+        assert_eq!(b.line_count(), 1);
+        assert!(b.shape().is_estimated(), ">4 MiB 快照回退必须走近似形状");
+        assert!(b.stats_pending());
+        assert!(b.max_line_units() > 0);
+        assert_eq!(
+            SHAPE_EXACT_SCANS.load(std::sync::atomic::Ordering::Relaxed),
+            scans_before,
+            "restore_rope_snapshot 不得触发精确形状全扫"
+        );
+    }
+
+    /// sample_line_stats 超长行只扫有界前缀并保守外推（非 0、不 panic、UTF-8 边界安全）；
+    /// ≤ 上限的短行仍逐字符精确（与既有语义一致）。
+    #[test]
+    fn sample_line_stats_bounded_for_huge_line_and_exact_for_short() {
+        // 短行：精确口径（8 格 / 8 字符）。
+        let rope = Rope::from("zzzzzzzz\nxy\nhi\n");
+        let (mx_chars, hist) = sample_line_stats(&rope);
+        assert_eq!(mx_chars, 8);
+        let est = *hist.keys().next_back().expect("短行有估计值");
+        assert_eq!(est, ((8.0 * LINE_SAMPLE_SAFETY).ceil()) as usize);
+
+        // 2 MiB ASCII 单行：仅扫 64 KiB 前缀，按比例外推得到整行长度（非 0）。
+        let ascii_bytes = 2 * 1024 * 1024;
+        assert!(ascii_bytes > LINE_SAMPLE_LINE_SCAN_CAP_BYTES);
+        let ascii = "a".repeat(ascii_bytes);
+        let rope = Rope::from(ascii.as_str());
+        let (mx_chars, hist) = sample_line_stats(&rope);
+        assert_eq!(
+            mx_chars, ascii_bytes,
+            "ASCII 长行按前缀比例外推为整行字符数"
+        );
+        let est = *hist.keys().next_back().expect("长行必须有横向量程估计");
+        assert_eq!(
+            est,
+            ((ascii_bytes as f32 * LINE_SAMPLE_SAFETY).ceil() as usize).max(ascii_bytes),
+            "单位估计 = 整行宽 × 安全系数（向上取整）"
+        );
+
+        // 跨 64 KiB 边界的 CJK 长行（3 字节/字符，前缀末端会落在字符中间）：
+        // 必须裁到字符边界且估算值非 0、不低于真实宽（2 格/字符）。
+        let cjk_chars = 64 * 1024;
+        let cjk = "中".repeat(cjk_chars);
+        let rope = Rope::from(cjk.as_str());
+        let (mx_chars, hist) = sample_line_stats(&rope);
+        assert!(
+            mx_chars >= cjk_chars,
+            "CJK 长行字符估计非 0 且保守: {mx_chars}"
+        );
+        let est = *hist.keys().next_back().expect("CJK 长行有横向量程估计");
+        assert!(
+            est >= cjk_chars * 2,
+            "CJK 长行单位估计不得低于真实宽度 2×字符数: est={est}"
+        );
+    }
+
+    #[test]
+    fn apply_shape_does_not_bump_version() {
+        let mut b = Buffer::new("a\nb");
+        let version = b.version();
+        let shape = DocumentShape::estimate_for_parts(3, 100);
+        b.apply_shape(shape.clone());
+        assert_eq!(b.version(), version);
+        assert_eq!(b.shape(), &shape);
+        b.apply_stats_with_shape(100, LineWidthHistogram::new(), shape.clone());
+        assert_eq!(b.version(), version);
+        assert_eq!(b.shape(), &shape);
+    }
+
+    #[test]
+    fn line_text_range_clips_to_line_and_char_boundaries() {
+        let b = Buffer::new("abcdef\nsecond");
+        assert_eq!(b.line_text_range(0, 1..4).to_string(), "bcd");
+        assert_eq!(b.line_text_range(0, 0..100).to_string(), "abcdef");
+        assert_eq!(b.line_text_range(0, 4..2).to_string(), "");
+        assert_eq!(b.line_text_range(0, 99..200).to_string(), "");
+        assert_eq!(b.line_text_range(1, 2..5).to_string(), "con");
+        assert_eq!(b.line_text_range(99, 0..5).to_string(), "");
+
+        // CJK 字节布局：a=0..1 中=1..4 文=4..7 b=7..8
+        let b = Buffer::new("a中文b");
+        assert_eq!(b.line_text_range(0, 1..7).to_string(), "中文");
+        assert_eq!(b.line_text_range(0, 2..6).to_string(), "中文");
+        assert_eq!(b.line_text_range(0, 2..3).to_string(), "中");
+        assert_eq!(b.line_text_range(0, 0..2).to_string(), "a中");
+        assert_eq!(b.line_text_range(0, 7..8).to_string(), "b");
+
+        // emoji 字节布局：x=0..1 😀=1..5 y=5..6
+        let b = Buffer::new("x😀y");
+        assert_eq!(b.line_text_range(0, 2..4).to_string(), "😀");
+        assert_eq!(b.line_text_range(0, 0..5).to_string(), "x😀");
+        assert_eq!(b.line_text_range(0, 5..6).to_string(), "y");
+
+        // CR 保留在行内容（CRLF 行内容 "a\r"）
+        let b = Buffer::new("a\r\nb");
+        assert_eq!(b.line_text_range(0, 0..2).to_string(), "a\r");
+    }
+
+    #[test]
+    fn line_prefix_info_scans_spaces_tabs_blank_cjk() {
+        let b = Buffer::new("  \tfoo\n \t \n\n中文\n\r\n");
+
+        let info = b.line_prefix_info(0);
+        assert_eq!(info.leading_ws_bytes, 3);
+        assert_eq!(info.leading_ws_units, 6);
+        assert_eq!(info.first_non_ws_byte, Some(3));
+        assert!(!info.is_blank);
+
+        let info = b.line_prefix_info(1);
+        assert_eq!(info.leading_ws_bytes, 3);
+        assert_eq!(info.leading_ws_units, 6);
+        assert_eq!(info.first_non_ws_byte, None);
+        assert!(info.is_blank);
+
+        assert_eq!(
+            b.line_prefix_info(2),
+            LinePrefixInfo {
+                leading_ws_bytes: 0,
+                leading_ws_units: 0,
+                first_non_ws_byte: None,
+                is_blank: true,
+                truncated: false,
+            }
+        );
+
+        let info = b.line_prefix_info(3);
+        assert_eq!(info.leading_ws_bytes, 0);
+        assert_eq!(info.leading_ws_units, 0);
+        assert_eq!(info.first_non_ws_byte, Some(0));
+        assert!(!info.is_blank);
+
+        // CRLF 空行（行内容 "\r"）视作空白行
+        let info = b.line_prefix_info(4);
+        assert!(info.is_blank);
+        assert_eq!(info.first_non_ws_byte, None);
+
+        // 尾幻影空行 / 越界行
+        assert!(b.line_prefix_info(5).is_blank);
+        assert!(b.line_prefix_info(99).is_blank);
+    }
+
+    /// 行首缩进只计 ASCII 空格/Tab（旧 `leading_indent` 口径），空白判定走
+    /// `char::is_whitespace`（`trim_start` 口径）：U+3000/NBSP 不计入缩进字节/单位，
+    /// 但参与 blank/first_non_ws 判定；内嵌 `\r` 不计缩进、判空白；CRLF 空行 blank。
+    #[test]
+    fn line_prefix_info_matches_leading_indent_unicode_cr_semantics() {
+        let b = Buffer::new("  \u{3000}x\n\u{00A0}  y\n  \rz\n\r\n  \t  \n");
+        // 0: "  \u{3000}x" → 行首仅 2 空格计缩进；U+3000 是空白但不计缩进；
+        // 首个非空白是 'x'（字节偏移 2 + 3 = 5）。
+        let info = b.line_prefix_info(0);
+        assert_eq!(info.leading_ws_bytes, 2);
+        assert_eq!(info.leading_ws_units, 2);
+        assert_eq!(info.first_non_ws_byte, Some(5));
+        assert!(!info.is_blank);
+        assert!(!info.truncated);
+
+        // 1: "\u{00A0}  y" → 首字符 NBSP 非空格/Tab → 缩进 0；首个非空白 'y' 偏移 2+2=4。
+        let info = b.line_prefix_info(1);
+        assert_eq!(info.leading_ws_bytes, 0);
+        assert_eq!(info.leading_ws_units, 0);
+        assert_eq!(info.first_non_ws_byte, Some(4));
+        assert!(!info.is_blank);
+
+        // 2: "  \rz" → 缩进只计 2 空格（\r 截断缩进）；\r 属空白，首个非空白 'z' 偏移 3。
+        let info = b.line_prefix_info(2);
+        assert_eq!(info.leading_ws_bytes, 2);
+        assert_eq!(info.leading_ws_units, 2);
+        assert_eq!(info.first_non_ws_byte, Some(3));
+        assert!(!info.is_blank);
+
+        // 3: CRLF 空行内容 "\r" → blank，缩进 0。
+        let info = b.line_prefix_info(3);
+        assert!(info.is_blank);
+        assert_eq!(info.first_non_ws_byte, None);
+        assert_eq!(info.leading_ws_bytes, 0);
+        assert_eq!(info.leading_ws_units, 0);
+
+        // 4: "  \t  " → 全空格/Tab：bytes=5、units=2+4+2=8，blank。
+        let info = b.line_prefix_info(4);
+        assert!(info.is_blank);
+        assert_eq!(info.leading_ws_bytes, 5);
+        assert_eq!(info.leading_ws_units, 8);
+    }
+
+    /// Extreme 纯空白行（>100k）前缀扫描有界：只扫到前缀上限，确定性降级并标记
+    /// truncated；Long 行（≤16384B）保持精确全扫（全空白仍为 blank）。
+    #[test]
+    fn extreme_whitespace_line_prefix_scan_is_bounded() {
+        let huge = " ".repeat(100_000);
+        let b = Buffer::new(&huge);
+        let info = b.line_prefix_info(0);
+        assert!(info.truncated, "Extreme 纯空白行前缀扫描应标记截断");
+        assert!(info.is_blank, "已扫描段全空白 → 确定性降级为 blank");
+        assert_eq!(info.first_non_ws_byte, None);
+        assert_eq!(info.leading_ws_bytes, LINE_PREFIX_SCAN_CAP_BYTES);
+        assert_eq!(info.leading_ws_units, LINE_PREFIX_SCAN_CAP_BYTES);
+        assert!(
+            info.leading_ws_bytes <= LINE_PREFIX_SCAN_CAP_BYTES,
+            "扫描量必须被上限封顶"
+        );
+
+        // Long 行（=16384B 不算 Extreme）仍精确全扫，不截断。
+        let long = " ".repeat(crate::line_stats::EXTREME_LINE_MIN_BYTES);
+        let lb = Buffer::new(&long);
+        let li = lb.line_prefix_info(0);
+        assert!(!li.truncated);
+        assert!(li.is_blank);
+        assert_eq!(li.leading_ws_bytes, crate::line_stats::EXTREME_LINE_MIN_BYTES);
+
+        // Extreme 行在前缀上限内出现非空白 → 精确返回、不截断。
+        let mut text = " ".repeat(10);
+        text.push('x');
+        text.push_str(&" ".repeat(20_000));
+        let eb = Buffer::new(&text);
+        let ei = eb.line_prefix_info(0);
+        assert!(!ei.truncated);
+        assert!(!ei.is_blank);
+        assert_eq!(ei.leading_ws_bytes, 10);
+        assert_eq!(ei.first_non_ws_byte, Some(10));
+    }
+
+    fn collect_stamps(b: &Buffer) -> Vec<LineStamp> {
+        (0..b.line_count()).map(|r| b.line_stamp(r)).collect()
+    }
+
+    /// 校验 replace_region 类编辑后的行戳 splice 规则：
+    /// prefix `< old_a` 原戳保持；suffix `> old_b` 行号平移 `delta` 后原戳保持；
+    /// 受影响新行 `[old_a, new_b]` 全部为全新代际（且不等同任何旧戳）。
+    fn assert_replace_region_invariants(
+        before: &Buffer,
+        after: &Buffer,
+        old_a: usize,
+        old_b: usize,
+        inserted_at: usize,
+        new_len: usize,
+    ) {
+        let old_stamps = collect_stamps(before);
+        let new_stamps = collect_stamps(after);
+        let delta = after.line_count() as isize - before.line_count() as isize;
+        for r in 0..old_a {
+            assert_eq!(
+                new_stamps[r], old_stamps[r],
+                "prefix row {r} 的行戳必须保留"
+            );
+        }
+        for old_r in (old_b + 1)..before.line_count() {
+            let new_r = (old_r as isize + delta) as usize;
+            assert!(new_r < after.line_count());
+            assert_eq!(
+                new_stamps[new_r], old_stamps[old_r],
+                "suffix 旧行 {old_r} → 新行 {new_r} 的行戳必须保留"
+            );
+        }
+        let new_b = after.line_of_offset((inserted_at + new_len).min(after.len()));
+        assert!(new_b >= old_a);
+        let max_old_gen = old_stamps
+            .iter()
+            .map(|s| s.generation)
+            .max()
+            .unwrap_or(0);
+        for r in old_a..=new_b {
+            assert!(
+                new_stamps[r].generation > max_old_gen,
+                "受影响行 {r} 应分配新代际: {:?} vs old max {max_old_gen}",
+                new_stamps[r]
+            );
+            for s in &old_stamps {
+                assert_ne!(
+                    new_stamps[r], *s,
+                    "受影响行 {r} 不得复用任何旧行戳: {:?}",
+                    new_stamps[r]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn line_stamps_initial_shape_stats_and_out_of_range() {
+        let mut b = Buffer::new("a\nb\nc");
+        assert_eq!(b.line_count(), 3);
+        let stamps = collect_stamps(&b);
+        assert_ne!(stamps[0].generation, 0);
+        assert!(stamps.iter().all(|s| s.generation == stamps[0].generation));
+        assert!(stamps.windows(2).all(|w| w[1].ordinal == w[0].ordinal + 1));
+        assert_eq!(b.line_key(0).doc_id, b.id());
+        assert_eq!(b.line_key(2).stamp, stamps[2]);
+
+        let version = b.version();
+        let shape = DocumentShape::estimate_for_parts(3, 5);
+        b.apply_shape(shape.clone());
+        b.apply_stats_with_shape(5, LineWidthHistogram::new(), shape);
+        assert_eq!(b.version(), version, "apply_shape/apply_stats 不推进版本");
+        assert_eq!(collect_stamps(&b), stamps, "统计更新不改行戳");
+
+        // 越界行返回确定性空戳（generation=0），绝不与真实行戳撞键。
+        let oob = b.line_stamp(99);
+        assert_eq!(oob.generation, 0);
+        assert_eq!(oob, b.line_stamp(99));
+        assert!(stamps.iter().all(|s| *s != oob));
+
+        // 默认空缓冲：1 行（空行），有有效代际；新换 Buffer id 必不同。
+        let d = Buffer::default();
+        assert_eq!(d.line_count(), 1);
+        assert_ne!(d.line_stamp(0).generation, 0);
+        let d2 = Buffer::default();
+        assert_ne!(d.id(), d2.id());
+        assert_ne!(d.line_key(0), d2.line_key(0), "不同文档行键必不同");
+        let _ = version;
+    }
+
+    #[test]
+    fn line_stamps_edit_insert_delete_above_and_below() {
+        let mut b = Buffer::new("L0\nL1\nL2\nL3\nL4");
+        let s0 = collect_stamps(&b);
+        assert_eq!(s0.len(), 5);
+
+        // 编辑中间行 L2（同行替换）：prefix/suffix 戳保留，仅行 2 新代际。
+        let before = b.clone();
+        let e = b.apply_edit(b.line_start(2)..b.line_end(2), "XX");
+        assert_eq!(b.line_text(2), "XX");
+        assert_replace_region_invariants(&before, &b, 2, 2, e.start, e.new_text.len());
+        let s1 = collect_stamps(&b);
+        assert_eq!(s1[0], s0[0]);
+        assert_eq!(s1[1], s0[1]);
+        assert_ne!(s1[2], s0[2]);
+        assert_eq!(s1[3], s0[3]);
+        assert_eq!(s1[4], s0[4]);
+
+        // undo / redo 走 replace_region：仅受影响行新代际，其它行保持当前戳。
+        let before_undo = b.clone();
+        b.undo_edit(&e);
+        assert_eq!(b.line_text(2), "L2");
+        assert_replace_region_invariants(
+            &before_undo,
+            &b,
+            2,
+            2,
+            e.start,
+            e.old_text.len(),
+        );
+        let s2 = collect_stamps(&b);
+        assert_eq!(s2[0], s1[0]);
+        assert_eq!(s2[1], s1[1]);
+        assert_ne!(s2[2], s1[2]);
+        assert_eq!(s2[3], s1[3]);
+        assert_eq!(s2[4], s1[4]);
+
+        let before_redo = b.clone();
+        b.redo_edit(&e);
+        assert_eq!(b.line_text(2), "XX");
+        assert_replace_region_invariants(
+            &before_redo,
+            &b,
+            2,
+            2,
+            e.start,
+            e.new_text.len(),
+        );
+        let s3 = collect_stamps(&b);
+        assert_eq!(s3[0], s2[0]);
+        assert_eq!(s3[1], s2[1]);
+        assert_ne!(s3[2], s2[2]);
+        assert_eq!(s3[3], s2[3]);
+        assert_eq!(s3[4], s2[4]);
+
+        // 行 1 尾插入新行：旧行 0 保留；旧行 2..4 行号 +1 戳保留；行 1/2 新代际。
+        let before = b.clone();
+        let pos = b.line_end(1);
+        assert_eq!(before.line_of_offset(pos), 1);
+        let e2 = b.apply_edit(pos..pos, "\nNEW");
+        assert_eq!(b.line_count(), 6);
+        assert_eq!(b.line_text(1), "L1");
+        assert_eq!(b.line_text(2), "NEW");
+        assert_eq!(b.line_text(3), "XX");
+        assert_replace_region_invariants(&before, &b, 1, 1, e2.start, e2.new_text.len());
+        let s_before = collect_stamps(&before);
+        let s_after = collect_stamps(&b);
+        assert_eq!(s_after[0], s_before[0]);
+        for old_r in 2..5 {
+            assert_eq!(s_after[old_r + 1], s_before[old_r]);
+        }
+        assert_ne!(s_after[1], s_before[1]);
+        assert_ne!(s_after[2], s_before[1]);
+
+        // 删除刚插入的 NEW 行（范围跨行）：prefix 保留；suffix 平移 -1 保留；
+        // 受影响边界行（旧行 2..=3）新代际。
+        let before = b.clone();
+        let del_start = b.line_start(2);
+        let del_end = b.line_start(3);
+        let old_a = before.line_of_offset(del_start);
+        let old_b = before.line_of_offset(del_end);
+        assert_eq!(old_a, 2);
+        assert_eq!(old_b, 3);
+        let e3 = b.apply_edit(del_start..del_end, "");
+        assert_eq!(b.line_count(), 5);
+        assert_eq!(b.line_text(2), "XX");
+        assert_replace_region_invariants(
+            &before,
+            &b,
+            old_a,
+            old_b,
+            e3.start,
+            e3.new_text.len(),
+        );
+        let s_before_del = collect_stamps(&before);
+        let s_after_del = collect_stamps(&b);
+        for r in 0..old_a {
+            assert_eq!(s_after_del[r], s_before_del[r]);
+        }
+        for old_r in (old_b + 1)..before.line_count() {
+            assert_eq!(s_after_del[old_r - 1], s_before_del[old_r]);
+        }
+    }
+
+    #[test]
+    fn line_stamps_multiline_replace_preserves_prefix_and_shifted_suffix() {
+        let mut b = Buffer::new("A\nB\nC\nD\nE\nF");
+        let range = b.line_start(1)..b.line_start(4);
+        let old_a = b.line_of_offset(range.start);
+        let old_b = b.line_of_offset(range.end);
+        let before = b.clone();
+        let old_stamps = collect_stamps(&before);
+        let e = b.apply_edit(range, "X\nY\nZ\nW\n");
+        assert_replace_region_invariants(
+            &before,
+            &b,
+            old_a,
+            old_b,
+            e.start,
+            e.new_text.len(),
+        );
+        assert_eq!(b.line_text(0), "A");
+        assert_eq!(b.line_text(1), "X");
+        assert_eq!(b.line_text(4), "W");
+        // 尾部旧行 F 平移后戳逐位保留。
+        let delta = b.line_count() as isize - before.line_count() as isize;
+        let new_f = (5isize + delta) as usize;
+        assert_eq!(b.line_text(new_f), "F");
+        assert_eq!(b.line_stamp(new_f), old_stamps[5]);
+    }
+
+    #[test]
+    fn line_stamps_append_chunk_partial_and_full_line() {
+        let mut b = Buffer::new("A\nB");
+        let s0 = collect_stamps(&b);
+
+        // 部分行追加："A\nB" + "C" → "A\nBC"：行 0 保留，旧末行 1 新代际。
+        b.append_chunk("C", 0, LineWidthHistogram::new());
+        assert_eq!(b.to_string(), "A\nBC");
+        assert_eq!(b.line_count(), 2);
+        let s1 = collect_stamps(&b);
+        assert_eq!(s1[0], s0[0]);
+        assert!(s1[1].generation > s0[1].generation);
+        assert_ne!(s1[1], s0[1]);
+
+        // 整行追加："A\nBC" + "\nD" → "A\nBC\nD"：行 0 保留；旧末行 1 + 新行 2 新代际。
+        b.append_chunk("\nD", 0, LineWidthHistogram::new());
+        assert_eq!(b.to_string(), "A\nBC\nD");
+        assert_eq!(b.line_count(), 3);
+        let s2 = collect_stamps(&b);
+        assert_eq!(s2[0], s0[0]);
+        assert!(s2[1].generation > s1[0].generation);
+        assert_eq!(s2[1].generation, s2[2].generation);
+        assert_ne!(s2[1], s1[1]);
+        assert_ne!(s2[2], s0[0]);
+
+        // 空块：不改行数/行戳。
+        let s_before_empty = collect_stamps(&b);
+        b.append_chunk("", 0, LineWidthHistogram::new());
+        assert_eq!(collect_stamps(&b), s_before_empty);
+
+        // 旧末行是尾幻影空行："head\n" + "tail\n" → "head\ntail\n"：
+        // 行 0 保留；旧幻影行（行 1）+ 新末行（行 2）新代际。
+        let mut p = Buffer::new("head\n");
+        assert_eq!(p.line_count(), 2);
+        let p0 = collect_stamps(&p);
+        p.append_chunk("tail\n", 0, LineWidthHistogram::new());
+        assert_eq!(p.to_string(), "head\ntail\n");
+        assert_eq!(p.line_count(), 3);
+        let p1 = collect_stamps(&p);
+        assert_eq!(p1[0], p0[0]);
+        assert!(p1[1].generation > p0[1].generation);
+        assert_eq!(p1[1].generation, p1[2].generation);
+        assert_ne!(p1[1], p0[1]);
+        assert_ne!(p1[2], p0[1]);
+
+        // 空文档追加："" → "abc"：原唯一空行被续写 → 新代际。
+        let mut e = Buffer::new("");
+        let e0 = collect_stamps(&e);
+        e.append_chunk("abc", 0, LineWidthHistogram::new());
+        assert_eq!(e.to_string(), "abc");
+        assert_eq!(e.line_count(), 1);
+        assert_ne!(e.line_stamp(0), e0[0]);
+        assert!(e.line_stamp(0).generation > e0[0].generation);
+    }
+
+    #[test]
+    fn line_stamps_replace_text_keep_id_preserves_prefix_only() {
+        let mut b = Buffer::new("a\nb\nc\nd");
+        assert_eq!(b.line_count(), 4);
+        let old = collect_stamps(&b);
+        let id = b.id();
+        let version = b.version();
+
+        // tail_append_row=3（旧末行 d 可能被续写）：保留 < min(3, 3) = 3 行（0,1,2）；
+        // 行 3 起全部新代际。
+        let rope = Rope::from("a\nb\nc\nd\nmore\nlines");
+        let (mx, hist) = compute_line_stats(&rope);
+        b.replace_text_keep_id(rope, mx, hist, 3);
+        assert_eq!(b.id(), id);
+        assert_eq!(b.version(), version + 1);
+        assert_eq!(b.line_count(), 6);
+        let new = collect_stamps(&b);
+        for r in 0..3 {
+            assert_eq!(new[r], old[r], "前缀行 {r} 应保留戳");
+        }
+        let max_old = old.iter().map(|s| s.generation).max().unwrap();
+        for r in 3..6 {
+            assert!(new[r].generation > max_old, "行 {r} 应新代际");
+        }
+        assert_eq!(new[3].generation, new[5].generation);
+
+        // tail_append_row=0：全部行新代际。
+        let mut b0 = Buffer::new("a\nb\nc");
+        let old0 = collect_stamps(&b0);
+        let rope0 = Rope::from("a\nb\nc\nd");
+        let (mx0, hist0) = compute_line_stats(&rope0);
+        b0.replace_text_keep_id(rope0, mx0, hist0, 0);
+        let new0 = collect_stamps(&b0);
+        assert_eq!(new0.len(), 4);
+        let max_old0 = old0.iter().map(|s| s.generation).max().unwrap();
+        assert!(new0.iter().all(|s| s.generation > max_old0));
+
+        // tail_append_row 很大：保留 < min(大, old_count-1)=2 → 行 0,1 保留。
+        let mut bl = Buffer::new("a\nb\nc");
+        let oldl = collect_stamps(&bl);
+        let ropel = Rope::from("a\nb\nc\nd\ne");
+        let (mxl, histl) = compute_line_stats(&ropel);
+        bl.replace_text_keep_id(ropel, mxl, histl, 99);
+        let newl = collect_stamps(&bl);
+        assert_eq!(newl[0], oldl[0]);
+        assert_eq!(newl[1], oldl[1]);
+        assert_ne!(newl[2], oldl[2]);
+        assert!(newl[2].generation > oldl[0].generation);
+
+        // 新行数短于保留前缀：仅保留新行数范围内的前缀，余行移除不 panic。
+        let mut bs = Buffer::new("a\nb\nc\nd");
+        let olds = collect_stamps(&bs);
+        let ropes = Rope::from("a\nb");
+        let (mxs, hists) = compute_line_stats(&ropes);
+        bs.replace_text_keep_id(ropes, mxs, hists, 99);
+        assert_eq!(bs.line_count(), 2);
+        assert_eq!(bs.line_stamp(0), olds[0]);
+        assert_eq!(bs.line_stamp(1), olds[1]);
+    }
+
+    #[test]
+    fn line_stamps_whole_tree_swap_invalidates_all_rows() {
+        let mut b = Buffer::new("a\nb\nc");
+        let old = collect_stamps(&b);
+        let id = b.id();
+        // replace_text_full 即使内容逐位相同也保守换新代际（无编辑元数据）。
+        let _ = b.replace_text_full(Rope::from("a\nb\nc"), 0);
+        assert_eq!(b.id(), id, "整树换装保持文档 id");
+        let new = collect_stamps(&b);
+        assert_eq!(new.len(), 3);
+        let max_old = old.iter().map(|s| s.generation).max().unwrap();
+        for r in 0..3 {
+            assert!(new[r].generation > max_old);
+            assert_ne!(new[r], old[r]);
+        }
+        // restore_rope_snapshot 同样整树换新代际。
+        let old2 = new;
+        b.restore_rope_snapshot(Rope::from("x\ny"));
+        let new2 = collect_stamps(&b);
+        assert_eq!(new2.len(), 2);
+        let max_old2 = old2.iter().map(|s| s.generation).max().unwrap();
+        assert!(new2.iter().all(|s| s.generation > max_old2));
+    }
+
+    #[test]
+    fn line_stamps_randomized_edit_sequence_preserves_only_unaffected_rows() {
+        let mut b = Buffer::new("L00\nL01\nL02\nL03\nL04\nL05\nL06\nL07\nL08\nL09");
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            state
+        };
+        let inserts = [
+            "", "x", "yz", "\n", "a\nb", "a\nb\nc", "\nNEW", "NN", "L", "\n\n", "  ",
+            "q\n\nr",
+        ];
+        for step in 0..80 {
+            let len = b.len();
+            let old_lines: Vec<String> = (0..b.line_count())
+                .map(|r| b.line_text(r).to_string())
+                .collect();
+            let r1 = next();
+            let r2 = next();
+            let start = if len == 0 {
+                0
+            } else {
+                (r1 as usize) % (len + 1)
+            };
+            let end = if len == 0 {
+                0
+            } else {
+                start + ((r2 as usize) % (len - start + 1))
+            };
+            let old_a = b.line_of_offset(start);
+            let old_b = b.line_of_offset(end);
+            let old_before = b.clone();
+            let ins = inserts[(next() as usize) % inserts.len()];
+            let edit = b.apply_edit(start..end, ins);
+            assert_replace_region_invariants(
+                &old_before,
+                &b,
+                old_a,
+                old_b,
+                edit.start,
+                edit.new_text.len(),
+            );
+            let delta = b.line_count() as isize - old_lines.len() as isize;
+            let new_lines: Vec<String> = (0..b.line_count())
+                .map(|r| b.line_text(r).to_string())
+                .collect();
+            // 内容逐字节对比：保留 prefix/suffix 行内容与戳均不变；受影响新行即使内容
+            // 巧合等于旧行，也因新代际不得复用旧戳（由 invariant 助手逐旧戳比对）。
+            for r in 0..old_a {
+                assert_eq!(new_lines[r], old_lines[r], "step {step} prefix row {r} 内容");
+                assert_eq!(b.line_stamp(r), old_before.line_stamp(r));
+            }
+            for old_r in (old_b + 1)..old_lines.len() {
+                let new_r = (old_r as isize + delta) as usize;
+                assert_eq!(
+                    new_lines[new_r], old_lines[old_r],
+                    "step {step} suffix old row {old_r} → new row {new_r} 内容"
+                );
+                assert_eq!(b.line_stamp(new_r), old_before.line_stamp(old_r));
+            }
+            let new_b = b.line_of_offset((edit.start + edit.new_text.len()).min(b.len()));
+            let max_old_gen = collect_stamps(&old_before)
+                .iter()
+                .map(|s| s.generation)
+                .max()
+                .unwrap_or(0);
+            for r in old_a..=new_b {
+                assert!(b.line_stamp(r).generation > max_old_gen);
+                for old_r in 0..old_lines.len() {
+                    if new_lines[r] == old_lines[old_r] {
+                        assert_ne!(
+                            b.line_stamp(r),
+                            old_before.line_stamp(old_r),
+                            "step {step} 受影响行 {r} 内容虽与旧行 {old_r} 相同，戳必须为新代际"
+                        );
+                    }
+                }
+            }
+            // 穿插 undo/redo，验证反向/重放同样只失效受影响行。
+            if step % 7 == 3 {
+                let before_undo = b.clone();
+                let undo_a = b.line_of_offset(edit.inserted_range().start);
+                let undo_b = b.line_of_offset(edit.inserted_range().end);
+                b.undo_edit(&edit);
+                assert_replace_region_invariants(
+                    &before_undo,
+                    &b,
+                    undo_a,
+                    undo_b,
+                    edit.start,
+                    edit.old_text.len(),
+                );
+                let restored: Vec<String> = (0..b.line_count())
+                    .map(|r| b.line_text(r).to_string())
+                    .collect();
+                assert_eq!(restored, old_lines, "step {step} undo 内容应还原");
+
+                let before_redo = b.clone();
+                let redo_a = b.line_of_offset(edit.replaced_range().start);
+                let redo_b = b.line_of_offset(edit.replaced_range().end);
+                b.redo_edit(&edit);
+                assert_replace_region_invariants(
+                    &before_redo,
+                    &b,
+                    redo_a,
+                    redo_b,
+                    edit.replaced_range().start,
+                    edit.new_text.len(),
+                );
+                let redone: Vec<String> = (0..b.line_count())
+                    .map(|r| b.line_text(r).to_string())
+                    .collect();
+                assert_eq!(redone, new_lines, "step {step} redo 内容应重放");
+            }
+        }
+    }
+
+    /// `offset_for_char_column` 的 O(log) ropey 换算与旧逐字符累加语义逐位一致：
+    /// 覆盖多字节字符边界/字符内部列/列越界夹行尾/行号越界夹末行/空缓冲/CRLF 行。
+    #[test]
+    fn offset_for_char_column_matches_char_walk_semantics() {
+        fn reference(b: &Buffer, line: usize, column: usize) -> usize {
+            let line = line.min(b.line_count().saturating_sub(1));
+            let ls = b.line_start(line);
+            let le = b.line_end(line);
+            let mut bytes = 0usize;
+            for (n, ch) in b.text.slice(ls..le).chars().enumerate() {
+                if n >= column {
+                    break;
+                }
+                bytes += ch.len_utf8();
+            }
+            ls + bytes
+        }
+        let texts = [
+            "",
+            "a\nb",
+            "ab中文\n\nxyz\r\nlast",
+            "中文\r\n尾行\n",
+            "😀e\u{301}x\n\t短",
+        ];
+        for text in texts {
+            let b = Buffer::new(text);
+            let lines = b.line_count();
+            for line in 0..lines + 2 {
+                for column in 0..12 {
+                    assert_eq!(
+                        b.offset_for_char_column(line, column),
+                        reference(&b, line, column),
+                        "text={text:?} line={line} column={column}"
+                    );
+                }
+            }
+            // 巨大越界列：夹到末行行尾，不 panic。
+            let huge = b.offset_for_char_column(usize::MAX, usize::MAX);
+            assert_eq!(huge, reference(&b, usize::MAX, usize::MAX), "巨大越界列");
+        }
+        // 空文档/越界行：行首 0。
+        let e = Buffer::default();
+        assert_eq!(e.offset_for_char_column(0, 0), 0);
+        assert_eq!(e.offset_for_char_column(0, 99), 0);
+        assert_eq!(e.offset_for_char_column(99, 99), 0);
     }
 }
 

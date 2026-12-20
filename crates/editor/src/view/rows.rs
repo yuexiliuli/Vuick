@@ -7,13 +7,139 @@
 
 use super::{merge_highlights, render};
 
-use std::{borrow::Cow, ops::Range, rc::Rc};
+use std::{ops::Range, rc::Rc};
 
-use gpui::{HighlightStyle, Hsla, SharedString, Window, px};
+use gpui::{Context, HighlightStyle, Hsla, SharedString, Window, px};
 
 use super::{
-    CodeEditor, HL_FILL_BUDGET_ROWS, HL_LOOKBACK_LINES, HlFill, RowContent, RowData, WordHlMode,
+    CodeEditor, HL_FILL_BUDGET_BYTES, HL_FILL_BUDGET_ROWS, HL_LOOKBACK_LINES, HlFill, LineStyle,
+    RowContent, RowData, StickyHlKey, StyleLineKey, StyleLineStore, StyleRuns, StyleWindow,
+    WordHlMode, bracket_chars_range, effective_bracket_rev, empty_style_runs,
 };
+use crate::editor::Buffer;
+use crate::editor::fold::BracketChar;
+use crate::editor::highlight::Highlighter;
+use crate::editor::line_stats::{LineClass, LinePolicy};
+use crate::editor::markdown::MarkdownDecor;
+
+/// syntect `(Range, Hsla)` runs → 仅色 `HighlightStyle`（每行仅存储未命中时转换一次）。
+fn convert_syntect_runs(runs: &[(Range<usize>, Hsla)]) -> Vec<(Range<usize>, HighlightStyle)> {
+    runs.iter()
+        .map(|(r, c)| {
+            (
+                r.clone(),
+                HighlightStyle {
+                    color: Some(*c),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect()
+}
+
+/// 把 syntect 窗口切片按行解析成不可变样式并放入 `out`（对齐 `out.lo_l`）。
+/// 命中 [`StyleLineStore`] 直接复用 `Rc`（不转换/不克隆）；未命中才转换并按需做括号覆色。
+#[allow(clippy::too_many_arguments)]
+fn resolve_syntect_slice_into(
+    out: &mut StyleWindow,
+    buffer: &Buffer,
+    store: &mut StyleLineStore,
+    slice_lo: usize,
+    raw_slice: &[Vec<(Range<usize>, Hsla)>],
+    revs: &[u64],
+    bracket_chars: &[BracketChar],
+    palette: &[Hsla; 3],
+    bracket_rev: u64,
+    global_rev: u64,
+) {
+    for (i, (runs, &rev)) in raw_slice.iter().zip(revs.iter()).enumerate() {
+        let logical = slice_lo + i;
+        let Some(idx) = logical.checked_sub(out.lo_l) else {
+            continue;
+        };
+        if idx >= out.lines.len() {
+            continue;
+        }
+        let chars_range = bracket_chars_range(bracket_chars, logical);
+        let chars = &bracket_chars[chars_range];
+        let key = StyleLineKey {
+            line: buffer.line_key(logical),
+            base_rev: rev,
+            bracket_rev: effective_bracket_rev(chars, bracket_rev),
+            theme_rev: global_rev,
+        };
+        let style_runs = store.get_or_build(key, chars, palette, || convert_syntect_runs(runs));
+        out.lines[idx] = Some(LineStyle {
+            key,
+            runs: style_runs,
+        });
+    }
+}
+
+/// markdown 单行样式修订：`resolved runs + 样式来源` 的确定性哈希。
+///
+/// Markdown 滤镜的 `style_epoch` 是全局修订（任意窗口重扫/滚动即推进），拿它当所有行
+/// 的 `base_rev` 会让重叠可见行在每次滚动重扫时全部换键 → `StyleLineStore`/`RowCache`
+/// 整窗失效。改为按「该行解析后的样式段内容 + 样式来源（全局样式修订，随主题/明暗/
+/// 语言变化）」哈希：内容未变的行跨重扫/滚动保持同一修订（复用），编辑/换主题/改
+/// 内容的行哈希变化（失配重算）。
+fn md_runs_style_rev(runs: &[(Range<usize>, HighlightStyle)], source: u64) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    source.hash(&mut hasher);
+    runs.len().hash(&mut hasher);
+    for (range, style) in runs {
+        range.start.hash(&mut hasher);
+        range.end.hash(&mut hasher);
+        style.hash(&mut hasher);
+    }
+    // 0 留作无样式/占位哨兵值，避免与合法修订值混淆。
+    let rev = hasher.finish();
+    if rev == 0 { 1 } else { rev }
+}
+
+/// 把 markdown 滤镜窗口切片按行解析成不可变样式并放入 `out`（对齐 `out.lo_l`）。
+/// 每行 `base_rev` = 该行 resolved runs 的稳定哈希（见 [`md_runs_style_rev`]），
+/// 重叠行跨重扫/滚动保持同一 `StyleLineKey`。
+#[allow(clippy::too_many_arguments)]
+fn resolve_md_slice_into(
+    out: &mut StyleWindow,
+    buffer: &Buffer,
+    store: &mut StyleLineStore,
+    slice_lo: usize,
+    raw_slice: &[Vec<(Range<usize>, HighlightStyle)>],
+    bracket_chars: &[BracketChar],
+    palette: &[Hsla; 3],
+    bracket_rev: u64,
+    global_rev: u64,
+) {
+    for (i, raw) in raw_slice.iter().enumerate() {
+        let logical = slice_lo + i;
+        let Some(idx) = logical.checked_sub(out.lo_l) else {
+            continue;
+        };
+        if idx >= out.lines.len() {
+            continue;
+        }
+        let chars_range = bracket_chars_range(bracket_chars, logical);
+        let chars = &bracket_chars[chars_range];
+        let key = StyleLineKey {
+            line: buffer.line_key(logical),
+            base_rev: md_runs_style_rev(raw, global_rev),
+            bracket_rev: effective_bracket_rev(chars, bracket_rev),
+            theme_rev: global_rev,
+        };
+        let style_runs = store.get_or_build(key, chars, palette, || raw.clone());
+        out.lines[idx] = Some(LineStyle {
+            key,
+            runs: style_runs,
+        });
+    }
+}
+
+/// 同词高亮行级 memo 条目上限（按逻辑行计）：同 pin/版本滚动时重叠可见行命中复用，
+/// 越过上限清零重来，保证长时间滚动内存有界（一屏可见行远小于此值）。
+const WORD_HL_MEMO_CAP: usize = 512;
 
 /// 可见逻辑行即时扫：对**一行文本**找出其中与 `word` 逐字节相同（等长 + 逐字节相等）的
 /// 全部**整词 run**（升序、非重叠，行内相对字节）。词界复用 `movement::is_word_char` 词
@@ -121,6 +247,20 @@ impl CodeEditor {
             .collect()
     }
 
+    /// 测试：走真实 `build_rows` 路径，返回窗口内每行折叠指示器 x（`Some(x)` = 折叠首行）。
+    #[cfg(test)]
+    pub(crate) fn test_build_rows_folded(
+        &mut self,
+        window: &mut Window,
+        lo: usize,
+        hi: usize,
+    ) -> Vec<Option<f32>> {
+        self.build_rows(window, lo, hi, lo, false, false)
+            .into_iter()
+            .map(|rd| rd.folded)
+            .collect()
+    }
+
     /// 测试：直接调 `build_rows` 前先预热高亮缓存（仅非 Markdown 的 syntect 路径需要）。
     /// 首屏（方案 A）虽已同步上色，但**滚动大缺口**帧仍走「延后上色」且在 `build_rows`
     /// 里 `request_animation_frame`（只能在真实帧内调用）——测试在帧外直调 build_rows 会
@@ -130,11 +270,14 @@ impl CodeEditor {
     /// `scan_window`，不经过该延后分支，无需预热。
     #[cfg(test)]
     fn test_warm_highlight(&mut self, lo: usize, hi: usize) {
-        if self.md_mode {
+        // Long 行窗口走背景路径（不得在测试/UI 同步调用主高亮器解析 Long 行）。
+        if self.md_mode || self.window_needs_background_long_hl(lo, hi) {
             return;
         }
         self.highlighter.set_dirty(self.hl_dirty.take());
-        let _ = self.highlighter.accept_deferred(lo, hi, HL_LOOKBACK_LINES);
+        let _ = self
+            .highlighter
+            .accept_deferred(&self.buffer, lo, hi, HL_LOOKBACK_LINES);
         let _ = self.highlighter.settle_pending(&self.buffer);
         let _ = self
             .highlighter
@@ -146,6 +289,25 @@ impl CodeEditor {
     #[cfg(test)]
     pub(crate) fn test_row_cache(&self) -> (usize, usize) {
         self.row_cache.stats()
+    }
+
+
+    /// 测试：行样式存储统计 `(命中, 基样式转换次数, 括号覆色合并次数)`。
+    #[cfg(test)]
+    pub(crate) fn test_style_store_stats(&self) -> (usize, usize, usize) {
+        self.style_store.stats()
+    }
+
+    /// 测试：RowCache 整向量样式比较次数（改修订键控后应恒 0）。
+    #[cfg(test)]
+    pub(crate) fn test_row_cache_vector_compares(&self) -> usize {
+        self.row_cache.vector_compares()
+    }
+
+    /// 测试：当前全局/括号样式修订 `(global_style_rev, bracket_style_rev)`。
+    #[cfg(test)]
+    pub(crate) fn test_style_revs(&self) -> (u64, u64) {
+        (self.global_style_rev, self.bracket_style_rev)
     }
 
     /// 测试：当前语法高亮「分片补色」进度快照 `(窗口(lo_l,hi_l), 可见顶, 游标)`。
@@ -181,24 +343,21 @@ impl CodeEditor {
         }
         let byte_col = head - line_start;
         Some(
-            self.row_layout(window, row)
-                .map(|layout| layout.x_for_index(byte_col).as_f32())
+            self.row_x_for_byte(window, row, byte_col)
                 .unwrap_or_else(|| byte_col as f32 * self.char_width.as_f32().max(1.)),
         )
     }
 
     /// 折叠首行指示：按帧状态现叠（折叠动作不失效内容缓存）。`Some(x)` = 折叠首行的
     /// 「…」指示器 x（= 行文本整形宽；独立元素渲染，不进 StyledText，不污染行内测量）。
+    /// Normal 行走 `row_layout().width()` 精确路径；Long/Extreme 行走
+    /// `RowCumWidths::total_width`（惰性索引，不整行 shape/不物化整行）。
     fn row_folded(&self, window: &mut Window, row: usize) -> Option<f32> {
         if self.folds.fold_starting_at(row).is_some() {
-            Some(
-                self.row_layout(window, row)
-                    .map(|layout| layout.width().as_f32())
-                    .unwrap_or_else(|| {
-                        self.buffer.line_text(row).chars().count() as f32
-                            * self.char_width.as_f32().max(1.)
-                    }),
-            )
+            Some(self.row_total_width(window, row).unwrap_or_else(|| {
+                // 兜底 O(1)：按行字节长 × 格宽估算（不 `chars().count()` 扫整行）。
+                self.buffer.line_len(row) as f32 * self.char_width.as_f32().max(1.)
+            }))
         } else {
             None
         }
@@ -215,8 +374,16 @@ impl CodeEditor {
         if !self.metrics_ready || self.font_size.as_f32() <= 0. || self.wrap_width_px <= 0. {
             return None;
         }
-        let version = self.buffer.version();
-        let key = (version, logical, self.wrap_width_px.to_bits());
+        let line_len = self.buffer.line_len(logical);
+        if line_len == 0 {
+            return None;
+        }
+        // Extreme 行：软折行策略为「单条横向视觉行」——不 shape 整行，返回 None 由
+        // 调用方按既有水平几何/窗口化路径兜底（见 `build_rows_wrapped` 极长行分支）。
+        if LinePolicy::wrap_single_row(LinePolicy::class_of(line_len)) {
+            return None;
+        }
+        let key = (self.buffer.line_key(logical), self.wrap_width_px.to_bits());
         if let Some(v) = self.wrap_cache.get(key) {
             return Some(v);
         }
@@ -232,6 +399,9 @@ impl CodeEditor {
             underline: None,
             strikethrough: None,
         };
+        #[cfg(test)]
+        self.wrap_shape_requests
+            .set(self.wrap_shape_requests.get() + 1);
         let wrapped = window
             .text_system()
             .shape_text(
@@ -303,10 +473,15 @@ impl CodeEditor {
     /// 改型（2026-12-07 用户性能裁定）：**无全文扫描**。数据来源 = 「本行即时扫」，不再是
     /// 「全文缓存 ranges → 行切片」——每帧 O(可见逻辑行字节总和)、与文档规模无关。按**逻辑
     /// 行**扫而非 wrap 视觉段：折行若把词劈成两半，段内扫描会把这个词错判（丢匹配）；整行
-    /// 先扫、再按段窗口切，跨段词不丢。行级 memo `WordHlPin::line_matches` 键
-    /// `(buffer.version, row)`，**每帧 `build_rows` 开头清空**：同一逻辑行本帧多个 wrap 段
-    /// 只扫一次（第 2+ 段命中）；pin 换词 = 新 pin 新 memo，编辑 = version+1 失配。
-    /// 无 pin → 空数组（None 快返，零开销，无每帧多余行查询）。
+    /// 先扫、再按段窗口切，跨段词不丢。行级 memo `WordHlPin::line_matches` 键 `LineKey`
+    /// 且**跨帧保留**（同 pin 重叠可见行直接命中，不再每帧重扫）；pin 换词/清除 = 整枚
+    /// pin 换新/丢弃（memo 随 pin 清零）、编辑只使受影响行键失配（未受影响行 memo 保留
+    /// 命中）；容量到顶清零防滚动无限累积。无 pin → 空数组（None 快返，零开销，无每帧
+    /// 多余行查询）。
+    ///
+    /// 超长行（Extreme）残余：首帧仍按整行扫一次（行内 `scan_line_word_runs`），之后跨帧
+    /// 命中 memo；本切片未引入「按横向可视窗只扫可见字节」的窗口化词扫（留待布局/命中
+    /// 批量重写批次），残余成本 = 每次版本/行/词变化的首次整行扫。
     pub(crate) fn row_word_layers(
         &mut self,
         row: usize,
@@ -324,10 +499,10 @@ impl CodeEditor {
         let Some(wh) = self.word_hl.as_mut() else {
             return Vec::new();
         };
-        // 行级即时扫 memo：本行该词的整词 run（行内相对字节）。命中 = 同 (version, row)
-        // 本帧已被扫过（wrap 多段 / 滚动帧复用）→ 浅复用；未命中 = 现扫一次并写回。
-        let version = self.buffer.version();
-        let key = (version, row);
+        // 行级即时扫 memo：本行该词的整词 run（行内相对字节）。命中 = 同 LineKey 已被
+        // 扫过（同帧多段 / 跨帧滚动 / 其它行编辑后本行戳不变复用）→ 浅复用；未命中 =
+        // 现扫一次并写回。
+        let key = self.buffer.line_key(row);
         let matches: Rc<Vec<Range<usize>>> = match wh.line_matches.get(&key) {
             Some(m) => {
                 #[cfg(test)]
@@ -335,8 +510,13 @@ impl CodeEditor {
                 m.clone()
             }
             None => {
-                let line_text = self.buffer.line_text(row);
-                let runs = Rc::new(scan_line_word_runs(line_text.as_ref(), wh.word.as_ref()));
+                if wh.line_matches.len() >= WORD_HL_MEMO_CAP {
+                    wh.line_matches.clear();
+                }
+                // `line_view`：单 chunk 行零拷贝借用（避免每行 `line_text` 的 to_string 分配）；
+                // 跨 chunk 长行才回落 owned（Extreme 首扫残余见本函数文档）。
+                let line = self.buffer.line_view(row);
+                let runs = Rc::new(scan_line_word_runs(line.as_ref(), wh.word.as_ref()));
                 wh.line_matches.insert(key, runs.clone());
                 runs
             }
@@ -365,8 +545,12 @@ impl CodeEditor {
             let base_c = self.word_hl_click_peer_bg;
             let slice_c = self.word_hl_click_bg;
             let mut layers: Vec<(Range<usize>, Hsla)> = Vec::new();
-            for r in matches.iter() {
+            let first = matches.partition_point(|r| r.end <= rel_start);
+            for r in matches[first..].iter() {
                 // 行/段窗口裁剪（行内相对 → 窗口相对），与坍缩分支同一口径。
+                if r.start >= rel_end {
+                    break;
+                }
                 let s0 = r.start.max(rel_start);
                 let e0 = r.end.min(rel_end);
                 if e0 <= s0 {
@@ -398,8 +582,12 @@ impl CodeEditor {
             return layers;
         }
         let mut layers: Vec<(Range<usize>, Hsla)> = Vec::new();
-        for r in matches.iter() {
+        let first = matches.partition_point(|r| r.end <= rel_start);
+        for r in matches[first..].iter() {
             // 段/行窗口裁剪（行内相对 → 窗口相对）。
+            if r.start >= rel_end {
+                break;
+            }
             let s = r.start.max(rel_start);
             let e = r.end.min(rel_end);
             if e <= s {
@@ -503,20 +691,60 @@ impl CodeEditor {
         show_caret: bool,
         focused: bool,
     ) -> Vec<RowData> {
+        self.build_rows_impl(window, lo, hi, vis_top, show_caret, focused, None)
+    }
+
+    /// 渲染路径（持有 `Context`）：Long 行窗口需要时在此调度后台高亮任务。
+    pub(super) fn build_rows_with_cx(
+        &mut self,
+        window: &mut Window,
+        lo: usize,
+        hi: usize,
+        vis_top: usize,
+        show_caret: bool,
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<RowData> {
+        self.build_rows_impl(window, lo, hi, vis_top, show_caret, focused, Some(cx))
+    }
+
+    fn build_rows_impl(
+        &mut self,
+        window: &mut Window,
+        lo: usize,
+        hi: usize,
+        vis_top: usize,
+        show_caret: bool,
+        focused: bool,
+        cx: Option<&mut Context<Self>>,
+    ) -> Vec<RowData> {
         if self.row_count == 0 {
             return Vec::new();
         }
-        // 同词高亮行级 memo 每帧开头清空：内存封顶「一帧可见行」条；wrap 多段在本帧内
-        // 复用同一逻辑行的现扫结果（第 1 段扫、第 2+ 段命中），跨帧滚动各行仍逐行现扫
-        // ——仍在 O(可见字节)/帧 预算内（见 `WordHlPin::line_matches` 注释）。
-        if let Some(wh) = &mut self.word_hl {
-            wh.line_matches.clear();
-        }
+        // 同词高亮行级 memo 跨帧保留（见 `WordHlPin::line_matches`）：不再每帧开头清空，
+        // 同 pin 重叠可见行按 `LineKey` 直接命中（编辑仅使受影响行键失配）；pin 换词/清除
+        // 随整枚 pin 换代，容量封顶在写入侧。
         if self.wrap {
-            self.build_rows_wrapped(window, lo, hi, vis_top, show_caret, focused)
+            self.build_rows_wrapped(window, lo, hi, vis_top, show_caret, focused, cx)
         } else {
-            self.build_rows_legacy(window, lo, hi, vis_top, show_caret, focused)
+            self.build_rows_legacy(window, lo, hi, vis_top, show_caret, focused, cx)
         }
+    }
+
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn test_build_rows_snapshot_with_cx(
+        &mut self,
+        window: &mut Window,
+        lo: usize,
+        hi: usize,
+        cx: &mut Context<Self>,
+    ) -> Vec<(String, Vec<(Range<usize>, HighlightStyle)>)> {
+        self.test_warm_highlight(lo, hi);
+        self.build_rows_impl(window, lo, hi, lo, false, false, Some(cx))
+            .into_iter()
+            .map(|rd| (rd.content.text.to_string(), rd.highlights().to_vec()))
+            .collect()
     }
 
     /// wrap=true：行数据窗口（`[lo, hi]`，**段**空间；A1 B3 + D8a）。每段 →
@@ -539,6 +767,7 @@ impl CodeEditor {
         vis_top_seg: usize,
         show_caret: bool,
         focused: bool,
+        cx: Option<&mut Context<Self>>,
     ) -> Vec<RowData> {
         let vtotal = self.folds.visual_line_count().max(1);
         if vtotal == 0 {
@@ -557,7 +786,8 @@ impl CodeEditor {
         let vis_top_l = self.folds.logical_row(vis_top_vis.min(vtotal - 1));
         let _t_br = crate::prof::begin();
         // 整窗一次批量解析（与 legacy 同源，见 `highlight_window_batch`）。
-        let (hl_lines, _colored_range) = self.highlight_window_batch(window, lo_l, hi_l, vis_top_l);
+        let (hl_window, _colored_range) =
+            self.highlight_window_batch(window, lo_l, hi_l, vis_top_l, cx);
         let version = self.buffer.version();
         let head = self.selection.head();
         let head_selection_collapsed = self.selection.is_collapsed();
@@ -570,6 +800,77 @@ impl CodeEditor {
                 break;
             }
             let logical = self.folds.logical_row(vis);
+            let line_len = self.buffer.line_len(logical);
+            // Extreme 行单行横向策略：恒 1 段，走 legacy 同款「整行文本 + 横向窗口化」
+            // 渲染/几何路径（不 shape 整行、不按段复制行文本；RowContent 经行缓存复用）。
+            if LinePolicy::wrap_single_row(LinePolicy::class_of(line_len)) {
+                self.wrap_index.set_segment_count(vis, 1);
+                let first_si = if vis == start_vis { start_seg_i } else { 0 };
+                if first_si > 0 || out.len() >= target {
+                    continue;
+                }
+                // 静态内容层（与 legacy 同源，RowCache 复用；命中零分配零合并）。
+                let content = match hl_window.get(logical) {
+                    Some(line_style) => match self.row_cache.probe(line_style.key) {
+                        Some(c) => c,
+                        None => {
+                            let c = Rc::new(RowContent::materialize(
+                                &self.buffer,
+                                logical,
+                                line_style.runs.clone(),
+                            ));
+                            self.row_cache.put(line_style.key, c.clone());
+                            c
+                        }
+                    },
+                    None => Rc::new(RowContent::materialize(
+                        &self.buffer,
+                        logical,
+                        empty_style_runs(),
+                    )),
+                };
+                // 选区/同词/find 动态合并层（整行口径，与 legacy 一致）。
+                let mut hl_override = self.row_highlight_override(logical, &content);
+                if self.find.is_active(version) {
+                    let ov = self.find_row_overlays(logical);
+                    if !ov.is_empty() {
+                        let base: &[(Range<usize>, HighlightStyle)] =
+                            hl_override.as_deref().unwrap_or(&content.highlights);
+                        hl_override = Some(render::merge_multi_highlights(base, &ov));
+                    }
+                }
+                // 深横滚快道宽度索引：走渲染门控（hscroll<=0 不取/不建；已缓存复用；
+                // 浅滚不建；深滚在行长上限内才建），不在此同步物化整行索引。
+                let widths = self.row_widths_for_render(window, logical);
+                // 单行横向内容宽：有索引用精确总宽；无索引（hscroll=0 / 未缓存 /
+                // 超长行超上限）用 O(1) 估算（整篇最宽行单位 × 格宽）保留 wrap 模式
+                // 下 Extreme 行的横向可滚量程，不扫整行/不建索引。
+                let total_w = match widths.as_ref() {
+                    Some(w) => w.total_width(),
+                    None => {
+                        self.buffer.max_line_units() as f32
+                            * self.char_width.as_f32().max(1.)
+                    }
+                };
+                if total_w > self.wrap_overflow_px {
+                    self.wrap_overflow_px = total_w;
+                }
+                let line_start = self.buffer.line_start(logical);
+                let line_end = self.buffer.line_end(logical);
+                let active = focused
+                    && head_selection_collapsed
+                    && head >= line_start
+                    && head <= line_end;
+                out.push(RowData {
+                    highlight_override: hl_override,
+                    caret: self.row_caret(window, logical, show_caret),
+                    folded: self.row_folded(window, logical),
+                    active,
+                    content,
+                    widths,
+                });
+                continue;
+            }
             let wl = self.wrap_row_layout(window, logical);
             let seg_count = wl
                 .as_deref()
@@ -597,24 +898,9 @@ impl CodeEditor {
                     }
                 }
             }
-            // 高亮样式（syntect / md 滤镜 / 括号字符覆色）取逻辑行 runs，同 legacy 口径。
-            let base_styles: &[(Range<usize>, HighlightStyle)] = logical
-                .checked_sub(lo_l)
-                .and_then(|i| hl_lines.get(i))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let styles: Cow<[(Range<usize>, HighlightStyle)]> = {
-                let chars = self.bracket_chars_on_line(logical);
-                if chars.is_empty() {
-                    Cow::Borrowed(base_styles)
-                } else {
-                    Cow::Owned(render::merge_color_overrides(
-                        base_styles,
-                        &self.bracket_char_depths[chars],
-                        &self.bracket_guide_palette,
-                    ))
-                }
-            };
+            // 高亮样式（syntect / md 滤镜 / 括号字符覆色）取逻辑行不可变 runs（存储已含
+            // 括号覆色；命中直接借用 `Rc`，无转换/无合并/无克隆），同 legacy 口径。
+            let styles: &[(Range<usize>, HighlightStyle)] = hl_window.runs(logical);
             // 首行可能从行中某段开始（`start_seg_i`）。
             let first_si = if vis == start_vis { start_seg_i } else { 0 };
             for (seg_i, seg) in ranges.iter().enumerate().skip(first_si) {
@@ -629,12 +915,12 @@ impl CodeEditor {
                 } else {
                     SharedString::from(&line_text[seg.clone()])
                 };
-                let seg_hl_styles = render::shift_highlights(&styles, seg.start, seg.len());
+                let seg_hl_styles = render::shift_highlights(styles, seg.start, seg.len());
                 let seg_highlights =
                     render::merge_highlights(&seg_hl_styles, None, Hsla::default(), &[]);
                 let seg_content = Rc::new(RowContent {
                     text: seg_text,
-                    hl_styles: seg_hl_styles,
+                    hl_styles: Rc::new(seg_hl_styles),
                     highlights: seg_highlights,
                 });
                 // 选区动态合并（段内：与 `[seg.start, seg.end)` 交，再平移段内；P2 全量）。
@@ -688,6 +974,7 @@ impl CodeEditor {
         vis_top: usize,
         show_caret: bool,
         focused: bool,
+        cx: Option<&mut Context<Self>>,
     ) -> Vec<RowData> {
         if self.row_count == 0 {
             return Vec::new();
@@ -713,9 +1000,9 @@ impl CodeEditor {
         // `colored_range`：本帧**有真颜色**的逻辑行区间（`None` = 占位空样式帧）。
         // 行缓存写入口径按它逐行判定：真色行走缓存 probe/write；占位空色行
         // **不入缓存**（否则把空色冻结进缓存 → 颜色永久缺失）。
-        let (hl_lines, colored_range) = self.highlight_window_batch(window, lo_l, hi_l, vis_top_l);
+        let (hl_window, _colored_range) =
+            self.highlight_window_batch(window, lo_l, hi_l, vis_top_l, cx);
         // 输出按**视觉行**对齐（第 0 项 = 视觉 `lo` 行）：每个视觉行映射一个逻辑行。
-        let version = self.buffer.version();
         // 光标所在行判定（selection head 落行内即高亮）：与 `row_caret` 的头部窗口
         // 判定同源口径，但取 head 一次性快照、不受光标闪烁影响（稳定持焦高亮）。
         // **选区坍缩守卫**：存在非坍缩选区（文字被选中）时不高亮整行——只高亮选中
@@ -727,62 +1014,33 @@ impl CodeEditor {
         let mut out: Vec<RowData> = Vec::with_capacity(hi - lo + 1);
         for v in lo..=hi {
             let logical = self.folds.logical_row(v);
-            // 防御：`logical - lo_l` 在折叠映射异常时可能下溢（logical < lo_l → usize
-            // 下溢）或上溢（logical > hi_l → idx ≥ hl_lines.len() 越界索引 panic）；
-            // 对齐 `fill_place` 的双侧守卫（checked_sub + idx < len）——正常单调映射下
-            // 恒等于 lo_l 行槽位索引（逻辑行 ≡ lo_l 时取 0），映射不一致时以空样式兜底
-            // （不崩、此行不高亮），不改行内容。
-            let base_styles: &[(Range<usize>, HighlightStyle)] = logical
-                .checked_sub(lo_l)
-                .and_then(|i| hl_lines.get(i))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            // 括号字符前景注入：本行有括号字符 → 对 `col..col+1` span 覆
-            // `bracket_guide_palette[depth % 3]`（与引导线同色池）；无 → 原样 Borrowed
-            // 零分配。覆色后的 styles 即行缓存 `hl_styles`（probe 逐位比对自洽：缓存键
-            // 只含 version+行号，括号表随后台扫描落地变化 → 与新鲜覆色比对 miss → 重物化，
-            // 正确性由比对兜底，不额外失效）。
-            let styles: Cow<[(Range<usize>, HighlightStyle)]> = {
-                let chars = self.bracket_chars_on_line(logical);
-                if chars.is_empty() {
-                    Cow::Borrowed(base_styles)
-                } else {
-                    Cow::Owned(render::merge_color_overrides(
-                        base_styles,
-                        &self.bracket_char_depths[chars],
-                        &self.bracket_guide_palette,
-                    ))
-                }
-            };
             let active = focused
                 && head_selection_collapsed
                 && head >= self.buffer.line_start(logical)
                 && head <= self.buffer.line_end(logical);
-            // 静态内容层（M5-B2-3 行级缓存）：命中缓存（键 + 本帧新鲜 runs 逐位比对）
-            // → `Rc` 浅复用；未命中 → 物化新进窗口的行并入缓存。分片补色帧里只有
-            // 「本帧真颜色区间」内的行走缓存 probe/write；占位空色行**不入缓存**，
-            // 直接物化（否则把空色冻结进缓存 → 颜色永久缺失）。内容只取决于
-            // `(buffer.version(), 逻辑行)`，折叠/选区/光标是下面动态层，不影响命中。
-            let cacheable = colored_range.is_some_and(|(cf, ch)| logical >= cf && logical <= ch);
-            let content = if cacheable {
-                match self.row_cache.probe(version, logical, styles.as_ref()) {
+            // 静态内容层（行级缓存）：`hl_window` 只为「本帧真颜色/opaque 行」产出样式
+            // 条目（含括号覆色，已按行键 + 样式修订缓存）；占位空色行 `None` 不入缓存
+            // （否则把空色冻结进缓存 → 颜色永久缺失），按空样式现物化。
+            // 命中 `RowCache`（键含行键 + 样式修订）→ `Rc` 浅复用（O(1) 查键，不逐位
+            // 比较样式向量）；未命中 → 物化新进窗口的行入缓存。
+            let content = match hl_window.get(logical) {
+                Some(line_style) => match self.row_cache.probe(line_style.key) {
                     Some(c) => c,
                     None => {
                         let c = Rc::new(RowContent::materialize(
                             &self.buffer,
                             logical,
-                            styles.as_ref(),
+                            line_style.runs.clone(),
                         ));
-                        self.row_cache.put(version, logical, c.clone());
+                        self.row_cache.put(line_style.key, c.clone());
                         c
                     }
-                }
-            } else {
-                Rc::new(RowContent::materialize(
+                },
+                None => Rc::new(RowContent::materialize(
                     &self.buffer,
                     logical,
-                    styles.as_ref(),
-                ))
+                    empty_style_runs(),
+                )),
             };
             // 选区合并层 + 查找高亮层：选区动态合并（`row_highlight_override`）之上再叠
             // find 匹配底色（当前命中/其余匹配）。find 已关闭或无本行命中 → 不分配。
@@ -795,20 +1053,10 @@ impl CodeEditor {
                     hl_override = Some(render::merge_multi_highlights(base, &ov));
                 }
             }
-            // 深横滚快道的宽度索引：已横滚 + 超长行才建/取（停行首 / 短行 None →
-            // `styled_row_text` 走逐字扫描，语义不变；索引跨帧缓存于 `RowWidthCache`）。
-            let widths = (self.hscroll_px() > 0.)
-                .then(|| {
-                    self.row_width_cache.get_or_build(
-                        version,
-                        logical,
-                        content.text.as_ref(),
-                        window,
-                        &self.mono,
-                        self.font_size,
-                    )
-                })
-                .flatten();
+            // 深横滚快道的宽度索引：已缓存索引始终复用；未缓存时仅在 hscroll 超过
+            // 前缀扫描阈值（`LONG_LINE_WIDTH_INDEX_MIN_HSCROLL_UNITS`）才建/取——
+            // 小幅横移交给 `styled_row_text` 的有界前缀扫描，避免同步物化整行索引。
+            let widths = self.row_widths_for_render(window, logical);
             out.push(RowData {
                 highlight_override: hl_override,
                 caret: self.row_caret(window, logical, show_caret),
@@ -822,28 +1070,112 @@ impl CodeEditor {
         out
     }
 
-    /// 整窗一次批量解析高亮/滤镜行（runs 对齐 `[lo_l, hi_l]`，第 0 项 = `lo_l` 行）。
+    /// 把已落地的背景 Long 行结果解析为窗口样式（对齐 `[lo_l, hi_l]`）。
+    /// 返回 `(StyleWindow, 是否整窗由单一解析原点覆盖)`：整窗必须全部行命中同一
+    /// `origin` 且行键有效才渲染（避免不同解析原点行混排）；否则整窗留 `None` 占位
+    /// （不写 `RowCache`）并调度新后台请求。已覆盖行经 `StyleLineStore` 按高明修订键
+    /// 缓存/reuse。
+    fn resolve_long_hl_window(&mut self, lo_l: usize, hi_l: usize) -> (StyleWindow, bool) {
+        self.sync_long_hl_context();
+        let mut out = StyleWindow::new(lo_l, hi_l);
+        if lo_l > hi_l {
+            return (out, true);
+        }
+        // 整窗同源校验：缺行/行键失效/跨 origin 均视为未覆盖（整窗占位）。
+        let mut window_origin: Option<u64> = None;
+        {
+            let rows = &self.long_hl.rows;
+            let buffer = &self.buffer;
+            for logical in lo_l..=hi_l {
+                let Some(entry) = rows.get(&logical) else {
+                    return (out, false);
+                };
+                if entry.line_key != buffer.line_key(logical) {
+                    return (out, false);
+                }
+                match window_origin {
+                    None => window_origin = Some(entry.origin),
+                    Some(origin) if origin != entry.origin => return (out, false),
+                    Some(_) => {}
+                }
+            }
+        }
+        let Some(_window_origin) = window_origin else {
+            return (out, false);
+        };
+        let rows = &self.long_hl.rows;
+        let buffer = &self.buffer;
+        let store = &mut self.style_store;
+        let bracket_chars = &self.bracket_char_depths;
+        let palette = &self.bracket_guide_palette;
+        let bracket_rev = self.bracket_style_rev;
+        let global_rev = self.global_style_rev;
+        for logical in lo_l..=hi_l {
+            let Some(entry) = rows.get(&logical) else {
+                continue;
+            };
+            let line_key = buffer.line_key(logical);
+            let chars_range = bracket_chars_range(bracket_chars, logical);
+            let chars = &bracket_chars[chars_range];
+            let key = StyleLineKey {
+                line: line_key,
+                base_rev: entry.base_rev,
+                bracket_rev: effective_bracket_rev(chars, bracket_rev),
+                theme_rev: global_rev,
+            };
+            let runs = store.get_or_build(key, chars, palette, || {
+                convert_syntect_runs(&entry.raw)
+            });
+            out.lines[logical - lo_l] = Some(LineStyle { key, runs });
+        }
+        (out, true)
+    }
+
+    /// 整窗一次批量解析高亮/滤镜行（对齐 `[lo_l, hi_l]`，第 0 项 = `lo_l` 行）。
     /// 从 `build_rows_legacy` 抽出，wrap 双路径共用（A1 B3）：
     /// - Markdown 走「所见即所得」滤镜（记号淡化 + 正文富样式）；
     /// - 其余语言走 syntect 语法高亮（`(Range, Hsla)` → 仅色 `HighlightStyle`）。
-    /// 返回 `(runs, 本帧有真颜色的逻辑行区间)`——`None` = 占位空样式帧（行缓存不写，
-    /// 防把空色冻结进缓存）。快照成 owned（结束 `&mut self` 借用，供调用方逐行物化）。
+    /// 返回 `(StyleWindow, 本帧有真颜色的逻辑行区间)`——`None` 槽位 = 占位空样式帧
+    /// （行缓存不写，防把空色冻结进缓存）。每行样式经 [`StyleLineStore`] 按
+    /// 「行键 + 样式修订」缓存：稳定帧直接复用 `Rc`（零转换/零括号合并/零克隆）。
     fn highlight_window_batch(
         &mut self,
         window: &mut Window,
         lo_l: usize,
         hi_l: usize,
         vis_top_l: usize,
-    ) -> (
-        Vec<Vec<(Range<usize>, HighlightStyle)>>,
-        Option<(usize, usize)>,
-    ) {
+        cx: Option<&mut Context<Self>>,
+    ) -> (StyleWindow, Option<(usize, usize)>) {
+        // 含 Long 行的窗口：绝不在 UI 线程同步跑 syntect（quick/settle/分片均跳过）。
+        // 已落地背景结果按行渲染；未覆盖行保持空样式占位（不写缓存），并调度后台。
+        if self.window_needs_background_long_hl(lo_l, hi_l) {
+            let (style_win, covered) = self.resolve_long_hl_window(lo_l, hi_l);
+            if !covered {
+                if let Some(cx) = cx {
+                    self.schedule_long_hl_window(lo_l, hi_l, cx);
+                }
+            }
+            return (style_win, Some((lo_l, hi_l)));
+        }
         let colored_range: Option<(usize, usize)>;
-        let hl_lines: Vec<Vec<(Range<usize>, HighlightStyle)>> = if self.md_mode {
+        let style_win: StyleWindow = if self.md_mode {
             colored_range = Some((lo_l, hi_l));
-            self.md_decor
-                .scan_window(&self.buffer, lo_l, hi_l, HL_LOOKBACK_LINES)
-                .to_vec()
+            let mut out = StyleWindow::new(lo_l, hi_l);
+            let slice = self
+                .md_decor
+                .scan_window(&self.buffer, lo_l, hi_l, HL_LOOKBACK_LINES);
+            resolve_md_slice_into(
+                &mut out,
+                &self.buffer,
+                &mut self.style_store,
+                lo_l,
+                slice,
+                &self.bracket_char_depths,
+                &self.bracket_guide_palette,
+                self.bracket_style_rev,
+                self.global_style_rev,
+            );
+            out
         } else {
             // 把最近编辑的增量登记喂给高亮器（局部重解析 + 收敛早退），只取走一次。
             self.highlighter.set_dirty(self.hl_dirty.take());
@@ -859,48 +1191,153 @@ impl CodeEditor {
             let prev_pending = self.highlighter.pending();
             let quick = self
                 .highlighter
-                .accept_deferred(lo_l, hi_l, HL_LOOKBACK_LINES)
+                .accept_deferred(&self.buffer, lo_l, hi_l, HL_LOOKBACK_LINES)
                 && !fill_active;
-            let settle =
-                !quick && prev_pending == Some((lo_l, hi_l, HL_LOOKBACK_LINES)) && !fill_active;
+            // settle = 有界整窗重锚：同样受解析字节预算门控（窗口全为 Long 行时不得
+            // 单帧同步解析数百 KiB；超预算改走下一帧分片/延后，保持可见区渐进着色）。
+            let settle = !quick
+                && prev_pending == Some((lo_l, hi_l, HL_LOOKBACK_LINES))
+                && !fill_active
+                && self.reanchor_within_budget(lo_l, hi_l, HL_LOOKBACK_LINES);
             if quick || settle {
                 if settle {
                     self.highlighter.settle_pending(&self.buffer);
                 }
                 // 整窗已覆盖：清分片进度（本帧真颜色全窗，之后走缓存命中快路径）。
+                // 行样式修订由高亮器逐行推进（settle/整段重解析会给新修订），未变化行
+                // 复用 `StyleLineStore` 条目，无需整表清空。
                 self.hl_fill = HlFill::default();
                 colored_range = Some((lo_l, hi_l));
-                self.highlighter
-                    .highlight_window(&self.buffer, lo_l, hi_l, HL_LOOKBACK_LINES)
-                    .to_vec()
-                    .into_iter()
-                    .map(|runs| {
-                        runs.into_iter()
-                            .map(|(r, c)| {
-                                (
-                                    r,
-                                    HighlightStyle {
-                                        color: Some(c),
-                                        ..Default::default()
-                                    },
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    })
-                    .collect::<Vec<_>>()
+                let mut out = StyleWindow::new(lo_l, hi_l);
+                let (runs_slice, revs) = self.highlighter.highlight_window_with_revs(
+                    &self.buffer,
+                    lo_l,
+                    hi_l,
+                    HL_LOOKBACK_LINES,
+                );
+                resolve_syntect_slice_into(
+                    &mut out,
+                    &self.buffer,
+                    &mut self.style_store,
+                    lo_l,
+                    runs_slice,
+                    revs,
+                    &self.bracket_char_depths,
+                    &self.bracket_guide_palette,
+                    self.bracket_style_rev,
+                    self.global_style_rev,
+                );
+                out
             } else {
                 // 延后帧：从可见区顶部起逐帧往下补真颜色（其余行空样式占位），并预约
                 // 下一帧继续推进；补齐（缓存覆盖整个请求窗）后不再预约，自动静止
                 // （无空转帧）。
-                let (lines, range, done) = self.syntect_fill_deferred(lo_l, hi_l, vis_top_l);
+                let (win, range, done) = self.syntect_fill_deferred(lo_l, hi_l, vis_top_l);
                 colored_range = range;
                 if !done {
                     window.request_animation_frame();
                 }
-                lines
+                win
             }
         };
-        (hl_lines, colored_range)
+        (style_win, colored_range)
+    }
+
+    /// 单行「可进入 syntect 解析」的字节数：Extreme opaque 行计 0（不解析）。
+    fn line_parse_bytes(&self, row: usize) -> usize {
+        if row >= self.buffer.line_count() {
+            return 0;
+        }
+        let len = self.buffer.line_len(row);
+        if LinePolicy::is_extreme(len) { 0 } else { len }
+    }
+
+    /// 区间 `[lo, hi]`（含两端）可解析字节和（超出 `cap` 即提前返回，防大区间全扫）。
+    fn parse_bytes_in_rows(&self, lo: usize, hi: usize, cap: usize) -> usize {
+        if lo > hi || self.buffer.line_count() == 0 {
+            return 0;
+        }
+        let last = self.buffer.line_count() - 1;
+        let hi = hi.min(last);
+        if lo > hi {
+            return 0;
+        }
+        let mut bytes = 0usize;
+        for row in lo..=hi {
+            bytes = bytes.saturating_add(self.line_parse_bytes(row));
+            if bytes > cap {
+                return bytes;
+            }
+        }
+        bytes
+    }
+
+    /// 有界回看行数：从 `start` 往前最多 `max_lookback` 行，且这些回看行的可解析字节
+    /// 不超过 `byte_budget`（紧邻 `start` 连续回看，超预算即截断更远行）。用于隔离
+    /// 高亮器 / 分片补色回看，防「16 行 Long 回看」一次同步解析数百 KiB。
+    fn bounded_lookback_before(
+        &self,
+        start: usize,
+        max_lookback: usize,
+        byte_budget: usize,
+    ) -> usize {
+        if max_lookback == 0 || start == 0 || start >= self.buffer.line_count() {
+            return 0;
+        }
+        let mut bytes = 0usize;
+        let mut lookback = 0usize;
+        let mut row = start;
+        while lookback < max_lookback && row > 0 {
+            row -= 1;
+            let add = self.line_parse_bytes(row);
+            if bytes.saturating_add(add) > byte_budget {
+                break;
+            }
+            bytes += add;
+            lookback += 1;
+        }
+        lookback
+    }
+
+    /// 整窗重锚（`full_reparse` 含 lookback + 窗口）是否在单帧解析字节预算内。
+    /// 超预算的同步重锚要延后（pending / 分片），不得一帧解析数百 KiB Long 行。
+    fn reanchor_within_budget(&self, lo_l: usize, hi_l: usize, lookback: usize) -> bool {
+        let start = lo_l.saturating_sub(lookback);
+        self.parse_bytes_in_rows(start, hi_l, HL_FILL_BUDGET_BYTES) <= HL_FILL_BUDGET_BYTES
+    }
+
+    /// 分片补色本帧推进到哪一行：Long/Normal 行受「行数 ≤ `HL_FILL_BUDGET_ROWS` 且解析
+    /// 字节 ≤ `HL_FILL_BUDGET_BYTES`」双闸；Extreme opaque 行不进入 syntect、不耗字节/
+    /// 行数预算（成批直接越过，不阻塞后续普通行）。`lookback_bytes` = 本次请求会额外
+    /// 解析的回看行字节（计入总预算）。即使首行可解析字节超预算也至少推进该行，防游标
+    /// 不前进导致无限 RAF。
+    fn fill_budget_end(&self, cursor: usize, hi_l: usize, lookback_bytes: usize) -> usize {
+        let last = self.buffer.line_count().saturating_sub(1);
+        let hi_l = hi_l.min(last);
+        if cursor > hi_l {
+            return cursor;
+        }
+        let mut row = cursor;
+        let mut parsed_rows = 0usize;
+        let mut bytes = lookback_bytes;
+        while row <= hi_l {
+            let len = self.buffer.line_len(row);
+            let opaque = !LinePolicy::can_parse_syntect(LinePolicy::class_of(len));
+            if opaque {
+                row += 1;
+                continue;
+            }
+            if parsed_rows >= HL_FILL_BUDGET_ROWS {
+                break;
+            }
+            if parsed_rows > 0 && bytes.saturating_add(len) > HL_FILL_BUDGET_BYTES {
+                break;
+            }
+            bytes = bytes.saturating_add(len);
+            parsed_rows += 1;
+            row += 1;
+        }
+        row.saturating_sub(1).max(cursor)
     }
 
     /// 延后帧「分片补色」：本帧只从可见区顶部 `vis_top_l` 起解析一截真颜色
@@ -920,11 +1357,7 @@ impl CodeEditor {
         lo_l: usize,
         hi_l: usize,
         vis_top_l: usize,
-    ) -> (
-        Vec<Vec<(Range<usize>, HighlightStyle)>>,
-        Option<(usize, usize)>,
-        bool,
-    ) {
+    ) -> (StyleWindow, Option<(usize, usize)>, bool) {
         let version = self.buffer.version();
         // 窗口变了（仍在拖）/ 编辑器版本变了（编辑）→ 重锚回新窗口可见顶。
         // （`cursor > hi_l` 不是重锚触发：那是「下方已补完」，下面沿用会话继续收尾。）
@@ -938,9 +1371,7 @@ impl CodeEditor {
             };
         }
         let start = self.hl_fill.vis_top_l;
-        let mut hl_lines: Vec<Vec<(Range<usize>, HighlightStyle)>> =
-            Vec::with_capacity(hi_l - lo_l + 1);
-        hl_lines.resize(hi_l - lo_l + 1, Vec::new());
+        let mut out = StyleWindow::new(lo_l, hi_l);
         let mut colored: Option<(usize, usize)> = None;
         // P6：打开首帧零解析——仅在**文档顶部**（`vis_top==0`、高亮缓存仍为空，即首块刚
         // 挂载的开场帧）本帧**不解析任何 syntect**，只渲染纯文本，让「文件开头」在首个
@@ -953,26 +1384,45 @@ impl CodeEditor {
             && self.highlighter.is_cache_empty()
         {
             self.hl_fill.first_pass_done = true;
-            return (hl_lines, None, false); // 未覆盖窗口 → 调用方预约下一帧开始补色
+            return (out, None, false); // 未覆盖窗口 → 调用方预约下一帧开始补色
         }
         if self.hl_fill.cursor <= hi_l {
-            // 本帧可达上限：游标向下推 `BUDGET` 行。
-            let fetch_hi = self
-                .hl_fill
-                .cursor
-                .saturating_add(HL_FILL_BUDGET_ROWS)
-                .saturating_sub(1)
-                .min(hi_l);
+            // 本帧可达上限：按「行数 + 解析字节」双预算推进（opaque 行不耗字节）。
+            // 回看行（首次建缓存 `full_reparse` 会解析 `start-lookback..start`）同样
+            // 计入字节预算：边界回看预算取半预算，防 16 行 Long 回看绕过双闸。
+            let lookback = self.bounded_lookback_before(
+                start,
+                HL_LOOKBACK_LINES,
+                HL_FILL_BUDGET_BYTES / 2,
+            );
+            let lookback_bytes = self.parse_bytes_in_rows(
+                start.saturating_sub(lookback),
+                start.saturating_sub(1),
+                HL_FILL_BUDGET_BYTES,
+            );
+            let fetch_hi = self.fill_budget_end(self.hl_fill.cursor, hi_l, lookback_bytes);
             // 请求整段前缀 `[start, fetch_hi]`：前半段在上帧已入缓存（命中、零解析），
-            // 只新解析本帧多出的 `BUDGET` 行（`extend_down`，单帧成本可控）。
-            let slice = self
-                .highlighter
-                .highlight_window(&self.buffer, start, fetch_hi, HL_LOOKBACK_LINES)
-                .to_vec();
-            for (i, runs) in slice.into_iter().enumerate() {
-                let logical = start + i;
-                let len = hl_lines.len();
-                self.fill_place(&mut hl_lines, lo_l, len, logical, runs);
+            // 只新解析本帧多出的 `BUDGET` 行（`extend_down`，单帧成本可控）。已解析行
+            // 的行修订不变 → `StyleLineStore` 直接复用旧样式，仅新行转换。
+            {
+                let (runs_slice, revs) = self.highlighter.highlight_window_with_revs(
+                    &self.buffer,
+                    start,
+                    fetch_hi,
+                    lookback,
+                );
+                resolve_syntect_slice_into(
+                    &mut out,
+                    &self.buffer,
+                    &mut self.style_store,
+                    start,
+                    runs_slice,
+                    revs,
+                    &self.bracket_char_depths,
+                    &self.bracket_guide_palette,
+                    self.bracket_style_rev,
+                    self.global_style_rev,
+                );
             }
             colored = Some((start, fetch_hi));
             self.hl_fill.cursor = fetch_hi + 1;
@@ -980,55 +1430,183 @@ impl CodeEditor {
         // 下方（可见区顶 → 窗口底）已补完：把整段 `[start, hi_l]` 取回渲染（命中缓存）。
         // 若缓存仍未盖到窗口顶（上方过扫 `[lo_l, start)` 未入缓存 / `base > lo_l`），先补
         // 一次整窗有界重锚（O(窗口+回看)≈一屏，`settle_pending` 同款）。正常路径滚动停稳
-        // 时 settle 分支会先做这件事，此处是绕过 settle 的兜底。
+        // 时 settle 分支会先做这件事，此处是绕过 settle 的兜底。**受解析字节预算门控**：
+        // 超预算（窗口全 Long 行）不解析整窗，改为跳过上方过扫（可见区 `[start, hi_l]`
+        // 已着色）、本会话收口（`done=true`，不空转 RAF），后续由 settle 预算门控/滚动
+        // 新窗口再处理。
+        let mut overscan_deferred = false;
         if self.hl_fill.cursor > hi_l {
             if self.highlighter.base() > lo_l {
-                self.highlighter
-                    .highlight_window(&self.buffer, lo_l, hi_l, HL_LOOKBACK_LINES);
+                let lookback = self.bounded_lookback_before(
+                    lo_l,
+                    HL_LOOKBACK_LINES,
+                    HL_FILL_BUDGET_BYTES / 2,
+                );
+                if self.reanchor_within_budget(lo_l, hi_l, lookback) {
+                    let _ = self.highlighter.highlight_window(
+                        &self.buffer,
+                        lo_l,
+                        hi_l,
+                        lookback,
+                    );
+                } else {
+                    overscan_deferred = true;
+                }
             }
             self.hl_fill.cursor = hi_l + 1;
-            let slice = self
-                .highlighter
-                .highlight_window(&self.buffer, start, hi_l, HL_LOOKBACK_LINES)
-                .to_vec();
-            for (i, runs) in slice.into_iter().enumerate() {
-                let logical = start + i;
-                let len = hl_lines.len();
-                self.fill_place(&mut hl_lines, lo_l, len, logical, runs);
+            {
+                let (runs_slice, revs) = self.highlighter.highlight_window_with_revs(
+                    &self.buffer,
+                    start,
+                    hi_l,
+                    HL_LOOKBACK_LINES,
+                );
+                resolve_syntect_slice_into(
+                    &mut out,
+                    &self.buffer,
+                    &mut self.style_store,
+                    start,
+                    runs_slice,
+                    revs,
+                    &self.bracket_char_depths,
+                    &self.bracket_guide_palette,
+                    self.bracket_style_rev,
+                    self.global_style_rev,
+                );
             }
             colored = Some((start, hi_l));
         }
-        // 整窗覆盖 → `done`（调用方不再预约下一帧，静止）。
-        let done = self.hl_fill.cursor > hi_l && self.highlighter.base() <= lo_l;
-        (hl_lines, colored, done)
+        // 整窗覆盖 → `done`（调用方不再预约下一帧，静止）。上方过扫因超预算延后时
+        // 同样收口（可见区已着色、不空转）。
+        let done = self.hl_fill.cursor > hi_l
+            && (self.highlighter.base() <= lo_l || overscan_deferred);
+        (out, colored, done)
     }
 
-    /// `syntect_fill_deferred` 的公共小段：把逻辑行 `logical` 的 runs 放进对齐 `[lo_l, ...)`
-    /// 的 `hl_lines` 槽位（越界忽略）。
-    fn fill_place(
-        &self,
-        hl_lines: &mut [Vec<(Range<usize>, HighlightStyle)>],
-        lo_l: usize,
-        len: usize,
-        logical: usize,
-        runs: Vec<(Range<usize>, Hsla)>,
-    ) {
-        if let Some(idx) = logical.checked_sub(lo_l)
-            && idx < len
-        {
-            hl_lines[idx] = runs
-                .into_iter()
-                .map(|(r, c)| {
-                    (
-                        r,
-                        HighlightStyle {
-                            color: Some(c),
-                            ..Default::default()
-                        },
-                    )
-                })
-                .collect();
+    /// Sticky 钉头行样式（独立有界缓存，**隔离计算**、不碰可见窗口缓存）：
+    /// - 命中 [`StickyHlCache`] 直接返回已合并/已括号覆色的 `Rc`（零解析/零转换/
+    ///   零主高亮器与 md 滤镜缓存改动）；
+    /// - 未命中（每 `LineKey`/修订只一次）：
+    ///   - Markdown：用**临时 `MarkdownDecor`** 按 lookback 扫描该行，不写主
+    ///     `md_decor`（主缓存 key/epoch/切片原样保留）；解析结果按 per-line 哈希修订
+    ///     经 [`StyleLineStore`] 合并括号覆色（与普通行同键，可互相复用）；
+    ///   - 语法：Extreme 行走 opaque 空样式（零 syntect 解析）；其余用**临时
+    ///     `Highlighter`**（同语言/明暗配置）按有界回看（≤ `HL_LOOKBACK_LINES` 行且
+    ///     回看字节 ≤ 半帧预算，Long 回看不一次解析数百 KiB）算该行，再合并括号覆色。
+    ///     有界策略：Long 钉头行最多在缓存 miss 时同步解析该行一次（≤16 KiB），
+    ///     Extreme 恒空样式不阻塞 UI。
+    pub(super) fn sticky_row_styles(&mut self, row: usize) -> StyleRuns {
+        if row >= self.buffer.line_count() {
+            return empty_style_runs();
         }
+        let chars_range = bracket_chars_range(&self.bracket_char_depths, row);
+        let bracket_rev = {
+            let chars = &self.bracket_char_depths[chars_range.clone()];
+            effective_bracket_rev(chars, self.bracket_style_rev)
+        };
+        let line_key = self.buffer.line_key(row);
+        let version = self.buffer.version();
+        let key = StickyHlKey {
+            line: line_key,
+            base_rev: if self.md_mode { 0 } else { version },
+            md_rev: if self.md_mode { version } else { 0 },
+            bracket_rev,
+            theme_rev: self.global_style_rev,
+        };
+        if let Some(runs) = self.sticky_hl_cache.get(key) {
+            return runs;
+        }
+        let runs: StyleRuns = if self.md_mode {
+            // 隔离的临时滤镜：扫描结果不写主 md_decor（不推进其 epoch / 不换其窗口切片）。
+            let mut tmp = MarkdownDecor::default();
+            tmp.set_dark(self.last_theme_dark.unwrap_or(false));
+            let (slice, _epoch) =
+                tmp.scan_window_with_epoch(&self.buffer, row, row, HL_LOOKBACK_LINES);
+            let raw = slice.first().cloned().unwrap_or_default();
+            let md_rev = md_runs_style_rev(&raw, self.global_style_rev);
+            let style_key = StyleLineKey {
+                line: line_key,
+                base_rev: md_rev,
+                bracket_rev,
+                theme_rev: self.global_style_rev,
+            };
+            let chars = &self.bracket_char_depths[chars_range];
+            self.style_store.get_or_build(
+                style_key,
+                chars,
+                &self.bracket_guide_palette,
+                || raw,
+            )
+        } else {
+            let len = self.buffer.line_len(row);
+            let class = LinePolicy::class_of(len);
+            if class == LineClass::Long && self.highlighter.has_syntax() {
+                // 背景 Long 行：命中当前上下文的已落地异步结果 → 经 StyleLineStore
+                // 共享转换/括号合并并写入 Sticky 缓存；未落地 → 空样式占位**不入缓存**
+                // （结果落地后同键重算不再被占位挡住），绝不在此同步解析 Long 整行。
+                if !self.long_hl_context_matches() {
+                    return empty_style_runs();
+                }
+                let rows = &self.long_hl.rows;
+                let style_store = &mut self.style_store;
+                let palette = &self.bracket_guide_palette;
+                let global_rev = self.global_style_rev;
+                let Some(entry) = rows.get(&row) else {
+                    return empty_style_runs();
+                };
+                if entry.line_key != line_key {
+                    return empty_style_runs();
+                }
+                let style_key = StyleLineKey {
+                    line: line_key,
+                    base_rev: entry.base_rev,
+                    bracket_rev,
+                    theme_rev: global_rev,
+                };
+                let chars = &self.bracket_char_depths[chars_range];
+                let raw = &entry.raw;
+                let runs = style_store.get_or_build(style_key, chars, palette, || {
+                    convert_syntect_runs(raw)
+                });
+                self.sticky_hl_cache.put(key, runs.clone());
+                return runs;
+            }
+            let base: Vec<(Range<usize>, HighlightStyle)> =
+                if !LinePolicy::can_parse_syntect(class) {
+                    // Extreme opaque：与主高亮器同口径（空 runs，不调 syntect）。
+                    Vec::new()
+                } else {
+                    let lookback = self.bounded_lookback_before(
+                        row,
+                        HL_LOOKBACK_LINES,
+                        HL_FILL_BUDGET_BYTES / 2,
+                    );
+                    let mut tmp = Highlighter::new();
+                    tmp.set_language(self.language.as_deref());
+                    if self.last_theme_dark.unwrap_or(false) {
+                        tmp.set_dark(true);
+                    }
+                    let (runs_slice, _revs) = tmp.highlight_window_with_revs(
+                        &self.buffer,
+                        row,
+                        row,
+                        lookback,
+                    );
+                    convert_syntect_runs(runs_slice.first().map(Vec::as_slice).unwrap_or(&[]))
+                };
+            let chars = &self.bracket_char_depths[chars_range];
+            if chars.is_empty() {
+                Rc::new(base)
+            } else {
+                Rc::new(render::merge_color_overrides(
+                    &base,
+                    chars,
+                    &self.bracket_guide_palette,
+                ))
+            }
+        };
+        self.sticky_hl_cache.put(key, runs.clone());
+        runs
     }
 
     /// 测试：直接走一帧「分片补色」（不经过渲染帧，无 RAF），返回

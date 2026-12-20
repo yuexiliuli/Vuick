@@ -392,6 +392,31 @@ fn refresh_metrics_skips_unchanged_font_compute(cx: &mut TestAppContext) {
     settle(cx);
     let c3 = cx.update(|_, cx| host.read(cx).ed.read(cx).test_metric_compute_count());
     assert_eq!(c3, c2 + 1, "字号变化后应再全量重算一次（{c2} → {c3}）");
+
+    // 宿主每帧推送**同一**字号（panes.rs 姿势）：set_font_override 必须幂等 no-op，
+    // 连续渲染 + 重复 setter 均不再抬 metric_compute_count（历史上每次置
+    // metrics_ready=false → 每帧重算并清 row_width_cache/wrap_cache）。
+    for _ in 0..3 {
+        ed.update(cx, |ed, cx| {
+            ed.set_font_override(Some(f0 + 4.0));
+            cx.notify();
+        });
+        settle(cx);
+    }
+    let c4 = cx.update(|_, cx| host.read(cx).ed.read(cx).test_metric_compute_count());
+    assert_eq!(
+        c4, c3,
+        "重复推送同字号 + 重复渲染不应重算字体度量（{c3} → {c4}）"
+    );
+
+    // 字号再次真正变化 → 才再重算一次。
+    ed.update(cx, |ed, cx| {
+        ed.set_font_override(Some(f0));
+        cx.notify();
+    });
+    settle(cx);
+    let c5 = cx.update(|_, cx| host.read(cx).ed.read(cx).test_metric_compute_count());
+    assert_eq!(c5, c4 + 1, "字号真实变化后应再重算一次（{c4} → {c5}）");
 }
 
 #[gpui::test]
@@ -2032,6 +2057,45 @@ fn indent_guides_guidefix_table(cx: &mut TestAppContext) {
     }
 }
 
+/// 缩进引导线 `indent_of` 改走 `Buffer::line_prefix_info`（行首前缀扫描、不物化整行）
+/// 后语义与 `leading_indent` 对齐：Tab=4 单位、空格=1、CRLF 行尾 CR 不计入、空/纯空白
+/// 行续线。夹具 CRLF + Tab + 混合空白：
+/// 0 `fn a() {`(0) / 1 `\tx();`(4→c1) / 2 ` \ty();`(5→c1+c5) /
+/// 3 纯空白 `\r`(续线 A=5,B=4,A>B→级2→c1+c5) / 4 `    z();`(4→c1) / 5 `}`(0)。
+#[gpui::test]
+fn indent_guides_prefix_info_matches_tabs_spaces_crlf_blank(cx: &mut TestAppContext) {
+    let text = "fn a() {\r\n\tx();\r\n \ty();\r\n\r\n    z();\r\n}\r\n";
+    let (host, cx) = open(cx, text);
+    let (cw, lh, _g) = cx.update(|_, cx| host.read(cx).ed.read(cx).test_metrics());
+    let lh = lh.max(1.);
+    let pitch = ((lh - 0.5).ceil()).max(1.0);
+    let segs = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.read(cx).test_indent_guide_segments(0, 0.0, lh, 1.0, 2000.0, 4000.0)
+    });
+    let mut rows: std::collections::BTreeMap<usize, Vec<usize>> = std::collections::BTreeMap::new();
+    for (x, y, h) in &segs {
+        let col = (x / cw).round() as usize;
+        let ct = (y / pitch).round() as i64;
+        let cb = ((y + h) / pitch).round() as i64;
+        for r in ct..cb {
+            rows.entry(r as usize).or_default().push(col);
+        }
+    }
+    let expected: &[(usize, &[usize])] = &[
+        (0, &[]),
+        (1, &[0]),
+        (2, &[0, 4]),
+        (3, &[0, 4]),
+        (4, &[0]),
+        (5, &[]),
+    ];
+    for (r, want) in expected {
+        let got = rows.get(r).cloned().unwrap_or_default();
+        assert_eq!(got.as_slice(), *want, "CRLF/Tab/空白行 {r} 画列应与 leading_indent 口径一致");
+    }
+}
+
 /// §8.2 空行续线：fixture 空行（0idx 11 = 1idx 12）按可视序 A=上一非空(0idx10 `}` indent0)、
 /// B=下一非空(0idx12 z1 indent8)、A<B → 1+⌊0/4⌋=1 → 只续 **c1（col0）**；c5 不续。
 /// 且该 col0 段把空行两侧贯通（行 11..16(0idx) 之间连续标尺）。
@@ -3299,6 +3363,59 @@ fn word_hl_visible_region_only(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn word_hl_memo_reuses_across_frames_and_invalidates(cx: &mut TestAppContext) {
+    // 行级即时扫 memo 生命周期：同 pin 连续两帧按 LineKey 复用（不再每帧 build_rows
+    // 开头清空）；编辑只使受影响行（行 0）键失配重扫，未受影响行（行 1）保留命中；
+    // 换 pin 随新 pin 全新 memo（旧命中不复用）。
+    use crate::editor::view::WordHlMode;
+    let text = "foo bar foo\nbaz foo qux";
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    ed.update(cx, |e, _| e.test_set_word_hl(WordHlMode::Single, 0..3));
+
+    let h0 = cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_memo_hits());
+    let _ = word_hl_rows(&host, cx, 0, 1);
+    let h1 = cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_memo_hits());
+    assert_eq!(h1, h0, "首帧两行应现扫写 memo（无命中）: {h0} → {h1}");
+
+    let _ = word_hl_rows(&host, cx, 0, 1);
+    let h2 = cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_memo_hits());
+    assert!(
+        h2 - h1 >= 2,
+        "同 pin 连续帧应复用两行 memo（hits {h1} → {h2}）"
+    );
+
+    // 编辑行 0（同字节区间 0..0 插入 "x"，不换行）：行 0 戳变新 → 仅行 0 memo 失配重扫；
+    // 行 1 为未受影响 suffix 行（行号/戳不变）→ 继续命中（hits 恰 +1）。
+    // 用不 notify 的写回口（apply_replaces）确保中间没有隐式渲染帧抢先重填 memo。
+    let off = cx.update(|_, cx| host.read(cx).ed.read(cx).offset_for_line_col(0, 0));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.apply_replaces(&[(off..off, "x".to_string())]);
+        });
+    });
+    let h3 = cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_memo_hits());
+    let _ = word_hl_rows(&host, cx, 0, 1);
+    let h4 = cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_memo_hits());
+    assert_eq!(
+        h4 - h3,
+        1,
+        "编辑行 0 后仅行 0 memo 失效重扫、未受影响行 1 仍命中: {h3} → {h4}"
+    );
+    let _ = word_hl_rows(&host, cx, 0, 1);
+    let h5 = cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_memo_hits());
+    assert!(h5 - h4 >= 2, "编辑后次帧两行应再次命中新 memo: {h4} → {h5}");
+
+    // 换 pin（新词）→ 新 pin 全新空 memo，首帧不得命中旧 memo。
+    ed.update(cx, |e, _| e.test_set_word_hl(WordHlMode::Single, 1..4));
+    let h6 = cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_memo_hits());
+    let _ = word_hl_rows(&host, cx, 0, 1);
+    let h7 = cx.update(|_, cx| host.read(cx).ed.read(cx).test_word_hl_memo_hits());
+    assert_eq!(h7, h6, "换 pin 应换全新 memo（首帧无命中）: {h6} → {h7}");
+}
+
+#[gpui::test]
 fn word_hl_uses_word_boundary_for_cjk_and_underscore(cx: &mut TestAppContext) {
     // 词边界复用：CJK 连串（全角字 is_word_char）与下划线标识符整体成词——与
     // `movement::word_range_at` 完全一致（同词扫描逐字节复用 is_word_char）。
@@ -4171,8 +4288,8 @@ fn build_rows_fold_window_no_panic(cx: &mut TestAppContext) {
 fn row_cache_reuses_scrolled_rows_and_invalidates_on_edit(cx: &mut TestAppContext) {
     // M5-B2-3：`build_rows` 行级缓存——滚动帧只物化新进窗口的行。重连线序断言：
     // 1) 无编辑滚动多帧后，重叠行渲染（文本 + 样式段）逐位不变且命中缓存（浅复用）；
-    // 2) 编辑（buffer.version()+1）后缓存键失效，同一窗口下行取数路径如实反映新文本，
-    //    未编辑行不受影响。
+    // 2) 编辑行 20 后仅该行 LineKey 变化（重物化反映新文本），未受影响行（行 10..19、
+    //    21..60）键不变继续命中缓存。
     let text = (0..200)
         .map(|i| format!("line{i:03} fn f{i}() {{ let v = {i}; // {i} }}"))
         .collect::<Vec<_>>()
@@ -4204,7 +4321,8 @@ fn row_cache_reuses_scrolled_rows_and_invalidates_on_edit(cx: &mut TestAppContex
         "无编辑滚动应大量复用缓存（hits {hits0} → {hits1}）"
     );
 
-    // 帧 3：编辑窗口内的行 20 → version+1 → 缓存键整体失效 → 数据路径反映新文本。
+    // 帧 3：编辑窗口内的行 20 → 仅行 20 的 LineKey 变化 → 行 20 重物化反映新文本，
+    // 未受影响行（prefix 10..19 / suffix 21..60）键不变继续命中缓存。
     let off = cx.update(|_, cx| ed.read(cx).offset_for_line_col(20, 4));
     cx.update(|_, cx| {
         ed.update(cx, |ed, cp| {
@@ -4212,17 +4330,347 @@ fn row_cache_reuses_scrolled_rows_and_invalidates_on_edit(cx: &mut TestAppContex
             ed.insert_text("X", cp);
         })
     });
+    let hits_before_edit = cx.update(|_, cx| ed.read(cx).test_row_cache().0);
     let c = cx.update(|window, cx| {
         ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 10, 60))
     });
+    let hits_after_edit = cx.update(|_, cx| ed.read(cx).test_row_cache().0);
     assert!(
         c[10].0.contains('X'),
         "编辑后窗口行 20 应反映新文本（缓存未吞编辑）: {:?}",
         c[10].0
     );
-    // 未编辑行（行 11 / 22）文本不受编辑影响：缓存失效不引入失真。
+    // 51 行窗口中只有行 20 重物化，其余 50 行应命中缓存（不是整窗失效）。
+    assert!(
+        hits_after_edit - hits_before_edit >= 50,
+        "编辑行 20 后未受影响行应继续命中 RowCache（hits {hits_before_edit} → {hits_after_edit}）"
+    );
+    // 未编辑行（行 10 / 22）文本不受编辑影响：缓存复用不引入失真。
     assert_eq!(c[0].0, b[0].0, "未编辑行文本不应漂移（行 10）");
     assert_eq!(c[12].0, b[12].0, "未编辑行文本不应漂移（行 22）");
+}
+
+/// 行级不可变样式存储：稳定连续帧同一可见窗口直接复用 `Rc` 样式/行缓存——不新增
+/// 样式转换、不重算括号覆色、不做整向量比较。
+#[gpui::test]
+fn style_line_store_reuses_stable_window_without_conversions(cx: &mut TestAppContext) {
+    let text = (0..12)
+        .map(|i| format!("fn f{i}() {{ let v = {i}; // c{i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, _| ed.set_language(Some("rust")));
+    });
+    let snap1 = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 10))
+    });
+    let (hits1, conv1, merges1) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    let compares1 = cx.update(|_, cx| ed.read(cx).test_row_cache_vector_compares());
+    assert!(conv1 >= 11, "首帧应逐行转换可见样式（实际 {conv1}）");
+    assert_eq!(compares1, 0, "RowCache 不得做整向量样式比较");
+
+    let snap2 = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 10))
+    });
+    let (hits2, conv2, merges2) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    let compares2 = cx.update(|_, cx| ed.read(cx).test_row_cache_vector_compares());
+    assert_eq!(snap1, snap2, "稳定连续帧渲染样式应逐位一致");
+    assert_eq!(conv2, conv1, "稳定帧不得新增样式转换（conversion {conv1} → {conv2}）");
+    assert_eq!(merges2, merges1, "稳定帧不得重算括号覆色合并");
+    assert!(hits2 > hits1, "稳定帧应命中样式存储复用（hits {hits1} → {hits2}）");
+    assert_eq!(compares2, 0, "稳定帧仍不得出现整向量比较");
+}
+
+/// 编辑一行：仅受影响行样式/行缓存失效，未受影响行（prefix/suffix）复用。
+#[gpui::test]
+fn style_line_store_edit_invalidates_only_affected_line(cx: &mut TestAppContext) {
+    let text = (0..20)
+        .map(|i| format!("fn f{i}() {{ let v = {i}; // c{i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, _| ed.set_language(Some("rust")));
+    });
+    let before = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 19))
+    });
+    let (hits0, conv0, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+
+    let off = cx.update(|_, cx| ed.read(cx).offset_for_line_col(5, 3));
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, cp| {
+            ed.set_caret_to(off);
+            ed.insert_text("X", cp);
+        });
+    });
+    let after = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 19))
+    });
+    let (hits1, conv1, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    assert!(after[5].0.contains('X'), "编辑行应反映新文本");
+    for i in 0..20 {
+        if i != 5 {
+            assert_eq!(after[i], before[i], "未受影响行 {i} 渲染应逐位不变");
+        }
+    }
+    assert!(
+        conv1 - conv0 <= 2,
+        "编辑一行只应转换受影响邻域（conversion {conv0} → {conv1}，不得整窗失效）"
+    );
+    assert!(
+        hits1 - hits0 >= 18,
+        "未受影响行应继续命中 RowCache（hits {hits0} → {hits1}）"
+    );
+    assert!(
+        hits1 - hits0 >= 13,
+        "未受影响行应继续命中 RowCache（hits {hits0} → {hits1}）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_row_cache_vector_compares()),
+        0,
+        "RowCache 必须按修订键探测，不做整向量比较"
+    );
+}
+
+/// 分片补色：首帧零解析跳过 → 逐帧填充只转换新着色行（旧前缀复用），补满后最终样式
+/// 与同步解析参考编辑器逐位一致。
+#[gpui::test]
+fn style_line_store_deferred_fill_updates_and_matches_reference(cx: &mut TestAppContext) {
+    let text = (0..120)
+        .map(|i| format!("fn f{i}() {{ let v: u32 = {i}; // c{i} }}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, _| ed.set_language(Some("rust")));
+    });
+    let (_, conv_base, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    let fill_step = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            ed.update(cx, |ed, _| ed.test_fill_step(0, 80, 0))
+        })
+    };
+    // 首帧零解析（首块刚挂载）：不转换任何样式。
+    let (r0, done0) = fill_step(cx);
+    assert_eq!(r0, (0, 0), "首帧零解析跳过不分片真颜色");
+    assert!(!done0);
+    let (_, conv_skip, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    assert_eq!(conv_skip, conv_base, "首帧零解析不得转换样式");
+
+    let (r1, done1) = fill_step(cx);
+    assert_eq!(r1.0, 0, "第二步从可见顶开始补色");
+    assert!(r1.1 > 0, "第二步应有着色前缀");
+    assert!(!done1);
+    let (_, conv_step1, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    assert!(
+        conv_step1 > conv_skip,
+        "分片补色应把新着色行写入样式存储（{conv_skip} → {conv_step1}）"
+    );
+    let (r2, done2) = fill_step(cx);
+    assert!(r2.1 > r1.1, "同窗口推进有色前缀应变长");
+    let (_, conv_step2, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    let newly_colored = r2.1.saturating_sub(r1.1) + 1;
+    assert!(
+        conv_step2 - conv_step1 <= newly_colored,
+        "分片推进只应转换新着色行（旧行复用；delta={} new={}）",
+        conv_step2 - conv_step1,
+        newly_colored
+    );
+    let mut done = done2;
+    for _ in 0..8 {
+        if done {
+            break;
+        }
+        let (_, d) = fill_step(cx);
+        done = d;
+    }
+    assert!(done, "多步推进后应整窗覆盖");
+
+    let filled = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 80))
+    });
+    assert!(
+        filled.iter().filter(|(_, s)| !s.is_empty()).count() > 40,
+        "补满后窗口绝大多数行应有真颜色"
+    );
+
+    // 参考编辑器：同一文本 + 同一语言走同步整窗解析 → 最终样式逐位一致。
+    let (host2, cx) = open(cx, &text);
+    let ed2 = cx.update(|_, cx| host2.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed2.update(cx, |ed, _| ed.set_language(Some("rust")));
+    });
+    let reference = cx.update(|window, cx| {
+        ed2.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 80))
+    });
+    assert_eq!(filled, reference, "分片补色最终样式应与同步解析逐位一致");
+}
+
+/// 括号字符表变化（清空 / 编辑后扫描落地）推进括号覆色修订：合并样式失效重算，
+/// 无旧配色残留。
+#[gpui::test]
+fn bracket_style_revision_invalidates_merged_styles_on_scan_landing(cx: &mut TestAppContext) {
+    let text = "fn a() {\n    let x = (1);\n}\n";
+    let (host, cx) = open(cx, text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let snapshot = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 2))
+        })
+    };
+    let (_, _, merges1) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    let (_, brev1) = cx.update(|_, cx| ed.read(cx).test_style_revs());
+    let s1 = snapshot(cx);
+    assert!(
+        s1[1].1.iter().any(|(_, st)| st.color.is_some()),
+        "初始括号扫描应产出括号字符覆色: {:?}",
+        s1[1].1
+    );
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, _| ed.test_clear_fold_brackets());
+    });
+    let (_, brev2) = cx.update(|_, cx| ed.read(cx).test_style_revs());
+    assert_ne!(brev2, brev1, "清空括号表应推进括号样式修订");
+    let s2 = snapshot(cx);
+    assert!(
+        s2[1].1.is_empty(),
+        "括号表清空后不得残留旧括号覆色: {:?}",
+        s2[1].1
+    );
+
+    // 编辑含括号文本 → 同步落地扫描（括号表重建 + 括号修订推进）→ 覆色恢复且重算合并。
+    let off = cx.update(|_, cx| ed.read(cx).offset_for_line_col(1, 4));
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, cp| {
+            ed.set_caret_to(off);
+            ed.insert_text("(", cp);
+            assert!(ed.test_scan_sync_land(), "含括号编辑应同步落地增量扫描");
+        });
+    });
+    let s3 = snapshot(cx);
+    assert!(
+        s3[1].1.iter().any(|(_, st)| st.color.is_some()),
+        "扫描落地后括号字符覆色应恢复: {:?}",
+        s3[1].1
+    );
+    let (_, _, merges2) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    assert!(
+        merges2 > merges1,
+        "括号修订推进后应重新执行括号覆色合并（merges {merges1} → {merges2}）"
+    );
+}
+
+/// 语言切换与主题明暗切换推进样式修订并清样式存储：旧样式不得复用（颜色随输入变）。
+#[gpui::test]
+fn theme_dark_language_change_invalidates_style_line_store(cx: &mut TestAppContext) {
+    let text = "fn main() {\n    let x: u32 = 1; // c\n}\n";
+    let (host, cx) = open(cx, text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let snapshot = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 2))
+        })
+    };
+    let s_plain = snapshot(cx);
+    let (_, conv_a, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, _| ed.set_language(Some("rust")));
+    });
+    let s_rust = snapshot(cx);
+    let (_, conv_b, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    assert_ne!(s_rust, s_plain, "语言切换应更新行样式");
+    assert!(
+        conv_b > conv_a,
+        "语言切换应清样式存储并重转（conversion {conv_a} → {conv_b}）"
+    );
+    let _ = snapshot(cx);
+    let (_, conv_c, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    assert_eq!(conv_c, conv_b, "语言稳定后连续帧不再转换");
+
+    cx.update(|_, cx| {
+        ui::theme::Theme::set(ui::theme::ThemeMode::Dark, cx);
+    });
+    settle(cx);
+    let s_dark = snapshot(cx);
+    let (_, conv_d, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    assert_ne!(s_dark, s_rust, "明暗切换应改变高亮颜色（不得复用旧色板样式）");
+    assert!(
+        conv_d > conv_c,
+        "明暗切换应使样式存储失效并重转（conversion {conv_c} → {conv_d}）"
+    );
+    cx.update(|_, cx| {
+        ui::theme::Theme::set(ui::theme::ThemeMode::Light, cx);
+    });
+    settle(cx);
+}
+
+/// 行级修订身份：编辑一行只失效该行的 `RowCache`/`RowWidthCache` 条目，未受影响行
+/// （Long 行宽索引与行静态内容）跨编辑继续命中（替代旧全局 version 整窗失效）。
+#[gpui::test]
+fn line_revision_preserves_unaffected_row_cache_and_width_cache_across_edit(
+    cx: &mut TestAppContext,
+) {
+    let line_a = mixed_long_line(350);
+    let line_b = mixed_long_line(360);
+    let text = format!("{line_a}\n{line_b}\nplain");
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+
+    // 预热两行 Long 宽度索引（row_total_width 触发 RowWidthCache 建索引；浅 byte 列
+    // 走有界直接扫描不建索引，故此处用总宽入口显式物化）。
+    let builds0 = cx.update(|window, cx| {
+        let ed = ed.read(cx);
+        assert!(ed.test_row_total_width(window, 0).is_some());
+        assert!(ed.test_row_total_width(window, 1).is_some());
+        ed.test_row_width_cache_stats().0
+    });
+    assert!(builds0 >= 2, "两行 Long 应各建宽索引（builds={builds0}）");
+
+    // 预热 RowCache（窗口 0..=2 三行）。
+    cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            let _ = e.test_build_rows_snapshot(window, 0, 2);
+        });
+    });
+    let hits0 = cx.update(|_, cx| ed.read(cx).test_row_cache().0);
+
+    // 编辑第 0 行（同字节数、不换行）：仅 row0 行戳换新；row1/row2 行戳（及行号）保留。
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.apply_replaces(&[(0..1, "Z".to_string())]);
+        });
+    });
+
+    // 宽索引：受影响 row0 重建一次，未受影响 row1 命中复用（builds 只 +1）。
+    let builds_after = cx.update(|window, cx| {
+        let ed = ed.read(cx);
+        assert!(ed.test_row_total_width(window, 0).is_some());
+        assert!(ed.test_row_total_width(window, 1).is_some());
+        ed.test_row_width_cache_stats().0
+    });
+    assert_eq!(
+        builds_after,
+        builds0 + 1,
+        "仅编辑行重建宽索引，未编辑 Long 行应复用 RowWidthCache（{builds0} → {builds_after}）"
+    );
+
+    // RowCache：重建窗口 0..=2 → 未编辑 row1/row2 继续命中，仅 row0 重物化。
+    let snap = cx.update(|window, cx| {
+        ed.update(cx, |e, _| e.test_build_rows_snapshot(window, 0, 2))
+    });
+    let hits1 = cx.update(|_, cx| ed.read(cx).test_row_cache().0);
+    assert!(
+        hits1 - hits0 >= 2,
+        "未编辑行 1/2 应继续命中 RowCache（hits {hits0} → {hits1}）"
+    );
+    assert!(snap[0].0.starts_with('Z'), "编辑行应反映新内容: {:?}", snap[0].0);
+    assert_eq!(snap[1].0, line_b, "未编辑 Long 行文本应保持不变");
+    assert_eq!(snap[2].0, "plain", "未编辑尾行文本应保持不变");
 }
 
 /// 方案2 护栏：`apply_live_replay` 的「先干跑自检后落盘」契约——基线一致时按序重放成功、
@@ -4452,6 +4900,119 @@ fn async_refresh_lands_incrementally(cx: &mut TestAppContext) {
     assert_scan_parity(&host, cx);
     let (inc, full) = cx.update(|_, cx| host.read(cx).ed.read(cx).test_scan_landings());
     assert!(inc >= 1, "异步后台刷新应走增量路径（inc={inc} full={full}）");
+}
+
+/// 同步落地（`test_scan_sync_land`）与后台异步刷新同一编辑 fixture 的输出逐位一致
+/// （fold 候选 / 括号配对 / 括号字符；两条路径共用 `compute_fold_brackets*`）。
+#[gpui::test]
+fn sync_and_background_fold_bracket_scan_outputs_identical(cx: &mut TestAppContext) {
+    let text = "fn a() {\n    let x = {\n        y,\n    };\n    z();\n}\nfn b() {\n    w();\n}";
+    let edit_text = "\n        q();\n    }\n    r();\n}\nfn c() {";
+
+    // 同步落地路径。
+    let (host_sync, cx) = open(cx, text);
+    let ed_sync = cx.update(|_, cx| host_sync.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed_sync.update(cx, |ed, cx| {
+            let off = ed.offset_for_line_col(2, 0);
+            ed.set_caret_to(off);
+            ed.insert_text(edit_text, cx);
+            assert!(ed.test_scan_sync_land(), "同步路径应增量落地");
+        })
+    });
+    let sync_state = cx.update(|_, cx| {
+        let ed = host_sync.read(cx).ed.read(cx);
+        (
+            ed.test_fold_candidates().to_vec(),
+            ed.test_bracket_pairs().to_vec(),
+            ed.test_bracket_chars().to_vec(),
+        )
+    });
+
+    // 后台异步刷新路径（同一起始文本与同一编辑）。
+    let (host_bg, cx) = open(cx, text);
+    let ed_bg = cx.update(|_, cx| host_bg.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed_bg.update(cx, |ed, cx| {
+            let off = ed.offset_for_line_col(2, 0);
+            ed.set_caret_to(off);
+            ed.insert_text(edit_text, cx);
+        })
+    });
+    settle(cx);
+    pump_async(cx);
+    let bg_state = cx.update(|_, cx| {
+        let ed = host_bg.read(cx).ed.read(cx);
+        (
+            ed.test_fold_candidates().to_vec(),
+            ed.test_bracket_pairs().to_vec(),
+            ed.test_bracket_chars().to_vec(),
+        )
+    });
+    assert_eq!(
+        sync_state, bg_state,
+        "同步与后台刷新在既有 fixture 上的 fold/括号配对/括号字符应逐位一致"
+    );
+    let (inc, full) = cx.update(|_, cx| host_bg.read(cx).ed.read(cx).test_scan_landings());
+    assert!(inc >= 1, "后台刷新应已增量落地（inc={inc} full={full}）");
+}
+
+/// Extreme 行（>16384B）在编辑器落地结果中：`bracket_char_depths` 无该行项、配对不跨
+/// 屏障、光标落在屏障行无失效 active_pair（屏障后正常块仍关联）。
+#[gpui::test]
+fn extreme_line_editor_scan_no_invalid_chars_or_active_pair(cx: &mut TestAppContext) {
+    let extreme = format!("    let s = \"{}\"; {{", "a".repeat(17_000));
+    let text = format!(
+        "fn a() {{\n    if x {{\n    }}\n{}\nfn b() {{\n    y();\n}}",
+        extreme
+    );
+    let (host, cx) = open(cx, &text);
+    let (pairs, chars) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.read(cx);
+        (
+            ed.test_bracket_pairs().to_vec(),
+            ed.test_bracket_chars().to_vec(),
+        )
+    });
+    assert!(
+        chars.iter().all(|c| c.line != 3),
+        "Extreme 行不得有括号字符表项（帧内覆色跳过该行）: {:?}",
+        chars.iter().filter(|c| c.line == 3).collect::<Vec<_>>()
+    );
+    let got: Vec<(usize, usize)> = pairs
+        .iter()
+        .map(|p| (p.open_line, p.close_line))
+        .collect();
+    assert_eq!(
+        got,
+        vec![(1, 2), (4, 6)],
+        "屏障前 (1,2)/屏障后 (4,6) 正常，跨屏障 fn a 开口作废"
+    );
+    assert!(
+        pairs
+            .iter()
+            .all(|p| !(p.open_line <= 3 && p.close_line > 3)),
+        "不得有跨 Extreme 屏障的配对"
+    );
+
+    // 光标落在 Extreme 屏障行：无跨屏障/残留 active_pair。
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let off_extreme = cx.update(|_, cx| host.read(cx).ed.read(cx).offset_for_line_col(3, 0));
+    cx.update(|_, cx| ed.update(cx, |ed, _| ed.set_caret_to(off_extreme)));
+    let ap_extreme = cx.update(|_, cx| host.read(cx).ed.read(cx).test_active_pair());
+    assert!(
+        ap_extreme.is_none(),
+        "Extreme 屏障行不应关联任何括对: {ap_extreme:?}"
+    );
+    // 屏障后正常块内的行仍关联到有效括对 (4,6)。
+    let off_after = cx.update(|_, cx| host.read(cx).ed.read(cx).offset_for_line_col(5, 0));
+    cx.update(|_, cx| ed.update(cx, |ed, _| ed.set_caret_to(off_after)));
+    let ap_after = cx.update(|_, cx| host.read(cx).ed.read(cx).test_active_pair());
+    assert_eq!(
+        ap_after.map(|p| (p.open_line, p.close_line)),
+        Some((4, 6)),
+        "屏障后普通块应正常关联 active_pair"
+    );
 }
 
 
@@ -6227,6 +6788,43 @@ fn sticky_chain_selection_pure() {
     assert_eq!(anc(&[(0, 100), (50, 60)], 70, 5), vec![0], "(50,60) 已闭 → 只钉 (0,100)");
 }
 
+/// Sticky 长块头行横向窗口化：块头行 >100KB（Extreme）时走 `long_line_window` 只
+/// 裁剪可视宽子串 + 样式平移，不得把整行送进 `StyledText` 整形；钉头仍正常挂载。
+#[gpui::test]
+fn sticky_chain_long_header_is_windowed(cx: &mut TestAppContext) {
+    let long_header = format!("fn a() {{ // {}", "x".repeat(100_000));
+    let mut lines = vec![
+        long_header,
+        "    let y = 1;".to_string(),
+        "    let z = 2;".to_string(),
+        "}".to_string(),
+    ];
+    for i in 0..30 {
+        lines.push(format!("trailing {i}"));
+    }
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    cx.simulate_resize(size(px(900.), px(600.)));
+    settle(cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let lh = cx.update(|_, cx| ed.read(cx).test_metrics().1);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_scroll_to_px(2.0 * lh)));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_chain()),
+        vec![0],
+        "滚入长块头体 → 钉住块头行 0"
+    );
+    assert!(
+        cx.debug_bounds("ce-sticky-row-0").is_some(),
+        "长块头行应正常渲染钉头"
+    );
+    assert!(
+        cx.debug_bounds("ce-sticky-row-text").is_some(),
+        "长块头文本区应渲染"
+    );
+}
+
 /// Sticky 祖先链集成：滚进 3 层嵌套块 → 链 [struct, fn, if]（外层→内层）、
 /// `sticky_px` = 链长 × 行高、内容叠层贴链底、量程增 `sticky_px`；点击各层分别跳回；
 /// 滚到底/顶不钉。
@@ -6512,6 +7110,15 @@ fn buffer_line_stats_placeholder_then_background_completed(cx: &mut TestAppConte
         cx.update(|_, cx| ed.read(cx).test_buffer_stats_pending()),
         "大档 set_text 后应立即处于抽样占位态（stats_pending=true）"
     );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_buffer_shape_estimated()),
+        "大档 set_text 后形状应为 O(1) 近似态（is_estimated=true）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_stats_completion_spawns()),
+        0,
+        "set_text 不得同步/提前 spawn 后台补全"
+    );
     // 占位估计（×1.2 放大采样）应 ≠ 真值（最长行在非采样格，1234 远大于采样行宽）。
     let sampled = cx.update(|_, cx| ed.read(cx).test_buffer_max_line_units());
     assert!(
@@ -6533,19 +7140,2403 @@ fn buffer_line_stats_placeholder_then_background_completed(cx: &mut TestAppConte
         true_max_units,
         "后台 apply 后 max_line_units 应校正为真实最宽行（撤 apply → 此处红）"
     );
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_buffer_shape_estimated()),
+        "后台 apply 后近似形状标记应清除（is_estimated=false）"
+    );
+    let expected_shape = cx.update(|_, cx| {
+        let ed = ed.read(cx);
+        crate::line_stats::DocumentShape::from_rope(ed.buffer_text())
+    });
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).document_shape().clone()),
+        expected_shape,
+        "后台补全后 DocumentShape 应精确等于 DocumentShape::from_rope"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_stats_completion_spawns()),
+        1,
+        "后台补全只应 spawn 一次"
+    );
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).text_string()).len(),
         text.len(),
         "占位/校正流程不得改动文档内容"
     );
 
-    // 后续渲染（render 钩子对已补全缓冲应无操作）不得破坏已校正的值。
+    // 后续渲染（render 钩子对已补全缓冲应无操作）不得破坏已校正的值，也不得
+    // 重复 spawn 后台循环。
     settle(cx);
+    cx.update(|_, cx| ed.update(cx, |ed, cx| ed.ensure_stats_completed(cx)));
+    cx.run_until_parked();
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_buffer_max_line_units()),
         true_max_units,
         "已补全后 render 不得回退占位/错值"
     );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_stats_completion_spawns()),
+        1,
+        "补全后重复 ensure/render 不得再 spawn 后台循环"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).document_shape().clone()),
+        expected_shape,
+        "重复 ensure/render 不得破坏已 heal 的精确形状"
+    );
+}
+
+/// 仅有 estimated 形状（无 stats_pending）也触发后台单趟 heal：小文档注入 O(1) 近似
+/// `DocumentShape` 走真实 `ensure_stats_completed`，验证条件为
+/// `stats_pending() || shape().is_estimated()`、heal 后 exact 且无重复后台循环。
+#[gpui::test]
+fn estimated_shape_without_stats_pending_heals_in_background(cx: &mut TestAppContext) {
+    use crate::line_stats::DocumentShape;
+    let text = (0..40)
+        .map(|i| {
+            if i % 9 == 0 {
+                format!("row {i} {}", "z".repeat(200 + i))
+            } else {
+                format!("row {i} short")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let rope = ropey::Rope::from_str(&text);
+    let (mx, hist) = crate::buffer::compute_line_stats(&rope);
+    let estimated = DocumentShape::estimate_for_parts(rope.lines_len(), mx);
+    assert!(estimated.is_estimated());
+    assert_ne!(estimated, DocumentShape::from_rope(&rope));
+
+    cx.update(crate::test_support::bind_local_keymaps);
+    let (host, cx) = cx.add_window_view(|_, cx| {
+        let ed = cx.new(|cx| CodeEditor::new(cx));
+        Host { ed }
+    });
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, _| {
+            ed.set_rope_with_stats_with_shape(rope.clone(), mx, hist, estimated);
+        });
+    });
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_buffer_stats_pending()),
+        "该路径 stats 精确（stats_pending=false）"
+    );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_buffer_shape_estimated()),
+        "形状仍为近似态（应触发后台 heal）"
+    );
+
+    cx.update(|_, cx| ed.update(cx, |ed, cx| ed.ensure_stats_completed(cx)));
+    cx.run_until_parked();
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_buffer_shape_estimated()),
+        "形状近似态应经后台同趟扫描 heal 为精确"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).document_shape().clone()),
+        DocumentShape::from_rope(&rope),
+        "heal 后形状应精确等于 DocumentShape::from_rope"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_stats_completion_spawns()),
+        1,
+        "shape-only heal 应只 spawn 一次"
+    );
+    // 再次调用/渲染不得重复 spawn（both flags false + attempted 置位）。
+    settle(cx);
+    cx.update(|_, cx| ed.update(cx, |ed, cx| ed.ensure_stats_completed(cx)));
+    cx.run_until_parked();
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_stats_completion_spawns()),
+        1,
+        "heal 后不得重复后台循环"
+    );
+}
+
+/// 回归（review finding）：后台统计补全在途时用户编辑 → apply 守卫拒绝后必须复位
+/// `stats_completion_attempted`，后续 render/ensure 以新快照重试并把近似形状 heal 为精确
+/// （否则近似形状永久停留、不再重试）。
+#[gpui::test]
+fn estimated_shape_retries_after_edit_during_inflight_stats_completion(
+    cx: &mut TestAppContext,
+) {
+    use crate::line_stats::DocumentShape;
+    let text = (0..40)
+        .map(|i| {
+            if i % 7 == 0 {
+                format!("row {i} {}", "y".repeat(120 + i))
+            } else {
+                format!("row {i} short")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let rope = ropey::Rope::from_str(&text);
+    let (mx, hist) = crate::buffer::compute_line_stats(&rope);
+    let estimated = DocumentShape::estimate_for_parts(rope.lines_len(), mx);
+    assert!(estimated.is_estimated());
+
+    cx.update(crate::test_support::bind_local_keymaps);
+    let (host, cx) = cx.add_window_view(|_, cx| {
+        let ed = cx.new(|cx| CodeEditor::new(cx));
+        Host { ed }
+    });
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, _| {
+            ed.set_rope_with_stats_with_shape(rope.clone(), mx, hist, estimated);
+        });
+    });
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_buffer_shape_estimated()),
+        "注入后形状应为近似态"
+    );
+
+    // 启动在途扫描（快照 = 编辑前文本），随后立即编辑（推进 version）→ 旧快照 apply 必被守卫拒绝。
+    cx.update(|_, cx| ed.update(cx, |ed, cx| ed.ensure_stats_completed(cx)));
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, cx| ed.insert_text("Z", cx));
+    });
+    cx.run_until_parked();
+    assert!(
+        cx.update(|_, cx| ed.read(cx).text_string()).starts_with('Z'),
+        "编辑应已落盘"
+    );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_stats_completion_spawns()) >= 1,
+        "首次在途扫描应已 spawn"
+    );
+
+    // 若本次 pump 尚未自动驱动 render 重试 → 直接走补全入口（与 render 同款）以新快照重试。
+    if cx.update(|_, cx| ed.read(cx).test_buffer_shape_estimated()) {
+        cx.update(|_, cx| ed.update(cx, |ed, cx| ed.ensure_stats_completed(cx)));
+        cx.run_until_parked();
+    }
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_buffer_shape_estimated()),
+        "守卫拒绝后复位 attempted → 重试应把近似形状 heal 为精确（撤复位即恒近似 → 红）"
+    );
+    let expected_shape = cx.update(|_, cx| {
+        let ed_r = ed.read(cx);
+        DocumentShape::from_rope(ed_r.buffer_text())
+    });
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).document_shape().clone()),
+        expected_shape,
+        "重试后形状应精确等于当前（已编辑）文本的 DocumentShape"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_stats_completion_spawns()),
+        2,
+        "应恰好重试一次（旧快照拒绝 + 新快照成功）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Long/Extreme 行几何（不整行 shape / 不物化整行；RowCumWidths + 局部窗口）
+// ---------------------------------------------------------------------------
+
+/// 测试参照：直接走 `window.text_system().shape_line` 整行整形（仅测试小/中档长行用）。
+fn shape_full_line_reference(
+    window: &mut Window,
+    mono: &gpui::SharedString,
+    font_size: gpui::Pixels,
+    text: &str,
+) -> gpui::ShapedLine {
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: gpui::font(mono.clone()),
+        color: gpui::Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(gpui::SharedString::from(text), font_size, &[run], None)
+}
+
+/// 混合长行夹具（ASCII + Tab + CJK + emoji + 组合符）：按重复次数产出确定字节长。
+fn mixed_long_line(pattern_repeats: usize) -> String {
+    let mut line = "a\tb中文😀e\u{301}xyz ".repeat(pattern_repeats);
+    line.push_str("END");
+    line
+}
+
+/// 测试用 PlatformTextSystem：在 NoopTextSystem 的等宽字形口径上补 Windows
+/// DirectWrite fork 的 `\t` 行内展开语义（tab 无 glyph、零 advance，按
+/// tab_size=4 × 空格宽重排 glyph.x / 扩展行宽 / 填充 TabStop 盒）。
+/// 默认测试的 NoopTextSystem 把 `\t` 当普通 1 格字符，无法复现裁剪窗口重置制表位。
+struct TabExpandingTextSystem {
+    inner: gpui::NoopTextSystem,
+}
+
+impl TabExpandingTextSystem {
+    fn new() -> Self {
+        Self {
+            inner: gpui::NoopTextSystem::new(),
+        }
+    }
+}
+
+impl gpui::PlatformTextSystem for TabExpandingTextSystem {
+    fn add_fonts(&self, fonts: Vec<std::borrow::Cow<'static, [u8]>>) -> gpui::Result<()> {
+        self.inner.add_fonts(fonts)
+    }
+
+    fn all_font_names(&self) -> Vec<String> {
+        self.inner.all_font_names()
+    }
+
+    fn font_id(&self, descriptor: &gpui::Font) -> gpui::Result<gpui::FontId> {
+        self.inner.font_id(descriptor)
+    }
+
+    fn font_metrics(&self, font_id: gpui::FontId) -> gpui::FontMetrics {
+        self.inner.font_metrics(font_id)
+    }
+
+    fn typographic_bounds(
+        &self,
+        font_id: gpui::FontId,
+        glyph_id: gpui::GlyphId,
+    ) -> gpui::Result<gpui::Bounds<f32>> {
+        self.inner.typographic_bounds(font_id, glyph_id)
+    }
+
+    fn advance(
+        &self,
+        font_id: gpui::FontId,
+        glyph_id: gpui::GlyphId,
+    ) -> gpui::Result<gpui::Size<f32>> {
+        self.inner.advance(font_id, glyph_id)
+    }
+
+    fn glyph_for_char(&self, font_id: gpui::FontId, ch: char) -> Option<gpui::GlyphId> {
+        self.inner.glyph_for_char(font_id, ch)
+    }
+
+    fn glyph_raster_bounds(
+        &self,
+        params: &gpui::RenderGlyphParams,
+    ) -> gpui::Result<gpui::Bounds<gpui::DevicePixels>> {
+        self.inner.glyph_raster_bounds(params)
+    }
+
+    fn rasterize_glyph(
+        &self,
+        params: &gpui::RenderGlyphParams,
+        raster_bounds: gpui::Bounds<gpui::DevicePixels>,
+    ) -> gpui::Result<(gpui::Size<gpui::DevicePixels>, Vec<u8>)> {
+        self.inner.rasterize_glyph(params, raster_bounds)
+    }
+
+    fn recommended_rendering_mode(
+        &self,
+        font_id: gpui::FontId,
+        font_size: gpui::Pixels,
+    ) -> gpui::TextRenderingMode {
+        self.inner.recommended_rendering_mode(font_id, font_size)
+    }
+
+    fn layout_line(
+        &self,
+        text: &str,
+        font_size: gpui::Pixels,
+        _runs: &[gpui::FontRun],
+    ) -> gpui::LineLayout {
+        let id0 = gpui::FontId(0);
+        let metrics = self.inner.font_metrics(id0);
+        let em_width = font_size.as_f32()
+            * self
+                .inner
+                .advance(id0, self.inner.glyph_for_char(id0, 'm').unwrap())
+                .unwrap()
+                .width
+            / metrics.units_per_em as f32;
+        let mut glyphs: Vec<gpui::ShapedGlyph> = Vec::new();
+        let mut tabs: Vec<usize> = Vec::new();
+        let mut position = 0.0f32;
+        for (ix, ch) in text.char_indices() {
+            if ch == '\t' {
+                tabs.push(ix);
+                continue;
+            }
+            let Some(glyph) = self.inner.glyph_for_char(id0, ch) else {
+                position += em_width;
+                continue;
+            };
+            glyphs.push(gpui::ShapedGlyph {
+                id: glyph,
+                position: gpui::point(gpui::px(position), gpui::px(0.)),
+                index: ix,
+                is_emoji: glyph.0 == 2,
+            });
+            if glyph.0 == 2 {
+                position += em_width * 2.0;
+            } else {
+                position += em_width;
+            }
+        }
+        let orig_width = position;
+        let mut total_push = 0.0f32;
+        let mut pushes: Vec<f32> = Vec::with_capacity(tabs.len());
+        let mut tab_stops: Vec<gpui::TabStop> = Vec::with_capacity(tabs.len());
+        let tab_advance = 4.0 * em_width;
+        if !tabs.is_empty() && tab_advance > 0.0 {
+            for &tab_byte in &tabs {
+                let base = match glyphs.iter().find(|g| g.index > tab_byte) {
+                    Some(g) => g.position.x.as_f32() + total_push,
+                    None => orig_width + total_push,
+                };
+                let next_stop = (base / tab_advance).ceil() * tab_advance;
+                let mut push = next_stop - base;
+                if push <= 1e-3 {
+                    push = tab_advance;
+                }
+                total_push += push;
+                pushes.push(push);
+                tab_stops.push(gpui::TabStop {
+                    index: tab_byte,
+                    start: gpui::px(base),
+                    end: gpui::px(base + push),
+                });
+            }
+            let mut ti = 0usize;
+            let mut acc = 0.0f32;
+            for g in glyphs.iter_mut() {
+                while ti < tabs.len() && tabs[ti] < g.index {
+                    acc += pushes[ti];
+                    ti += 1;
+                }
+                if acc != 0.0 {
+                    g.position.x = gpui::px(g.position.x.as_f32() + acc);
+                }
+            }
+        }
+        let width = orig_width + total_push;
+        let runs = if glyphs.is_empty() {
+            Vec::new()
+        } else {
+            vec![gpui::ShapedRun {
+                font_id: gpui::FontId(0),
+                glyphs,
+            }]
+        };
+        gpui::LineLayout {
+            font_size,
+            width: gpui::px(width),
+            ascent: font_size * (metrics.ascent / metrics.units_per_em as f32),
+            descent: font_size * (metrics.descent / metrics.units_per_em as f32),
+            runs,
+            len: text.len(),
+            tab_stops,
+        }
+    }
+}
+
+/// Long 行（>4KiB 混合 ASCII/CJK/emoji/tab/组合符）几何与整行 `shape_line` 逐位等价：
+/// - `row_x_for_byte` 在所有字符边界与整行 reference `x_for_index` 严格相等（同 oracle）；
+/// - `row_closest_index_for_x` / `offset_at_point` 在多处边界与窗口位置与整行
+///   `closest_index_for_x` 返回同一字节；`x<=0 → 0`、越过行宽 → 行字节长；
+/// - byte_col==0 快路径不建宽索引；全流程不请求整行 `row_layout`。
+#[gpui::test]
+fn long_line_geometry_matches_full_shape_reference(cx: &mut TestAppContext) {
+    let line = mixed_long_line(350);
+    assert!(
+        line.len() > 4096 && line.len() <= 16384,
+        "夹具应为 Long 行（实际 {} B）",
+        line.len()
+    );
+    let (host, cx) = open(cx, &line);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (cw, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    assert!(cw > 0. && lh > 0., "度量应就绪（cw={cw} lh={lh}）");
+    let mono = cx.update(|_, cx| ed.read(cx).test_mono_font());
+    let font_size = px(cx.update(|_, cx| ed.read(cx).font_size_px()));
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_row_width_cache_stats().0),
+        0,
+        "初始渲染（无横滚/光标 byte 0 快路径）不应建宽索引"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_long_row_layout_requests()),
+        0,
+        "初始渲染不得对 Long 行请求整行 row_layout"
+    );
+
+    cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        let shaped = shape_full_line_reference(window, &mono, font_size, &line);
+
+        // byte_col == 0 快路径：直接 0，不建宽索引。
+        let stats0 = ed.test_row_width_cache_stats();
+        assert_eq!(ed.test_row_x_for_byte(window, 0, 0), Some(0.0));
+        assert_eq!(
+            ed.test_row_width_cache_stats(),
+            stats0,
+            "byte_col==0 不应触发宽索引构建"
+        );
+
+        // 所有字符边界（含 CJK/emoji/tab/组合符后的字节偏移）逐位相等。
+        for (byte_idx, ch) in line.char_indices() {
+            let expected = shaped.x_for_index(byte_idx).as_f32();
+            let got = ed
+                .test_row_x_for_byte(window, 0, byte_idx)
+                .unwrap_or_else(|| panic!("row_x_for_byte 缺失 byte={byte_idx}"));
+            assert_eq!(
+                got, expected,
+                "byte {byte_idx} ({ch:?}) 的 x 应与整行 shaping 一致"
+            );
+        }
+        let end = line.len();
+        let end_x = shaped.x_for_index(end).as_f32();
+        assert_eq!(
+            ed.test_row_x_for_byte(window, 0, end),
+            Some(end_x),
+            "行尾 x 应等于整行总宽"
+        );
+        assert_eq!(
+            ed.test_row_x_for_byte(window, 0, end),
+            Some(shaped.width().as_f32()),
+            "行尾 x 应等于 shaped.width()"
+        );
+        // 多字节字符内部字节 → 向下对齐到所在字符起点（x_at_byte 语义）。
+        let emoji_start = line.find('😀').expect("夹具含 emoji");
+        let floor_x = shaped.x_for_index(emoji_start).as_f32();
+        assert_eq!(
+            ed.test_row_x_for_byte(window, 0, emoji_start + 1),
+            Some(floor_x),
+            "字符内部字节应向下对齐字符起点"
+        );
+
+        // 多处字符边界 + 半格偏移：closest / offset_at_point 与整行 reference 同字节。
+        let mut probes: Vec<usize> = line
+            .char_indices()
+            .map(|(i, _)| i)
+            .step_by(13)
+            .collect();
+        probes.extend([0, 1, 2, line.len()]);
+        probes.sort_unstable();
+        probes.dedup();
+        let click_y = lh * 0.5;
+        for byte_idx in probes {
+            let bx = shaped.x_for_index(byte_idx).as_f32();
+            for dx in [0.0f32, cw * 0.25, -cw * 0.25] {
+                let probe_x = (bx + dx).max(0.0);
+                let expected = shaped.closest_index_for_x(px(probe_x));
+                let got = ed
+                    .test_row_closest_index_for_x(window, 0, probe_x)
+                    .unwrap_or_else(|| panic!("closest 缺失 x={probe_x}"));
+                assert_eq!(
+                    got, expected,
+                    "closest_index_for_x 不一致 byte={byte_idx} x={probe_x:.3}"
+                );
+                let off = ed.test_offset_at_point(window, gutter + probe_x, click_y);
+                assert_eq!(
+                    off, expected,
+                    "offset_at_point 不一致 byte={byte_idx} x={probe_x:.3}"
+                );
+            }
+        }
+        assert_eq!(
+            ed.test_row_closest_index_for_x(window, 0, 0.0),
+            Some(0),
+            "x<=0 → 行首"
+        );
+        assert_eq!(
+            ed.test_row_closest_index_for_x(window, 0, -10.0),
+            Some(0),
+            "x<0 → 行首"
+        );
+        let beyond = shaped.width().as_f32() + cw * 10.0;
+        assert_eq!(
+            ed.test_row_closest_index_for_x(window, 0, beyond),
+            Some(end),
+            "x 越过行宽 → 行字节长"
+        );
+        assert_eq!(
+            ed.test_offset_at_point(window, gutter + beyond, click_y),
+            end,
+            "越过行宽的点击 → 行尾"
+        );
+        assert_eq!(
+            ed.test_row_width_cache_stats(),
+            stats0,
+            "预算内前缀扫描不应构建整行宽索引"
+        );
+        assert_eq!(
+            ed.test_long_row_layout_requests(),
+            0,
+            "Long 行几何不得请求整行 row_layout"
+        );
+    });
+}
+
+/// Extreme 行（>16KiB）：远/深窗口几何与整行 reference 同字节；`hscroll > 0` 的
+/// `offset_at_point`（深滚点击）走前缀宽索引定位窗口，结果与整行 reference 一致。
+#[gpui::test]
+fn extreme_long_line_geometry_and_hscroll_offset_use_width_index(cx: &mut TestAppContext) {
+    let line = mixed_long_line(1000); // ~21KB > 16384 B Extreme
+    assert!(
+        line.len() > 16384,
+        "夹具应为 Extreme 行（实际 {} B）",
+        line.len()
+    );
+    let (host, cx) = open(cx, &line);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (cw, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    assert!(cw > 0. && lh > 0.);
+    let mono = cx.update(|_, cx| ed.read(cx).test_mono_font());
+    let font_size = px(cx.update(|_, cx| ed.read(cx).font_size_px()));
+
+    cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        let shaped = shape_full_line_reference(window, &mono, font_size, &line);
+        let stats0 = ed.test_row_width_cache_stats();
+        assert_eq!(ed.test_row_x_for_byte(window, 0, 0), Some(0.0));
+        assert_eq!(ed.test_row_closest_index_for_x(window, 0, 0.0), Some(0));
+        assert_eq!(
+            ed.test_row_width_cache_stats(),
+            stats0,
+            "Extreme 行 x=0 快路径不应建宽索引"
+        );
+
+        let mut probes: Vec<usize> = line
+            .char_indices()
+            .map(|(i, _)| i)
+            .step_by(137)
+            .collect();
+        probes.extend([0, 1, 3, line.len()]);
+        probes.sort_unstable();
+        probes.dedup();
+        for byte_idx in probes {
+            let expected_x = shaped.x_for_index(byte_idx).as_f32();
+            assert_eq!(
+                ed.test_row_x_for_byte(window, 0, byte_idx),
+                Some(expected_x),
+                "Extreme byte={byte_idx} x 应与整行 reference 一致"
+            );
+            let probe_x = expected_x
+                + if byte_idx % 2 == 0 {
+                    0.0
+                } else {
+                    cw * 0.2
+                };
+            let expected = shaped.closest_index_for_x(px(probe_x));
+            assert_eq!(
+                ed.test_row_closest_index_for_x(window, 0, probe_x),
+                Some(expected),
+                "Extreme closest 不一致 byte={byte_idx} x={probe_x:.3}"
+            );
+            assert_eq!(
+                ed.test_offset_at_point(window, gutter + probe_x, lh * 0.5),
+                expected,
+                "Extreme offset_at_point 不一致 byte={byte_idx} x={probe_x:.3}"
+            );
+        }
+        let end = line.len();
+        let beyond = shaped.width().as_f32() + cw * 5.0;
+        assert_eq!(
+            ed.test_row_closest_index_for_x(window, 0, beyond),
+            Some(end),
+            "Extreme 越过行宽 → 行字节长"
+        );
+        assert_eq!(
+            ed.test_row_width_cache_stats().0,
+            0,
+            "20KB Extreme 夹具在预算内扫描不应构建整行宽索引"
+        );
+        assert_eq!(
+            ed.test_long_row_layout_requests(),
+            0,
+            "Extreme 行几何不得请求整行 row_layout"
+        );
+    });
+
+    // hscroll > 0：点击文本区左侧 → x_text = local − gutter + hscroll（深滚行内坐标）。
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_set_hscroll(600));
+    });
+    settle(cx);
+    let hscroll = cx.update(|_, cx| ed.read(cx).test_hscroll_px());
+    assert!(hscroll > 0., "应已横向滚动（hscroll={hscroll}）");
+    cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        let shaped = shape_full_line_reference(window, &mono, font_size, &line);
+        let x_text = hscroll + cw * 15.0;
+        let expected = shaped.closest_index_for_x(px(x_text));
+        assert_eq!(
+            ed.test_row_closest_index_for_x(window, 0, x_text),
+            Some(expected),
+            "hscroll>0 的行内 x 命中应与整行 reference 一致（x_text={x_text:.2}）"
+        );
+        let local_x = gutter + (x_text - hscroll);
+        assert_eq!(
+            ed.test_offset_at_point(window, local_x, lh * 0.5),
+            expected,
+            "hscroll>0 的 offset_at_point 应补偿横滚并命中同一字节"
+        );
+        assert_eq!(
+            ed.test_long_row_layout_requests(),
+            0,
+            "hscroll>0 深滚点击仍不得请求整行 row_layout"
+        );
+    });
+}
+
+/// 260k 行：byte_col==0 光标/命中快路径返回 0 且不建宽索引；靠行首的浅点击只扫
+/// 前缀窗口（x_left==0）落同一字节、不整行 shape；全程不请求整行 row_layout。
+#[gpui::test]
+fn long_line_260k_zero_byte_and_shallow_click_stay_windowed(cx: &mut TestAppContext) {
+    let line = "x".repeat(260_000);
+    let (host, cx) = open(cx, &line);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (cw, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    assert!(cw > 0. && lh > 0.);
+    let mono = cx.update(|_, cx| ed.read(cx).test_mono_font());
+    let font_size = px(cx.update(|_, cx| ed.read(cx).font_size_px()));
+
+    cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        let stats0 = ed.test_row_width_cache_stats();
+        assert_eq!(
+            ed.test_row_x_for_byte(window, 0, 0),
+            Some(0.0),
+            "260k 行 byte 0 光标 x 应为 0"
+        );
+        assert_eq!(
+            ed.test_row_closest_index_for_x(window, 0, 0.0),
+            Some(0),
+            "260k 行 x=0 命中应快返行首"
+        );
+        assert_eq!(
+            ed.test_row_closest_index_for_x(window, 0, -5.0),
+            Some(0),
+            "260k 行 x<0 命中应快返行首"
+        );
+        assert_eq!(
+            ed.test_offset_at_point(window, gutter, lh * 0.5),
+            0,
+            "260k 行行首点击应落 offset 0"
+        );
+        assert_eq!(
+            ed.test_row_width_cache_stats(),
+            stats0,
+            "260k 行 x=0/行首点击不应建整行宽索引"
+        );
+
+        // 行首附近浅点击：用前 64 字参照形状（与生产局部窗口同一 oracle）取 byte 10 的 x。
+        let prefix = "x".repeat(64);
+        let prefix_shape = shape_full_line_reference(window, &mono, font_size, &prefix);
+        let x10 = prefix_shape.x_for_index(10).as_f32();
+        let probe_x = x10 + cw * 0.4;
+        assert_eq!(
+            ed.test_row_closest_index_for_x(window, 0, probe_x),
+            Some(10),
+            "260k 行浅点击应落 byte 10（局部窗口扫描，非整行）"
+        );
+        assert_eq!(
+            ed.test_offset_at_point(window, gutter + probe_x, lh * 0.5),
+            10,
+            "260k 行浅点击 offset 应为 10"
+        );
+        assert_eq!(
+            ed.test_row_width_cache_stats(),
+            stats0,
+            "x_left==0 浅点击路径不应构建整行宽索引"
+        );
+        assert_eq!(
+            ed.test_long_row_layout_requests(),
+            0,
+            "260k 行几何不得请求整行 row_layout"
+        );
+    });
+}
+
+/// HIGH 回归（review finding）：单行超过稠密宽索引上限（2 MiB）时，打开渲染 + 浅列
+/// caret/点击必须走有界前缀扫描（不建整行索引、不分配 ~8B/字节、不整行扫描）：
+/// - 渲染/几何查询前后 `RowWidthCache` 构建次数与缓存字节恒 0；
+/// - `row_x_for_byte(100)` / `row_closest_index_for_x(100*cw)` 与同字形小前缀参照精确一致；
+/// - 超扫描预算（>64 KiB）且超上限时返回 None（调用方走 O(1)/O(log) 兜底），不建索引。
+#[gpui::test]
+fn long_line_over_cap_uses_bounded_scan_without_dense_width_index(
+    cx: &mut TestAppContext,
+) {
+    let line_len = crate::view::LONG_LINE_WIDTH_INDEX_MAX_LINE_BYTES + 1024;
+    let big = "a".repeat(line_len);
+    let text = format!("{big}\nshort second line");
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    // 首帧真实绘制后：不得因打开/渲染构建整行稠密索引。
+    draw_frame(cx);
+    cx.update(|_, cx| {
+        let ed_r = ed.read(cx);
+        assert_eq!(
+            ed_r.test_row_width_cache_stats().0,
+            0,
+            "超上限行长打开/渲染不得构建稠密宽索引"
+        );
+        assert_eq!(
+            ed_r.test_row_width_cache_bytes(),
+            0,
+            "打开/渲染后宽索引缓存字节应为 0"
+        );
+    });
+
+    let (cw, _lh, _gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    assert!(cw > 0., "度量应就绪（cw={cw}）");
+    let mono = cx.update(|_, cx| ed.read(cx).test_mono_font());
+    let font_size = px(cx.update(|_, cx| ed.read(cx).font_size_px()));
+
+    cx.update(|window, cx| {
+        let ed_r = ed.read(cx);
+        // 同字形 ASCII 小前缀参照（避免对 2MB 行整行 shape）。
+        let prefix = "a".repeat(256);
+        let reference = shape_full_line_reference(window, &mono, font_size, &prefix);
+        let expected_x100 = reference.x_for_index(100).as_f32();
+        let got_x100 = ed_r
+            .test_row_x_for_byte(window, 0, 100)
+            .expect("超上限行浅列 row_x_for_byte 应可用（有界扫描）");
+        assert_eq!(
+            got_x100, expected_x100,
+            "超上限行 byte 100 的前缀扫描 x 应从小前缀参照精确一致"
+        );
+
+        let probe_x = cw * 100.0;
+        let expected_col = reference.closest_index_for_x(px(probe_x));
+        let got_col = ed_r
+            .test_row_closest_index_for_x(window, 0, probe_x)
+            .expect("超上限行浅列 closest 应可用（有界扫描）");
+        assert_eq!(
+            got_col, expected_col,
+            "超上限行 100 列点击应与小前缀参照命中同一字节"
+        );
+        assert!(
+            (got_col as isize - 100).abs() <= 1,
+            "ASCII 100 列点击应约落 byte 100（实得 {got_col}）"
+        );
+
+        // 超扫描预算字节列/深 x：不得回退构建稠密索引；返回 None 由调用方走 O(1)/O(log) 兜底。
+        let over_budget = crate::view::LONG_LINE_DIRECT_SCAN_BUDGET_BYTES + 1;
+        assert_eq!(
+            ed_r.test_row_x_for_byte(window, 0, over_budget),
+            None,
+            "超上限且超扫描预算的 byte 列不得构建索引，应返回 None"
+        );
+        assert_eq!(
+            ed_r.test_row_closest_index_for_x(
+                window,
+                0,
+                cw * (over_budget as f32 + 100.0),
+            ),
+            None,
+            "超上限且超扫描预算的点击不得构建索引，应返回 None"
+        );
+        assert_eq!(
+            ed_r.test_row_width_cache_stats().0,
+            0,
+            "所有查询后构建次数仍应为 0"
+        );
+        assert_eq!(
+            ed_r.test_row_width_cache_bytes(),
+            0,
+            "所有查询后宽索引缓存字节仍应为 0"
+        );
+    });
+
+    // 再绘制一帧确认光标/渲染路径也不触发稠密索引物化。
+    draw_frame(cx);
+    cx.update(|_, cx| {
+        let ed_r = ed.read(cx);
+        assert_eq!(ed_r.test_row_width_cache_stats().0, 0);
+        assert_eq!(ed_r.test_row_width_cache_bytes(), 0);
+    });
+    cx.update(|window, cx| {
+        let ed_r = ed.read(cx);
+        // 第二行短行仍可正常几何（不受上限门影响）。
+        assert_eq!(ed_r.test_row_x_for_byte(window, 1, 0), Some(0.0));
+        assert!(ed_r.test_row_x_for_byte(window, 1, 5).is_some());
+    });
+}
+
+/// 混合长行（长 ASCII 段 + Tab + CJK + emoji + 零宽空格/组合符）：生产宽索引
+/// `row_x_for_byte`（持久字形前进宽缓存 + ASCII 局部快表）在每个字符边界都与整行
+/// `shape_line` 的 `x_for_index` 逐位相等；浅横滚（未建整行索引，走有界前缀扫描）
+/// 的窗口左偏移也与整行真实布局一致。
+#[gpui::test]
+fn long_line_mixed_ascii_tab_cjk_emoji_zero_width_matches_reference(
+    cx: &mut TestAppContext,
+) {
+    let mut line = String::new();
+    for i in 0..300 {
+        line.push_str("const x = 0123456789abcdef;\t中😀\u{200b}e\u{301} ");
+        if i % 17 == 0 {
+            line.push('\u{301}');
+        }
+    }
+    line.push_str("TAIL");
+    assert!(line.len() > 4096, "应为 Long 行（实际 {} B）", line.len());
+    let (host, cx) = open(cx, &line);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (cw, _lh, _gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let mono = cx.update(|_, cx| ed.read(cx).test_mono_font());
+    let font_size = px(cx.update(|_, cx| ed.read(cx).font_size_px()));
+
+    cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        let shaped = shape_full_line_reference(window, &mono, font_size, &line);
+        for (byte_idx, ch) in line.char_indices() {
+            let expected = shaped.x_for_index(byte_idx).as_f32();
+            let got = ed
+                .test_row_x_for_byte(window, 0, byte_idx)
+                .unwrap_or_else(|| panic!("row_x_for_byte 缺失 byte={byte_idx}"));
+            assert_eq!(
+                got, expected,
+                "混合长行 byte={byte_idx} ({ch:?}) 的 x 应与整行 shaping 逐位一致"
+            );
+        }
+        assert_eq!(
+            ed.test_row_x_for_byte(window, 0, line.len()),
+            Some(shaped.width().as_f32()),
+            "行尾 x 应等于整行总宽"
+        );
+    });
+
+    // 浅横滚（100 格 > 过扫余量、< 建索引阈值）：不建整行索引，窗口扫描路径的左偏移
+    // 仍必须等于整行 shape 在窗口起点处的真实前缀宽。
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_set_hscroll(100));
+    });
+    settle(cx);
+    let hscroll = cx.update(|_, cx| ed.read(cx).test_hscroll_px());
+    assert!(hscroll > 0., "应已横向滚动（hscroll={hscroll}）");
+    let (bytes, offset_px) = cx
+        .update(|window, cx| ed.read(cx).test_row_window_slice(window, 0))
+        .expect("混合长行应触发横向窗口化");
+    assert!(
+        line.is_char_boundary(bytes.start) && line.is_char_boundary(bytes.end),
+        "窗口端点应落 UTF-8 字符边界"
+    );
+    let expected_offset = cx.update(|window, _cx| {
+        let shaped = shape_full_line_reference(window, &mono, font_size, &line);
+        shaped.x_for_index(bytes.start).as_f32()
+    });
+    assert!(
+        (offset_px - expected_offset).abs() < 0.001,
+        "浅横滚窗口左偏移应与整行真实布局一致（offset={offset_px} expected={expected_offset}，cw={cw}）"
+    );
+}
+
+/// MEDIUM 回归：>4096B 长行横向裁剪窗口含 `\t` 时，DirectWrite 会把裁剪子串内的
+/// 制表位当从 0 重新展开，渲染/命中几何丢失行绝对 Tab 相位。夹具
+/// `"a"*33 + "\t" + "X"*5000`（浅滚，扫描窗口路径）与 `"a"*300 + "\t" + ...`
+/// （深滚，RowCumWidths 快道），hscroll 使裁剪窗口包含 Tab：
+/// - 生产渲染裁剪（`test_row_render_crop` + 真实 `shape_line`）在 Tab 起点/后一字节/
+///   窗口尾的 x 与累计宽均与整行 reference 一致；
+/// - `row_closest_index_for_x` / `offset_at_point` 在 Tab 间隙内与整行 reference 同字节；
+/// - `row_x_for_byte` ↔ 反向命中在 Tab 前后 round-trip 一致。
+#[gpui::test]
+fn long_line_cropped_window_with_tab_preserves_line_absolute_tab_stops(
+    _cx: &mut TestAppContext,
+) {
+    // 用带 DirectWrite 同款 `\t` 展开的测试文本系统建独立 App 上下文（默认
+    // NoopTextSystem 把 Tab 当 1 格普通字符，测不出裁剪窗口重置制表位）。
+    let mut test_cx = TestAppContext::build_with_text_system(
+        gpui::TestDispatcher::new(0),
+        Some("long_line_cropped_window_with_tab_preserves_line_absolute_tab_stops"),
+        std::sync::Arc::new(TabExpandingTextSystem::new()),
+    );
+    // 长行累计宽 ~4 万 px：f32 累加顺序（RowCumWidths 中段加 push vs DirectWrite
+    // 行尾加 total_push）可有 ~0.01px 舍入差，容差取 0.1px（远小于一格）。
+    const TOL: f32 = 0.1;
+    let cases = [
+        (format!("{}\t{}", "a".repeat(33), "X".repeat(5000)), 63usize),
+        (format!("{}\t{}", "a".repeat(300), "X".repeat(5000)), 330usize),
+    ];
+    for (line, hscroll_cols) in cases {
+        assert!(
+            line.len() > 4096,
+            "夹具应为 Long 行（实际 {} B）",
+            line.len()
+        );
+        let tab_byte = line.find('\t').expect("夹具含 Tab");
+        let after_tab = tab_byte + 1;
+        let (host, cx) = open(&mut test_cx, &line);
+        let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+        let (cw, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+        assert!(cw > 0. && lh > 0., "度量应就绪");
+        let mono = cx.update(|_, cx| ed.read(cx).test_mono_font());
+        let font_size = px(cx.update(|_, cx| ed.read(cx).font_size_px()));
+        cx.update(|_, cx| {
+            ed.update(cx, |e, _| e.test_set_hscroll(hscroll_cols));
+        });
+        settle(cx);
+        let hscroll = cx.update(|_, cx| ed.read(cx).test_hscroll_px());
+        assert!(hscroll > 0., "应已横向滚动");
+
+        cx.update(|window, cx| {
+            let ed = host.read(cx).ed.clone();
+            let ed_r = ed.read(cx);
+            let reference = shape_full_line_reference(window, &mono, font_size, &line);
+            let total = ed_r
+                .test_row_total_width(window, 0)
+                .expect("Long 行总宽应可用");
+            assert!(
+                (total - reference.width().as_f32()).abs() < TOL,
+                "行总宽应等于整行 reference（total={total} ref={}）",
+                reference.width().as_f32()
+            );
+
+            // 1) 渲染实际裁剪窗口含 Tab，经真实 shape_line 后各关键字节 x/累计宽与整行一致。
+            let (crop_bytes, offset_px) = ed_r
+                .test_row_render_crop(window, 0)
+                .expect("长行应触发横向窗口化");
+            assert!(
+                crop_bytes.start < tab_byte && tab_byte < crop_bytes.end,
+                "裁剪窗口应包含 Tab（crop={crop_bytes:?} tab={tab_byte} hscroll={hscroll}）"
+            );
+            let crop_shaped =
+                shape_full_line_reference(window, &mono, font_size, &line[crop_bytes.clone()]);
+            for abs_byte in [tab_byte, after_tab, crop_bytes.end] {
+                let rel = abs_byte - crop_bytes.start;
+                let got = offset_px + crop_shaped.x_for_index(rel).as_f32();
+                let expected = reference.x_for_index(abs_byte).as_f32();
+                assert!(
+                    (got - expected).abs() < TOL,
+                    "渲染裁剪几何应与行绝对制表位一致：abs_byte={abs_byte} got={got} expected={expected} (crop={crop_bytes:?} offset={offset_px})"
+                );
+            }
+            let crop_end_x = offset_px + crop_shaped.width().as_f32();
+            let expected_end = reference.x_for_index(crop_bytes.end).as_f32();
+            assert!(
+                (crop_end_x - expected_end).abs() < TOL,
+                "裁剪累计宽应等于整行在窗口尾的 x：got={crop_end_x} expected={expected_end}"
+            );
+
+            // 2) 命中 Tab 间隙/后缘与整行 reference 同字节。
+            let tab_start_x = reference.x_for_index(tab_byte).as_f32();
+            let tab_end_x = reference.x_for_index(after_tab).as_f32();
+            let span = tab_end_x - tab_start_x;
+            let probes = [
+                tab_start_x,
+                tab_start_x + span * 0.25,
+                tab_start_x + span * 0.5,
+                tab_start_x + span * 0.75,
+                tab_end_x - cw * 0.25,
+                tab_end_x,
+                tab_end_x + cw * 0.25,
+            ];
+            for probe_x in probes {
+                let expected = reference.closest_index_for_x(px(probe_x));
+                let got = ed_r
+                    .test_row_closest_index_for_x(window, 0, probe_x)
+                    .expect("closest_index_for_x 应可用");
+                assert_eq!(
+                    got, expected,
+                    "命中应与整行一致 probe_x={probe_x:.3} hscroll={hscroll} crop={crop_bytes:?}"
+                );
+                let local_x = gutter + probe_x - hscroll;
+                assert_eq!(
+                    ed_r.test_offset_at_point(window, local_x, lh * 0.5),
+                    expected,
+                    "offset_at_point 应与整行一致 probe_x={probe_x:.3}"
+                );
+            }
+
+            // 3) row_x_for_byte ↔ 反向命中 near Tab round-trip 与整行 reference 一致。
+            for abs_byte in [tab_byte, after_tab, after_tab + 1] {
+                let x = ed_r
+                    .test_row_x_for_byte(window, 0, abs_byte)
+                    .expect("row_x_for_byte 应可用");
+                let expected_x = reference.x_for_index(abs_byte).as_f32();
+                assert!(
+                    (x - expected_x).abs() < TOL,
+                    "row_x_for_byte({abs_byte}) 应与整行一致 got={x} expected={expected_x}"
+                );
+                let back = ed_r
+                    .test_row_closest_index_for_x(window, 0, x)
+                    .expect("反向命中应可用");
+                let expected_back = reference.closest_index_for_x(px(expected_x));
+                assert_eq!(
+                    back, expected_back,
+                    "反向命中应与整行一致 abs_byte={abs_byte} x={x:.3}"
+                );
+                assert_eq!(
+                    back, abs_byte,
+                    "Tab 附近 byte={abs_byte} 的 x↔命中应 round-trip 回同一字节"
+                );
+            }
+            assert_eq!(
+                ed_r.test_long_row_layout_requests(),
+                0,
+                "Long 行几何/渲染不得请求整行 row_layout"
+            );
+        });
+    }
+}
+
+/// 持久字形前进宽缓存：同一 (TextSystem, mono, font_size) 下第二次为同字符内容建宽
+/// 索引不得再调用 `TextSystem::layout_width`；字体/字号变化必须换键重算（无陈旧命中）。
+#[gpui::test]
+fn long_line_advance_cache_reuses_across_builds_and_invalidates_by_font_size(
+    cx: &mut TestAppContext,
+) {
+    let line = mixed_long_line(350);
+    let text = format!("{line}\n{line}");
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let old_font_size = cx.update(|_, cx| ed.read(cx).font_size_px());
+    let mono = cx.update(|_, cx| ed.read(cx).test_mono_font());
+
+    // 清空持久表与计数（隔离 open/settle 期间浅窗口扫描的预热）。
+    crate::view::test_reset_advance_cache();
+    let builds0 = cx.update(|_, cx| ed.read(cx).test_row_width_cache_stats().0);
+    cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        assert!(ed.test_row_total_width(window, 0).is_some());
+    });
+    let (calls1, hits1) = crate::view::test_advance_cache_stats();
+    let builds1 = cx.update(|_, cx| ed.read(cx).test_row_width_cache_stats().0);
+    assert!(builds1 > builds0, "首行应建宽索引");
+    assert!(
+        calls1 > 0,
+        "清空缓存后首行构建应实际调用 layout_width（calls={calls1}）"
+    );
+
+    // 第二行内容相同、LineKey 不同：RowWidthCache 必重建，但字形前进宽应全命中持久表。
+    cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        assert!(ed.test_row_total_width(window, 1).is_some());
+    });
+    let (calls2, hits2) = crate::view::test_advance_cache_stats();
+    let builds2 = cx.update(|_, cx| ed.read(cx).test_row_width_cache_stats().0);
+    assert!(builds2 > builds1, "第二行应建宽索引（不同 LineKey）");
+    assert_eq!(
+        calls2, calls1,
+        "相同字符第二次建索引应复用持久字形前进宽表，不再调用 layout_width（calls {calls1} -> {calls2}）"
+    );
+    assert!(
+        hits2 > hits1,
+        "第二次构建应命中持久表（hits {hits1} -> {hits2}）"
+    );
+
+    // 字号变化：新字号 key 不命中旧表，必须重新取宽且结果贴合新字号整行 reference。
+    let calls_before_font_change = calls2;
+    cx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            e.set_font_override(Some(old_font_size + 4.0));
+            cx.notify();
+        });
+    });
+    settle(cx);
+    let (calls_after_font_change, _) = crate::view::test_advance_cache_stats();
+    assert!(
+        calls_after_font_change > calls_before_font_change,
+        "字号变化后新 key 应触发 layout_width 重算（calls {calls_before_font_change} -> {calls_after_font_change}）"
+    );
+    let new_font_size = px(cx.update(|_, cx| ed.read(cx).font_size_px()));
+    assert_ne!(new_font_size, px(old_font_size), "字号 override 应生效");
+    cx.update(|window, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        let shaped = shape_full_line_reference(window, &mono, new_font_size, &line);
+        for byte_idx in [10usize, 1, line.len() / 3, line.len()] {
+            let byte_idx = line.floor_char_boundary(byte_idx);
+            let expected = shaped.x_for_index(byte_idx).as_f32();
+            let got = ed
+                .test_row_x_for_byte(window, 0, byte_idx)
+                .expect("字号变化后 row_x_for_byte 应可用");
+            assert_eq!(
+                got, expected,
+                "新字号 byte={byte_idx} 的 x 应与新字号整行 shaping 一致（不得命中旧字号缓存）"
+            );
+        }
+    });
+}
+
+/// 浅横滚不建整行宽索引：小幅横移承载帧不物化 `RowWidthCache`；越过阈值后的深横滚
+/// 正常建索引并跨帧复用（回浅横滚仍保留已缓存索引，不重复构建）。
+#[gpui::test]
+fn shallow_hscroll_skips_width_index_build_until_threshold(cx: &mut TestAppContext) {
+    let line = "a中\t😀xyz ".repeat(2500);
+    assert!(line.len() > 4096, "夹具应为 Long 行（实际 {} B）", line.len());
+    let (host, cx) = open(cx, &line);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let draw = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+    };
+    let builds0 = cx.update(|_, cx| ed.read(cx).test_row_width_cache_stats().0);
+    assert_eq!(builds0, 0, "初始（未横滚）不应建宽索引");
+
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_set_hscroll(8));
+    });
+    draw(cx);
+    draw(cx);
+    let builds_shallow = cx.update(|_, cx| ed.read(cx).test_row_width_cache_stats().0);
+    assert_eq!(
+        builds_shallow, builds0,
+        "浅横滚（8 格 < 阈值）不应同步构建整行宽索引（{builds0} -> {builds_shallow}）"
+    );
+
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_set_hscroll(600));
+    });
+    draw(cx);
+    let builds_deep = cx.update(|_, cx| ed.read(cx).test_row_width_cache_stats().0);
+    assert!(
+        builds_deep > builds_shallow,
+        "深横滚（600 格 > 阈值）应构建宽索引（{builds_shallow} -> {builds_deep}）"
+    );
+
+    // 回浅横滚：已缓存索引继续复用，不得清掉重建。
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_set_hscroll(8));
+    });
+    draw(cx);
+    draw(cx);
+    let builds_back = cx.update(|_, cx| ed.read(cx).test_row_width_cache_stats().0);
+    assert_eq!(
+        builds_back, builds_deep,
+        "已缓存宽索引回到浅横滚仍应复用（{builds_deep} -> {builds_back}）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_long_row_layout_requests()),
+        0,
+        "横滚渲染不得请求整行 row_layout"
+    );
+}
+
+/// Long 行 caret x / 折叠指示器 x 走 `RowCumWidths`：与整行 shape 的 `x_for_index` /
+/// `width` 精确相等，且不请求整行 `row_layout`。
+#[gpui::test]
+fn long_line_caret_and_fold_marker_x_use_width_index(cx: &mut TestAppContext) {
+    let long = mixed_long_line(350);
+    assert!(long.len() > 4096);
+    let text = format!("{long}\nsecond");
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let mono = cx.update(|_, cx| ed.read(cx).test_mono_font());
+    let font_size = px(cx.update(|_, cx| ed.read(cx).font_size_px()));
+    // 选一个深处字符边界（不使用整行 String 以外内存；测试夹具可整行持有）。
+    let caret_byte = long
+        .char_indices()
+        .map(|(i, _)| i)
+        .nth(2500)
+        .expect("第 2500 个字符");
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_caret_to(caret_byte));
+    });
+
+    let (caret_x, expected_caret_x) = cx.update(|window, cx| {
+        let ed_entity = host.read(cx).ed.clone();
+        let carets = ed_entity.update(cx, |ed, _| ed.test_build_rows_carets(window, 0, 0));
+        let shaped = shape_full_line_reference(window, &mono, font_size, &long);
+        (carets[0], shaped.x_for_index(caret_byte).as_f32())
+    });
+    assert_eq!(
+        caret_x,
+        Some(expected_caret_x),
+        "Long 行 caret x 应与整行 shaping x_for_index 精确相等（byte={caret_byte}）"
+    );
+
+    // 折叠 Long 首行 [0,2)：折叠指示器 x = 行总真实宽。
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_set_fold(0, 2));
+    });
+    let (folded_x, expected_fold_x) = cx.update(|window, cx| {
+        let ed_entity = host.read(cx).ed.clone();
+        let folded = ed_entity.update(cx, |ed, _| ed.test_build_rows_folded(window, 0, 0));
+        let shaped = shape_full_line_reference(window, &mono, font_size, &long);
+        (folded[0], shaped.width().as_f32())
+    });
+    assert_eq!(
+        folded_x,
+        Some(expected_fold_x),
+        "Long 行折叠指示器 x 应等于整行 shaping 总宽"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_long_row_layout_requests()),
+        0,
+        "caret/folded 路径不得请求整行 row_layout"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Sticky 钉头样式缓存（稳定滚动帧零主高亮器/md 缓存改动、零样式 churn）
+// ---------------------------------------------------------------------------
+
+/// 大块头（行 0 `fn root() {`，体 600 行，闭 `}`）滚到行 500：祖先链 [0]。
+/// 连续两帧稳定渲染：第二帧主高亮器 reparse/parse、StyleLineStore 转换、RowCache
+/// 条目、Sticky 缓存 miss 均不增长（仅命中增加）；Sticky 行样式与正文行样式逐位一致。
+#[gpui::test]
+fn sticky_chain_styles_cached_no_churn_syntax(cx: &mut TestAppContext) {
+    let mut lines = vec!["fn root() {".to_string()];
+    for i in 0..600 {
+        lines.push(format!("    let v{i}: u32 = {i}; // c{i}"));
+    }
+    lines.push("}".to_string());
+    for i in 0..20 {
+        lines.push(format!("tail {i}"));
+    }
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    cx.simulate_resize(size(px(900.), px(600.)));
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+    // 预热行 500 附近窗口：避免主高亮器分片补色在测量窗口内推进（隔离 Sticky 变量）。
+    cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            let _ = e.test_build_rows_snapshot(window, 450, 580);
+        });
+    });
+    let lh = cx.update(|_, cx| ed.read(cx).test_metrics().1).max(1.);
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_scroll_to_px(500.0 * lh));
+    });
+    settle(cx);
+    // 一帧真实绘制：滚动后渲染（Sticky 缓存可能已由 settle 填充/命中）。
+    draw_frame(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_chain()),
+        vec![0],
+        "滚入块体行 500 → 祖先链应钉行 0"
+    );
+    let sticky0 = cx.update(|_, cx| ed.update(cx, |e, _| e.test_sticky_row_styles(0)));
+    assert!(
+        !sticky0.is_empty(),
+        "语法钉头行应有语法/括号样式段: {sticky0:?}"
+    );
+    let measure = |cx: &mut VisualTestContext,
+                   ed: &Entity<CodeEditor>|
+     -> (usize, usize, usize, (usize, usize), (usize, usize, usize)) {
+        cx.update(|_, cx| {
+            let e = ed.read(cx);
+            let st = e.test_style_store_stats();
+            (
+                e.test_highlighter_reparse_count(),
+                e.test_highlighter_parse_count(),
+                st.1,
+                e.test_row_cache(),
+                e.test_sticky_hl_cache_stats(),
+            )
+        })
+    };
+    let (rep0, parse0, conv0, rc0, sticky_stats0) = measure(cx, &ed);
+
+    // 第二帧：同窗口稳定渲染，不得有任何重解析/转换/缓存 miss churn。
+    draw_frame(cx);
+    let (rep1, parse1, conv1, rc1, sticky_stats1) = measure(cx, &ed);
+    assert_eq!(rep1, rep0, "稳定帧不得触发主高亮器整段重解析（{rep0}→{rep1}）");
+    assert_eq!(
+        parse1, parse0,
+        "稳定帧不得触发主高亮器 syntect 解析（{parse0}→{parse1}）"
+    );
+    assert_eq!(conv1, conv0, "稳定帧不得新增样式转换（{conv0}→{conv1}）");
+    assert_eq!(
+        rc1.1, rc0.1,
+        "稳定帧不得新增 RowCache 条目（{}→{}）",
+        rc0.1, rc1.1
+    );
+    assert!(rc1.0 > rc0.0, "稳定帧应继续命中 RowCache（复用）");
+    assert_eq!(
+        sticky_stats1.1, sticky_stats0.1,
+        "稳定帧 Sticky 缓存不得 miss/reparse（miss {}→{}）",
+        sticky_stats0.1, sticky_stats1.1
+    );
+    assert!(
+        sticky_stats1.0 > sticky_stats0.0,
+        "稳定帧 Sticky 缓存应命中（hits {}→{}）",
+        sticky_stats0.0, sticky_stats1.0
+    );
+    let sticky1 = cx.update(|_, cx| ed.update(cx, |e, _| e.test_sticky_row_styles(0)));
+    assert_eq!(sticky0, sticky1, "Sticky 钉头视觉样式跨帧稳定");
+    // 与正文该行最终样式同口径（语法 + 括号覆色）。
+    let main0 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| e.test_line_styles(window, 0))
+    });
+    assert_eq!(sticky1, main0, "Sticky 行样式应与正文行 0 样式逐位一致");
+}
+
+/// markdown 大块头滚动到行 500 的 Sticky 稳定两帧：主 Markdown 滤镜 epoch、样式转换、
+/// RowCache 条目、Sticky miss 不得 churn；钉头样式与正文一致（且不 clobber 主 md 缓存）。
+#[gpui::test]
+fn sticky_chain_markdown_styles_cached_no_churn(cx: &mut TestAppContext) {
+    let mut lines = vec!["# fn root() {".to_string()];
+    for i in 0..600 {
+        lines.push(format!("line {i} **bold {i}** `code {i}`"));
+    }
+    lines.push("}".to_string());
+    for i in 0..20 {
+        lines.push(format!("after {i}"));
+    }
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    cx.simulate_resize(size(px(900.), px(600.)));
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("markdown")));
+    });
+    settle(cx);
+    let lh = cx.update(|_, cx| ed.read(cx).test_metrics().1).max(1.);
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_scroll_to_px(500.0 * lh));
+    });
+    draw_frame(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_sticky_chain()),
+        vec![0],
+        "markdown 滚入块体行 500 → 祖先链应钉行 0"
+    );
+    let sticky0 = cx.update(|_, cx| ed.update(cx, |e, _| e.test_sticky_row_styles(0)));
+    assert!(
+        !sticky0.is_empty(),
+        "markdown 钉头行应有 WYSIWYG 样式段: {sticky0:?}"
+    );
+    let measure = |cx: &mut VisualTestContext,
+                   ed: &Entity<CodeEditor>|
+     -> (u64, usize, (usize, usize), (usize, usize, usize)) {
+        cx.update(|_, cx| {
+            let e = ed.read(cx);
+            let st = e.test_style_store_stats();
+            (
+                e.test_md_style_epoch(),
+                st.1,
+                e.test_row_cache(),
+                e.test_sticky_hl_cache_stats(),
+            )
+        })
+    };
+    let (epoch0, conv0, rc0, sticky_stats0) = measure(cx, &ed);
+    draw_frame(cx);
+    let (epoch1, conv1, rc1, sticky_stats1) = measure(cx, &ed);
+    assert_eq!(
+        epoch1, epoch0,
+        "稳定帧不得推进主 Markdown 滤镜 epoch（{epoch0}→{epoch1}）"
+    );
+    assert_eq!(conv1, conv0, "稳定帧不得新增样式转换（{conv0}→{conv1}）");
+    assert_eq!(
+        rc1.1, rc0.1,
+        "稳定帧不得新增 RowCache 条目（{}→{}）",
+        rc0.1, rc1.1
+    );
+    assert_eq!(
+        sticky_stats1.1, sticky_stats0.1,
+        "稳定帧 Sticky 缓存不得 miss/reparse（miss {}→{}）",
+        sticky_stats0.1, sticky_stats1.1
+    );
+    assert!(
+        sticky_stats1.0 > sticky_stats0.0,
+        "稳定帧 Sticky 缓存应命中（hits {}→{}）",
+        sticky_stats0.0, sticky_stats1.0
+    );
+    let sticky1 = cx.update(|_, cx| ed.update(cx, |e, _| e.test_sticky_row_styles(0)));
+    assert_eq!(sticky0, sticky1, "markdown Sticky 钉头样式跨帧稳定");
+    let main0 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| e.test_line_styles(window, 0))
+    });
+    assert_eq!(sticky1, main0, "markdown Sticky 行样式应与正文行 0 一致");
+}
+
+/// Markdown 逐行样式修订：同一 buffer 窗口滚一行（重叠 N−1 行）→ 主 md 滤镜重扫并
+/// 推进 epoch，但重叠行按 per-line runs 哈希修订复用 `StyleLineStore`/`RowCache`，
+/// 仅新进行转换/物化；样式输出不变。
+#[gpui::test]
+fn markdown_scroll_one_line_reuses_style_store(cx: &mut TestAppContext) {
+    let mut lines = vec!["# Heading".to_string()];
+    for i in 1..80 {
+        lines.push(format!("line {i} **bold {i}** `code {i}`"));
+    }
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("markdown")));
+    });
+    let snap0 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| e.test_build_rows_snapshot(window, 0, 30))
+    });
+    let (hits0, conv0, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    let (rc_hits0, rc_entries0) = cx.update(|_, cx| ed.read(cx).test_row_cache());
+    let epoch0 = cx.update(|_, cx| ed.read(cx).test_md_style_epoch());
+
+    // 窗口整体下移一行（滚动一行）：行 1..=30 重叠，仅行 31 新进。
+    let snap1 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| e.test_build_rows_snapshot(window, 1, 31))
+    });
+    let (hits1, conv1, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    let (rc_hits1, rc_entries1) = cx.update(|_, cx| ed.read(cx).test_row_cache());
+    let epoch1 = cx.update(|_, cx| ed.read(cx).test_md_style_epoch());
+    assert!(
+        epoch1 > epoch0,
+        "滚动一行触发 md 窗口重扫（判别式：确实发生了 rescan/epoch 推进）"
+    );
+    assert!(
+        conv1 - conv0 <= 2,
+        "重叠行应复用样式（仅新行转换；conversion {conv0}→{conv1}）"
+    );
+    assert!(
+        hits1 > hits0,
+        "重叠行应命中 StyleLineStore（hits {hits0}→{hits1}）"
+    );
+    assert!(
+        rc_hits1 - rc_hits0 >= 29,
+        "重叠行应命中 RowCache（hits {rc_hits0}→{rc_hits1}）"
+    );
+    assert!(
+        rc_entries1 <= rc_entries0 + 2,
+        "RowCache 应只新增新进行（entries {rc_entries0}→{rc_entries1}）"
+    );
+    // 重叠行（行 1..=30）文本与样式逐位一致。
+    for i in 0..30 {
+        assert_eq!(
+            snap1[i], snap0[i + 1],
+            "滚动一行后重叠行 {} 文本/样式应逐位不变",
+            i + 1
+        );
+    }
+    // 新进行也有样式（非空占位）。
+    assert!(
+        !snap1[30].1.is_empty(),
+        "新进行 31 应正常解析出 markdown 样式"
+    );
+}
+
+/// 延后分片补色受回看/整窗重锚字节预算门控（用无语法路径驱动：预算判定与 Highlighter
+/// `full_reparse` 门控同源、与语言无关，且避开 debug syntect 解析巨型行的慢路径）：
+/// A) 回看行全为 Long（4.2KB×16）时，回看被有界截断（≤半预算 = 7 行）并计入字节预算
+///    → 首步行数从 32 行降为 30 行（旧路径不把回看计入预算 → 仍 32 行）；
+/// B) 窗口全 Long 行时，after-bottom 整窗重锚超预算 → 跳过上方过扫（可见区已着色、
+///    done=true 不空转），`full_reparse` 只发生一次而非「填充 + 整窗重锚」两次。
+#[gpui::test]
+fn syntect_fill_deferred_budgets_lookback_and_reanchor(cx: &mut TestAppContext) {
+    // A) 回看预算：前 16 行 Long（4200B），之后 45 行 Normal（1200B）；vis_top=16。
+    let mut a_lines: Vec<String> = (0..16).map(|_| "y".repeat(4_200)).collect();
+    for _ in 16..61 {
+        a_lines.push("z".repeat(1_200));
+    }
+    let text_a = a_lines.join("\n");
+    cx.update(crate::test_support::bind_local_keymaps);
+    let ed_a = {
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let ed = cx.new(|cx| CodeEditor::new(cx));
+            ed.update(cx, |ed, _| {
+                ed.set_text(&text_a);
+            });
+            Host { ed }
+        });
+        cx.update(|_, cx| host.read(cx).ed.clone())
+    };
+    // 清空主高亮器缓存（初始渲染可能已建缓存），避免掩盖 fill_budget_end 的预算判定。
+    cx.update(|cx| ed_a.update(cx, |e, _| e.test_invalidate_highlighter()));
+    let (range_a, done_a) = cx.update(|cx| {
+        ed_a.update(cx, |e, _| e.test_fill_step(0, 60, 16))
+    });
+    assert_eq!(range_a.0, 16, "补色从可见顶 16 开始");
+    // 有界回看 7 行 = 29400B；行预算 64KiB → 可容 30 行（29400 + 30×1200 = 65400 ≤ 65536，
+    // 第 31 行超预算）。旧实现不计回看字节 → 按行数 32 行到 47。
+    assert_eq!(
+        range_a.1, 45,
+        "回看字节应计入预算（30 行而非 32 行）；old 不计回看 → 47"
+    );
+    assert!(!done_a, "首步未覆盖整窗");
+
+    // B) 整窗重锚预算：25 行全 Long（4200B）；window [0,20]，vis_top=15。
+    //    窗口解析字节 > 单帧预算（21×4200=88200 > 65536）→ after-bottom 过扫重锚必须延后。
+    let text_b = (0..25)
+        .map(|_| "w".repeat(4_200))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let ed_b = {
+        let (host, cx) = cx.add_window_view(|_, cx| {
+            let ed = cx.new(|cx| CodeEditor::new(cx));
+            ed.update(cx, |ed, _| {
+                ed.set_text(&text_b);
+            });
+            Host { ed }
+        });
+        cx.update(|_, cx| host.read(cx).ed.clone())
+    };
+    // 清空主高亮器缓存（在初始渲染之后），确保首步走 full_reparse（base=lo_l-lookback > 0）。
+    cx.update(|cx| ed_b.update(cx, |e, _| e.test_invalidate_highlighter()));
+    let r0 = cx.update(|cx| ed_b.read(cx).test_highlighter_reparse_count());
+    let (r1, d1) = cx.update(|cx| {
+        ed_b.update(cx, |e, _| e.test_fill_step(0, 20, 15))
+    });
+    let r1c = cx.update(|cx| ed_b.read(cx).test_highlighter_reparse_count());
+    assert_eq!(r1.0, 15, "首步从可见顶 15 开始");
+    assert_eq!(r1.1, 20, "可见区 15..=20 一帧内按预算完成着色");
+    assert_eq!(
+        r1c - r0,
+        1,
+        "after-bottom 整窗重锚超预算应延后（旧路径会再整窗 full_reparse → 2 次）"
+    );
+    assert!(
+        d1,
+        "可见区补完 + 过扫超预算延后 → 会话收口 done=true（不空转 RAF）"
+    );
+    // 再步进同窗口：不得再触发 full_reparse、done 保持 true。
+    let (_r2, d2) = cx.update(|cx| {
+        ed_b.update(cx, |e, _| e.test_fill_step(0, 20, 15))
+    });
+    let r2c = cx.update(|cx| ed_b.read(cx).test_highlighter_reparse_count());
+    assert_eq!(r2c, r1c, "过扫延后后同窗口步进不得再解析");
+    assert!(d2, "done 保持 true");
 }
 
 
+
+// ---------------------------------------------------------------------------
+// 背景 Long 行高亮（Long：4096B < len <= 16384B）异步路径
+// ---------------------------------------------------------------------------
+
+/// 构造一条约 `bytes` 字节的 JS Long 行（重复语句，无括号字符；前后为 Normal 行，
+/// 便于与独立 `Highlighter` 同步参考样式逐位对拍）。
+fn long_hl_js_code_line(bytes: usize, tag: &str) -> String {
+    let mut line = String::with_capacity(bytes);
+    let mut i = 0usize;
+    while line.len() < bytes {
+        line.push_str(&format!("let {tag}_{i} = {i}; "));
+        i += 1;
+    }
+    assert!(
+        line.len() > 4_096 && line.len() <= 16_384,
+        "夹具应为 Long 行（实际 {} B）",
+        line.len()
+    );
+    line
+}
+
+fn long_hl_js_fixture(bytes: usize) -> String {
+    let long = long_hl_js_code_line(bytes, "v");
+    format!("const before = 1;\n{long}\nlet after = 2;")
+}
+
+/// 不 settle（避免在测量/调度前触发真实渲染）创建带语法的编辑器。
+fn open_long_hl_fixture<'a>(
+    cx: &'a mut TestAppContext,
+    text: &str,
+    language: Option<&str>,
+) -> (Entity<Host>, &'a mut VisualTestContext) {
+    cx.update(crate::test_support::bind_local_keymaps);
+    let lang = language.map(str::to_owned);
+    let (host, cx) = cx.add_window_view(|_window, cx| {
+        let ed = cx.new(|cx| CodeEditor::new(cx));
+        Host { ed }
+    });
+    let cx = cx as &mut VisualTestContext;
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| {
+            ed.set_text(text);
+            ed.set_language(lang.as_deref());
+        });
+    });
+    (host, cx)
+}
+
+/// 独立 `Highlighter` 同步参考（旧路径语义）：返回 `[lo..=hi]` 每行经
+/// `merge_highlights`（无选区）后的最终样式。
+fn long_hl_reference_styles(
+    text: &str,
+    lo: usize,
+    hi: usize,
+    language: Option<&str>,
+    dark: bool,
+) -> Vec<Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>> {
+    let buffer = Buffer::new(text);
+    let mut hl = Highlighter::new();
+    hl.set_language(language);
+    hl.set_dark(dark);
+    let raw = hl.highlight_window(&buffer, lo, hi, 16).to_vec();
+    raw.iter()
+        .map(|runs| {
+            let styles: Vec<_> = runs
+                .iter()
+                .map(|(r, c)| {
+                    (
+                        r.clone(),
+                        gpui::HighlightStyle {
+                            color: Some(*c),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            crate::merge_highlights(&styles, None, gpui::Hsla::default(), &[])
+        })
+        .collect()
+}
+
+/// 泵测试执行器 + 真实时间等待后台 Long 行任务落地。
+fn pump_long_hl_until(
+    cx: &mut VisualTestContext,
+    ed: &Entity<CodeEditor>,
+    max_iters: usize,
+    mut pred: impl FnMut(&CodeEditor) -> bool,
+) {
+    for _ in 0..max_iters {
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        std::thread::sleep(std::time::Duration::from_millis(8));
+        cx.run_until_parked();
+        if cx.update(|_, cx| pred(ed.read(cx))) {
+            return;
+        }
+    }
+    let stats = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    panic!("后台 Long 行任务未在 {max_iters} 轮内完成（stats={stats:?}）");
+}
+
+#[gpui::test]
+fn long_line_background_highlight_async_matches_reference(cx: &mut TestAppContext) {
+    let text = long_hl_js_fixture(8_192);
+    let (host, cx) = open_long_hl_fixture(cx, &text, Some("javascript"));
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+
+    let first = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 0, 2, cx)
+        })
+    });
+    assert_eq!(first.len(), 3);
+    assert!(
+        first.iter().all(|(_, styles)| styles.is_empty()),
+        "首帧 Long 窗口应渲染纯文本占位（不同步解析/转换）: {first:?}"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count()),
+        0,
+        "UI 线程主高亮器不得同步解析 Long 行"
+    );
+    let (_, conv0, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    assert_eq!(conv0, 0, "占位帧不得转换 Long 行样式");
+    let (spawns0, _, landings0, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert_eq!(spawns0, 1, "Long 窗口应调度一次后台任务");
+    assert_eq!(landings0, 0, "后台任务尚未落地");
+
+    pump_long_hl_until(cx, &ed, 800, |e| e.test_long_hl_stats().2 >= 1);
+    let (spawns1, completed1, landings1, stale1) =
+        cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert_eq!(spawns1, 1, "同窗口连续帧不得重复 spawn（单飞）");
+    assert!(completed1 >= 1, "后台任务应完成");
+    assert_eq!(landings1, 1, "后台结果应落地一次");
+    assert_eq!(stale1, 0, "当前结果不应被当陈旧丢弃");
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_long_hl_worker_parse_count()) >= 3,
+        "后台隔离高亮器应解析窗口内 Normal + Long 行"
+    );
+
+    let rendered = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 2))
+    });
+    let reference = long_hl_reference_styles(&text, 0, 2, Some("javascript"), false);
+    for i in 0..3 {
+        assert_eq!(
+            rendered[i].1, reference[i],
+            "第 {i} 行（含 Long 行与相邻 Normal 行）样式应与同步参考解析逐位一致"
+        );
+    }
+    assert!(
+        rendered[1].1.iter().any(|(_, s)| s.color.is_some()),
+        "Long 行落地后应有着色"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count()),
+        0,
+        "背景结果不得经 UI 主高亮器解析"
+    );
+
+    let (_, conv1, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    let rendered2 = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 0, 2, cx)
+        })
+    });
+    assert_eq!(rendered2, rendered, "第二帧复用已落地样式，逐位一致");
+    let (_, conv2, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    assert_eq!(conv2, conv1, "第二帧不得新增样式转换");
+    let (spawns2, completed2, landings2, _) =
+        cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert_eq!(spawns2, 1, "已覆盖窗口第二帧不得重新调度");
+    assert_eq!(completed2, completed1, "第二帧不得新增后台解析");
+    assert_eq!(landings2, 1, "第二帧不得重复落地");
+}
+
+#[gpui::test]
+fn long_line_edit_discards_stale_bg_result_and_reschedules(cx: &mut TestAppContext) {
+    let text = long_hl_js_fixture(4_600);
+    let (host, cx) = open_long_hl_fixture(cx, &text, Some("javascript"));
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let version0 = cx.update(|_, cx| ed.read(cx).version());
+
+    let first = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 0, 2, cx)
+        })
+    });
+    assert!(first.iter().all(|(_, styles)| styles.is_empty()));
+    let (spawns0, _, _, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert_eq!(spawns0, 1);
+
+    // 编辑推进版本（在文首插入一行）：旧版本在途结果应被作废/忽略。
+    // 用无 notify 的 `apply_replaces`，避免测试执行器提前渲染并调度新任务干扰观测。
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, _| {
+            ed.apply_replaces(&[(0..0, "// edited\n".to_string())]);
+        });
+    });
+    let version1 = cx.update(|_, cx| ed.read(cx).version());
+    assert_ne!(version1, version0, "编辑应推进 buffer 版本");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_long_hl_installed_rows()),
+        0,
+        "编辑后已落地/占位背景状态应清空"
+    );
+    pump_long_hl_until(cx, &ed, 800, |e| {
+        let s = e.test_long_hl_stats();
+        s.1 >= 1 && s.3 >= 1
+    });
+    let (_, completed1, landings1, stale1) =
+        cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert!(completed1 >= 1, "旧后台任务应完成");
+    assert!(stale1 >= 1, "旧版本结果落地应被判陈旧丢弃");
+    assert_eq!(landings1, 0, "陈旧结果不得安装");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_long_hl_installed_rows()),
+        0,
+        "陈旧结果不得写入已落地行表"
+    );
+
+    // 新版本渲染：未覆盖 → 占位并重新调度（新代际）。
+    let edited = cx.update(|_, cx| ed.read(cx).text_string());
+    assert_eq!(edited.lines().count(), 4);
+    let new_first = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 0, 3, cx)
+        })
+    });
+    assert!(
+        new_first.iter().all(|(_, styles)| styles.is_empty()),
+        "新版本首帧仍应为占位（不冻结错误颜色）: {new_first:?}"
+    );
+    let (spawns2, _, landings2, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert!(spawns2 >= 2, "新版本未覆盖窗口应重新调度后台任务");
+    assert_eq!(landings2, 0);
+    pump_long_hl_until(cx, &ed, 800, |e| e.test_long_hl_stats().2 >= 1);
+
+    let rendered = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 3))
+    });
+    let reference = long_hl_reference_styles(&edited, 0, 3, Some("javascript"), false);
+    for i in 0..4 {
+        assert_eq!(
+            rendered[i].1, reference[i],
+            "编辑后第 {i} 行样式应与新版本同步参考一致"
+        );
+    }
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count()),
+        0,
+        "编辑后重调度仍不得经 UI 主高亮器解析"
+    );
+}
+
+#[gpui::test]
+fn long_line_language_change_discards_stale_and_reschedules(cx: &mut TestAppContext) {
+    let text = long_hl_js_fixture(4_600);
+    let (host, cx) = open_long_hl_fixture(cx, &text, Some("javascript"));
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let _ = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 0, 2, cx)
+        })
+    });
+    let (spawns0, _, _, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert_eq!(spawns0, 1);
+
+    // 语言切换：旧语言在途结果作废。
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, _| ed.set_language(Some("rust")));
+    });
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_long_hl_installed_rows()),
+        0
+    );
+    pump_long_hl_until(cx, &ed, 800, |e| {
+        let s = e.test_long_hl_stats();
+        s.1 >= 1 && s.3 >= 1
+    });
+    let (_, _, landings1, stale1) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert_eq!(landings1, 0, "换语言前的旧结果不得落地");
+    assert!(stale1 >= 1, "换语言后旧结果应判陈旧丢弃");
+
+    let new_first = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 0, 2, cx)
+        })
+    });
+    assert!(new_first.iter().all(|(_, styles)| styles.is_empty()));
+    let (spawns2, _, _, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert!(spawns2 >= 2, "换语言后应重新调度后台任务");
+    pump_long_hl_until(cx, &ed, 800, |e| e.test_long_hl_stats().2 >= 1);
+
+    let rendered = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 2))
+    });
+    let reference = long_hl_reference_styles(&text, 0, 2, Some("rust"), false);
+    for i in 0..3 {
+        assert_eq!(
+            rendered[i].1, reference[i],
+            "换语言后第 {i} 行样式应与 rust 同步参考一致"
+        );
+    }
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count()),
+        0
+    );
+}
+
+#[gpui::test]
+fn long_line_theme_change_discards_stale_and_reschedules(cx: &mut TestAppContext) {
+    let text = long_hl_js_fixture(4_600);
+    let (host, cx) = open_long_hl_fixture(cx, &text, Some("javascript"));
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let _ = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 0, 2, cx)
+        })
+    });
+    let (spawns0, _, _, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert_eq!(spawns0, 1);
+
+    // 切暗色并真实渲染一帧（sync_render_state 推进样式修订 + 作废背景结果）。
+    cx.update(|_, cx| {
+        ui::theme::Theme::set(ui::theme::ThemeMode::Dark, cx);
+    });
+    settle(cx);
+    pump_long_hl_until(cx, &ed, 800, |e| {
+        let s = e.test_long_hl_stats();
+        s.3 >= 1 && s.2 >= 1
+    });
+    let (_, _, landings, stale) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert!(stale >= 1, "切主题后旧明暗结果应判陈旧丢弃");
+    assert!(landings >= 1, "切主题后新结果应落地");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count()),
+        0,
+        "主题切换重解析仍应在后台隔离高亮器完成"
+    );
+
+    let rendered = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 0, 2, cx)
+        })
+    });
+    let reference = long_hl_reference_styles(&text, 0, 2, Some("javascript"), true);
+    for i in 0..3 {
+        assert_eq!(
+            rendered[i].1, reference[i],
+            "暗色下第 {i} 行样式应与暗色同步参考一致"
+        );
+    }
+    cx.update(|_, cx| {
+        ui::theme::Theme::set(ui::theme::ThemeMode::Light, cx);
+    });
+    settle(cx);
+}
+
+#[gpui::test]
+fn long_line_scroll_to_new_window_schedules_and_reuses_installed(cx: &mut TestAppContext) {
+    let long1 = long_hl_js_code_line(4_200, "a");
+    let long2 = long_hl_js_code_line(4_200, "b");
+    let mut lines = vec!["const top = 1;".to_string(), long1];
+    for i in 0..188 {
+        lines.push(format!("const n{i} = {i};"));
+    }
+    lines.push(long2);
+    lines.push("const tail = 3;".to_string());
+    let text = lines.join("\n");
+    let total = lines.len(); // 192 行：Long 在 1 与 190（远离首屏渲染窗口）
+    assert_eq!(total, 192);
+    let second_long = 190usize;
+
+    let (host, cx) = open_long_hl_fixture(cx, &text, Some("javascript"));
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let first = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 0, 2, cx)
+        })
+    });
+    assert!(first.iter().all(|(_, styles)| styles.is_empty()));
+    pump_long_hl_until(cx, &ed, 800, |e| e.test_long_hl_stats().2 >= 1);
+    let (spawns1, _, landings1, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert!(spawns1 >= 1, "Long 窗口应已调度后台任务");
+    assert!(landings1 >= 1, "首个后台结果应已落地");
+    let rendered_first = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 2))
+    });
+    let reference_first = long_hl_reference_styles(&text, 0, 2, Some("javascript"), false);
+    for i in 0..3 {
+        assert_eq!(rendered_first[i].1, reference_first[i]);
+    }
+    let (_, conv_before_scroll, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    let (spawns_before_scroll, _, landings_before_scroll, _) =
+        cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+
+    // 滚入含新 Long（行 190）的窗口 [2..191]：整窗超出现有单一解析原点覆盖范围
+    // （旧结果覆盖 0..2）→ 必须整窗占位并调度新后台任务（不得只复用旧原点行 2
+    // 与新原点行混排）。
+    let partial = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 2, 191, cx)
+        })
+    });
+    assert_eq!(partial.len(), 190);
+    assert!(
+        partial.iter().all(|(_, styles)| styles.is_empty()),
+        "跨解析原点覆盖的可见窗口应整窗占位，等待单一原点结果落地: {:?}",
+        partial[0].1
+    );
+    let new_long_idx = second_long - 2;
+    assert!(
+        partial[new_long_idx].1.is_empty(),
+        "尚未落地的新 Long 行（逻辑 {second_long}）首帧应为占位，不得同步解析"
+    );
+    assert!(
+        partial[new_long_idx + 1].1.is_empty(),
+        "未覆盖行（逻辑 {}）首帧应为占位",
+        second_long + 1
+    );
+    let (spawns2, _, landings2, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert!(
+        spawns2 > spawns_before_scroll,
+        "滚动到未覆盖 Long 窗口应调度新后台任务（{spawns_before_scroll} → {spawns2}）"
+    );
+    assert_eq!(landings2, landings_before_scroll, "新窗口任务尚未落地");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count()),
+        0,
+        "滚动首帧不得同步解析 Long 行"
+    );
+    let _ = conv_before_scroll;
+
+    pump_long_hl_until(cx, &ed, 1200, |e| {
+        e.test_long_hl_stats().2 > landings_before_scroll
+    });
+    let rendered_scroll = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 2, 191))
+    });
+    let reference_scroll = long_hl_reference_styles(&text, 2, 191, Some("javascript"), false);
+    for i in 0..190 {
+        assert_eq!(
+            rendered_scroll[i].1, reference_scroll[i],
+            "滚动新窗口第 {} 行（逻辑 {}）应与同步参考一致",
+            i,
+            2 + i
+        );
+    }
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count()),
+        0,
+        "滚动补齐后仍不得经 UI 主高亮器解析"
+    );
+}
+
+/// 长文档夹具：Long 行位于视口（默认顶部若干行）之外，避免真实帧自动渲染
+/// 的可见区提前调度/覆盖手控窗口的后台 Long-HL 观测。
+fn long_hl_tall_fixture() -> String {
+    let long = long_hl_js_code_line(4_600, "v");
+    let mut lines: Vec<String> = (0..120)
+        .map(|i| format!("let row_{i} = {i};"))
+        .collect();
+    lines[100] = long;
+    lines.join("\n")
+}
+
+#[gpui::test]
+fn long_line_undo_redo_pending_invalidated_and_reschedules(cx: &mut TestAppContext) {
+    let text = long_hl_tall_fixture();
+    let (host, cx) = open_long_hl_fixture(cx, &text, Some("javascript"));
+    cx.simulate_resize(size(px(900.), px(20.)));
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+
+    // 可撤销编辑推进版本（文首插行，Long 由 100 位移到 101）；渲染调度版本 N 的
+    // 后台 Long-HL 任务（保持 pending）。
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, cx| ed.insert_text("let edited = 0;\n", cx));
+    });
+    let edited = cx.update(|_, cx| ed.read(cx).text_string());
+    let first = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 97, 103, cx)
+        })
+    });
+    assert!(first.iter().all(|(_, styles)| styles.is_empty()));
+    let (spawns1, _, _, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert!(spawns1 >= 1, "编辑后未覆盖窗口应调度后台任务");
+    assert!(cx.update(|_, cx| ed.read(cx).test_long_hl_pending_exists()));
+
+    // undo（逐编辑 replace_region 路径）：推进版本必须立即作废在途 pending/已落地行。
+    let spawns_before_undo = spawns1;
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_undo(cx);
+            assert!(
+                !ed.test_long_hl_pending_exists(),
+                "undo 推进版本后必须立即清 pending"
+            );
+            assert_eq!(
+                ed.test_long_hl_installed_rows(),
+                0,
+                "undo 后旧版本已落地行不得残留"
+            );
+        });
+    });
+    assert_eq!(cx.update(|_, cx| ed.read(cx).text_string()), text);
+
+    // 回退后重新调度 pending，再 redo 推进版本：同为逐编辑路径，必须再次作废。
+    let second = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 97, 103, cx)
+        })
+    });
+    assert!(second.iter().all(|(_, styles)| styles.is_empty()));
+    let (spawns2, _, _, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert!(
+        spawns2 > spawns_before_undo,
+        "undo 后未覆盖窗口应重新调度后台任务（{spawns_before_undo}→{spawns2}）"
+    );
+    assert!(cx.update(|_, cx| ed.read(cx).test_long_hl_pending_exists()));
+    let spawns_before_redo = spawns2;
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_redo(cx);
+            assert!(
+                !ed.test_long_hl_pending_exists(),
+                "redo 推进版本后必须立即清 pending"
+            );
+            assert_eq!(
+                ed.test_long_hl_installed_rows(),
+                0,
+                "redo 后旧版本已落地行不得残留"
+            );
+        });
+    });
+    assert_eq!(cx.update(|_, cx| ed.read(cx).text_string()), edited);
+
+    // redo 后重新调度 pending（新版本）；此前 undo/redo 前在途的旧版本结果应判陈旧丢弃。
+    let third = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 97, 103, cx)
+        })
+    });
+    assert!(third.iter().all(|(_, styles)| styles.is_empty()));
+    let (spawns3, _, _, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert!(
+        spawns3 > spawns_before_redo,
+        "redo 后未覆盖窗口应重新调度后台任务（{spawns_before_redo}→{spawns3}）"
+    );
+    pump_long_hl_until(cx, &ed, 800, |e| {
+        let s = e.test_long_hl_stats();
+        s.2 >= 1 && s.3 >= 2
+    });
+    let stale1 = cx.update(|_, cx| ed.read(cx).test_long_hl_stats().3);
+    assert!(
+        stale1 >= 2,
+        "undo/redo 前在途的旧版本结果应逐代判陈旧丢弃（stale={stale1}）"
+    );
+    let rendered = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 97, 103))
+    });
+    let reference = long_hl_reference_styles(&edited, 97, 103, Some("javascript"), false);
+    for i in 0..7 {
+        assert_eq!(
+            rendered[i].1, reference[i],
+            "redo 重调度落地后第 {} 行样式应与同步参考一致",
+            97 + i
+        );
+    }
+}
+
+#[gpui::test]
+fn long_line_replace_append_pending_invalidated_and_sticky_reschedules(
+    cx: &mut TestAppContext,
+) {
+    let text = long_hl_js_fixture(4_600);
+    let (host, cx) = open_long_hl_fixture(cx, &text, Some("javascript"));
+    cx.simulate_resize(size(px(900.), px(20.)));
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+
+    let _ = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 0, 2, cx)
+        })
+    });
+    let (spawns0, _, _, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert_eq!(spawns0, 1);
+    assert!(cx.update(|_, cx| ed.read(cx).test_long_hl_pending_exists()));
+
+    // replace（apply_replaces → apply_edit_synced 推进版本）立即作废 pending。
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, _| {
+            ed.apply_replaces(&[(0..0, "let replaced = 0;\n".to_string())]);
+        });
+    });
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_long_hl_pending_exists()),
+        "replace 推进版本后必须清 pending"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_long_hl_installed_rows()),
+        0
+    );
+
+    // 新版本再调度 pending，随后 append_mounted_chunk 推进版本也必须作废 pending。
+    let _ = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 0, 3, cx)
+        })
+    });
+    let (spawns1, _, _, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert_eq!(spawns1, 2);
+    assert!(cx.update(|_, cx| ed.read(cx).test_long_hl_pending_exists()));
+    let chunk = "\nlet appended = 9;";
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, _| {
+            ed.append_mounted_chunk(
+                chunk,
+                chunk.trim_start_matches('\n').len(),
+                crate::editor::buffer::LineWidthHistogram::new(),
+            );
+        });
+    });
+    let after_append = cx.update(|_, cx| ed.read(cx).text_string());
+    assert!(after_append.ends_with("let appended = 9;"));
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_long_hl_pending_exists()),
+        "append 推进版本后必须清 pending"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_long_hl_installed_rows()),
+        0
+    );
+
+    // 不渲染正文窗口，直接走 Sticky 空闲调度：陈旧 pending 已清 + 上下文已同步 →
+    // 应立刻发起新后台任务；落地后 Sticky Long 行有配色（不卡空白占位）。
+    let long_row = 2usize; // 行 0 replaced，行 1 before，行 2 Long
+    cx.update(|_, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_schedule_long_hl_sticky_if_idle(long_row, cx)
+        });
+    });
+    let (spawns2, _, _, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert_eq!(spawns2, 3, "append 后 Sticky 空闲调度应发起新后台任务");
+    pump_long_hl_until(cx, &ed, 1200, |e| {
+        let s = e.test_long_hl_stats();
+        s.2 >= 1 && s.3 >= 1
+    });
+    let sticky = cx.update(|_, cx| ed.update(cx, |ed, _| ed.test_sticky_row_styles(long_row)));
+    assert!(
+        !sticky.is_empty(),
+        "Sticky Long 行落地后不得卡在空白占位: {sticky:?}"
+    );
+    assert!(
+        sticky.iter().any(|(_, s)| s.color.is_some()),
+        "Sticky Long 行应有语法配色: {sticky:?}"
+    );
+
+    // 再渲染整个可见窗口 [0..4]（超出 Sticky 结果覆盖 0..2）→ 重新调度并补齐。
+    let _ = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 0, 4, cx)
+        })
+    });
+    let (spawns3, _, _, _) = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert!(
+        spawns3 >= 4,
+        "可见窗口超出 Sticky 结果覆盖应调度新后台任务（spawns={spawns3}）"
+    );
+    pump_long_hl_until(cx, &ed, 1200, |e| e.test_long_hl_stats().2 >= 2);
+    let rendered = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 0, 4))
+    });
+    let reference = long_hl_reference_styles(&after_append, 0, 4, Some("javascript"), false);
+    for i in 0..5 {
+        assert_eq!(
+            rendered[i].1, reference[i],
+            "append 后第 {i} 行样式应与新版本同步参考一致"
+        );
+    }
+}
+
+/// 多行块注释跨 >32 行、内含两条长行的夹具（行 200 `/*`，行 260 `*/`；
+/// Long 行在 215 与 245）；构造位于文档深处（视口顶部之外）避免真实帧自动渲染
+/// 抢调度。注释内行写成若脱离注释会被当作代码着色的形态。
+fn long_hl_comment_construct_fixture() -> String {
+    let long_a = long_hl_js_code_line(4_200, "ca");
+    let long_b = long_hl_js_code_line(4_200, "cb");
+    let mut lines: Vec<String> = (0..320)
+        .map(|i| format!("let prefix_{i} = {i};"))
+        .collect();
+    lines[200] = "/*".to_string();
+    for i in 201..=259 {
+        lines[i] = format!("let inside_{i} = {i};");
+    }
+    lines[215] = long_a;
+    lines[245] = long_b;
+    lines[260] = "*/".to_string();
+    for i in 261..320 {
+        lines[i] = format!("let after_{i} = {i};");
+    }
+    lines.join("\n")
+}
+
+#[gpui::test]
+fn long_line_multiline_construct_parse_origin_consistency(cx: &mut TestAppContext) {
+    let text = long_hl_comment_construct_fixture();
+    let (host, cx) = open_long_hl_fixture(cx, &text, Some("javascript"));
+    cx.simulate_resize(size(px(900.), px(20.)));
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+
+    // 窗口 A [210..230]：含 Long 行 215，回看覆盖块注释起点（行 200）→ 与整档参考一致。
+    let a0 = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 210, 230, cx)
+        })
+    });
+    assert!(a0.iter().all(|(_, styles)| styles.is_empty()));
+    pump_long_hl_until(cx, &ed, 1200, |e| e.test_long_hl_stats().2 >= 1);
+    let a1 = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 210, 230))
+    });
+    let ref_a = long_hl_reference_styles(&text, 210, 230, Some("javascript"), false);
+    for i in 0..21 {
+        assert_eq!(
+            a1[i].1, ref_a[i],
+            "窗口 A 第 {} 行应匹配含注释起点的参考解析",
+            210 + i
+        );
+    }
+    let (spawns_a, completed_a, landings_a, _) =
+        cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert_eq!(spawns_a, 1, "窗口 A 应只调度一次");
+    assert_eq!(completed_a, 1, "窗口 A 只解析一次");
+    assert_eq!(landings_a, 1, "窗口 A 结果落地一次");
+    let parse_before_reuse = cx.update(|_, cx| ed.read(cx).test_long_hl_worker_parse_count());
+
+    // 已接受结果覆盖 [194..230]（含回看前缀）：滚动到覆盖内窗口 [210..225] 复用
+    // 同一原点，不重新解析。
+    let within = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 210, 225, cx)
+        })
+    });
+    let ref_within = long_hl_reference_styles(&text, 210, 225, Some("javascript"), false);
+    for i in 0..16 {
+        assert_eq!(
+            within[i].1, ref_within[i],
+            "覆盖内窗口第 {} 行应复用同一解析原点",
+            210 + i
+        );
+    }
+    let (spawns_reuse, completed_reuse, landings_reuse, _) =
+        cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert_eq!(spawns_reuse, 1, "覆盖内滚动不得新调度后台任务");
+    assert_eq!(completed_reuse, 1, "覆盖内滚动不得新增后台解析");
+    assert_eq!(landings_reuse, 1, "覆盖内滚动不得重复落地");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_long_hl_worker_parse_count()),
+        parse_before_reuse,
+        "覆盖内滚动不得新增 worker parse"
+    );
+
+    // 窗口 B [235..250]：含 Long 行 245；请求安装区间 [219..250]，新 worker 解析
+    // 原点在注释内部（行 203，未见过 `/*`）→ 必须整段覆盖 [219..250]（不能保留
+    // 旧原点行 219..230）。
+    let b0 = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 235, 250, cx)
+        })
+    });
+    assert!(b0.iter().all(|(_, styles)| styles.is_empty()));
+    pump_long_hl_until(cx, &ed, 1200, |e| e.test_long_hl_stats().2 >= 2);
+    let installed_b = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 219, 250))
+    });
+    let ref_b = long_hl_reference_styles(&text, 219, 250, Some("javascript"), false);
+    let ref_doc_origin = long_hl_reference_styles(&text, 210, 250, Some("javascript"), false);
+    assert_ne!(
+        ref_b[0], ref_doc_origin[9],
+        "夹具应能区分两种解析原点（行 219 着色不同），否则混合回归不可判"
+    );
+    for i in 0..32 {
+        assert_eq!(
+            installed_b[i].1, ref_b[i],
+            "窗口 [219..250] 必须全窗来自新结果同一解析原点（行 {}），不得混入旧原点行",
+            219 + i
+        );
+    }
+
+    // 窗口 [210..250] 横跨旧原点（194..218）与新原点（219..250）→ 必须整窗占位并
+    // 重调度，禁止混排；新请求回看覆盖注释起点 → 落地后整窗匹配含注释起点的参考。
+    let mixed = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 210, 250, cx)
+        })
+    });
+    assert!(
+        mixed.iter().all(|(_, styles)| styles.is_empty()),
+        "跨解析原点窗口必须整窗占位，不得混合不同原点行"
+    );
+    pump_long_hl_until(cx, &ed, 1200, |e| e.test_long_hl_stats().2 >= 3);
+    let fixed = cx.update(|window, cx| {
+        ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 210, 250))
+    });
+    for i in 0..41 {
+        assert_eq!(
+            fixed[i].1, ref_doc_origin[i],
+            "覆盖重算后第 {} 行应按含注释起点的原点着色",
+            210 + i
+        );
+    }
+
+    // 最终覆盖内滚动 [212..248] 复用，不新调度/解析。
+    let stats_before = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    let parse_before = cx.update(|_, cx| ed.read(cx).test_long_hl_worker_parse_count());
+    let reuse = cx.update(|window, cx| {
+        ed.update(cx, |ed, cx| {
+            ed.test_build_rows_snapshot_with_cx(window, 212, 248, cx)
+        })
+    });
+    let ref_reuse = long_hl_reference_styles(&text, 212, 248, Some("javascript"), false);
+    for i in 0..37 {
+        assert_eq!(
+            reuse[i].1, ref_reuse[i],
+            "最终覆盖内第 {} 行应复用已落地原点样式",
+            212 + i
+        );
+    }
+    let stats_after = cx.update(|_, cx| ed.read(cx).test_long_hl_stats());
+    assert_eq!(stats_after, stats_before, "最终覆盖内滚动不得新调度/解析/落地");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_long_hl_worker_parse_count()),
+        parse_before
+    );
+}

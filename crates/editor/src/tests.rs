@@ -12,3 +12,4 @@ include!("tests/big_doc_freeze_probe.rs");
 include!("tests/find_state_probe.rs");
 include!("tests/find_replace_probe.rs");
 include!("tests/wrap.rs");
+include!("tests/long_line_probe.rs");

@@ -13,6 +13,12 @@ use config::limits::OPEN_ASYNC_MIN_BYTES;
 use crate::host::AppHost;
 use crate::model::AppModel;
 use editor::RopeExt;
+use editor::line_stats::DocumentShape;
+
+/// `prepare_text` 精确形状扫描的字节上限（与 `Buffer::from_parts` 的 2 MiB 口径一致）：
+/// 超过后用 O(1) 近似估计，避免同步路径把大文本再多扫一遍；大文档真值由后台生产端
+/// （首块 / EOF）经 [`prepare_chunk_text`] / EOF 形状在后台算出后直接接管。
+const PREPARE_TEXT_EXACT_SHAPE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// 读盘→归一化→Rope→行宽统计 的打开预处理产物：UI 线程据此 O(1) 装配，
 /// 不在 UI 线程做任何 O(n) 重扫。可跨线程（`Rope`/`BTreeMap` 均 `Send`）。
@@ -29,6 +35,40 @@ pub struct PreparedText {
     pub max_line_chars: usize,
     /// 行宽直方图（最宽行 / 横向滚动条量程依据；通常由后台线程算好）。
     pub line_width_histogram: editor::buffer::LineWidthHistogram,
+    /// 文档形状（行数、最长行字节/字符数、各类行计数）：与
+    /// `DocumentShape::from_rope(&rope)` 一致；由生产端在后台算好，编辑器装配时直接
+    /// 接管（不经 UI 线程全扫）。
+    pub shape: DocumentShape,
+}
+
+/// 由生产端后台算好的**首块**字段构造 [`PreparedText`]（在后台线程调用）：
+/// Rope、文档行数（`chunk.hist` 求和，语义同旧 `str::lines().count().max(1)`）、
+/// 精确字符数（`TextChunk::chars`，等价 `text.chars().count()`）、最长行、直方图
+/// 与 [`DocumentShape::from_str`] 一次性建好；消费端只做 O(1) 所有权接管。
+///
+/// `hist` / `chars` 须与 `text` 严格对应（`ChunkReader` 的块不变量：块内均为完整行），
+/// 否则行数/状态栏计数失真。
+pub fn prepare_chunk_text(
+    text: String,
+    hist: editor::buffer::LineWidthHistogram,
+    max_line_chars: usize,
+    chars: usize,
+) -> PreparedText {
+    let src_len = text.len();
+    // 块内统计口径：完整行（含 `\n` 终止）的直方图条目数即 old `text.lines().count()`
+    // （尾换行不追加行），后缀块（非空无 `\n`）为 1 行；`.max(1)` 保持空块兜底一致。
+    let lines = hist.values().sum::<usize>().max(1);
+    let rope = ropey::Rope::from(text.as_str());
+    let shape = DocumentShape::from_str(text.as_str());
+    PreparedText {
+        rope,
+        lines,
+        chars,
+        src_len,
+        max_line_chars,
+        line_width_histogram: hist,
+        shape,
+    }
 }
 
 /// 把归一化文本预处理成编辑器装配产物（纯函数，可在后台线程跑）：
@@ -65,6 +105,13 @@ pub fn prepare_text(text: String) -> PreparedText {
             stats_ms = t.elapsed().as_millis();
             v
         };
+    // 文档形状：小/中档（≤2 MiB，与旧 `Buffer::from_parts` 精确阈值同口径）精确；超过用
+    // O(1) 近似（后续大档打开由后台提供精确形状直接接管）。
+    let shape = if src_len <= PREPARE_TEXT_EXACT_SHAPE_MAX_BYTES {
+        DocumentShape::from_str(&text)
+    } else {
+        DocumentShape::estimate_for_parts(rope.lines_len(), max_line_chars)
+    };
     if std::env::var_os("MD_OPEN_DEBUG").is_some() {
         eprintln!(
             "[MD_OPEN_DEBUG] 准备文本: 计数(lines+chars)={counts_ms} ms, Rope::from({src_len} B)={rope_ms} ms, compute_line_stats({lines} 行)={stats_ms} ms"
@@ -77,6 +124,7 @@ pub fn prepare_text(text: String) -> PreparedText {
         src_len,
         max_line_chars,
         line_width_histogram,
+        shape,
     }
 }
 
@@ -104,11 +152,17 @@ impl AppModel {
             max_line_chars,
             line_width_histogram,
             src_len: _,
+            shape,
         } = prepare_text(text);
         let Some(tab) = self.tabs.get_mut(idx) else { return };
         tab.payload.editor.update(cx, |ed, _cx| {
-            // O(1) 装配：与 load_file_text 同款（Rope 共享、统计就地算好）。
-            ed.set_rope_with_stats(rope, max_line_chars, line_width_histogram);
+            // O(1) 装配：与 load_file_text 同款（Rope 共享、统计/形状就地算好，零重扫）。
+            ed.set_rope_with_stats_with_shape(
+                rope,
+                max_line_chars,
+                line_width_histogram,
+                shape,
+            );
             // 未命名选项卡无文件 → 不设语言（保持纯文本高亮缺省）。
             ed.set_language(None);
         });
@@ -120,5 +174,70 @@ impl AppModel {
         tab.payload.cursor_col = 0;
         tab.payload.dirty = false;
         host.notify_host(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use editor::buffer::LineWidthHistogram;
+
+    fn hist(entries: &[(usize, usize)]) -> LineWidthHistogram {
+        let mut h = LineWidthHistogram::new();
+        for (w, c) in entries {
+            *h.entry(*w).or_insert(0) += c;
+        }
+        h
+    }
+
+    /// 生产端首块构造器：行数取 `chunk.hist` 求和（与旧 `prep_first_lines_hint` 的
+    /// `text.lines().count().max(1)` 同值，含尾换行/幻影空行/无换行后缀块），字符数取
+    /// `TextChunk::chars`（与 `text.chars().count()` 同值），形状精确等于 `from_rope`。
+    #[test]
+    fn prepare_chunk_text_matches_first_chunk_semantics() {
+        let cases: [(&str, LineWidthHistogram, usize, usize); 5] = [
+            // 完整行（尾换行）：str::lines() 不追加尾幻影行 → 2；chars 含换行。
+            ("a\nb\n", hist(&[(1, 2)]), 1, 4),
+            // 中间空行 / 连续换行：lines() = ["a", ""] → 2。
+            ("a\n\n", hist(&[(1, 1), (0, 1)]), 1, 3),
+            // 无换行后缀块：单行（字符宽度单位/字符数含中文）。
+            ("suffix中文", hist(&[(10, 1)]), 6, 8),
+            ("\n", hist(&[(0, 1)]), 0, 1),
+            // 空块兜底：行数 max(1)，形状仍为空文档 1 行空串。
+            ("", LineWidthHistogram::new(), 0, 0),
+        ];
+        for (text, h, mx, chars) in cases {
+            let old_lines = text.lines().count().max(1);
+            let old_chars = text.chars().count();
+            assert_eq!(chars, old_chars, "用例 chars 口径应与旧路径一致: {text:?}");
+            let prep = prepare_chunk_text(text.to_string(), h, mx, chars);
+            assert_eq!(prep.lines, old_lines, "行数应与旧 prep 口径一致: {text:?}");
+            assert_eq!(prep.chars, old_chars, "字符数应与旧路径一致: {text:?}");
+            assert_eq!(prep.src_len, text.len());
+            assert_eq!(prep.rope, ropey::Rope::from(text));
+            assert_eq!(
+                prep.shape,
+                DocumentShape::from_rope(&prep.rope),
+                "首块形状应精确等于 from_rope: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_text_shape_matches_from_rope() {
+        let mut cases: Vec<String> = ["", "a", "a\n", "a\nb", "\n\n", "中文\r\n尾行\n"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        cases.push("x".repeat(3000));
+        for text in cases {
+            let prep = prepare_text(text.clone());
+            assert_eq!(
+                prep.shape,
+                DocumentShape::from_rope(&prep.rope),
+                "prepare_text 形状应精确等于 from_rope: {:.40}",
+                text
+            );
+        }
     }
 }

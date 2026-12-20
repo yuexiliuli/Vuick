@@ -1007,6 +1007,413 @@
         let _ = std::fs::remove_file(&dir);
     }
 
+    /// 首块挂载由生产端在后台建好 `PreparedText`（Rope / 行数 / 字符数 / 行宽统计 /
+    /// 文档形状）→ 消费端 O(1) 接管：
+    /// 1) 首块挂载态 `line_count`/`char_count` 与旧 `str::lines().count().max(1)` /
+    ///    `chars().count()` 同值，悬挂内容为文件前缀（渐进语义不变）；
+    /// 2) 首块 `DocumentShape` 精确等于 `DocumentShape::from_rope(首块 rope)`；
+    /// 3) EOF 换装后整篇形状仍精确等于 `from_rope`（1.2MB ≤4MiB 场景：旧路径会在
+    ///    UI 线程 `replace_text_keep_id`/`from_parts` 精确全扫形状；新路径 `SHAPE_EXACT_SCANS`
+    ///    零增量）；
+    /// 4) 最终计数/内容对账一致、`loading_lock` 已复位。
+    #[gpui::test]
+    async fn progressive_first_chunk_mount_uses_producer_prepared_data_and_shape(
+        cx: &mut TestAppContext,
+    ) {
+        use editor::DocumentShape;
+        use std::sync::atomic::Ordering;
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-first-chunk-shape-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        // ~4.2MB / 700 行，每行 2000 列中文（6005 字节 → Long 行；首块 ~43 行 ≈258KB）。
+        // >4MB 使块/进度消息数超过有界通道容量（4），测试可观测到首块挂载中间态。
+        let content: String = (0..700)
+            .map(|i| format!("{i:04} {}\n", "列".repeat(2000)))
+            .collect();
+        assert!(content.len() > 4 * 1024 * 1024 && content.len() < 5 * 1024 * 1024);
+        std::fs::write(&dir, &content).unwrap();
+        let scans_before = editor::buffer::SHAPE_EXACT_SCANS.load(Ordering::Relaxed);
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_file(dir.to_str().unwrap(), window, cx));
+        });
+
+        // 首块挂载中间态：值非空、为全文真前缀、loading_lock 置位且在 EOF 之前。
+        let mut first_mount: Option<(String, usize, usize, DocumentShape)> = None;
+        let mut done = false;
+        let mut steps = 0usize;
+        while steps < 3000 {
+            if !cx.cx.executor().tick() {
+                break;
+            }
+            steps += 1;
+            if first_mount.is_none() {
+                first_mount = cx.update(|_w, cx| {
+                    let a = app.read(cx);
+                    let model = a.model.borrow();
+                    let i = model.tabs.len().saturating_sub(1);
+                    let tab = model.tabs.get(i)?;
+                    let ed = tab.payload.editor.read(cx);
+                    let val = ed.value();
+                    if !val.is_empty()
+                        && val.len() < content.len()
+                        && tab.payload.loading_lock
+                        && a.open_finish_count == 0
+                    {
+                        Some((
+                            val,
+                            ed.display_line_count(),
+                            ed.char_count(),
+                            ed.document_shape().clone(),
+                        ))
+                    } else {
+                        None
+                    }
+                });
+            }
+            let ready = cx.update(|_, cx| {
+                let a = app.read(cx);
+                let i = a.model.borrow().tabs.len().saturating_sub(1);
+                let tab = &a.model.borrow().tabs[i];
+                !tab.payload.loading_lock
+                    && a.open_finish_count >= 1
+                    && tab.payload.editor.read(cx).value() == content
+            });
+            if ready {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "渐进打开应在 {steps} ticks 内收尾");
+        let (partial, mounted_lines, mounted_chars, mounted_shape) =
+            first_mount.expect("应观察到首块挂载中间态（loading_lock + 部分内容）");
+        assert!(
+            content.starts_with(&partial) && partial.len() < content.len(),
+            "首块内容应为全文真前缀（部分内容先行上屏）"
+        );
+        assert_eq!(
+            mounted_lines,
+            partial.lines().count().max(1),
+            "首块行数应与旧 prep_first_lines_hint 同值"
+        );
+        assert_eq!(
+            mounted_chars,
+            partial.chars().count(),
+            "首块字符数应与旧 chars().count() 同值"
+        );
+        let partial_rope = ropey::Rope::from(partial.as_str());
+        assert_eq!(
+            mounted_shape,
+            DocumentShape::from_rope(&partial_rope),
+            "首块形状应精确等于 from_rope(首块内容)"
+        );
+        assert!(
+            mounted_shape.has_long_lines(),
+            "首块精确形状应识别 Long 行（估算会错判 Normal）"
+        );
+
+        let (shape, rope_lines, display_lines, tab_lines, tab_chars, lock) =
+            cx.update(|_, cx| {
+                let a = app.read(cx);
+                let i = a.model.borrow().tabs.len().saturating_sub(1);
+                let tab = &a.model.borrow().tabs[i];
+                let ed = tab.payload.editor.read(cx);
+                (
+                    ed.document_shape().clone(),
+                    ed.line_count(),
+                    ed.display_line_count(),
+                    tab.payload.line_count,
+                    tab.payload.char_count,
+                    tab.payload.loading_lock,
+                )
+            });
+        let scans_after = editor::buffer::SHAPE_EXACT_SCANS.load(Ordering::Relaxed);
+        assert!(!lock, "收尾后 loading_lock 应复位");
+        assert_eq!(display_lines, 700, "最终显示行数应为全文行数");
+        assert_eq!(tab_lines, 700, "最终状态栏行数应为全文行数");
+        assert_eq!(tab_chars, content.chars().count(), "最终字符数应含换行精确对账");
+        assert_eq!(rope_lines, 701, "rope 行数含尾幻影空行");
+        let expected = DocumentShape::from_rope(&ropey::Rope::from(content.as_str()));
+        assert_eq!(shape, expected, "EOF 换装后整篇形状应精确等于 from_rope");
+        assert_eq!(shape.max_line_bytes(), 6005, "最长行字节数（4+1+2000×3）");
+        assert_eq!(shape.max_line_chars(), 2005, "最长行字符数（4+1+2000）");
+        assert!(shape.has_long_lines(), "整篇应识别 Long 行");
+        assert_eq!(
+            scans_after.wrapping_sub(scans_before),
+            0,
+            "首块挂载 + EOF 换装全程不得在 UI 线程做形状精确全扫（SHAPE_EXACT_SCANS 应零增量）"
+        );
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    /// 1MB 级多列长行文件（≤4MiB）：旧路径首块 `from_parts` 与 EOF `replace_text_keep_id`
+    /// 都会在 UI 线程精确全扫形状（1MB 测试多列.js 场景）；新路径后台给出形状后
+    /// `SHAPE_EXACT_SCANS` 零增量，且形状仍精确（Long 行分类不被估算抹成 Normal）。
+    #[gpui::test]
+    async fn progressive_eof_swap_exact_shape_without_ui_scan_1mb_long_lines(
+        cx: &mut TestAppContext,
+    ) {
+        use editor::DocumentShape;
+        use std::sync::atomic::Ordering;
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-eof-shape-1mb-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let content: String = (0..200)
+            .map(|i| format!("{i:04} {}\n", "列".repeat(2000)))
+            .collect();
+        assert!(content.len() > 1024 * 1024 && content.len() < 4 * 1024 * 1024);
+        std::fs::write(&dir, &content).unwrap();
+        let scans_before = editor::buffer::SHAPE_EXACT_SCANS.load(Ordering::Relaxed);
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_file(dir.to_str().unwrap(), window, cx));
+        });
+        let mut done = false;
+        for _ in 0..2000 {
+            cx.run_until_parked();
+            let ready = cx.update(|_, cx| {
+                let a = app.read(cx);
+                let i = a.model.borrow().tabs.len().saturating_sub(1);
+                let tab = &a.model.borrow().tabs[i];
+                !tab.payload.loading_lock
+                    && a.open_finish_count >= 1
+                    && tab.payload.editor.read(cx).value() == content
+            });
+            if ready {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "1MB 级多列文件渐进打开应完成");
+        let (shape, rope_lines, display_lines, tab_lines, tab_chars, lock) =
+            cx.update(|_, cx| {
+                let a = app.read(cx);
+                let i = a.model.borrow().tabs.len().saturating_sub(1);
+                let tab = &a.model.borrow().tabs[i];
+                let ed = tab.payload.editor.read(cx);
+                (
+                    ed.document_shape().clone(),
+                    ed.line_count(),
+                    ed.display_line_count(),
+                    tab.payload.line_count,
+                    tab.payload.char_count,
+                    tab.payload.loading_lock,
+                )
+            });
+        let scans_after = editor::buffer::SHAPE_EXACT_SCANS.load(Ordering::Relaxed);
+        let expected = DocumentShape::from_rope(&ropey::Rope::from(content.as_str()));
+        assert!(!lock);
+        assert_eq!(display_lines, 200);
+        assert_eq!(tab_lines, 200);
+        assert_eq!(rope_lines, 201, "rope 行数含尾幻影空行");
+        assert_eq!(tab_chars, content.chars().count());
+        assert_eq!(shape, expected, "1MB 多列文件形状应精确等于 from_rope");
+        assert_eq!(shape.max_line_bytes(), 6005);
+        assert_eq!(shape.max_line_chars(), 2005);
+        assert!(shape.has_long_lines());
+        assert_ne!(
+            shape,
+            DocumentShape::estimate_for_parts(shape.line_count(), shape.max_line_chars()),
+            "不得退回近似估计"
+        );
+        assert_eq!(
+            scans_after.wrapping_sub(scans_before),
+            0,
+            "≤4MiB 多列文件亦不得在 UI 线程触发形状精确全扫"
+        );
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    /// EOF 换装精确形状（长行文件 >4MiB）：旧 `replace_text_keep_id` 超过 4MiB 走近似
+    /// 估计（max_line_bytes = max_line_chars 错）；新路径后台 `DocumentShape::from_rope`
+    /// 算出精确形状直接接管（且 `SHAPE_EXACT_SCANS` 零增量）。
+    #[gpui::test]
+    async fn progressive_eof_swap_preserves_exact_shape_long_line(cx: &mut TestAppContext) {
+        use editor::DocumentShape;
+        use std::sync::atomic::Ordering;
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-eof-shape-long-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        // 单超长行 150 万中文字符 = 4,500,000 字节 > 4MiB + 第二行（尾换行）。
+        let long_chars = 1_500_000usize;
+        let content = format!("{}\n尾行\n", "长".repeat(long_chars));
+        assert!(content.len() > 4 * 1024 * 1024);
+        std::fs::write(&dir, &content).unwrap();
+        let scans_before = editor::buffer::SHAPE_EXACT_SCANS.load(Ordering::Relaxed);
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_file(dir.to_str().unwrap(), window, cx));
+        });
+        let mut done = false;
+        for _ in 0..3000 {
+            cx.run_until_parked();
+            let ready = cx.update(|_, cx| {
+                let a = app.read(cx);
+                let i = a.model.borrow().tabs.len().saturating_sub(1);
+                let tab = &a.model.borrow().tabs[i];
+                !tab.payload.loading_lock
+                    && a.open_finish_count >= 1
+                    && tab.payload.editor.read(cx).value() == content
+            });
+            if ready {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "长行大文件渐进打开应完成");
+        let (shape, rope_lines, display_lines, lock) = cx.update(|_, cx| {
+            let a = app.read(cx);
+            let i = a.model.borrow().tabs.len().saturating_sub(1);
+            let tab = &a.model.borrow().tabs[i];
+            let ed = tab.payload.editor.read(cx);
+            (
+                ed.document_shape().clone(),
+                ed.line_count(),
+                ed.display_line_count(),
+                tab.payload.loading_lock,
+            )
+        });
+        let scans_after = editor::buffer::SHAPE_EXACT_SCANS.load(Ordering::Relaxed);
+        let expected = DocumentShape::from_rope(&ropey::Rope::from(content.as_str()));
+        assert!(!lock);
+        assert_eq!(display_lines, 2, "显示行数 = 超长行 + 尾行");
+        assert_eq!(rope_lines, 3, "rope 行数含尾幻影空行");
+        assert_eq!(shape, expected, "长行文件 EOF 后形状应精确等于 from_rope");
+        assert_eq!(shape.max_line_bytes(), long_chars * 3);
+        assert_eq!(shape.max_line_chars(), long_chars);
+        assert!(shape.has_extreme_lines(), "超长行应判 Extreme");
+        assert_ne!(
+            shape,
+            DocumentShape::estimate_for_parts(shape.line_count(), shape.max_line_chars()),
+            ">4MiB 不得退回近似估计（旧路径会错）"
+        );
+        assert_eq!(
+            scans_after.wrapping_sub(scans_before),
+            0,
+            "长行文件挂载 + EOF 换装不得触发 UI 形状精确全扫"
+        );
+        let _ = std::fs::remove_file(&dir);
+    }
+
+    /// EOF 换装精确形状（多行文件 >4MiB）：行数/逐行字节分布/长行分类均来自后台精确
+    /// 形状；`SHAPE_EXACT_SCANS` 零增量。
+    #[gpui::test]
+    async fn progressive_eof_swap_preserves_exact_shape_many_lines(cx: &mut TestAppContext) {
+        use editor::DocumentShape;
+        use std::sync::atomic::Ordering;
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-eof-shape-lines-{}-{}.txt",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let mut content = String::new();
+        for i in 0..25_000 {
+            content.push_str(&format!("{i:05} {}\n", "x".repeat(180)));
+        }
+        // 加一条 5000 字中文行（15000 字节 → Long，且 max_line_bytes ≠ max_line_chars）。
+        content.push_str(&format!("{}\n", "中".repeat(5000)));
+        assert!(content.len() > 4 * 1024 * 1024);
+        std::fs::write(&dir, &content).unwrap();
+        let scans_before = editor::buffer::SHAPE_EXACT_SCANS.load(Ordering::Relaxed);
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_file(dir.to_str().unwrap(), window, cx));
+        });
+        let mut done = false;
+        for _ in 0..3000 {
+            cx.run_until_parked();
+            let ready = cx.update(|_, cx| {
+                let a = app.read(cx);
+                let i = a.model.borrow().tabs.len().saturating_sub(1);
+                let tab = &a.model.borrow().tabs[i];
+                !tab.payload.loading_lock
+                    && a.open_finish_count >= 1
+                    && tab.payload.editor.read(cx).value() == content
+            });
+            if ready {
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "多行大文件渐进打开应完成");
+        let (shape, rope_lines, display_lines, tab_lines, tab_chars, lock) =
+            cx.update(|_, cx| {
+                let a = app.read(cx);
+                let i = a.model.borrow().tabs.len().saturating_sub(1);
+                let tab = &a.model.borrow().tabs[i];
+                let ed = tab.payload.editor.read(cx);
+                (
+                    ed.document_shape().clone(),
+                    ed.line_count(),
+                    ed.display_line_count(),
+                    tab.payload.line_count,
+                    tab.payload.char_count,
+                    tab.payload.loading_lock,
+                )
+            });
+        let scans_after = editor::buffer::SHAPE_EXACT_SCANS.load(Ordering::Relaxed);
+        let expected = DocumentShape::from_rope(&ropey::Rope::from(content.as_str()));
+        assert!(!lock);
+        assert_eq!(display_lines, 25_001, "显示行数 = 25000 普通行 + 1 中文行");
+        assert_eq!(tab_lines, 25_001);
+        assert_eq!(rope_lines, 25_002, "rope 行数含尾幻影空行");
+        assert_eq!(tab_chars, content.chars().count());
+        assert_eq!(shape, expected, "多行文件 EOF 后形状应精确等于 from_rope");
+        assert_eq!(shape.max_line_bytes(), 15_000);
+        assert_eq!(shape.max_line_chars(), 5_000);
+        assert!(shape.has_long_lines(), "中文长行应判 Long");
+        assert_ne!(
+            shape,
+            DocumentShape::estimate_for_parts(shape.line_count(), shape.max_line_chars()),
+            ">4MiB 不得退回近似估计（旧路径会错）"
+        );
+        assert_eq!(
+            scans_after.wrapping_sub(scans_before),
+            0,
+            "多行文件挂载 + EOF 换装不得触发 UI 形状精确全扫"
+        );
+        let _ = std::fs::remove_file(&dir);
+    }
+
     /// 回归：大文档分块读盘**中途出错**（首块已挂载、EOF 前读盘报错，如
     /// 后续读到非法 UTF-8 → 只发 `Err` 不发 `Eof`）时，`report_open_failure` 必须**解锁**
     /// `loading_lock`——否则选项卡永久停在「已显示首块但不可编辑/滚动」的锁状态
