@@ -666,6 +666,77 @@
         let _ = std::fs::remove_file(&dir);
     }
 
+    /// 回归：大 Markdown 两段式打开在 EOF 整篇换装**之前**按最终行数校正软换行。
+    /// 首块（6k-10k 行 ≤ 30000）曾开启 wrap；整篇 >30000 行换装时若仍开着，
+    /// `reset_document_impl → resync_list → wrap_sync_after_rows` 会逐可视行估算换行
+    /// 段数（23MB/64 万行 debug 实测 ~19s 主线程卡顿）。最终态必须关闭 wrap。
+    #[gpui::test]
+    async fn large_markdown_disables_soft_wrap_before_full_swap(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "gpui-large-md-wrap-{}-{}.md",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let content = (0..40_000)
+            .map(|i| format!("- item {i} abcdefghijklmnopqrstuvwxyz\n"))
+            .collect::<String>();
+        assert!(
+            content.len() > config::limits::OPEN_ASYNC_MIN_BYTES as usize,
+            "测试文件应超过后台打开阈值，实际 {} B",
+            content.len()
+        );
+        std::fs::write(&dir, &content).unwrap();
+
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_file(dir.to_str().unwrap(), window, cx));
+        });
+        let mut frames = 0;
+        loop {
+            cx.run_until_parked();
+            let ready = cx.update(|_, cx| {
+                let a = app.read(cx);
+                let i = a.model.borrow().tabs.len().saturating_sub(1);
+                let tab = &a.model.borrow().tabs[i];
+                tab.payload.editor.read(cx).value() == content
+                    && tab.payload.md_wy
+                        .as_ref()
+                        .map(|w| w.read(cx).is_loaded())
+                        .unwrap_or(false)
+            });
+            if ready {
+                break;
+            }
+            frames += 1;
+            if frames > 500 {
+                panic!("大 md 换装超时：{} 帧", frames);
+            }
+        }
+        let (line_count, wrap_enabled) = cx.update(|_, cx| {
+            let a = app.read(cx);
+            let i = a.model.borrow().tabs.len().saturating_sub(1);
+            let ed = a.model.borrow().tabs[i].payload.editor.read(cx);
+            (ed.line_count(), ed.test_wrap_enabled())
+        });
+        assert!(
+            line_count > config::limits::EDITOR_WRAP_MAX_LINES as usize,
+            "测试文档应超过换行阈值，实际 {line_count} 行"
+        );
+        assert!(
+            !wrap_enabled,
+            "超大 Markdown 整篇换装前应关闭软换行（避免 resync_list 内 O(N) wrap_sync）"
+        );
+        let _ = std::fs::remove_file(&dir);
+    }
+
     /// 回归：大文档打开时 ListState 为**固定小窗口**（O(1) 挂载，与全文行数无关）——
     /// mount 同步栈内即可断言 item_count 远小于全文行数（★不建 N 条 → 内存 O(1)），
     /// 防止退化成 mount 同步 O(N) 建全文（那正是内存 +~300MB / 打开冻帧的元凶）。

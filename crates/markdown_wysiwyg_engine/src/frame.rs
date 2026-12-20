@@ -799,7 +799,16 @@ fn row_uses_fallback(ts: &gpui::WindowTextSystem, _base: &gpui::Font, srow: &Sha
 }
 
 /// 诊断：`WY_NOTDEF_DEBUG=1` 时输出含非 ASCII 字形的行的真实整形结果。
-static LAST_SPECIAL_ROW: std::sync::Mutex<Option<(usize, String)>> =
+///
+/// 去重从「单槽上一条」改为「有界已见集合」：一屏内多行非 ASCII 交替渲染时单槽会
+/// 反复失效（每帧重复打印整屏，23MB 文档数分钟刷出数十 MB stderr）。保留前
+/// [`SPECIAL_ROW_LOG_CAP`] 个不同的 `(行号, 字形签名)`，之后只打一条封顶提示。
+const SPECIAL_ROW_LOG_CAP: usize = 128;
+struct SpecialRowLog {
+    seen: std::collections::HashSet<(usize, String)>,
+    capped: bool,
+}
+static SPECIAL_ROW_LOG: std::sync::Mutex<Option<SpecialRowLog>> =
     std::sync::Mutex::new(None);
 fn debug_special_row(
     host: &dyn WyRenderHost,
@@ -849,15 +858,32 @@ fn debug_special_row(
             ));
         }
     }
-    {
-        let mut last = LAST_SPECIAL_ROW.lock().unwrap();
-        if last
-            .as_ref()
-            .is_some_and(|(lr, ls)| *lr == rl && *ls == sig)
-        {
+    let capped_now = {
+        let mut guard = SPECIAL_ROW_LOG.lock().unwrap();
+        let log = guard.get_or_insert_with(|| SpecialRowLog {
+            seen: std::collections::HashSet::new(),
+            capped: false,
+        });
+        let key = (rl, sig);
+        if log.seen.contains(&key) {
             return;
         }
-        *last = Some((rl, sig));
+        if log.seen.len() >= SPECIAL_ROW_LOG_CAP {
+            if log.capped {
+                return;
+            }
+            log.capped = true;
+            true
+        } else {
+            log.seen.insert(key);
+            false
+        }
+    };
+    if capped_now {
+        notdef_debug(format_args!(
+            "special-row log capped at {SPECIAL_ROW_LOG_CAP} distinct rows"
+        ));
+        return;
     }
     let sample: String = txt.chars().take(40).collect();
     notdef_debug(format_args!(

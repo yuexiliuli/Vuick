@@ -130,12 +130,7 @@ impl Element for WyEditorElement {
             // （= 面板可用宽）：元素占满面板，滚动/命中/IME 的窗口坐标语义不变；列居中
             // 由 paint/hit 侧 `WyEditor::reading_col_shift` 平移完成，内容区内
             // (`padding`/`x_off`/gutter) 坐标统一不变。72ch 由正文字号驱动缩放。
-            let build_w = if config::markdown::READING_COL_ENABLED {
-                let body_fs = f32::from(e.rd.borrow().theme.font_size);
-                px(config::markdown::reading_col_px(body_fs).min(f32::from(width)))
-            } else {
-                width
-            };
+            let build_w = Self::build_width(&e, width);
             // 非确定宽度（Indefinite / 探测性 / `Definite(0px)` 等占位）一律不建帧：
             // 复用现成帧总高估算，只让真正的正 definite 宽度趟建帧。否则 0px/探测趟会
             // 以 `known`/800 兜底建一帧，下一趟 definite 真实宽又重建——帧缓存永不命中
@@ -168,20 +163,7 @@ impl Element for WyEditorElement {
             // 帧缓存：内容/宽度/可视带/图片代数都没变 → 直接复用总高，不再整篇重建
             // （大文档的每帧“卡死”就是这里：每次 notify 都重排全 16 万行）。
             let band = e.shape_band().unwrap_or((0., 2048.));
-            let cached_total = e
-                .rd
-                .borrow()
-                .frame
-                .borrow()
-                .as_ref()
-                .filter(|f| {
-                    f.rgen == rgen
-                        && f.igen == igen
-                        && f.mgen == mgen
-                        && f.zgen == zgen
-                        && f.width == build_w
-                        && f.band == band
-                })
+            let cached_total = Self::cached_frame(&e, rgen, igen, mgen, zgen, build_w, band)
                 .map(|f| f.total);
             let total = match cached_total {
                 Some(t) => t,
@@ -214,11 +196,11 @@ impl Element for WyEditorElement {
                                 if f.zgen != zgen {
                                     v.push("zgen".into());
                                 }
-                                if f.width != width {
+                                if f.width != build_w {
                                     v.push(format!(
-                                        "width:{:.0}!={:.0}",
+                                        "width:{:.1}!={:.1}",
                                         f32::from(f.width),
-                                        f32::from(width)
+                                        f32::from(build_w)
                                     ));
                                 }
                                 if f.band != band {
@@ -246,8 +228,9 @@ impl Element for WyEditorElement {
                     crate::prof::end("wy.measure.bf", _t_bf);
                     let total = frame.total;
                     let _ = e;
+                    let frame = std::rc::Rc::new(frame);
                     editor.update(cx, |er, _| {
-                        *er.rd.borrow_mut().frame.borrow_mut() = Some(std::rc::Rc::new(frame));
+                        Self::store_frame(er, frame);
                     });
                     total
                 }
@@ -267,13 +250,6 @@ impl Element for WyEditorElement {
         cx: &mut App,
     ) -> WyPrepaint {
         let _t_pp = crate::prof::begin();
-        // 居中阅读栏：内容列原点 = 元素屏幕原点 + 水平移位（见 `WyEditor::reading_col_shift`）。
-        // prepaint 期所有摆到窗口坐标的 hitbox / 卡片锚点都从「列原点」起算，与 paint 画到的
-        // 位置一致（否则命中/光标/卡片横向差一列）。
-        let col_origin = {
-            let shift = self.editor.read(cx).reading_col_shift(f32::from(bounds.size.width));
-            point(bounds.origin.x + px(shift), bounds.origin.y)
-        };
         // 可视带（窗口坐标 → 元素局部 y）：元素在滚动容器内的原点即滚动偏移；
         // 量程化使小滚动不动带（measure→prepaint 的带保持一致）。与 cache::zoom_band_for_top
         // 同式（q=512 分带，`top` = 元素局部 y 的视口顶部）。
@@ -286,57 +262,86 @@ impl Element for WyEditorElement {
         let igen = self.editor.read(cx).images_gen();
         let mgen = self.editor.read(cx).math_gen();
         let zgen = self.editor.read(cx).mermaid_zoom_gen();
-        let width = {
-            let rd = self.editor.read(cx).rd.borrow();
-            let f = rd.frame.borrow();
-            f.as_ref().map(|f| f.width).unwrap_or(px(800.))
+        // 帧宽必须由**元素真实布局宽**推导（与 measure 同式），不能沿用当前活跃帧宽：
+        // gpui 同趟可能以多档宽度测量（800/843），活跃帧可能是上一档；否则 prepaint
+        // 与最终布局宽错配，且 width 永不触发重建判定。
+        let width = Self::build_width(&self.editor.read(cx), bounds.size.width);
+        let cached = {
+            let e = self.editor.read(cx);
+            Self::cached_frame(&e, rgen, igen, mgen, zgen, width, band)
         };
-        let stale = {
-            let rd = self.editor.read(cx).rd.borrow();
-            let f = rd.frame.borrow();
-            f.as_ref().is_none_or(|f| {
-                f.rgen != rgen
-                    || f.igen != igen
-                    || f.mgen != mgen
-                    || f.zgen != zgen
-                    || f.width != width
-                    || f.band != band
-            })
-        };
-        if stale {
-            // 诊断：本次重建的诱因（排查 measure/prepaint 双重建；仅 WY_TRACE）。
-            if crate::prof::trace_active() {
-                let rd = self.editor.read(cx).rd.borrow();
-                let f = rd.frame.borrow();
-                let reason = Self::frame_stale_reason(
-                    f.as_ref().map(|v| &**v),
-                    rgen,
-                    igen,
-                    mgen,
-                    zgen,
-                    width,
-                    band,
-                );
-                crate::prof::op_detail_append("stale", &reason);
+        if let Some(f) = cached {
+            let need_activate = {
+                let e = self.editor.read(cx);
+                !e.rd
+                    .borrow()
+                    .frame
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|active| std::rc::Rc::ptr_eq(active, &f))
+            };
+            if need_activate {
+                self.editor.update(cx, |e, _| {
+                    *e.rd.borrow_mut().frame.borrow_mut() = Some(f);
+                });
             }
-            // 操作级实时计时：无输入类操作在途时，按重建诱因标记 scroll/resize。
-            // 输入类操作已在事件处理入口 `op_start`（type/newline/backspace…）；
-            // 首帧（frame None）已在 measure 登记 open——这里只补纯滚动/尺寸帧。
-            if !crate::prof::op_pending() {
-                let old = self.editor.read(cx).rd.borrow().frame.borrow().clone();
-                let kind = match old.as_ref() {
-                    Some(f) if f.rgen == rgen && f.band != band => "scroll",
-                    _ => "resize",
-                };
-                crate::prof::op_start_detail(kind, &format!("band={band:?} top={top:.0}"));
+        } else {
+            // 活跃帧可能由输入/滚动路径直接建好（未走缓存）；键完全匹配就收编进缓存，
+            // 避免下一趟 measure 再重复重建同宽帧。
+            let active_match = {
+                let e = self.editor.read(cx);
+                e.rd.borrow()
+                    .frame
+                    .borrow()
+                    .as_ref()
+                    .filter(|f| Self::frame_matches(f, rgen, igen, mgen, zgen, width, band))
+                    .cloned()
+            };
+            if let Some(f) = active_match {
+                self.editor.update(cx, |e, _| Self::adopt_frame(e, f));
+            } else {
+                // 诊断：本次重建的诱因（排查 measure/prepaint 双重建；仅 WY_TRACE）。
+                if crate::prof::trace_active() {
+                    let rd = self.editor.read(cx).rd.borrow();
+                    let f = rd.frame.borrow();
+                    let reason = Self::frame_stale_reason(
+                        f.as_ref().map(|v| &**v),
+                        rgen,
+                        igen,
+                        mgen,
+                        zgen,
+                        width,
+                        band,
+                    );
+                    crate::prof::op_detail_append("stale", &reason);
+                }
+                // 操作级实时计时：无输入类操作在途时，按重建诱因标记 scroll/resize。
+                // 输入类操作已在事件处理入口 `op_start`（type/newline/backspace…）；
+                // 首帧（frame None）已在 measure 登记 open——这里只补纯滚动/尺寸帧。
+                if !crate::prof::op_pending() {
+                    let old = self.editor.read(cx).rd.borrow().frame.borrow().clone();
+                    let kind = match old.as_ref() {
+                        Some(f) if f.rgen == rgen && f.band != band => "scroll",
+                        _ => "resize",
+                    };
+                    crate::prof::op_start_detail(kind, &format!("band={band:?} top={top:.0}"));
+                }
+                let _t_bb = crate::prof::begin();
+                let frame = build_frame(self.editor.read(cx), window, width, band);
+                crate::prof::end("wy.prepaint.bf", _t_bb);
+                let frame = std::rc::Rc::new(frame);
+                self.editor.update(cx, |e, _| {
+                    Self::store_frame(e, frame);
+                });
             }
-            let _t_bb = crate::prof::begin();
-            let frame = build_frame(self.editor.read(cx), window, width, band);
-            crate::prof::end("wy.prepaint.bf", _t_bb);
-            self.editor.update(cx, |e, _| {
-                *e.rd.borrow_mut().frame.borrow_mut() = Some(std::rc::Rc::new(frame));
-            });
         }
+        // 居中阅读栏：内容列原点 = 元素屏幕原点 + 水平移位（见 `WyEditor::reading_col_shift`）。
+        // prepaint 期所有摆到窗口坐标的 hitbox / 卡片锚点都从「列原点」起算，与 paint 画到的
+        // 位置一致（否则命中/光标/卡片横向差一列）。放在帧选定之后，保证移位用的是本帧宽。
+        let col_origin = {
+            let shift = self.editor.read(cx).reading_col_shift(f32::from(bounds.size.width));
+            point(bounds.origin.x + px(shift), bounds.origin.y)
+        };
 
         // 字号缩放**视口锚定**（WyEditor 自驱动）：字号变化后 frame 逐帧把「估计高」
         // 细化为「整形真值」，`block_top` 缓慢变动——这里在 WY 自己的每帧 prepaint 里
@@ -610,6 +615,109 @@ impl Element for WyEditorElement {
 }
 
 impl WyEditorElement {
+    /// 元素宽 → 帧布局宽（居中阅读栏开启时钳到 `min(72ch, 元素宽)`；measure/prepaint
+    /// 必须共用同一式，否则两者对同一元素宽得出不同 build_w 会互相判定 stale）。
+    fn build_width(editor: &WyEditor, width: Pixels) -> Pixels {
+        if config::markdown::READING_COL_ENABLED {
+            let body_fs = f32::from(editor.rd.borrow().theme.font_size);
+            px(config::markdown::reading_col_px(body_fs).min(f32::from(width)))
+        } else {
+            width
+        }
+    }
+
+    fn frame_matches(
+        f: &Frame,
+        rgen: u64,
+        igen: u64,
+        mgen: u64,
+        zgen: u64,
+        width: Pixels,
+        band: (f32, f32),
+    ) -> bool {
+        f.rgen == rgen
+            && f.igen == igen
+            && f.mgen == mgen
+            && f.zgen == zgen
+            && f.width == width
+            && f.band == band
+    }
+
+    /// 多宽帧缓存查找：只有活跃帧仍属于本缓存时才信任缓存条目（显式 `frame=None`
+    /// 清帧后活跃帧缺失 → 直接清理旧条目并按新状态重建，不误用换主题/换字号前的旧帧）。
+    fn cached_frame(
+        editor: &WyEditor,
+        rgen: u64,
+        igen: u64,
+        mgen: u64,
+        zgen: u64,
+        width: Pixels,
+        band: (f32, f32),
+    ) -> Option<std::rc::Rc<Frame>> {
+        let active = {
+            let rd = editor.rd.borrow();
+            rd.frame.borrow().clone()
+        }?;
+        let rd = editor.rd.borrow();
+        let cache = rd.frame_cache.borrow();
+        if !cache
+            .iter()
+            .any(|f| std::rc::Rc::ptr_eq(f, &active))
+        {
+            drop(cache);
+            rd.frame_cache.borrow_mut().clear();
+            return None;
+        }
+        cache
+            .iter()
+            .find(|f| Self::frame_matches(f, rgen, igen, mgen, zgen, width, band))
+            .cloned()
+    }
+
+    /// 写入新建帧：同步活跃槽并登记到多宽缓存（换内容代时裁掉旧代条目，容量上限 4）。
+    fn store_frame(editor: &WyEditor, frame: std::rc::Rc<Frame>) {
+        {
+            let active = {
+                let rd = editor.rd.borrow();
+                rd.frame.borrow().clone()
+            };
+            let rd = editor.rd.borrow();
+            let mut cache = rd.frame_cache.borrow_mut();
+            let active_in_cache = active
+                .as_ref()
+                .is_some_and(|a| cache.iter().any(|f| std::rc::Rc::ptr_eq(f, a)));
+            if active_in_cache {
+                cache.retain(|f| {
+                    f.rgen == frame.rgen
+                        && f.igen == frame.igen
+                        && f.mgen == frame.mgen
+                        && f.zgen == frame.zgen
+                });
+            } else {
+                cache.clear();
+            }
+            cache.retain(|f| !(f.width == frame.width && f.band == frame.band));
+            cache.push(frame.clone());
+            const FRAME_CACHE_CAP: usize = 4;
+            if cache.len() > FRAME_CACHE_CAP {
+                let drop_n = cache.len() - FRAME_CACHE_CAP;
+                cache.drain(0..drop_n);
+            }
+        }
+        *editor.rd.borrow_mut().frame.borrow_mut() = Some(frame);
+    }
+
+    /// 收编直接建好的活跃帧（输入/滚动路径绕过缓存写入）：清掉旧谱系条目并把它作为
+    /// 唯一缓存项，后续同趟多宽测量可继续复用。
+    fn adopt_frame(editor: &WyEditor, frame: std::rc::Rc<Frame>) {
+        let rd = editor.rd.borrow();
+        let mut cache = rd.frame_cache.borrow_mut();
+        if !cache.iter().any(|f| std::rc::Rc::ptr_eq(f, &frame)) {
+            cache.clear();
+            cache.push(frame);
+        }
+    }
+
     /// 本帧带重建的诱因（WY_TRACE 诊断）：frame `None` → `"no-frame"`，否则以逗号连接
     /// 变化的代标签（rgen/igen/mgen/zgen/width/band）。
     #[allow(clippy::too_many_arguments)] // 各代数标签 + 宽 + 带，纯只读诊断

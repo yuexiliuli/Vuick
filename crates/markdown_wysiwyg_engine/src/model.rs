@@ -239,6 +239,11 @@ pub struct WyRenderModel {
     /// 本帧行网格（measure→prepaint→paint 复用；**窗口化**：仅带内块被真正 shape，
     /// 带外块用 `BlockMeta` 估算高度占位，避免大文档整篇每帧 shape 卡死）。
     pub frame: RefCell<Option<Rc<crate::element::Frame>>>,
+    /// 多宽度帧缓存：同一布局趟里 gpui 会以多个真实宽度反复测量（如阅读栏 806.4 与
+    /// 面板 800 交替），单槽 `frame` 每次换宽都 miss → 每帧 ×6-8 次整帧重建/整形。
+    /// 这里保留最近几档 `(gens,width,band)` 帧供 measure/prepaint 复用；条目只在
+    /// 活跃帧仍属于本缓存时生效（显式清帧/换主题/换字号会清空失效）。
+    pub frame_cache: RefCell<Vec<Rc<crate::element::Frame>>>,
     /// 内容代数：任何文本变更自增；`request_layout` 用它判断帧缓存是否仍有效。
     pub content_gen: Cell<u64>,
     /// 可视带（窗口坐标→元素局部 y，量程化）：prepaint 用 `bounds.origin.y` +
@@ -410,6 +415,7 @@ impl WyRenderModel {
         Self {
             theme,
             frame: RefCell::new(None),
+            frame_cache: RefCell::new(Vec::new()),
             content_gen: Cell::new(0),
             shape_band: Cell::new(None),
             prewarm: RefCell::new(Prewarm::default()),

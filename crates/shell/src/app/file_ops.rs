@@ -637,6 +637,15 @@ impl EditorApp {
             return;
         }
         let mut swapped = false;
+        // 最终换装前先按**整篇最终行数**校正软换行：首块（如 6873 行）曾因 ≤ 阈值
+        // 开启 wrap，整篇 23MB/64 万行换装时若仍开着，`reset_document_impl → resync_list
+        // → wrap_sync_after_rows` 会逐可视行 `estimate_wrap_segments`（debug 实测 19s
+        // 主线程卡顿）。必须在换装**之前**关闭 wrap，让 resync_list 内门控直接早退；
+        // 反过来换装后再关，O(N) 扫描已经发生。
+        let final_lines = full
+            .as_ref()
+            .map(|r| r.len_lines(ropey::LineType::LF))
+            .or_else(|| shape.as_ref().map(|s| s.line_count()));
         if let Some(full) = full {
             // P1 换装：整篇 rope + 统计一次装入（O(1)；取代逐块追加）。换装后行/字计数
             // 跟着整篇统计走（与 `load_file_text` 同款更新）。
@@ -649,7 +658,12 @@ impl EditorApp {
             // 换装后顶部窗口与挂载首块逐位相同，`tail_append` A0 门控跨版本复用缓存，
             // 大 `.rs` 整窗重解析（debug ~620ms）不再发生（「打开 .rs 会卡一下」根因）。
             let tail_row = tab.payload.editor.read(cx).line_count(); // 挂载首块行数 = 新内容起点
+            let is_md = Self::is_markdown_path(p);
+            let wrap = final_lines.is_some_and(|n| n <= EDITOR_WRAP_MAX_LINES);
             tab.payload.editor.update(cx, |ed, _| {
+                if is_md {
+                    ed.set_soft_wrap(wrap);
+                }
                 // 生产端后台已算好整篇精确形状 → 换装直接接管（≤4MiB / 23MB+ 均零 UI 扫描）。
                 if let Some(shape) = shape {
                     ed.set_rope_with_stats_keep_highlight_with_shape(
