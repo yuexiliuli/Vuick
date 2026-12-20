@@ -16,8 +16,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::{
-    div, px, App, Context, ElementId, InteractiveElement, IntoElement, ParentElement, Pixels,
-    Point, Render, SharedString, Size, Styled, Subscription, Window,
+    App, Context, ElementId, InteractiveElement, IntoElement, ParentElement, Pixels, Point, Render,
+    SharedString, Size, Styled, Subscription, Window, div, px,
 };
 use markdown_wysiwyg::WyEditor;
 use ui::theme::ChromeColors;
@@ -184,10 +184,7 @@ pub enum CommitLiveAlign {
     /// 已暂存 + 走到行级 diff 兜底：宿主先 `text_open::line_diff` 产 hunk 并应用到源码
     /// 编辑区，再对右栏 `md_wy` 做 diff 对齐（`md_wy_align_after_diff`）。行级 diff 计算
     /// 依赖 `text_open`（shell 既有依赖），留在宿主侧，本 crate 不新增依赖。
-    Diff {
-        base: String,
-        content: SharedString,
-    },
+    Diff { base: String, content: SharedString },
 }
 
 /// 外壳宿主「模型半」状态的统一容器。
@@ -458,6 +455,14 @@ impl AppModel {
         // 读取 + 拆 live2：直接持 `&mut self`，无需 RefCell（宿主调用时已持有模型守卫）。
         let (l2, l2_dirty) = match self.tabs.get_mut(idx) {
             Some(tab) => {
+                // 退出 live（含 pending 期间 toggle OFF）：清 pending + 推进代次，
+                // 使迟到后台结果作废；EOF 不得自动重进（pending 已 None）。
+                let was_pending = tab.live_open_pending.is_some();
+                tab.cancel_live_open_pending();
+                if was_pending {
+                    tab.live_focus_restore = true;
+                    tab.live_focus_restore_old_live2 = tab.live2.clone();
+                }
                 // 本 live 会话是否有内容编辑（读后再清，供下方「未改动跳过写回」判定）。
                 let l2_dirty = tab.live2_dirty;
                 tab.live2_dirty = false;
@@ -548,7 +553,11 @@ impl AppModel {
                 LIVE_COMMIT_OPS_COUNT.fetch_add(ops.len(), std::sync::atomic::Ordering::Relaxed);
                 self.status = SharedString::from("预览编辑（WYSIWYG）：关（内容已写回编辑区）");
                 self.status_ok = true;
-                return CommitLiveAlign::Ops { ops, src_len, content };
+                return CommitLiveAlign::Ops {
+                    ops,
+                    src_len,
+                    content,
+                };
             }
             // 护栏失败 → 落到行级 diff 兜底（源码编辑区未被重放污染，`base` 仍有效）。
         }
@@ -662,6 +671,29 @@ pub enum SearchScopeTab {
     Folder,
 }
 
+/// 大 Markdown 异步打开的「默认 live2 空壳」在途状态（窗口本地字段，随 `EditorTab`
+/// 一起丢弃、不跨窗搬迁）：打开动作同步建立未 loaded 空壳后置位；EOF 全文就绪置
+/// `source_ready`，最终安装完成 / 失败 / 取消 / 关闭 / 替换时清位并推进代次作废迟到
+/// 后台结果。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveOpenPending {
+    /// 打开代次（进程内唯一单调递增，见 [`next_live_open_gen`]）；迟到回调必须与
+    /// `EditorTab::live_open_gen` 相等才允许落地。
+    pub generation: u64,
+    /// EOF 全文换装/解锁已完成（`finish_file_text` 成功路径置位）；只有置位后才允许
+    /// 触发 live2 最终安装（防 prefix/full 装配抢先装旧前缀）。
+    pub source_ready: bool,
+    /// 已发起后台 `Doc` 克隆 + 预建安装（防重复触发并发起两次安装）。
+    pub install_started: bool,
+}
+
+/// 进程内唯一的大 md 打开代次：每建一次 pending 取新值；取消/关闭/替换推进
+/// `EditorTab::live_open_gen` 使旧代次迟到结果作废（全局唯一避免跨 tab 复用下标撞车）。
+pub fn next_live_open_gen() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// 一个文件选项卡：独立持有自研编辑器组件状态、文件路径与脏标记。
 /// 23 个随选项卡搬迁的字段收敛进 [`TabPayload`]（`payload` 内嵌，单源）——跨窗口
 /// 搬迁时整体 move、零复制；本结构体只保留窗口本地 live 态（`live_edit` / `live2` /
@@ -677,6 +709,21 @@ pub struct EditorTab {
     /// 「预览编辑测试」：本项目 `markdown_wysiwyg::WyEditor`（以 `Doc` 为数据源）。
     /// None = 未启用。启用即 `live_edit = true`。
     pub live2: Option<gpui::Entity<WyEditor>>,
+    /// 大 md 异步打开「默认 live2 空壳」在途状态（见 [`LiveOpenPending`]）；None = 无
+    /// pending（普通打开 / 已最终安装 / 已取消/失败）。
+    pub live_open_pending: Option<LiveOpenPending>,
+    /// 当前打开代次（单调推进；`live_open_pending.generation` 必须与它相等）。
+    pub live_open_gen: u64,
+    /// 渐进打开（`spawn_progressive_open`）代次：每次大文档打开取全局新代次；后台
+    /// EOF/失败回调必须与当前值相等才允许落地（防同路径快速重开旧回调误作用新打开）。
+    pub progressive_open_gen: u64,
+    /// pending live 安装成功 / 取消 / 失败退出后，待宿主下一帧按焦点归属条件归还
+    /// 焦点到 live2 或源码编辑区（一次性请求；消费即清，不抢用户已移走的焦点）。
+    pub live_focus_restore: bool,
+    /// 焦点归还请求期间暂存「已被移除/清空但仍可能持有焦点的旧实体」：宿主下一帧
+    /// 据此识别旧 live2 空壳 / 旧 md_wy 焦点并归还，消费即清（不长期持有实体）。
+    pub live_focus_restore_old_live2: Option<gpui::Entity<WyEditor>>,
+    pub live_focus_restore_old_md_wy: Option<gpui::Entity<WyEditor>>,
     /// 「预览编辑测试」本 live 会话里 WYSIWYG 内容是否被**编辑过**（`WyEvent::Changed`
     /// 订阅中对 live2 实体置位；进入 ON 与新建选项卡时清 false）。退出 `commit_live`
     /// 用它判断是否需要整篇写回源码编辑区：未编辑时 live2 文本恒等于打开瞬间的源码
@@ -764,7 +811,10 @@ impl From<EditorTab> for DetachedTab {
     fn from(tab: EditorTab) -> Self {
         // 搬迁前 live 必须先提交写回（本仓所有 take_tab_payload 调用点均在
         // `commit_live` 之后）；仅调试断言，release 无行为差异。
-        debug_assert!(!tab.live_edit, "live_edit 选项卡须先 commit_live 再取出载荷");
+        debug_assert!(
+            !tab.live_edit,
+            "live_edit 选项卡须先 commit_live 再取出载荷"
+        );
         // 内嵌单源：整体 move `payload`，源窗口 live 态 / 订阅随 `tab` drop 丢弃。
         tab.payload
     }
@@ -786,12 +836,48 @@ impl EditorTab {
             payload,
             live_edit,
             live2,
+            live_open_pending: None,
+            live_open_gen: 0,
+            progressive_open_gen: 0,
+            live_focus_restore: false,
+            live_focus_restore_old_live2: None,
+            live_focus_restore_old_md_wy: None,
             live2_dirty,
             _edit_sub,
             live_vscroll,
             _pdf_sub: None,
             _live2_sub: None,
         }
+    }
+
+    /// 源码编辑区是否应保持只读：渐进加载锁、只读预览，或大 md pending live2 尚未
+    /// 安装完成（EOF 解锁后到 live2 安装成功/取消/失败前，隐藏源码仍不得被写入）。
+    pub fn source_editor_readonly(&self) -> bool {
+        self.payload.loading_lock
+            || self.payload.readonly_preview
+            || self.live_open_pending.is_some()
+    }
+
+    /// 建立大 md 默认 live2 的 pending 状态：取全局新代次写入 `live_open_gen`，
+    /// pending 记录代次（`source_ready=false` / `install_started=false`）。
+    pub fn begin_live_open_pending(&mut self) -> u64 {
+        let generation = next_live_open_gen();
+        self.live_open_gen = generation;
+        self.live_focus_restore = false;
+        self.live_focus_restore_old_live2 = None;
+        self.live_focus_restore_old_md_wy = None;
+        self.live_open_pending = Some(LiveOpenPending {
+            generation,
+            source_ready: false,
+            install_started: false,
+        });
+        generation
+    }
+
+    /// 清 pending 并推进代次：关闭/替换/取消/失败时调用，迟到后台结果按代次作废。
+    pub fn cancel_live_open_pending(&mut self) {
+        self.live_open_gen = self.live_open_gen.wrapping_add(1);
+        self.live_open_pending = None;
     }
 }
 
@@ -890,9 +976,7 @@ impl Render for TabDragGhost {
         // border_r 选项卡分隔线）；窗外幽灵窗不描边（悬于桌面时该描边被单独呈现为
         // 「四根线条围住选项卡」）。
         if !self.ghost {
-            base = base
-                .border_r_1()
-                .border_color(c.hairline.opacity(0.7));
+            base = base.border_r_1().border_color(c.hairline.opacity(0.7));
         }
         base.text_size(px(12.))
             .text_color(c.text_primary.opacity(0.92))

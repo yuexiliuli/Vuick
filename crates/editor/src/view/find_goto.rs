@@ -1128,8 +1128,8 @@ impl CodeEditor {
     /// - **单飞** `find_replace_all_inflight`：连续点击不堆积；句柄 `.detach()` 幂等、
     ///   随实体 drop 取消（`WeakEntity::update` 失败即退），无泄漏。
     fn start_replace_all_background(&mut self, cx: &mut Context<Self>) {
-        if self.find_replace_all_inflight {
-            return; // 已有循环在跑（单飞：连续点击不堆积）
+        if self.readonly || self.find_replace_all_inflight {
+            return; // 只读禁落盘；已有循环在跑（单飞：连续点击不堆积）
         }
         self.find_replace_all_inflight = true;
         // 快照：代际代号 + 查词/替换串/开关/版本/文档 id + rope Arc + 行数 + memo。
@@ -1239,6 +1239,11 @@ impl CodeEditor {
             let _ = this.update(cx, |this, cx| {
                 // 先解单飞再守卫（成败都复位，防标记泄漏）。
                 this.find_replace_all_inflight = false;
+                // 后台构建期间宿主置只读（如加载锁）：旧结果不得越过只读门落盘。
+                if this.readonly {
+                    cx.notify();
+                    return;
+                }
                 // 代际守卫：扫描期间编辑/改词（scan_epoch 已变）/切文档（id/版本）/关条
                 // （open/visible）→ 旧结果作废不应用（buffer 字节已变，偏移不再有效，
                 // 应用即错位/半套）。无任何半套中间态：要么全新、要么完全不应用。

@@ -33,27 +33,62 @@ impl EditorApp {
         if readonly {
             return div().id("editor-area").size_full().into_any_element();
         }
-        // P1 大文档整篇仍在后台装配：编辑区已有首块内容但**锁输入**（全区域透明拦截，
-        // 防「打开期间编辑」与 EOF 整篇换装竞态）；`finish_file_text` 换装后同帧解锁。
         let active = self.model.borrow().active_tab;
-        if self.model.borrow().tabs[active].payload.loading_lock {
-            return self.render_plain_editor(grow, true, cx);
+        // 先提纯 owned 句柄/状态再分支，避免 `borrow()` 临时 Ref 跨过块内 `&mut self`
+        // 调用（E0502 / 借用约束收窄）。
+        let (pending_open, live2, md_wy) = {
+            let m = self.model.borrow();
+            let Some(tab) = m.tabs.get(active) else {
+                return div().id("editor-area").size_full().into_any_element();
+            };
+            (
+                tab.live_open_pending.is_some(),
+                tab.live2.clone(),
+                tab.payload.md_wy.clone(),
+            )
+        };
+        // 大 Markdown 异步打开默认 live 态（pending）：优先于 loading_lock 处理，首帧起
+        // 只走全宽 WYSIWYG 宿主（app-live-body），绝不渲染源码/分屏/分割线。
+        if pending_open && let Some(ed) = live2.clone() {
+            if ed.read(cx).is_loaded() {
+                return self.render_live_area(&ed, window, grow, cx);
+            }
+            // md_wy 已 loaded（prefix 或 full）→ 用与最终 live2 同一套 live 宿主布局
+            // （同一几何/padding/live_vscroll）只读渲染，换装不跳动；md_wy 只读门控
+            // 保证 pending 期不可编辑。
+            if let Some(wy) = md_wy
+                && wy.read(cx).is_loaded()
+            {
+                return self.render_live_area(&wy, window, grow, cx);
+            }
+            return self.render_live_open_pending(cx);
         }
         // 所见即所得预览编辑（WYSIWYG）模式：左面板 = 本项目 `WyEditor`
         // （AUTO-GROW，内部无滚动条，宿主负责滚动 + 自绘纵向滚动条）。
-        // 先取出 live2 实体（owned）再 `if let`，避免 `if let` 掮获 `borrow()` 临时
-        // Ref 的生命周期跨过块内 `&mut self` 调用（E0502 / 借用约束收窄）。
-        let live2 = self.model.borrow().tabs[active].live2.clone();
         if let Some(ed) = live2 {
-            // live2 未就绪（大文档后台装配在途）：**冻结源码编辑区** + 全区域透明输入
-            // 拦截层——窗口期内不整白屏等后台（原白屏根因），也不在空壳上画空白帧。
-            // 就绪后下一帧自动切入 `render_live_area`（首帧即真内容，靠既有预建槽）。
+            // live2 未就绪（非 pending 的手动 toggle ON 后台装配在途）：**冻结源码编辑区**
+            // + 全区域透明输入拦截层——窗口期内不整白屏等后台（原白屏根因），也不在
+            // 空壳上画空白帧。就绪后下一帧自动切入 `render_live_area`。
             if !ed.read(cx).is_loaded() {
                 return self.render_plain_editor(grow, true, cx);
             }
             return self.render_live_area(&ed, window, grow, cx);
         }
+        // P1 大文档整篇仍在后台装配：编辑区已有首块内容但**锁输入**（全区域透明拦截，
+        // 防「打开期间编辑」与 EOF 整篇换装竞态）；`finish_file_text` 换装后同帧解锁。
+        if self.model.borrow().tabs[active].payload.loading_lock {
+            return self.render_plain_editor(grow, true, cx);
+        }
         self.render_plain_editor(grow, false, cx)
+    }
+
+    /// 大 Markdown 异步打开 pending 且 `md_wy` 未就绪时的全宽加载占位
+    ///（`#live-open-pending-label`；元素构建在
+    /// [`shell_preview::render::live_open_pending_placeholder`]）。
+    fn render_live_open_pending(&mut self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let panel_bg = self.panel_bg(cx);
+        let text_minor = self.text_minor(cx);
+        shell_preview::render::live_open_pending_placeholder(panel_bg, text_minor)
     }
 
     /// WYSIWYG（live2）左面板宿主接入（元素构建在 `shell_preview::render::render_live_area`；

@@ -84,6 +84,11 @@ impl ImeTextHost for CodeEditor {
         intent: EditIntent,
         cx: &mut Context<Self>,
     ) {
+        // 只读门：IME 组合更新/提交/取消直接接管 apply_edit_synced（绕过 insert_edit），
+        // 必须在最前拦截；组合中切只读后同样不再落任何字符。
+        if self.readonly {
+            return;
+        }
         // IME 宿主入口（`ime::replace` 唯一调用点）：`Atomic` = 组合更新（mark=true），
         // `Typing` = 直输/组合提交（mark=false）。组合期间每次更新逐条压栈（Atomic
         // 永不合并 = 安全兜底），组合提交/取消时截断回组合起点、重建/丢弃撤销单元。

@@ -77,7 +77,7 @@ impl EditorApp {
     /// 在当前 `tabs` 里找其当前下标。await 期间用户可能拖拽重排 / 经其它路径关闭
     /// 选项卡，`idx` 已不可靠——按下标操作会误关/误存错选项卡（P1-33）。
     /// 返回 `None` = 该身份已不在（已被其它路径关闭），调用方应放弃。
-    fn tab_index_for_editor_id(&self, editor_id: gpui::EntityId) -> Option<usize> {
+    pub(super) fn tab_index_for_editor_id(&self, editor_id: gpui::EntityId) -> Option<usize> {
         self.model
             .borrow()
             .tabs
@@ -210,6 +210,15 @@ impl EditorApp {
                 } else {
                     let (saved, need_dialog) = cx
                         .update_window_entity(app, |this, _window, cx| {
+                            // 渐进加载未完成：关闭确认选「保存」时不得把空/prefix 写盘；
+                            // 拒绝保存并保持标签打开（按取消处理）。
+                            if this.model.borrow().tab_loading_locked(idx) {
+                                this.model.borrow_mut().status =
+                                    SharedString::from("正在打开大文档，加载完成前无法保存");
+                                this.model.borrow_mut().status_ok = false;
+                                cx.notify();
+                                return (Some(false), false);
+                            }
                             // 先取出 path（owned）再 match，避免 `match` 掮获 `borrow()`
                             // 临时 Ref 跨过块内 `&mut self` 调用（E0502 / 借用约束收窄）。
                             let path = this
@@ -362,19 +371,27 @@ impl EditorApp {
         tab_id: gpui::EntityId,
     ) -> bool {
         // await 另存为对话框前先按身份取推进所需快照（文件名 + live2 实时文本）；对话框
-        // 异步期间不能持 `&mut self`，先按身份取出 owned 值。
-        let (file_name, text) = cx
+        // 异步期间不能持 `&mut self`，先按身份取出 owned 值。加载未完成时拒绝另存为
+        // 并保持标签（不弹对话框、不写出空/prefix 文件）。
+        let Some((file_name, text)) = cx
             .update_window_entity(app, |this, _w, cx| {
-                this.tab_index_for_editor_id(tab_id)
-                    .map(|idx| {
-                        (
-                            this.tab_file_name(idx),
-                            this.model.borrow().tab_effective_text(idx, cx),
-                        )
-                    })
-                    .unwrap_or_default()
+                let idx = this.tab_index_for_editor_id(tab_id)?;
+                if this.model.borrow().tab_loading_locked(idx) {
+                    this.model.borrow_mut().status =
+                        SharedString::from("正在打开大文档，加载完成前无法另存为");
+                    this.model.borrow_mut().status_ok = false;
+                    cx.notify();
+                    return None;
+                }
+                Some((
+                    this.tab_file_name(idx),
+                    this.model.borrow().tab_effective_text(idx, cx),
+                ))
             })
-            .unwrap_or_default();
+            .unwrap_or(None)
+        else {
+            return false;
+        };
         let Some(file) = rfd::AsyncFileDialog::new()
             .set_title("保存文件")
             .set_file_name(&file_name)
@@ -581,6 +598,14 @@ impl EditorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // 加载未完成：有效文本只有空/首块 prefix，复制会得到截断副本 → 拒绝且不建新窗。
+        if self.model.borrow().tab_loading_locked(idx) {
+            self.model.borrow_mut().status =
+                SharedString::from("正在打开大文档，加载完成前无法复制到新窗口");
+            self.model.borrow_mut().status_ok = false;
+            cx.notify();
+            return;
+        }
         let (text, path, dirty, preview_on, readonly_preview, cursor_row, cursor_col, line_count, char_count, src_enc) = {
             let model = self.model.borrow();
             let t = &model.tabs[idx];

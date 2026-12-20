@@ -101,6 +101,34 @@ pub fn zoom_overlay<H: PreviewHost>(cx: &mut Context<H>) -> gpui::AnyElement {
         .into_any_element()
 }
 
+/// 大 Markdown 异步打开且 `md_wy` 尚未就绪时的全宽加载占位（默认 live2 首帧：
+/// `live_edit=true` 的 `app-live-body` 内，不渲染源码/分屏/分割线）。文案「正在打开
+/// Markdown…」；样式走主题 token（`panel_bg` / `text_minor`）。
+pub fn live_open_pending_placeholder(panel_bg: Hsla, text_minor: Hsla) -> gpui::AnyElement {
+    div()
+        .id("editor-area")
+        .debug_selector(|| "editor-area".into())
+        .relative()
+        .flex()
+        .flex_col()
+        .flex_1()
+        .min_w(px(0.))
+        .min_h(px(0.))
+        .bg(panel_bg)
+        .overflow_hidden()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .id("live-open-pending-label")
+                .debug_selector(|| "live-open-pending-label".into())
+                .text_color(text_minor)
+                .text_size(px(13.))
+                .child("正在打开 Markdown…"),
+        )
+        .into_any_element()
+}
+
 /// live2 未就绪期间的全区域**透明输入拦截层**（形态对齐 [`zoom_overlay`]）：absolute
 /// inset_0 透明层 + `.occlude()`（GPUI 原生遮挡：阻断其下所有鼠标交互，含滚轮）
 /// ——不画任何视觉（样式零散落，全走宿主父容器底色）。鼠标被整块吞掉，

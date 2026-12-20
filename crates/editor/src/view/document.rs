@@ -1060,6 +1060,9 @@ impl CodeEditor {
         payload: AsyncReplacePayload,
         cx: &mut Context<Self>,
     ) {
+        if self.readonly {
+            return;
+        }
         let _dbg = std::env::var_os("RPX_DEBUG").map(|_| std::time::Instant::now());
         #[cfg(test)]
         let _t_commit = std::time::Instant::now();

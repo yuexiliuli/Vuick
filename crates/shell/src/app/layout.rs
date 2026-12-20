@@ -47,6 +47,9 @@ impl Render for EditorApp {
         // live2 加载即渲染，WyEditor prepaint 自钉收敛；目标超行数等被
         // `advance_pending_scroll` 丢弃即为不可达、保持顶部（与 md_wy 恢复同口径）。
         self.advance_live2_restore(cx);
+        // 大 md pending 安装/退出的一次性焦点归还（本帧有 Window 才可执行；按当前焦点
+        // 归属决定是否归还，避免抢搜索框/菜单/其它 tab）。
+        self.advance_live_focus_restore(window, cx);
         // 阅读进度诊断：apply 命中 markdown 后 2 帧，上报右栏预览顶源码行（验证预览
         // 是否随编辑区恢复收敛——真机「重开停在顶部」候选 b 的证据通道）。
         if let Some(key) = shell_core::rp_diag::preview_pending_due() {
@@ -168,7 +171,10 @@ impl EditorApp {
             let Some(tab) = m.tabs.get(active) else {
                 return;
             };
-            if !tab.live_edit || tab.payload.live2_restore.is_none() {
+            if !tab.live_edit
+                || tab.live_open_pending.is_some()
+                || tab.payload.live2_restore.is_none()
+            {
                 return;
             }
             match tab.live2.clone() {
@@ -184,6 +190,91 @@ impl EditorApp {
         };
         live2.read(app).set_scroll_target(top);
         shell_core::rp_diag::diag("apply_live2", &format!("top={top} loaded=1"));
+    }
+
+    /// 大 md pending 安装成功 / 取消 / 失败退出后的一次性焦点归还：只处理**当前活动
+    /// tab** 上挂起的请求；若窗口当前焦点仍属于 pending 相关面（md_wy 只读预览、live2
+    /// 空壳/当前 live2、源码编辑区、根/失效句柄），则移到最终可见编辑面（live2 仍
+    /// live 且 loaded → live2；已退回源码 → 源码编辑区）。用户已把焦点移到搜索框/菜单/
+    /// 其它 tab/其它独立句柄时不动。消费即清（非活动 tab 的请求一并丢弃，切回时由正常
+    /// 激活路径聚焦）。
+    fn advance_live_focus_restore(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.model.borrow().active_tab;
+        let (live_edit, live2, editor, md_wy, old_live2, old_md_wy) = {
+            let mut m = self.model.borrow_mut();
+            let mut requested = false;
+            let mut old_live2 = None;
+            let mut old_md_wy = None;
+            for (i, tab) in m.tabs.iter_mut().enumerate() {
+                let flag = tab.live_focus_restore;
+                let prev_live2 = tab.live_focus_restore_old_live2.take();
+                let prev_md_wy = tab.live_focus_restore_old_md_wy.take();
+                if flag {
+                    tab.live_focus_restore = false;
+                    if i == active {
+                        requested = true;
+                        old_live2 = prev_live2;
+                        old_md_wy = prev_md_wy;
+                    }
+                }
+            }
+            if !requested {
+                return;
+            }
+            let Some(tab) = m.tabs.get(active) else {
+                return;
+            };
+            (
+                tab.live_edit,
+                tab.live2.clone(),
+                tab.payload.editor.clone(),
+                tab.payload.md_wy.clone(),
+                old_live2,
+                old_md_wy,
+            )
+        };
+        let app: &gpui::App = cx;
+        let current = window.focused(app);
+        let root = self.focus_handle.clone();
+        let editor_handle = editor.read(cx).focus_handle();
+        let live2_handle = live2
+            .as_ref()
+            .map(|l2| gpui::Focusable::focus_handle(l2.read(cx), cx));
+        let md_wy_handle = md_wy
+            .as_ref()
+            .map(|wy| gpui::Focusable::focus_handle(wy.read(cx), cx));
+        let old_live2_handle = old_live2
+            .as_ref()
+            .map(|l2| gpui::Focusable::focus_handle(l2.read(cx), cx));
+        let old_md_wy_handle = old_md_wy
+            .as_ref()
+            .map(|wy| gpui::Focusable::focus_handle(wy.read(cx), cx));
+        // 仅接管仍停留在「pending 相关面」的焦点（含被移除/清空前的旧 live2 空壳与
+        // 旧 md_wy 实体）；其它句柄（搜索框/菜单/其它 tab）视为用户主动移动，不抢。
+        let owned_by_pending = current.is_none()
+            || current.as_ref() == Some(&root)
+            || current.as_ref() == Some(&editor_handle)
+            || live2_handle.as_ref().is_some_and(|h| current.as_ref() == Some(h))
+            || md_wy_handle.as_ref().is_some_and(|h| current.as_ref() == Some(h))
+            || old_live2_handle.as_ref().is_some_and(|h| current.as_ref() == Some(h))
+            || old_md_wy_handle.as_ref().is_some_and(|h| current.as_ref() == Some(h));
+        if !owned_by_pending {
+            return;
+        }
+        let target = if live_edit {
+            // live2 未 loaded（不应出现在 success/abort 终态）则不强行聚焦。
+            live2
+                .as_ref()
+                .filter(|l2| l2.read(cx).is_loaded())
+                .map(|l2| gpui::Focusable::focus_handle(l2.read(cx), cx))
+        } else {
+            Some(editor_handle)
+        };
+        if let Some(target) = target
+            && current.as_ref() != Some(&target)
+        {
+            window.focus(&target, cx);
+        }
     }
 
     /// 内容区三态：有选项卡 → 实时编辑占满 / 预览分屏（EPUB 等全屏预览）/ 纯编辑占满；
@@ -475,6 +566,19 @@ impl EditorApp {
                     // 真实选项卡 laid-out 尺寸（TabBoundsRecorder 每帧写入），供预览定宽。
                     let drag_size = ev.drag(cx).size.clone();
                     let pos = ev.event.position;
+                    // 渐进加载未完成（读盘中/pending 待装）：禁止拖拽改状态/出幽灵窗；
+                    // 清空拖拽态（tab_dragging/drag_outside_armed/幽灵窗），松手也不会拆窗。
+                    let blocked = this.model.borrow().tabs.get(idx).is_some_and(|t| {
+                        t.payload.loading_lock || t.live_open_pending.is_some()
+                    });
+                    if blocked {
+                        this.model.borrow_mut().status =
+                            SharedString::from("正在打开大文档，加载完成前无法拖出窗口");
+                        this.model.borrow_mut().status_ok = false;
+                        this.clear_tab_drag_state(cx);
+                        cx.notify();
+                        return;
+                    }
                     let grab = this
                         .model
                         .borrow()

@@ -3149,15 +3149,19 @@
     }
 
     /// 左面板 live2 **未就绪冻结源码**回归（修复「预览编辑测试切左面板 WYSIWYG 白屏」①）：
-    /// 空壳 live2 未 `is_loaded()`（大文档后台装配在途）时，左面板不渲染空白 WYSIWYG 帧
+    /// **非 pending 的手动 toggle ON**（如小 md 打开后切 ON / 大 md 退出 pending 后再 ON）
+    /// 建出空壳 live2、后台装配在途（未 `is_loaded()`）时，左面板不渲染空白 WYSIWYG 帧
     /// （原白屏根因），而是**冻结渲染切换前的源码编辑区** + 全区域透明输入拦截层
     /// （`#live-pending-input-overlay`，`occlude()` 吞鼠标/滚轮，防窗口期内输入进源码与
     /// 后台解析快照分歧）；`install_open`（`is_loaded()==true`）后同一帧起切正式 live 宿主
     /// （`#live-scroll`）、拦截层消失。
     ///
+    /// 大 md 打开默认的 `live_open_pending` 走另一条分支：全宽占位或 `md_wy` 只读 live
+    /// 宿主，不渲染源码/拦截层（见 `file_open.rs::large_md_first_frame_is_live_not_split`）。
+    ///
     /// 测试说明：本测试钩子 `run_until_parked` 会一次排空后台任务，真实 toggle ON 的
     /// 「空壳已建、装配在途」窗口无法在帧间观察到 → 用**等价状态布置**（建空壳 live2 =
-    /// 大文档装配完成前态，同 `md_wy_pending_placeholder_renders_until_loaded` 手法）走
+    /// 装配完成前态，同 `md_wy_pending_placeholder_renders_until_loaded` 手法）走
     /// 真实渲染路径断言冻结 → 就绪切换。
     #[gpui::test]
     async fn wysiwyg_live2_pending_freeze_renders_source_then_live_area(cx: &mut TestAppContext) {
@@ -3267,7 +3271,8 @@
         let src = block.repeat((600 * 1024) / block.len());
         assert!(src.len() >= 512 * 1024, "大文档应 ≥512KB，实际 {}", src.len());
         std::fs::write(&md, &src).unwrap();
-        // 打开即默认进入 WYSIWYG（大文档异步路径在 `finish_file_text` 内 enter_live）。
+        // 打开即默认进入 pending WYSIWYG（`spawn_progressive_open` 同步建空壳，最终安装
+        // 在 EOF/md_wy 全文就绪后复用 `md_wy.doc().clone()` 走 pending helper）。
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.open_file(md.to_str().unwrap(), window, cx));
         });
@@ -3315,9 +3320,9 @@
                 .to_string()
         });
         assert_eq!(md_old, src, "右栏应为原文档全文");
-        // 打开即进入发生在右栏 md_wy 后台装配完成的**之前**（`finish_file_text` 的 early_live
-        // 让位 → 打开路径走 open_from_rope 兜底、不复用）。复用路径只在「md_wy 已 loaded 后
-        // 再进入」命中 → 先切回源码态（commit_live，未编辑走跳过写回）再切回 ON。
+        // 打开路径的 pending live2 最终安装已走复用（`try_install_pending_live_from_md_wy`
+        // 在 md_wy 全文就绪后克隆 Doc）；此处再切回源码态（commit_live，未编辑走跳过写回）
+        // 再切回 ON，覆盖普通 toggle ON 的 `enter_live` 复用路径。
         cx.update(|window, cx| {
             app.update(cx, |app, cx| app.toggle_live_test(window, cx));
         });

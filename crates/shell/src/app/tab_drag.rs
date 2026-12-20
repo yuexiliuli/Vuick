@@ -40,10 +40,40 @@ impl EditorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<DetachedTab> {
+        let blocked = {
+            let model = self.model.borrow();
+            let Some(tab) = model.tabs.get(idx) else {
+                return None;
+            };
+            tab.payload.loading_lock || tab.live_open_pending.is_some()
+        };
+        if blocked {
+            // 渐进加载未完成（读盘中/pending 待装）：禁止拖出/移到新窗口。先于 commit_live
+            // 拦截，避免把未装空壳/prefix 搬走；同时收尾拖拽态（幽灵窗/预位/插入线）。
+            self.model.borrow_mut().status =
+                SharedString::from("正在打开大文档，加载完成前无法移出窗口");
+            self.model.borrow_mut().status_ok = false;
+            self.clear_tab_drag_state(cx);
+            cx.notify();
+            return None;
+        }
         if self.model.borrow().tabs[idx].live_edit {
             self.commit_live(idx, window, cx);
         }
         self.take_tab_payload(idx)
+    }
+
+    /// 收尾一次被中止/拒绝的选项卡拖拽：清模型拖拽态并销毁幽灵窗（幂等）。
+    pub(super) fn clear_tab_drag_state(&mut self, cx: &mut Context<Self>) {
+        {
+            let mut model = self.model.borrow_mut();
+            model.tab_dragging = None;
+            model.drag_outside_armed = false;
+            model.tab_reorder_target = None;
+            model.tab_drag_grab = None;
+            model.drag_ghost_visible = false;
+        }
+        self.destroy_drag_ghost(cx);
     }
 
     /// 把一个「拔出」的选项卡收纳进本窗口：共享编辑器/预览实体、重建编辑订阅、
@@ -138,7 +168,9 @@ impl EditorApp {
     ) {
         // 窗口外松开：先销毁越界时创建的跟手幽灵窗，真文件窗口随后按落点建立/还原。
         self.destroy_drag_ghost(cx);
+        self.model.borrow_mut().drag_ghost_visible = false;
         self.model.borrow_mut().drag_outside_armed = false;
+        self.model.borrow_mut().tab_reorder_target = None;
         // 先提纯 owned 再 let-else，避免 `tab_dragging.take()` 的 RefMut 临时
         // 存活整个 `let-else` 作用域（后续 borrow_mut 运行期双借 panic）。
         let tab_dragging = self.model.borrow_mut().tab_dragging.take();
@@ -177,6 +209,17 @@ impl EditorApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let blocked = self.model.borrow().tabs.get(idx).is_some_and(|t| {
+            t.payload.loading_lock || t.live_open_pending.is_some()
+        });
+        if blocked {
+            self.model.borrow_mut().status =
+                SharedString::from("正在打开大文档，加载完成前无法拖出窗口");
+            self.model.borrow_mut().status_ok = false;
+            self.clear_tab_drag_state(cx);
+            cx.notify();
+            return;
+        }
         if self.drag_ghost.is_some() || self.drag_ghost_pending {
             return;
         }
@@ -221,6 +264,14 @@ impl EditorApp {
         window: &Window,
         cx: &mut Context<Self>,
     ) {
+        let blocked = self.model.borrow().tabs.get(idx).is_some_and(|t| {
+            t.payload.loading_lock || t.live_open_pending.is_some()
+        });
+        if blocked {
+            self.clear_tab_drag_state(cx);
+            cx.notify();
+            return;
+        }
         let model = self.model.borrow();
         let Some(tab) = model.tabs.get(idx) else {
             return;

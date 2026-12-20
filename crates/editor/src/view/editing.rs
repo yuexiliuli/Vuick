@@ -1412,6 +1412,12 @@ impl CodeEditor {
         intent: EditIntent,
         cx: &mut Context<Self>,
     ) {
+        // 只读门（宿主加载期/只读预览）：打字/IME/删除/粘贴/程序化 insert_text 共同
+        // 经此单一漏斗，一律拒绝；宿主换装（set_text/set_rope/apply_replaces 等）不走
+        // 此入口，仍可正常装配整篇内容。
+        if self.readonly {
+            return;
+        }
         // 操作级实时追踪（WY_TRACE）：一切编辑主链的单一漏斗——打字/IME/退格/删除/
         // 换行/Tab/粘贴/剪切/程序化 insert_text 都经此，在此登记 per-key 事件链起点，
         // 到 EditorElement::paint 结算「按键→绘制完成」的真实感知延迟与阶段 breakdown。
@@ -1633,6 +1639,9 @@ impl CodeEditor {
     }
 
     pub(super) fn cut(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         if !self.selection.is_collapsed() {
             let text = self.buffer.text_in_range(self.selection.range());
             cx.write_to_clipboard(ClipboardItem::new_string(text.to_string()));
@@ -1641,6 +1650,9 @@ impl CodeEditor {
     }
 
     pub(super) fn paste(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         if let Some(item) = cx.read_from_clipboard()
             && let Some(text) = item.text()
         {
@@ -1847,6 +1859,9 @@ impl CodeEditor {
     }
 
     pub(super) fn undo(&mut self, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         // 惰性撤销后台重建在途（大档替换 undo = 后台重建全文 → 主线程 O(1) 换装）：
         // 本次撤销忽略——落地后栈态已就绪，用户再按一次即生效（防第二下 undo 作用于
         // 尚未换装的 buffer，重建基准错位）。
@@ -1944,6 +1959,9 @@ impl CodeEditor {
     }
 
     pub(super) fn redo(&mut self, cx: &mut Context<Self>) {
+        if self.readonly {
+            return;
+        }
         // 同 `undo`：惰性重建在途时忽略本次重做（落地后栈态就绪，再按一次即生效）。
         if self.lazy_replace_inflight {
             return;

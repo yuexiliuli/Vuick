@@ -29,7 +29,7 @@ mod reading_progress_red_tests;
 pub use host::AppHost;
 pub use model::{
     AppModel, CommitLiveAlign, DetachedTab, EditorTab, LIVE_BODY_PAD_Y, LIVE_COMMIT_OPS_COUNT,
-    LIVE_COMMIT_OPS_REPLAYED, LIVE_COMMIT_SKIP_UNCHANGED, LIVE_COMMIT_WRITEBACK, MdScrollSync,
-    MdTocScroll, MdWyEarly, MdWyInstall, MediaReader, PanesState, PdfBookmark, SearchScopeTab,
-    TabDragData, TabDragGhost, TitleCtrlIconFg, WinCtrlKind,
+    LIVE_COMMIT_OPS_REPLAYED, LIVE_COMMIT_SKIP_UNCHANGED, LIVE_COMMIT_WRITEBACK, LiveOpenPending,
+    MdScrollSync, MdTocScroll, MdWyEarly, MdWyInstall, MediaReader, PanesState, PdfBookmark,
+    SearchScopeTab, TabDragData, TabDragGhost, TitleCtrlIconFg, WinCtrlKind, next_live_open_gen,
 };

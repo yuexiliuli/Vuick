@@ -473,6 +473,59 @@ fn typing_then_undo_redo(cx: &mut TestAppContext) {
     assert_eq!(editor_text(&host, cx), "abc");
 }
 
+/// 只读门：宿主加载锁经 `set_readonly(true)` 后，打字/IME/Paste/剪切/程序化
+/// insert_text/undo/redo 均不得改动缓冲；宿主换装（set_text）仍不受只读门限制。
+#[gpui::test]
+fn readonly_blocks_all_edit_paths_but_allows_host_install(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "abc");
+    focus(&host, cx);
+    let w = window_handle(cx);
+    cx.simulate_keystrokes("x");
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "xabc");
+    let ed = ed_of(&host, cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_readonly(true)));
+    assert!(cx.update(|_, cx| ed.read(cx).is_readonly()));
+    settle(cx);
+
+    // 真实键盘打字 + Ctrl+V（window Paste 动作）/ Ctrl+X（有选区）+ Ctrl+Z / Ctrl+Y。
+    cx.write_to_clipboard(gpui::ClipboardItem::new_string("PASTE".to_string()));
+    cx.simulate_keystrokes("yz");
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "xabc", "只读期键入不得改缓冲");
+    cx.dispatch_keystroke(w, Keystroke::parse("ctrl-v").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "xabc", "只读期 Ctrl+V 不得改缓冲");
+    cx.update(|_, cx| ed.update(cx, |e, cx| e.set_selection_range(0..1, cx)));
+    cx.dispatch_keystroke(w, Keystroke::parse("ctrl-x").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "xabc", "只读期剪切不得删选区");
+    cx.dispatch_keystroke(w, Keystroke::parse("ctrl-z").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "xabc", "只读期 undo 不得改缓冲");
+    cx.dispatch_keystroke(w, Keystroke::parse("ctrl-y").unwrap());
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "xabc", "只读期 redo 不得改缓冲");
+
+    // 程序化粘贴 / insert_text / IME（gpui 输入宿主入口 → apply_edit）同门拒绝。
+    cx.update(|_, cx| ed.update(cx, |e, cx| e.paste_text("P", cx)));
+    cx.update(|_, cx| ed.update(cx, |e, cx| e.insert_text("I", cx)));
+    cx.update(|window, cx| {
+        use gpui::EntityInputHandler as _;
+        ed.update(cx, |e, cx| {
+            e.replace_text_in_range(None, "IME", window, cx)
+        });
+    });
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "xabc", "程序化/IME 编辑均不得改缓冲");
+
+    // 宿主整篇换装不走编辑主链：只读期仍可正常安装内容。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_text("host-install")));
+    settle(cx);
+    assert_eq!(editor_text(&host, cx), "host-install", "set_text 宿主换装应绕过只读门");
+    assert!(cx.update(|_, cx| ed.read(cx).is_readonly()));
+}
+
 /// P0 红测：撤销后再编辑 → Ctrl+Y 重做必须失效（重做分支作废）。
 /// 修复前：撤销后输入 "x" 时 `UndoManager::start_tx` 因 pending=None 早退、未清
 /// redo_stack，Ctrl+Y 仍把旧事务 "abc" 以旧坐标重放到已含 "x" 的缓冲区 → 文本变

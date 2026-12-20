@@ -81,7 +81,11 @@ impl EditorApp {
     /// [`shell_preview::scroll::sync_editor_preview_scroll`]（基线 `md_scroll_sync` 是宿主
     /// 字段，传入域函数；语义与迁移前逐字一致）。
     pub(super) fn sync_editor_preview_scroll(&mut self, cx: &mut Context<Self>) {
-        shell_preview::scroll::sync_editor_preview_scroll(&mut self.md_scroll_sync, &self.model, cx);
+        shell_preview::scroll::sync_editor_preview_scroll(
+            &mut self.md_scroll_sync,
+            &self.model,
+            cx,
+        );
     }
 
     /// A2：确保某选项卡的右栏 WyEditor 预览已创建（懒创建 + A1 只读门控 + 全局字号/
@@ -125,7 +129,12 @@ impl EditorApp {
     /// EPUB（`readonly_preview`）：正文只在预览区、编辑区为空，翻转预览无意义，
     /// 点击仅重新同步内容（持久保持全屏预览，不会落入空白编辑区）。
     #[doc(hidden)]
-    pub fn toggle_preview_for_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn toggle_preview_for_tab(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.activate_tab(idx, window, cx);
         shell_preview::toggle::toggle_preview_for_tab_state(&self.model, idx, window, cx);
     }
@@ -227,7 +236,8 @@ impl EditorApp {
     /// 按扩展名推断语言标签（仅用于状态栏展示；单一真值见 [`shell_preview::classify`]）。
     pub(super) fn language_label(&self) -> &'static str {
         let model = self.model.borrow();
-        let Some(p) = model.tabs
+        let Some(p) = model
+            .tabs
             .get(model.active_tab)
             .and_then(|t| t.payload.file_path.as_ref())
         else {
@@ -272,6 +282,9 @@ impl EditorApp {
     /// 不新增依赖）。
     pub(super) fn commit_live(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
         let align = self.model.borrow_mut().commit_live(idx, cx);
+        // 退出 live（含 pending OFF）可能清 pending；按 loading_lock/readonly_preview 重算
+        // 源码只读位（加载中仍只读；EOF 后 pending 取消则恢复可编辑）。
+        self.sync_tab_source_readonly(idx, cx);
         // 仅在确实取到 live2（已暂存 `retired_live2`）的路径调度下一帧清空；`NoLive2` 无
         // 暂存、不调度（与旧实现「取不到 live2 提前 return 不注册 on_next_frame」一致）。
         let mut schedule_retire_clear = false;
@@ -288,7 +301,14 @@ impl EditorApp {
                 content,
             } => {
                 schedule_retire_clear = true;
-                shell_preview::mdwy::md_wy_align_after_ops(&self.model, idx, &ops, src_len, content, cx);
+                shell_preview::mdwy::md_wy_align_after_ops(
+                    &self.model,
+                    idx,
+                    &ops,
+                    src_len,
+                    content,
+                    cx,
+                );
             }
             // 既有行级 diff 写回兜底（护栏失败 / 有脏标记但无日志时）：模型侧字段
             // （`tab.content` / `line_count` / `char_count`）已由 `AppModel::commit_live`
@@ -308,14 +328,22 @@ impl EditorApp {
                     LIVE_COMMIT_DIFF_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
                 #[cfg(test)]
-                LIVE_COMMIT_DIFF_HUNKS.fetch_add(replaces.len(), std::sync::atomic::Ordering::Relaxed);
+                LIVE_COMMIT_DIFF_HUNKS
+                    .fetch_add(replaces.len(), std::sync::atomic::Ordering::Relaxed);
                 // A2/A3 + B3：右栏 WyEditor 预览（若存在）随写回对齐。优先与源码编辑区同
                 // diff 逐 hunk 增量重放（后→前；`preview_apply_edit` 绕过只读门控、不写撤销
                 // 栈、增量块重排，典型小改动几十 ms）。**大跨度 diff（被替换基线字节总量
                 // 超阈值）改整篇喂源**：大内容整篇喂源改后台异步装配——同步路径不再 O(n)。
                 // md_wy 内容 ≠ 源快照（含空壳未就绪）也整篇兜底。域逻辑
                 // [`shell_preview::mdwy::md_wy_align_after_diff`]。
-                shell_preview::mdwy::md_wy_align_after_diff(&self.model, idx, &replaces, base.as_str(), content, cx);
+                shell_preview::mdwy::md_wy_align_after_diff(
+                    &self.model,
+                    idx,
+                    &replaces,
+                    base.as_str(),
+                    content,
+                    cx,
+                );
             }
         }
         if schedule_retire_clear {
@@ -381,14 +409,39 @@ impl EditorApp {
     /// ON 分支（创建 live2 活区）转域 [`shell_preview::live::enter_live`]。
     pub(super) fn toggle_live_test(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let idx = self.model.borrow().active_tab;
-        if !self.is_markdown_tab(idx) {
+        // 大 md 异步打开 pending 在首块挂载前 `file_path` 尚未回填（由 load_file_text 设置），
+        // 此时 `is_markdown_tab` 仍为 false；但 live2 空壳/pending 已存在，属于可切 OFF
+        // 的 live 目标——守卫只拦「非 md 的 ON」，不得吞掉 pending 期 OFF。
+        let live_target = self
+            .model
+            .borrow()
+            .tabs
+            .get(idx)
+            .is_some_and(|t| t.live_open_pending.is_some() || t.live_edit || t.live2.is_some());
+        if !self.is_markdown_tab(idx) && !live_target {
             self.model.borrow_mut().status = SharedString::from("预览编辑测试仅支持 Markdown 文件");
             self.model.borrow_mut().status_ok = false;
             cx.notify();
             return;
         }
-        if self.model.borrow().tabs[idx].live2.is_some() {
+        let (has_live2, loading_locked) = {
+            let model = self.model.borrow();
+            let Some(tab) = model.tabs.get(idx) else {
+                return;
+            };
+            (tab.live2.is_some(), tab.payload.loading_lock)
+        };
+        if has_live2 {
+            // 含 pending 空壳期 OFF：取消 pending 回源码态（加载锁保留到 EOF/失败）。
             self.commit_live(idx, window, cx);
+        } else if loading_locked {
+            // 渐进读盘未完（源码仅空/首块 prefix）：拒绝手动 ON，避免以空/prefix 创建
+            // loaded live2 后 EOF 不再更新它（live2 永久停在错误全文）。
+            self.model.borrow_mut().status =
+                SharedString::from("正在打开大文档，加载完成前无法进入预览编辑");
+            self.model.borrow_mut().status_ok = false;
+            cx.notify();
+            return;
         } else {
             self.enter_live_for_tab(idx, window, cx);
         }
@@ -407,5 +460,34 @@ impl EditorApp {
     ) {
         shell_preview::live::enter_live(&self.model, idx, window, cx);
         cx.notify();
+    }
+
+    /// 大 md 异步打开：同步建立默认 live2 空壳（`live_edit=true`、模型级只读、pending
+    /// 代次新）——首帧即全宽 WYSIWYG 宿主，不闪源码分屏。域逻辑
+    /// [`shell_preview::live::enter_live_pending`]。
+    pub(super) fn enter_live_pending_for_tab(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        shell_preview::live::enter_live_pending(&self.model, idx, window, cx);
+        cx.notify();
+    }
+
+    /// 取消/失败退出 pending live 到源码态（清 pending + 推进代次 + 回收未装空壳）。
+    /// 域逻辑 [`shell_preview::live::abort_pending_live`]。
+    pub(super) fn abort_pending_live_to_source(&mut self, idx: usize, cx: &mut Context<Self>) {
+        shell_preview::live::abort_pending_live(&self.model, idx, cx);
+    }
+
+    /// 大 md 默认 live2 最终安装（EOF 就绪 + md_wy 全文同长时共享 Doc 克隆装配）。
+    /// 域逻辑 [`shell_preview::live::try_install_pending_live_from_md_wy`]。
+    pub(super) fn try_install_pending_live_from_md_wy(
+        &mut self,
+        idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        shell_preview::live::try_install_pending_live_from_md_wy(&self.model, idx, cx);
     }
 }

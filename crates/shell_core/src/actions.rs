@@ -99,6 +99,12 @@ impl AppModel {
             },
             live_edit: false,
             live2: None,
+            live_open_pending: None,
+            live_open_gen: 0,
+            progressive_open_gen: 0,
+            live_focus_restore: false,
+            live_focus_restore_old_live2: None,
+            live_focus_restore_old_md_wy: None,
             live2_dirty: false,
             _edit_sub: edit_sub,
             _pdf_sub: None,
@@ -218,6 +224,8 @@ impl AppModel {
             #[cfg(feature = "video")]
             MediaReader::Video(_) => {}
         }
+        // 关闭选项卡：清 pending 并推进代次，迟到后台结果按代次/实体作废。
+        self.tabs[idx].cancel_live_open_pending();
         self.tabs.remove(idx);
         // 选项卡被移除 → 结构变化立即持久化（零 tab 与重排后都写）。
         self.persist_session(host, cx);
@@ -338,10 +346,17 @@ impl AppModel {
     /// 整结构 move：`From<EditorTab> for DetachedTab` 一次解构 23 个搬迁字段
     /// （`..` 丢弃源窗口专属的 live 态 / 订阅），不再逐字段手抄。
     pub fn take_tab_payload(&mut self, idx: usize) -> Option<DetachedTab> {
-        if idx >= self.tabs.len() {
+        let Some(tab) = self.tabs.get(idx) else {
+            return None;
+        };
+        // 加载未完成（渐进读盘/待装 live2）的 tab 禁止拔出：其源码仅 prefix/空壳、
+        // pending 回调按实体定位源窗口，搬出后源回调找不到目标 → 目标永久冻结。
+        if tab.payload.loading_lock || tab.live_open_pending.is_some() {
             return None;
         }
-        let tab = self.tabs.remove(idx);
+        let mut tab = self.tabs.remove(idx);
+        // 拔出（替换/搬迁）：清 pending 并推进代次，迟到后台结果作废。
+        tab.cancel_live_open_pending();
         // 先提纯 active/len（owned）再分支写——避免同一语句里
         // 可变与共享借用同时存活（同 crate 内已无 RefCell，仍按「先取后写」保持原语义）。
         let active = self.active_tab;
@@ -372,11 +387,24 @@ impl AppModel {
         tab.payload.editor.read(cx).focus_handle()
     }
 
+    /// 选项卡是否仍处渐进读盘（首块前/prefix，EOF 尚未换装全文）的加载锁期。
+    /// 保存/复制/会话等写出口必须先查此门，不得把空/prefix 当最终正文。
+    pub fn tab_loading_locked(&self, idx: usize) -> bool {
+        self.tabs
+            .get(idx)
+            .is_some_and(|t| t.payload.loading_lock)
+    }
+
     /// 选项卡的「有效内容」：`live2`（WyEditor，实时）开启时读它，否则读源码编辑区。
     /// 保存/关闭/写回统一走此口径——**live 期间源码编辑区不镜像**（去 O(n)），直接读
     /// WyEditor 的 rope 才不丢内容（大文档 close→保存 若读旧编辑区会整段丢失）。
     /// 大文档后台解析**未完成**（`is_loaded() == false`）时 live2 是空壳，回退源码编辑区。
+    /// 渐进读盘 `loading_lock` 期源码只有空/首块 prefix，不是有效正文 → 返回空串作
+    /// 防御兜底；所有写出口（保存/复制/会话）须先以 [`Self::tab_loading_locked`] 拒绝。
     pub fn tab_effective_text(&self, idx: usize, cx: &App) -> String {
+        if self.tab_loading_locked(idx) {
+            return String::new();
+        }
         match self.tabs.get(idx) {
             Some(t) => match &t.live2 {
                 Some(l2) => {
@@ -443,19 +471,26 @@ impl AppModel {
             let line = tab.payload.md_wy.as_ref()?.read(cx).top_source_line()?;
             return Some(ReadingProgress::Epub { top_line: line });
         }
+        // 大 md 异步打开 pending 期（首块/占位/首次安装尚未完成），或 pending 已被
+        // live/preview OFF 取消但渐进加载仍未到 EOF：当前可见面是只读 prefix/占位，
+        // 不是用户最终阅读位置；一律返回 `None` 跳过写盘，避免把存档进度（可能大于
+        // prefix 行数）覆盖成 0 或 prefix 顶行。加载完成后再按 live2 或源码编辑区读数。
+        if tab.live_open_pending.is_some() || tab.payload.loading_lock {
+            return None;
+        }
         // md / txt：编辑区视口顶源码行（0 基）。live_edit（WYSIWYG）期间用户实际在
         // live2 滚动阅读，源码编辑区被隐藏、顶行停在进入 live 时的陈旧值 → 改读 live2
-        // 视口顶源码行（帧未就绪 `None` 时回退源码编辑区），与 `tab_effective_text`
-        // 的 live2 口径对齐。
-        let top_line = if tab.live_edit
+        // 视口顶源码行。
+        if tab.live_edit
             && let Some(l2) = &tab.live2
         {
-            l2.read(cx)
-                .top_source_line()
-                .unwrap_or_else(|| tab.payload.editor.read(cx).viewport_top_line())
-        } else {
-            tab.payload.editor.read(cx).viewport_top_line()
-        };
+            if let Some(line) = l2.read(cx).top_source_line() {
+                return Some(ReadingProgress::Markdown { top_line: line });
+            }
+            let top_line = tab.payload.editor.read(cx).viewport_top_line();
+            return Some(ReadingProgress::Markdown { top_line });
+        }
+        let top_line = tab.payload.editor.read(cx).viewport_top_line();
         Some(ReadingProgress::Markdown { top_line })
     }
 
@@ -570,7 +605,18 @@ impl AppModel {
         let mut tabs = Vec::new();
         let mut slots = Vec::new();
         let mut n_slots = 0usize;
+        let mut active_tab = self.active_tab;
+        let mut active_mapped = false;
         for (idx, tab) in self.tabs.iter().enumerate() {
+            // 渐进读盘首块前（file_path 尚未回填）：未命名槽位此刻只有空内容，落盘会
+            // 把正在打开的文件写成空「未命名」tab → 跳过，待首块挂载回填路径后再落。
+            if tab.payload.loading_lock && tab.payload.file_path.is_none() {
+                continue;
+            }
+            if idx == self.active_tab {
+                active_tab = tabs.len();
+                active_mapped = true;
+            }
             match &tab.payload.file_path {
                 Some(p) => tabs.push(SessionTab::File { path: p.clone() }),
                 None => {
@@ -585,9 +631,16 @@ impl AppModel {
                 }
             }
         }
+        if !active_mapped {
+            active_tab = if tabs.is_empty() {
+                0
+            } else {
+                self.active_tab.min(tabs.len() - 1)
+            };
+        }
         let manifest = SessionManifest {
             version: 1,
-            active_tab: self.active_tab,
+            active_tab,
             tabs,
         };
         (manifest, slots)

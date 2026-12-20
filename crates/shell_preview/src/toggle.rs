@@ -61,12 +61,44 @@ pub fn toggle_preview_for_tab_state<H: 'static>(
             crate::mdwy::ensure_epub_wy(model, idx, window, cx, content.as_ref(), &images, &notes);
         }
     } else {
+        // 关闭预览前记录 md_wy 实体与焦点归属：随后实体被清，宿主下一帧无法按当前
+        // md_wy 句柄识别旧焦点，需把旧实体暂存到 tab 供焦点归还判断（消费即清）。
+        let old_md_wy = model.borrow().tabs.get(idx).and_then(|t| t.payload.md_wy.clone());
+        let md_wy_focused = old_md_wy.as_ref().is_some_and(|w| {
+            let app: &gpui::App = cx;
+            let fh = gpui::Focusable::focus_handle(w.read(app), app);
+            window.focused(app).as_ref() == Some(&fh)
+        });
         // 关闭预览：右栏 WyEditor 预览随预览开关释放（整篇解析/测量缓存随之释放，
         // 内存回到基线）。B3：在途后台整篇装配一并作废（实体被丢弃，完成回调按
         // tab 归属/代号不再安装）。
         crate::mdwy::md_wy_invalidate_async(model, idx, cx);
         model.borrow_mut().tabs[idx].payload.md_wy = None;
         model.borrow_mut().tabs[idx].payload.md_wy_vscroll = gpui::ScrollHandle::new();
+        // 大 md 异步打开 pending 期间关闭预览：同时取消 pending / 退出未装 live 空壳回
+        // 源码态（推进代次让迟到安装结果作废）；EOF 仍会完成源码全文换装，但不得因
+        // md_wy 被清而卡在 pending 占位/等待永不触发的安装源。
+        let pending = model
+            .borrow()
+            .tabs
+            .get(idx)
+            .is_some_and(|t| t.live_open_pending.is_some());
+        if pending {
+            if let Some(tab) = model.borrow_mut().tabs.get_mut(idx) {
+                tab.live_focus_restore_old_md_wy = old_md_wy;
+            }
+            crate::live::abort_pending_live(model, idx, cx);
+            if md_wy_focused {
+                let editor = model.borrow().tabs.get(idx).map(|t| t.payload.editor.clone());
+                if let Some(editor) = editor {
+                    let fh = {
+                        let app: &gpui::App = cx;
+                        gpui::Focusable::focus_handle(editor.read(app), app)
+                    };
+                    window.focus(&fh, cx);
+                }
+            }
+        }
     }
     cx.notify();
 }
