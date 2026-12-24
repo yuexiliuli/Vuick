@@ -170,16 +170,34 @@ impl CodeEditor {
 
     /// 折叠操作后保持「视口顶行逻辑行」稳定：把**编辑前**捕获的顶行逻辑行重新映射
     /// 到新视觉坐标并滚动到位——折叠/展开上方的折叠会改变视觉行数与像素位置，否则
-    /// 视口会瞬间跳走。`top_logical` = 折叠前 `abs_scroll_top().0` 经映射得到的逻辑行。
-    fn anchor_top_logical_after_fold(&mut self, top_logical: usize, off_px: f32) {
+    /// 视口会瞬间跳走。`top_logical` = 折叠前 `abs_scroll_top().0` 经映射得到的逻辑行；
+    /// `seg_i` = 该逻辑行内的段序号（续段锚定用，wrap=false 恒 0）。
+    /// A1 WordWrap：滚动顶是**段**空间（`abs_scroll_top`），逻辑行→视觉行→
+    /// `段首段 + 行内段序号`（按该行段数 clamp）后乘行高再加段内偏移 `off_px`；
+    /// wrap=false 恒等（段=视觉行，忽略 seg_i）。
+    fn anchor_top_logical_after_fold(&mut self, top_logical: usize, seg_i: usize, off_px: f32) {
         let vis2 = self.folds.visual_row(top_logical);
-        self.scroll_to_px(vis2 as f32 * self.line_height.as_f32().max(1.) + off_px);
+        let seg = if self.wrap {
+            let count = self.wrap_index.segment_count(vis2).max(1);
+            let seg_i = seg_i.min(count.saturating_sub(1));
+            self.wrap_index.segment_of_visual(vis2) + seg_i
+        } else {
+            vis2
+        };
+        self.scroll_to_px(seg as f32 * self.line_height.as_f32().max(1.) + off_px);
     }
 
-    /// 视口顶行的逻辑行（折叠操作前捕获用）。
-    fn capture_top_logical(&self) -> (usize, f32) {
-        let (top_vis, off) = self.abs_scroll_top();
-        (self.folds.logical_row(top_vis), off)
+    /// 视口顶行的 `(逻辑行, 行内段序号, 段内像素偏移)`（折叠/整树换装前捕获用）。
+    /// A1 WordWrap：`abs_scroll_top().0` 是段下标，先段→可视行 + 段内序号（`line_of_seg`），
+    /// 再折叠映射回逻辑行；段序号与 `off` 原样保留供锚定恢复。wrap=false 恒等（seg_i=0）。
+    fn capture_top_logical(&self) -> (usize, usize, f32) {
+        let (top_seg, off) = self.abs_scroll_top();
+        if self.wrap {
+            let (top_vis, seg_i) = self.wrap_index.line_of_seg(top_seg);
+            (self.folds.logical_row(top_vis), seg_i, off)
+        } else {
+            (self.folds.logical_row(top_seg), 0, off)
+        }
     }
 
     /// gutter 点击切换：该行已有激活折叠 → 展开；否则有候选 → 按候选区间折叠；
@@ -200,10 +218,11 @@ impl CodeEditor {
             false
         };
         if did {
-            self.anchor_top_logical_after_fold(top.0, top.1);
-            // A1 WordWrap（C9/D4）：折叠结构变化 → 可视行动画 index 全变 → 段表
-            // 重同步（回恒等安全低估，首行多段/折叠体 0 段由可见行重算表达）。
+            // A1 WordWrap（C9/D4）：折叠结构变化 → 可视行动画 index 全变 → 先重同步
+            // 段表（新折叠结构下逐可视行重新播种），再按新段表锚定视口顶逻辑行，
+            // 避免锚定消费旧段表。
             self.wrap_sync_after_rows();
+            self.anchor_top_logical_after_fold(top.0, top.1, top.2);
         }
     }
 
@@ -221,9 +240,9 @@ impl CodeEditor {
         if let Some((start, end)) = fold_range {
             let top = self.capture_top_logical();
             self.folds.toggle(start, end);
-            self.anchor_top_logical_after_fold(top.0, top.1);
-            // A1 WordWrap：折叠切换后段表重同步（C9/D4）。
+            // A1 WordWrap：折叠切换后先重同步段表（C9/D4），再按新段表锚定。
             self.wrap_sync_after_rows();
+            self.anchor_top_logical_after_fold(top.0, top.1, top.2);
             cx.notify();
         }
     }
@@ -234,9 +253,9 @@ impl CodeEditor {
         if self.folds.fold_at(line).is_some() {
             let top = self.capture_top_logical();
             self.folds.expand_at(line);
-            self.anchor_top_logical_after_fold(top.0, top.1);
-            // A1 WordWrap：展开后段表重同步（C9/D4）。
+            // A1 WordWrap：展开后先重同步段表（C9/D4），再按新段表锚定。
             self.wrap_sync_after_rows();
+            self.anchor_top_logical_after_fold(top.0, top.1, top.2);
             cx.notify();
         }
     }
@@ -1773,7 +1792,7 @@ impl CodeEditor {
         self.mark_scan_dirty_incremental(line_a, min_stop, delta);
         self.selection = Selection::from_range(tx.before.0, tx.before.1);
         self.resync_list(true);
-        self.anchor_top_logical_after_fold(top.0, top.1);
+        self.anchor_top_logical_after_fold(top.0, top.1, top.2);
         self.caret.kick();
         self.reveal_caret();
         // 撤销 = 文本变更：查找匹配表失效重算。
@@ -1835,7 +1854,7 @@ impl CodeEditor {
         self.mark_scan_dirty_incremental(line_a, min_stop, delta);
         self.selection = Selection::from_range(tx.after.0, tx.after.1);
         self.resync_list(true);
-        self.anchor_top_logical_after_fold(top.0, top.1);
+        self.anchor_top_logical_after_fold(top.0, top.1, top.2);
         self.caret.kick();
         self.reveal_caret();
         // 重做 = 文本变更：查找匹配表失效重算。
@@ -2014,7 +2033,7 @@ impl CodeEditor {
         }
         self.hl_top_fill_pending = None;
         self.hl_top_fill_denied = None;
-        self.anchor_top_logical_after_fold(top.0, top.1);
+        self.anchor_top_logical_after_fold(top.0, top.1, top.2);
         self.caret.kick();
         self.reveal_caret();
         // 撤销 = 文本变更：查找匹配表失效重算。
@@ -2121,7 +2140,7 @@ impl CodeEditor {
         }
         self.hl_top_fill_pending = None;
         self.hl_top_fill_denied = None;
-        self.anchor_top_logical_after_fold(top.0, top.1);
+        self.anchor_top_logical_after_fold(top.0, top.1, top.2);
         self.caret.kick();
         self.reveal_caret();
         // 重做 = 文本变更：查找匹配表失效重算。

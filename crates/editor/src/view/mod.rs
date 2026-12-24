@@ -1298,6 +1298,11 @@ impl CodeEditor {
         self.wrap_index.line_of_seg(seg)
     }
 
+    /// 测试用：可视行首段的全局段下标（`WrapIndex::segment_of_visual`；P2 续段锚定用）。
+    pub fn test_wrap_segment_of_visual(&self, vis: usize) -> usize {
+        self.wrap_index.segment_of_visual(vis)
+    }
+
     /// 测试用：当前竖向量程（px）= 全文条目数 × 行高 − 视口（`reach_px`）。
     pub fn test_reach_px(&self) -> f32 {
         self.reach_px()

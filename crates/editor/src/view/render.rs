@@ -58,16 +58,27 @@ impl Render for CodeEditor {
         let _t_render = crate::prof::begin_gated();
         let entity = cx.entity();
         let _t_sync = crate::prof::begin_gated();
+        // A1 WordWrap：在渲染期任何段表变更（度量重置/断行宽同步/收敛/可见窗物化）
+        // 之前捕获滚顶锚（可视行+行内段序号+段内偏移比），变更后按新段表恢复，
+        // 避免前缀段数变化把视口顶逻辑行带偏。
+        let pre_anchor = self.capture_scroll_anchor();
         let avail_w = self.sync_render_state(window, cx);
         // A1 WordWrap：渲染期断行宽 = 文本区可视宽（harea），变化 → 段表/断行缓存
         // 失效（下一帧按新宽逐行重算可见段，D8a）。
         if self.wrap {
             self.sync_wrap_width(avail_w);
         }
+        // A1 WordWrap：首帧前暂存的滚动目标逻辑行在断行宽/段表就绪后**同一帧**落地
+        // （wrap 段换算；scroll_to_px 同步 apply_desired_to_window）。落地优先于旧锚。
+        if !self.flush_pending_scroll_line() {
+            self.restore_scroll_anchor(pre_anchor);
+        }
         // P4/D8：断行宽就绪后，段表「后台摊平分批收敛」（每帧预算行 shape 校正至精确、
         // 下帧续；wrap=false/已收敛/度量未就绪零开销早退）——在 build_rows/拖选落地
-        // 之前跑，本帧窗口映射即读到最新段表。
+        // 之前跑，本帧窗口映射即读到最新段表。收敛改变前缀段数前后用锚保持视口顶。
+        let converge_anchor = self.capture_scroll_anchor();
         self.converge_wrap_segments(window);
+        self.restore_scroll_anchor(converge_anchor);
 
         // 拖选帧级合并（B2）：`on_mouse_move` 只记最新拖点，这里每帧开头统一落地
         // 一次选区/滚动（在行窗口构建**之前** → 当帧即渲染新选区）。详见
@@ -93,6 +104,8 @@ impl Render for CodeEditor {
                 .min(self.folds.visual_line_count().saturating_sub(1))
         };
         let show_caret = self.caret.caret_shown_now();
+        // build_rows 物化过扫窗会惰性修正行段数（可能改前缀）→ 前后以锚保持视口顶。
+        let rows_anchor = self.capture_scroll_anchor();
         let rows = self.build_rows_with_cx(
             window,
             lo,
@@ -102,6 +115,7 @@ impl Render for CodeEditor {
             self.caret.focused,
             cx,
         );
+        self.restore_scroll_anchor(rows_anchor);
 
         let (content_w_px, harea_w) = self.compute_content_width(avail_w);
 

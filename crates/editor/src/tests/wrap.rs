@@ -1730,3 +1730,464 @@ fn word_hl_wrap_line_memo_reuses_segment_scans(cx: &mut gpui::TestAppContext) {
         _rows[0].1
     );
 }
+
+// ---------------------------------------------------------------------------
+// A1 视口锚定：wrap=true 折叠/展开保持视口顶逻辑行（段空间↔视觉行↔逻辑行）。
+// 判别式：撤掉 capture/锚定的 wrap 段换算（旧代码把段下标当视觉行）→ 折叠后
+// viewport_top_line 跳到错误逻辑行红；撤 `wrap_sync` 前置 → 锚定读旧段表亦红。
+// ---------------------------------------------------------------------------
+/// 与字符宽预算种子**必然背离**的长行（辅助平面 emoji 的 Noop advance = 2× 字符宽，
+/// 种子低估真值段数）→ 收敛会改变目标行之前的前缀段数，用于锁「收敛前后视口顶锚」。
+fn divergent_long_line() -> String {
+    "😀".repeat(300)
+}
+
+/// 默认收敛预算下推进渲染直到段表收敛（不关闭收敛预算）。
+fn settle_until_wrap_converged(host: &Entity<Host>, cx: &mut VisualTestContext) {
+    for _ in 0..64 {
+        let done = cx.update(|_, cx| host.read(cx).ed.read(cx).test_wrap_is_converged());
+        if done {
+            return;
+        }
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        cx.update(|_, _| {});
+        cx.run_until_parked();
+    }
+    let done = cx.update(|_, cx| host.read(cx).ed.read(cx).test_wrap_is_converged());
+    assert!(done, "默认预算段表应在有限帧内收敛");
+}
+
+/// 折叠切换并断言「收敛前（估计表锚定）/收敛后（精确表）视口顶逻辑行均保持」。
+fn toggle_fold_and_check_top(
+    host: &Entity<Host>,
+    cx: &mut VisualTestContext,
+    line: usize,
+    expect_fold: bool,
+    target: usize,
+    label: &str,
+) {
+    // 在 effect flush（渲染/收敛）之前读取「收敛前」状态。
+    let (folded, pre_conv, pre_top, pre_total) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.test_toggle_fold_at(line);
+            let out = (
+                ed.test_folds().folds().iter().any(|f| f.start == line),
+                ed.test_wrap_is_converged(),
+                ed.viewport_top_line(),
+                ed.test_wrap_total_rows(),
+            );
+            cx.notify();
+            out
+        })
+    });
+    assert_eq!(folded, expect_fold, "{label}: 折叠状态");
+    assert!(!pre_conv, "{label}: 折叠后段表应处于重建未收敛态");
+    assert_eq!(
+        pre_top, target,
+        "{label}: 收敛前视口顶逻辑行应保持 {target}（实得 {pre_top}）"
+    );
+    settle_until_wrap_converged(host, cx);
+    let (post_top, post_total) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.viewport_top_line(), ed.test_wrap_total_rows())
+    });
+    assert_ne!(
+        pre_total, post_total,
+        "{label}: 夹具须经历估计段数≠收敛后段数（pre={pre_total}, post={post_total}）"
+    );
+    assert_eq!(
+        post_top, target,
+        "{label}: 收敛后视口顶逻辑行应保持 {target}（实得 {post_top}）"
+    );
+}
+
+#[gpui::test]
+fn a1_wrap_fold_unfold_preserves_top_logical_line(cx: &mut gpui::TestAppContext) {
+    let long = divergent_long_line();
+    let mut lines: Vec<String> = Vec::new();
+    // 行 0..6：顶部可折叠块（`{`…`}`；折叠隐藏 4 行块体）。
+    lines.push("fn top() {".to_string());
+    for i in 0..4 {
+        lines.push(format!("    let a{i} = 1; {}", grow_long_line(300)));
+    }
+    lines.push("}".to_string());
+    // 行 6..22：16 条多段长行。
+    for _ in 0..16 {
+        lines.push(long.clone());
+    }
+    // 行 22..28：视口附近的第二可折叠块。
+    lines.push("fn near() {".to_string());
+    for i in 0..4 {
+        lines.push(format!("    let n{i} = 2;"));
+    }
+    lines.push("}".to_string());
+    // 尾部若干长行（留足可滚量程：目标行不被量程底 clamp）。
+    for _ in 0..30 {
+        lines.push(long.clone());
+    }
+    let text = lines.join("\n");
+    let target = 18usize;
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+    settle_until_wrap_converged(&host, &mut cx);
+    let total = cx.update(|_, cx| host.read(cx).ed.read(cx).test_wrap_total_rows());
+    assert!(total > lines.len(), "夹具须多段可滚动（total={total}）");
+
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.scroll_to_line(target));
+    });
+    settle(&mut cx);
+    let top0 = cx.update(|_, cx| host.read(cx).ed.read(cx).viewport_top_line());
+    assert_eq!(top0, target, "滚到逻辑行 {target} 后视口顶应 == {target}");
+
+    // 折叠视口上方块（逻辑行 0）/视口附近块（22）并展开：收敛前后顶行均保持。
+    toggle_fold_and_check_top(&host, &mut cx, 0, true, target, "折叠上方块");
+    toggle_fold_and_check_top(&host, &mut cx, 22, true, target, "折叠附近块");
+    toggle_fold_and_check_top(&host, &mut cx, 22, false, target, "展开附近块");
+    toggle_fold_and_check_top(&host, &mut cx, 0, false, target, "展开上方块");
+    let folds_left = cx.update(|_, cx| host.read(cx).ed.read(cx).test_folds().folds().len());
+    assert_eq!(folds_left, 0, "展开后无激活折叠");
+}
+
+// ---------------------------------------------------------------------------
+// A1 视口锚定：wrap=true 撤销/重做保持视口顶逻辑行（undo/redo 经 resync_list
+// 回顶后由 capture/anchor 换算恢复；判别同上：撤段换算 → 顶行跳走红）。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_undo_redo_preserves_top_logical_line(cx: &mut gpui::TestAppContext) {
+    let long = divergent_long_line();
+    let text = (0..50).map(|_| long.clone()).collect::<Vec<_>>().join("\n");
+    let target = 20usize;
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+    settle_until_wrap_converged(&host, &mut cx);
+    let total = cx.update(|_, cx| host.read(cx).ed.read(cx).test_wrap_total_rows());
+    assert!(total > 50, "夹具须多段可滚动（total={total}）");
+
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.scroll_to_line(target));
+    });
+    settle(&mut cx);
+    let top0 = cx.update(|_, cx| host.read(cx).ed.read(cx).viewport_top_line());
+    assert_eq!(top0, target, "滚到逻辑行 {target} 后视口顶应 == {target}");
+
+    // 在视口顶行行首插入一个字符（行数不变、光标在屏内 → reveal 不滚动）。
+    let insert_at = target * (long.len() + 1);
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.set_caret_to(insert_at);
+            ed.insert_text("x", cx);
+        });
+    });
+    settle(&mut cx);
+    let top_after_edit = cx.update(|_, cx| host.read(cx).ed.read(cx).viewport_top_line());
+    assert_eq!(
+        top_after_edit, target,
+        "编辑后视口顶应仍为 {target}（实得 {top_after_edit}）"
+    );
+
+    // undo：resync_list 回顶后按锚定逻辑行恢复；收敛前/后顶行均保持。
+    let (pre_undo_conv, pre_undo_top, pre_undo_total) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.test_undo(cx);
+            (
+                ed.test_wrap_is_converged(),
+                ed.viewport_top_line(),
+                ed.test_wrap_total_rows(),
+            )
+        })
+    });
+    assert!(!pre_undo_conv, "undo 后段表重建应处于未收敛态");
+    assert_eq!(
+        pre_undo_top, target,
+        "wrap 撤销收敛前视口顶应保持 {target}（实得 {pre_undo_top}）"
+    );
+    settle_until_wrap_converged(&host, &mut cx);
+    let (top_undo, post_undo_total) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.viewport_top_line(), ed.test_wrap_total_rows())
+    });
+    assert_ne!(
+        pre_undo_total, post_undo_total,
+        "undo 夹具须经历估计段数≠收敛后段数（pre={pre_undo_total}, post={post_undo_total}）"
+    );
+    assert_eq!(
+        top_undo, target,
+        "wrap 撤销收敛后视口顶逻辑行应保持 {target}（实得 {top_undo}；撤段换算=红）"
+    );
+
+    // redo：镜像保持（收敛前/后）。
+    let (pre_redo_conv, pre_redo_top, pre_redo_total) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.test_redo(cx);
+            (
+                ed.test_wrap_is_converged(),
+                ed.viewport_top_line(),
+                ed.test_wrap_total_rows(),
+            )
+        })
+    });
+    assert!(!pre_redo_conv, "redo 后段表重建应处于未收敛态");
+    assert_eq!(
+        pre_redo_top, target,
+        "wrap 重做收敛前视口顶应保持 {target}（实得 {pre_redo_top}）"
+    );
+    settle_until_wrap_converged(&host, &mut cx);
+    let (top_redo, post_redo_total) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.viewport_top_line(), ed.test_wrap_total_rows())
+    });
+    assert_ne!(
+        pre_redo_total, post_redo_total,
+        "redo 夹具须经历估计段数≠收敛后段数（pre={pre_redo_total}, post={post_redo_total}）"
+    );
+    assert_eq!(
+        top_redo, target,
+        "wrap 重做收敛后视口顶逻辑行应保持 {target}（实得 {top_redo}；撤段换算=红）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P2：视口顶位于长行**续段**（seg_i>0）且带段内像素偏移 → 折叠上方块后，
+// 顶逻辑行、行内段序号与段内偏移均保持（capture/anchor 不得丢 seg_i）。
+// 期望值由 `test_wrap_line_of_seg`/`segment_of_visual` 真实映射推导。
+// 判别式：旧实现丢 seg_i 回段首 → 顶段落到 (vis,0)，断言红。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_fold_preserves_top_segment_index_and_offset(cx: &mut gpui::TestAppContext) {
+    let long = divergent_long_line();
+    let mut lines: Vec<String> = Vec::new();
+    lines.push("fn top() {".to_string());
+    for i in 0..4 {
+        lines.push(format!("    let a{i} = 1; {}", grow_long_line(300)));
+    }
+    lines.push("}".to_string());
+    for _ in 0..45 {
+        lines.push(long.clone());
+    }
+    let text = lines.join("\n");
+    let target = 14usize;
+    let (host, mut cx) = open(cx, &text);
+    toggle_wrap_on(&host, &mut cx);
+    settle_until_wrap_converged(&host, &mut cx);
+    let (lh, seg_count) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.test_metrics().1.max(1.), ed.test_wrap_segment_count(14))
+    });
+    assert!(seg_count >= 2, "夹具目标长行须 ≥2 段，实得 {seg_count}");
+
+    // 滚到目标行第 1 个续段（行内段序号 1）+ 段内偏移 0.5 行高。
+    let seg1 = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        ed.test_wrap_segment_of_visual(14) + 1
+    });
+    let off_px = 0.5 * lh;
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.test_scroll_to_px(seg1 as f32 * lh + off_px));
+    });
+    settle(&mut cx);
+    let (top_seg0, off0, top_line0) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        let (s, o) = ed.test_text_scroll_top();
+        (s, o, ed.viewport_top_line())
+    });
+    assert_eq!(top_line0, target, "初始顶逻辑行应为 {target}");
+    assert_eq!(
+        cx.update(|_, cx| host.read(cx).ed.read(cx).test_wrap_line_of_seg(top_seg0)),
+        (target, 1),
+        "初始顶段应为目标行的续段 1"
+    );
+    assert!(
+        (off0 - off_px).abs() < 1.0,
+        "初始段内偏移应 ≈{off_px}（实得 {off0}）"
+    );
+
+    // 折叠上方块（逻辑行 0）：收敛前/后均保持逻辑行 + seg_i=1 + offset。
+    // 这里不 notify（避免 update 末尾 effect flush 提前触发收敛），先观察收敛前锚。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.test_toggle_fold_at(0));
+    });
+    let check_anchor = |cx: &mut VisualTestContext, label: &str| {
+        let (top_seg, off, top_line, vis_expected) = cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            let ed = ed.read(cx);
+            let (s, o) = ed.test_text_scroll_top();
+            (
+                s,
+                o,
+                ed.viewport_top_line(),
+                ed.test_folds().visual_row(14),
+            )
+        });
+        let expected_seg = cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            let ed = ed.read(cx);
+            ed.test_wrap_segment_of_visual(vis_expected) + 1
+        });
+        let mapped = cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.read(cx).test_wrap_line_of_seg(top_seg)
+        });
+        assert_eq!(top_line, target, "{label}: 顶逻辑行应保持 {target}");
+        assert_eq!(
+            mapped,
+            (vis_expected, 1),
+            "{label}: 顶段应映射到可视行 {vis_expected} 的段 1（实得 {mapped:?}，撤 seg_i 保留=红）"
+        );
+        assert_eq!(top_seg, expected_seg, "{label}: 顶段下标应为该行首段+1");
+        assert!(
+            (off - off_px).abs() < 1.0,
+            "{label}: 段内偏移应保持 ≈{off_px}（实得 {off}）"
+        );
+    };
+    let (pre_conv, pre_total) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.test_wrap_is_converged(), ed.test_wrap_total_rows())
+    });
+    assert!(!pre_conv, "折叠后段表应处于未收敛态");
+    check_anchor(&mut cx, "收敛前");
+    settle_until_wrap_converged(&host, &mut cx);
+    let post_total = cx.update(|_, cx| host.read(cx).ed.read(cx).test_wrap_total_rows());
+    assert_ne!(
+        pre_total, post_total,
+        "P2 夹具须经历估计段数≠收敛后段数（pre={pre_total}, post={post_total}）"
+    );
+    check_anchor(&mut cx, "收敛后");
+}
+
+// ---------------------------------------------------------------------------
+// A1 首帧 pending_scroll_line：指标未就绪时 scroll_to_line(目标逻辑行)，
+// 首帧（wrap 断行宽/段表就绪后）落地必须经段换算（目标逻辑行→视觉行→段）。
+// 判别式：撤 flush_pending_scroll_line 的 wrap 段换算 → 直接把目标行号当段下标 → 顶行红。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_first_frame_pending_scroll_line_lands_via_segments(cx: &mut TestAppContext) {
+    cx.update(crate::test_support::bind_local_keymaps);
+    let long = grow_long_line(1200);
+    let text = (0..80).map(|_| long.clone()).collect::<Vec<_>>().join("\n");
+    let target = 47usize;
+    let ed = cx.update(|cx| {
+        let ed = cx.new(|cx| {
+            let mut e = CodeEditor::new(cx);
+            e.set_text(&text);
+            e.set_soft_wrap(true);
+            e
+        });
+        // 无窗口创建 → 首帧前指标未就绪，只暂存目标逻辑行。
+        ed.update(cx, |e, _| e.scroll_to_line(target));
+        assert_eq!(
+            ed.read(cx).test_desired_scroll_px(),
+            0.,
+            "指标未就绪时 scroll_to_line 不得写 desired"
+        );
+        ed
+    });
+    let (host, cx) = cx.add_window_view(|_window, _cx| Host { ed: ed.clone() });
+    // 单次渲染（不手工循环 refresh 堆帧）：pending 必须在同一渲染帧内、断行宽/段表
+    // 就绪之后落地，收敛/物化改前缀也由渲染期锚保持。
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let (top, seg, wrap_w, _converged) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (
+            ed.viewport_top_line(),
+            ed.test_text_scroll_top().0,
+            ed.test_wrap_width_px(),
+            ed.test_wrap_is_converged(),
+        )
+    });
+    assert!(wrap_w > 100., "首帧后 wrap 断行宽应就绪（实得 {wrap_w}）");
+    assert!(seg > target, "目标逻辑行前每行多段 → 顶段下标应 > {target}（实得 {seg}）");
+    // 80 行 6 段级文档首帧收敛预算 64 行可能尚未全收敛；继续到收敛后顶行仍保持。
+    settle_until_wrap_converged(&host, cx);
+    let (top_after, seg_after) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (ed.viewport_top_line(), ed.test_text_scroll_top().0)
+    });
+    assert_eq!(
+        top, target,
+        "wrap 单帧首帧 pending_scroll_line 落地后视口顶应 == 逻辑行 {target}（实得 {top}；撤段换算=红）"
+    );
+    assert_eq!(
+        top_after, target,
+        "收敛后视口顶逻辑行应仍为 {target}（实得 {top_after}）"
+    );
+    assert!(
+        seg_after >= seg,
+        "收敛前后顶段下标不应回退（{seg} -> {seg_after}）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P1-1：度量重算（字体变化）会重置段表；pending 落地必须在重建估计之后，
+// 不得用恒等/旧段表当段下标。单次渲染即落位。
+// ---------------------------------------------------------------------------
+#[gpui::test]
+fn a1_wrap_pending_after_font_change_lands_via_reseeded_segments(
+    cx: &mut TestAppContext,
+) {
+    let long = grow_long_line(1200);
+    let text = (0..80).map(|_| long.clone()).collect::<Vec<_>>().join("\n");
+    let target = 47usize;
+    let ed = cx.update(|cx| {
+        let ed = cx.new(|cx| {
+            let mut e = CodeEditor::new(cx);
+            e.set_text(&text);
+            e.set_soft_wrap(true);
+            e
+        });
+        ed
+    });
+    let (host, cx) = cx.add_window_view(|_window, _cx| Host { ed: ed.clone() });
+    // 先完成首帧渲染/收敛。
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    settle_until_wrap_converged(&host, cx);
+    // 字体变化 → metrics_ready=false + refresh_metrics 重置段表；再暂存目标逻辑行。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |e, _| e.set_font_override(Some(18.0)));
+        ed.update(cx, |e, _| e.scroll_to_line(target));
+    });
+    // 单次渲染：refresh_metrics 重新播种段表 → flush 按段换算落地。
+    cx.update(|window, cx| {
+        window.draw(cx).clear(cx);
+    });
+    let (top, seg, lh, wrap_w) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        let ed = ed.read(cx);
+        (
+            ed.viewport_top_line(),
+            ed.test_text_scroll_top().0,
+            ed.test_metrics().1,
+            ed.test_wrap_width_px(),
+        )
+    });
+    assert!(lh > 21.0, "新字号行高应已生效（实得 {lh}）");
+    assert!(wrap_w > 100., "wrap 断行宽应就绪（实得 {wrap_w}）");
+    assert!(seg > target, "重播种段表下顶段下标应 > {target}（实得 {seg}）");
+    assert_eq!(
+        top, target,
+        "字体变化后单帧 pending 落地应顶逻辑行 {target}（实得 {top}；撤重播种=红）"
+    );
+}

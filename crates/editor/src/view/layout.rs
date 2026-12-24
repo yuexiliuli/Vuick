@@ -196,11 +196,11 @@ impl CodeEditor {
             // 与 `RowCache` 的内容缓存正交，独立失效；下帧按需重建）。
             self.row_width_cache.clear();
             // A1 WordWrap：字形变 → 同一断行宽下的断行段数变 → 断行缓存/段表失效
-            // （下帧按新字形重算可见段）。P4/ISSUE#3：wrap=false 不消费段表 → 不空转
-            // `mark_edit` O(视觉行数)（字库/字号变化仅在 wrap 时重置段表）。
+            // （按新字宽重新播种估计；下一帧可见窗/收敛校正真值）。P4/ISSUE#3：
+            // wrap=false 不消费段表 → 不空转（字库/字号变化仅在 wrap 时重新播种）。
             self.wrap_cache.clear();
             if self.wrap {
-                self.wrap_index.mark_edit();
+                self.wrap_sync_after_rows();
             }
         }
 
@@ -218,16 +218,8 @@ impl CodeEditor {
         self.mono = mono;
         self.font_size = font_size;
         self.line_height = line_height;
-        // 指标就绪：把「就绪前暂存的滚动目标逻辑行」按真实行高落地（修「md 重开编辑区
-        // 被拉回顶部」：apply_text_restore 的 scroll_to_line 在首帧 paint 前触发，当时
-        // line_height=0 只能存逻辑行；这里换算成真实 px 后同一帧 apply_desired_to_window
-        // 即落窗口）。幂等：无暂存/已就绪时为 None，零开销。
-        if let Some(line) = self.pending_scroll_line.take()
-            && new_lh > 0.
-        {
-            let vis = self.folds.visual_row(line);
-            self.scroll_to_px(vis as f32 * new_lh);
-        }
+        // 指标就绪后的「暂存滚动目标逻辑行」由渲染期 `flush_pending_scroll_line` 在
+        // `sync_wrap_width` 就绪之后、同一渲染帧内统一落地（wrap 段表/断行宽先就绪）。
         // 主题色/画布底色/行号列宽等便宜字段：每帧无条件写（主题切换后下一帧立即
         // 生效，成本可忽略，不与昂贵字体度量共用门控）。
         // 合并后 theme `chrome.editor_bg`（P1-2b：不读 `for_mode` 常量，预设/自定义
@@ -428,7 +420,7 @@ impl CodeEditor {
     /// 时 `apply_desired_to_window` 会把 `N×1px` 重映射到 `N/真实行高` 行（真机「md 重开：
     /// 编辑区被拉回顶端 47→2」根因：apply_text_restore 经 on_next_frame 先于新编辑区元素
     /// 首帧 paint 触发）。此时**暂存逻辑行** `pending_scroll_line`，指标就绪后由
-    /// `refresh_metrics` 按真实行高落地。
+    /// render 期 `flush_pending_scroll_line` 按真实行高 + wrap 段换算落地。
     #[track_caller]
     pub fn scroll_to_line(&mut self, line: usize) {
         if !self.metrics_ready || self.line_height.as_f32() <= 0. {
@@ -446,6 +438,74 @@ impl CodeEditor {
             vis
         };
         self.scroll_to_px(seg as f32 * lh);
+    }
+
+    /// 指标/段表就绪后把暂存的滚动目标逻辑行落地（修「md 重开编辑区被拉回顶部」：
+    /// 首帧前 `scroll_to_line` 只能存逻辑行，渲染期在 `sync_wrap_width` 之后调用本函数，
+    /// 按真实行高 + 段换算写 px 并同步落窗口）。返回是否实际落地。
+    pub(super) fn flush_pending_scroll_line(&mut self) -> bool {
+        if !self.metrics_ready || self.line_height.as_f32() <= 0. {
+            return false;
+        }
+        // A1 WordWrap：断行宽未就绪时段表恒等（1 段/行）——等 `sync_wrap_width` 后。
+        if self.wrap && self.wrap_width_px <= 0. {
+            return false;
+        }
+        let Some(line) = self.pending_scroll_line.take() else {
+            return false;
+        };
+        let lh = self.line_height.as_f32().max(1.);
+        let vis = self.folds.visual_row(line);
+        // A1 WordWrap：逻辑行→视觉行→段首段（与 `scroll_to_line` 同口径）；
+        // wrap=false 恒等（段=视觉行）。
+        let seg = if self.wrap {
+            self.wrap_index.segment_of_visual(vis)
+        } else {
+            vis
+        };
+        self.scroll_to_px(seg as f32 * lh);
+        true
+    }
+
+    /// 捕获渲染期滚顶锚（wrap 段空间：`(可视行, 行内段序号, 段内偏移占行高比)`）。
+    /// 以 `desired_scroll` 为准（滚动条拖动/滚动目标未被 ListState 回读前也有效）。
+    /// 收敛/可见窗物化修正段表前缀段数后，用同一锚恢复到新段下标，避免视口顶漂移。
+    pub(super) fn capture_scroll_anchor(&self) -> Option<(usize, usize, f32)> {
+        if !self.wrap || !self.metrics_ready {
+            return None;
+        }
+        let lh = self.line_height.as_f32();
+        if lh <= 0. {
+            return None;
+        }
+        let target = self.desired_scroll.get().max(0.);
+        let seg = (target / lh).floor() as usize;
+        let off_frac = ((target - seg as f32 * lh) / lh).clamp(0., 0.999_999);
+        let (vis, seg_i) = self.wrap_index.line_of_seg(seg);
+        Some((vis, seg_i, off_frac))
+    }
+
+    /// 按当前段表把捕获锚恢复为滚动目标 px（仅 wrap；不变则 no-op 防逐帧重锚）。
+    pub(super) fn restore_scroll_anchor(&mut self, anchor: Option<(usize, usize, f32)>) {
+        let Some((vis, seg_i, off_frac)) = anchor else {
+            return;
+        };
+        if !self.wrap {
+            return;
+        }
+        let lh = self.line_height.as_f32();
+        if lh <= 0. {
+            return;
+        }
+        let vtotal = self.folds.visual_line_count().max(1);
+        let vis = vis.min(vtotal.saturating_sub(1));
+        let count = self.wrap_index.segment_count(vis).max(1);
+        let seg_i = seg_i.min(count.saturating_sub(1));
+        let seg = self.wrap_index.segment_of_visual(vis) + seg_i;
+        let target = seg as f32 * lh + off_frac * lh;
+        if (target - self.desired_scroll.get()).abs() > 0.05 {
+            self.scroll_to_px(target);
+        }
     }
 
     /// ListState **实际**滚动位置（px，绝对坐标；读窗口合成，不读 `desired_scroll`）。
