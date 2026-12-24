@@ -6,7 +6,7 @@
 use super::{MmDirection, MmEdgeKind, MmFlowLayout, MmGraph, MmLayout, MmPlaced, MmPolylineEdge, MmSeq, MmSeqRow, MmShape, MmStyle, MmSubgraphBox, ARROW_LEN_PX, MM_EDGE_X, MM_H_GAP, MM_LANE, MM_NODE_H, MM_NODE_XPAD, MM_RANK_TB, MM_SEP, MM_SUB_TITLE_H, MM_TOP_PAD, mermaid_empty_height};
 use crate::MmTheme;
 use gpui::{Hsla, Pixels, SharedString, TextRun, Window, px};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 /// Mermaid 节点分类色板长度（=`ColorScheme.mermaid_accent_palette` 的 6 色；zed 用
 /// 8 色玩家板，本仓库给 6 即可——循环取色下标只在此推导，paint 只查表）。
@@ -94,13 +94,18 @@ pub struct MmSeqLayout {
     pub zoom: f32,
 }
 
-/// 卡片高度：由图类型分发（无窗口）。
+/// 卡片高度：由图类型分发（无窗口）。兼容入口（内部解析一次）。
 pub fn mermaid_card_height(source: &str) -> Pixels {
-    use super::MmDiagramKind;
-    match super::diagram_kind(source) {
-        MmDiagramKind::Seq => seq_card_height(source),
-        MmDiagramKind::Empty => mermaid_empty_height(),
-        MmDiagramKind::Flow => flow_card_height(source),
+    let parsed = crate::parse_mermaid(source);
+    mermaid_card_height_parsed(&parsed)
+}
+
+/// 由已解析产物直接算卡片高度（无窗口；与 [`mermaid_card_height`] 同式，免重复 parse）。
+pub fn mermaid_card_height_parsed(parsed: &crate::MermaidParsed) -> Pixels {
+    match parsed {
+        crate::MermaidParsed::Seq(seq) => seq_card_height_of(seq),
+        crate::MermaidParsed::Empty => mermaid_empty_height(),
+        crate::MermaidParsed::Flow(g) => flow_card_height_of(g),
     }
 }
 
@@ -167,7 +172,7 @@ pub fn scale_mm_layout(mm: &mut MmLayout, zoom: f32, area_w: f32) {
     }
 }
 
-/// 入口：shape 期计算并缓存整张图布局。
+/// 入口：shape 期计算并缓存整张图布局（兼容入口，内部解析一次）。
 pub fn mm_layout(
     window: &Window,
     theme: &MmTheme,
@@ -176,22 +181,33 @@ pub fn mm_layout(
     area_y: f32,
     area_w: f32,
 ) -> MmLayout {
-    use super::MmDiagramKind;
-    match super::diagram_kind(source) {
-        MmDiagramKind::Seq => {
-            let seq = super::mermaid_seq(source);
+    let parsed = crate::parse_mermaid(source);
+    mm_layout_from_parsed(window, theme, &parsed, area_x, area_y, area_w)
+}
+
+/// 由已解析产物直接布局（与 [`mm_layout`] 同式，**不重复 parse**）：缓存层先 parse 一次，
+/// 卡高（[`mermaid_card_height_parsed`]）与布局共用同一 [`crate::MermaidParsed`]。
+pub fn mm_layout_from_parsed(
+    window: &Window,
+    theme: &MmTheme,
+    parsed: &crate::MermaidParsed,
+    area_x: f32,
+    area_y: f32,
+    area_w: f32,
+) -> MmLayout {
+    match parsed {
+        crate::MermaidParsed::Seq(seq) => {
             if seq.participants.is_empty() {
                 return MmLayout::Empty;
             }
-            MmLayout::Seq(layout_seq(window, theme, seq, area_x, area_y, area_w))
+            MmLayout::Seq(layout_seq(window, theme, seq.clone(), area_x, area_y, area_w))
         }
-        MmDiagramKind::Empty => MmLayout::Empty,
-        MmDiagramKind::Flow => {
-            let g = super::mermaid_graph(source);
-            if g.is_empty() {
+        crate::MermaidParsed::Empty => MmLayout::Empty,
+        crate::MermaidParsed::Flow(g) => {
+            if !g.has_drawable_content() {
                 return MmLayout::Empty;
             }
-            MmLayout::Flow(layout_flow(window, theme, &g, area_x, area_y, area_w))
+            MmLayout::Flow(layout_flow(window, theme, g, area_x, area_y, area_w))
         }
     }
 }
@@ -200,58 +216,106 @@ pub fn mm_layout(
 // flowchart 布局
 // ---------------------------------------------------------------------------
 
-fn node_sub_depth(g: &MmGraph, id: &str) -> usize {
-    g.subgraphs.iter().filter(|s| s.nodes.iter().any(|x| x == id)).count()
+/// 预计算每个节点被多少 subgraph 包含（一次扫 subgraph 成员，替代逐节点线性重扫）。
+fn node_sub_depths(g: &MmGraph) -> HashMap<&str, usize> {
+    let mut depths: HashMap<&str, usize> = HashMap::with_capacity(g.nodes.len());
+    for sg in &g.subgraphs {
+        for id in &sg.nodes {
+            *depths.entry(id.as_str()).or_insert(0) += 1;
+        }
+    }
+    depths
 }
 
-/// 最长路径分层。
+/// 最长路径分层（Kahn 拓扑序 + 最长路径；DAG 上与旧 relax 结果逐值等价）。
+/// 环图安全降级：拓扑序后剩余的环/被环阻塞节点不再无限 relax（旧实现 max_layer≈V²），
+/// 层号保持已有前置派生值（≤ 已处理节点数），保证层数 ≤ 节点数。
 fn layer_map(g: &MmGraph) -> HashMap<String, usize> {
-    let mut layer: HashMap<String, usize> = HashMap::new();
-    for n in &g.nodes {
-        layer.insert(n.id.clone(), 0);
+    let mut layer: HashMap<String, usize> = g.nodes.iter().map(|n| (n.id.clone(), 0)).collect();
+    if g.nodes.is_empty() {
+        return layer;
     }
-    for _ in 0..g.nodes.len().max(1) {
-        let mut changed = false;
-        for e in &g.edges {
-            let la = layer.get(&e.from).copied().unwrap_or(0);
-            if layer.get(&e.to).copied().unwrap_or(0) < la + 1 {
-                layer.insert(e.to.clone(), la + 1);
-                changed = true;
-            }
+    let mut indeg: HashMap<&str, usize> = g.nodes.iter().map(|n| (n.id.as_str(), 0usize)).collect();
+    let mut out: HashMap<&str, Vec<&str>> = HashMap::new();
+    for e in &g.edges {
+        if e.from == e.to {
+            // 自环不参与拓扑入度（否则节点永远不入队且层号会自增）。
+            continue;
         }
-        if !changed {
-            break;
+        if !indeg.contains_key(e.from.as_str()) || !indeg.contains_key(e.to.as_str()) {
+            continue;
+        }
+        out.entry(e.from.as_str()).or_default().push(e.to.as_str());
+        if let Some(d) = indeg.get_mut(e.to.as_str()) {
+            *d += 1;
+        }
+    }
+    let mut queue: VecDeque<&str> = VecDeque::new();
+    for (id, d) in &indeg {
+        if *d == 0 {
+            queue.push_back(*id);
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        let lu = layer.get(u).copied().unwrap_or(0);
+        if let Some(nbs) = out.get(u) {
+            for &v in nbs {
+                if let Some(lv) = layer.get_mut(v)
+                    && *lv < lu + 1 {
+                        *lv = lu + 1;
+                    }
+                if let Some(d) = indeg.get_mut(v) {
+                    *d = d.saturating_sub(1);
+                    if *d == 0 {
+                        queue.push_back(v);
+                    }
+                }
+            }
         }
     }
     layer
 }
 
-/// 无窗口可算的 flowchart 几何特征：(层数, 单层最多节点数, 最深 subgraph 嵌套)。
+/// 无窗口可算的 flowchart 几何特征：(层数, 单层最多元素数, 最深 subgraph 嵌套)。
+/// 单层元素数**含长边插桩虚节点**（它们也按 `MM_TOP_PAD + j*MM_LANE` 占行）。
 fn flow_extents(g: &MmGraph) -> (usize, usize, usize) {
-    let layer = layer_map(g);
-    let n_layers = layer.values().copied().max().unwrap_or(0) + 1;
-    let mut row = vec![0usize; n_layers];
-    for &l in layer.values() {
-        row[l] += 1;
+    let fe = flow_elements(g);
+    let mut row = vec![0usize; fe.n_layers];
+    for (ei, (id, _, _)) in fe.elements.iter().enumerate() {
+        let l = fe.virtual_layers[ei].unwrap_or_else(|| fe.layer_of.get(id).copied().unwrap_or(0));
+        if let Some(slot) = row.get_mut(l) {
+            *slot += 1;
+        }
     }
     let max_row = row.iter().copied().max().unwrap_or(0);
-    let max_sub = g.nodes.iter().map(|n| node_sub_depth(g, &n.id)).max().unwrap_or(0);
-    (n_layers.max(1), max_row, max_sub)
+    let sub_depths = node_sub_depths(g);
+    let max_sub = g.nodes.iter().map(|n| sub_depths.get(n.id.as_str()).copied().unwrap_or(0)).max().unwrap_or(0);
+    (fe.n_layers.max(1), max_row, max_sub)
 }
 
-/// 无窗口 flowchart 卡高（与 `layout_flow` 的几何一致）。
-fn flow_card_height(source: &str) -> Pixels {
-    let g = super::mermaid_graph(source);
-    if g.is_empty() {
+/// 无窗口 flowchart 卡高（与 `layout_flow` 的几何一致；吃已解析图，免重复 parse）。
+fn flow_card_height_of(g: &MmGraph) -> Pixels {
+    if !g.has_drawable_content() {
         return mermaid_empty_height();
     }
-    let (n_layers, max_row, max_sub) = flow_extents(&g);
+    let (n_layers, max_row, max_sub) = flow_extents(g);
     let h = match g.direction {
         MmDirection::LR | MmDirection::RL => {
-            MM_TOP_PAD + max_row as f32 * MM_LANE + max_sub as f32 * MM_SUB_TITLE_H + 8.
+            // 横向图的 cross 轴（+x 规范跨向 → 最终 y）按每层**元素数**（含虚节点）
+            // 以 MM_LANE 堆叠；subgraph 标题偏移落在流向 x 轴，不占 y 高。
+            MM_TOP_PAD + max_row as f32 * MM_LANE + 8.
         }
-        MmDirection::TB | MmDirection::BT => {
+        MmDirection::TB => {
             MM_TOP_PAD + n_layers as f32 * MM_RANK_TB + max_sub as f32 * MM_SUB_TITLE_H + 8.
+        }
+        MmDirection::BT => {
+            // BT 以 `axis_ref` 镜像放置（见 `flow_positions`）：本式是**安全上界**。
+            // 实际最底节点底边 = axis_ref − min_cy + NODE_H
+            // ≤ (MM_TOP_PAD + n_layers*RANK + max_sub*SUB + NODE_H + 8) − MM_TOP_PAD + NODE_H
+            // = n_layers*RANK + max_sub*SUB + 2*NODE_H + 8。
+            // min_cy = MM_TOP_PAD + min_sub*SUB ≥ MM_TOP_PAD：当所有节点都套 subgraph
+            // （min_sub > 0）时公式偏松（非紧致），但仍保证所有 `[y,y+h] ⊆ [0,card_h]`。
+            n_layers as f32 * MM_RANK_TB + max_sub as f32 * MM_SUB_TITLE_H + 2. * MM_NODE_H + 8.
         }
     };
     px(h)
@@ -317,24 +381,25 @@ struct FlowElements {
 
 /// 长边插桩虚节点总数硬上界：超过则跳过剩余长边插桩（该边直接连实边，安全降级），
 /// 防超大图在 shape 期 UI 线程 OOM/卡死（C13，对齐红测 10000）。
-/// 注：`layer_map` 的最长路径环数已有 `nodes.len()` 上界（含环图也有限），故本体
+/// 注：`layer_map` 已改为 Kahn 线性有界分层（环图不复现 V² 层数爆炸），本体
 /// 只防「虚节点总量 O(n·e) 爆炸」，不再引入死循环。
 const MAX_VIRTUAL_NODES: usize = 10_000;
 
 /// 元素装配：实节点 + 长边插桩虚节点，产出链、分层与索引。
 fn flow_elements(g: &MmGraph) -> FlowElements {
     let layer_of = layer_map(g);
-    let n_layers = layer_of.values().copied().max().unwrap_or(0) + 1;
+    let n_layers = layer_of.values().copied().max().unwrap_or(0).saturating_add(1);
     let mut elements: Vec<(String, String, MmShape)> = g.nodes.iter().map(|n| (n.id.clone(), n.label.clone(), n.shape)).collect();
     let real_index: HashMap<String, usize> = g.nodes.iter().enumerate().map(|(i, n)| (n.id.clone(), i)).collect();
     let mut virtual_layers: Vec<Option<usize>> = vec![None; elements.len()];
     let mut chain: Vec<(usize, usize, MmEdgeKind, Option<String>)> = Vec::new();
     let mut virtual_count = 0usize;
     for e in &g.edges {
-        let a = real_index[&e.from];
-        let b = real_index[&e.to];
-        let la = layer_of[&e.from];
-        let lb = layer_of[&e.to];
+        let (Some(&a), Some(&b)) = (real_index.get(&e.from), real_index.get(&e.to)) else {
+            continue;
+        };
+        let la = layer_of.get(&e.from).copied().unwrap_or(0);
+        let lb = layer_of.get(&e.to).copied().unwrap_or(0);
         if lb >= la + 2 {
             // 需插 lb-la-1 个虚节点；加上会超护栏 → 跳过本边插桩，直接连实边（安全降级）。
             let need = lb - la - 1;
@@ -374,7 +439,7 @@ fn sort_layer_by_barycenter(
     adj: &[Vec<usize>],
     pos_in_layer: &HashMap<usize, usize>,
 ) -> Vec<usize> {
-    let mut with_bary: Vec<(usize, usize)> = Vec::new();
+    let mut with_bary: Vec<(usize, usize)> = Vec::with_capacity(layer.len());
     for &ei in layer {
         let mut sum = 0usize;
         let mut cnt = 0usize;
@@ -387,9 +452,9 @@ fn sort_layer_by_barycenter(
         let bary = if cnt > 0 { sum.checked_div(cnt).unwrap_or(0) } else { usize::MAX };
         with_bary.push((ei, bary));
     }
-    let mut sorted: Vec<usize> = layer.to_vec();
-    sorted.sort_by_key(|&ei| with_bary.iter().find(|(e, _)| *e == ei).map(|(_, b)| *b).unwrap_or(usize::MAX));
-    sorted
+    // 直接对 (ei, bary) 稳定排序（同 bary 保持原层内顺序）；避免排序键里再线性 find 成 O(k² log k)。
+    with_bary.sort_by_key(|&(_, bary)| bary);
+    with_bary.into_iter().map(|(ei, _)| ei).collect()
 }
 
 /// 逐层元素序 + barycenter 交叉最小化（下/上交替 4 轮）。
@@ -487,10 +552,11 @@ fn flow_positions(
 ) -> FlowGeometry {
     let n_layers = order.len();
     let n_elem = elements.len();
-    let el_sub = |ei: usize| node_sub_depth(g, &elements[ei].0);
+    let sub_depths = node_sub_depths(g);
+    let el_sub = |ei: usize| sub_depths.get(elements[ei].0.as_str()).copied().unwrap_or(0);
     let avail = (area_w - 2. * MM_EDGE_X).max(1.);
     let xc = area_x + MM_EDGE_X;
-    let max_sub = g.nodes.iter().map(|n| node_sub_depth(g, &n.id)).max().unwrap_or(0);
+    let max_sub = g.nodes.iter().map(|n| sub_depths.get(n.id.as_str()).copied().unwrap_or(0)).max().unwrap_or(0);
 
     let mut cx: Vec<f32> = vec![0.; n_elem];
     let mut cy: Vec<f32> = vec![0.; n_elem];
@@ -958,13 +1024,17 @@ fn flow_subgraph_boxes(
 /// 序列图行高常数（与 paint / 卡高共用）。
 pub(crate) const SEQ_HEADER_H: f32 = 46.;
 pub(crate) const SEQ_MSG_H: f32 = 26.;
+/// 自消息（from == to）行高：自环折环伸到 `y+10z`、回指箭头半宽 `5z` → 下沿 `y+15z`；
+/// 下一行标签从 `next_y-17z` 起，故 `h ≥ 15+17 = 32`（取 34 留 2px 余量）。
+pub(crate) const SEQ_SELF_MSG_H: f32 = 34.;
 pub(crate) const SEQ_NOTE_H: f32 = 34.;
 pub(crate) const SEQ_BAND_H: f32 = 26.;
 pub(crate) const SEQ_GAP: f32 = 26.;
 pub(crate) const SEQ_COL_MIN: f32 = 60.;
 
-fn seq_row_h(r: &MmSeqRow) -> f32 {
+fn seq_row_h(seq: &MmSeq, r: &MmSeqRow) -> f32 {
     match r {
+        MmSeqRow::Message(mi) if seq.messages.get(*mi).is_some_and(|m| m.from == m.to) => SEQ_SELF_MSG_H,
         MmSeqRow::Message(_) => SEQ_MSG_H,
         MmSeqRow::Note(_) => SEQ_NOTE_H,
         MmSeqRow::FragOpen(..) => SEQ_BAND_H,
@@ -973,15 +1043,14 @@ fn seq_row_h(r: &MmSeqRow) -> f32 {
     }
 }
 
-/// 无窗口序列图卡高。
-fn seq_card_height(source: &str) -> Pixels {
-    let seq = super::mermaid_seq(source);
+/// 无窗口序列图卡高（吃已解析序列，免重复 parse）。
+fn seq_card_height_of(seq: &MmSeq) -> Pixels {
     if seq.participants.is_empty() {
         return mermaid_empty_height();
     }
     let mut h = SEQ_HEADER_H;
     for r in &seq.rows {
-        h += seq_row_h(r);
+        h += seq_row_h(seq, r);
     }
     px(h + 16.)
 }
@@ -1007,7 +1076,7 @@ fn layout_seq(window: &Window, theme: &MmTheme, seq: MmSeq, area_x: f32, area_y:
     let mut rows: Vec<(f32, MmSeqRow)> = Vec::new();
     let mut y = body_top;
     for r in &seq.rows {
-        let h = seq_row_h(r);
+        let h = seq_row_h(&seq, r);
         rows.push((y, r.clone()));
         y += h;
     }
@@ -1103,6 +1172,39 @@ mod tests {
             subgraphs: vec![],
             styles: HashMap::new(),
         }
+    }
+
+    /// 无窗口测试几何：按文本近似宽度建立 sizes/order/geom（y 轴极值与文本宽度无关）。
+    fn flow_test_geometry(g: &MmGraph) -> (FlowElements, Vec<Vec<usize>>, FlowGeometry) {
+        let fe = flow_elements(g);
+        let order = barycenter_order(&fe.elements, &fe.virtual_layers, &fe.layer_of, &fe.chain, fe.n_layers);
+        let w = |lab: &str| lab.chars().count() as f32 * 8. + 2. * MM_NODE_XPAD;
+        let cw: Vec<f32> = fe
+            .elements
+            .iter()
+            .enumerate()
+            .map(|(i, (_, l, _))| if fe.virtual_layers[i].is_some() { 8. } else { w(l) })
+            .collect();
+        let ch: Vec<f32> = fe
+            .elements
+            .iter()
+            .enumerate()
+            .map(|(i, _)| if fe.virtual_layers[i].is_some() { 8. } else { MM_NODE_H })
+            .collect();
+        let widths: Vec<f32> = fe
+            .elements
+            .iter()
+            .enumerate()
+            .map(|(i, (_, l, _))| if fe.virtual_layers[i].is_some() { 10. } else { w(l) })
+            .collect();
+        let sizes = FlowSizes {
+            cw,
+            ch,
+            widths,
+            virtual_flag: fe.virtual_layers.iter().map(|v| v.is_some()).collect(),
+        };
+        let geom = flow_positions(g, &fe.elements, &order, sizes, 0., 800.);
+        (fe, order, geom)
     }
 
     fn placed_node(id: &str, x: f32, y: f32) -> MmPlaced {
@@ -1849,6 +1951,206 @@ mod tests {
         assert_eq!(b.title, "s0");
         // A(100,100)、B 右缘 220、下缘 130。内边距 8，夹内容区（MM_EDGE_X=14 / MM_TOP_PAD=30）。
         assert_eq!((b.x, b.y, b.w, b.h), (92., 92., 136., 46.));
+    }
+
+    /// 旧 relax 语义（DAG 收敛值）——用于验证 Kahn 分层与旧结果逐值等价。
+    fn naive_layer_map_dag(g: &MmGraph) -> HashMap<String, usize> {
+        let mut layer: HashMap<String, usize> = g.nodes.iter().map(|n| (n.id.clone(), 0)).collect();
+        for _ in 0..g.nodes.len().max(1) {
+            let mut changed = false;
+            for e in &g.edges {
+                let la = layer.get(&e.from).copied().unwrap_or(0);
+                if layer.get(&e.to).copied().unwrap_or(0) < la + 1 {
+                    layer.insert(e.to.clone(), la + 1);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        layer
+    }
+
+    /// 正常 DAG 分层不变（Kahn 最长路径与旧 relax 结果逐值等价）。
+    #[test]
+    fn layer_map_preserves_dag_longest_paths() {
+        let g = mini_flow(
+            &["A", "B", "C", "D", "E"],
+            &[("A", "B"), ("A", "C"), ("B", "D"), ("C", "D"), ("A", "E")],
+        );
+        let got = layer_map(&g);
+        let want = naive_layer_map_dag(&g);
+        for n in &g.nodes {
+            assert_eq!(got.get(&n.id), want.get(&n.id), "DAG 节点 {} 分层应与旧 relax 一致", n.id);
+        }
+        assert_eq!(got["A"], 0);
+        assert_eq!(got["B"], 1);
+        assert_eq!(got["C"], 1);
+        assert_eq!(got["D"], 2);
+        assert_eq!(got["E"], 1);
+        assert_eq!(flow_extents(&g), (3, 3, 0));
+    }
+
+    /// 小环（含环 + 出边）分层有界且不 panic。
+    #[test]
+    fn layer_map_handles_small_cycle_bounded() {
+        let g = mini_flow(&["A", "B"], &[("A", "B"), ("B", "A")]);
+        let (n_layers, max_row, _) = flow_extents(&g);
+        assert!(n_layers <= g.nodes.len() + 1, "小环层数 {n_layers} 应 ≤ V+1");
+        assert_eq!(max_row, 2, "两节点均在有限层内");
+        let g2 = mini_flow(&["A", "B", "C"], &[("A", "B"), ("B", "A"), ("B", "C")]);
+        let (n_layers2, max_row2, _) = flow_extents(&g2);
+        assert!(n_layers2 <= g2.nodes.len() + 1, "小环+出边层数 {n_layers2} 应 ≤ V+1");
+        assert_eq!(max_row2, 3);
+    }
+
+    /// V 节点大环：线性有界完成（旧 relax 会产生 \"V² 层数\" 巨型分配）。
+    #[test]
+    fn layer_map_large_cycle_completes_bounded() {
+        let n = 300usize;
+        let ids: Vec<String> = (0..n).map(|i| format!("A{i}")).collect();
+        let idrefs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let edges: Vec<(&str, &str)> = (0..n).map(|i| (idrefs[i], idrefs[(i + 1) % n])).collect();
+        let g = mini_flow(&idrefs, &edges);
+        let start = std::time::Instant::now();
+        let (n_layers, max_row, max_sub) = flow_extents(&g);
+        let elapsed = start.elapsed();
+        assert!(n_layers <= n + 1, "大环层数 {n_layers} 应有界（≤ V+1={}）", n + 1);
+        assert_eq!(max_row, n, "全部节点落在有界层集合内");
+        assert_eq!(max_sub, 0);
+        assert!(elapsed.as_secs_f64() < 2.0, "大环应在有界时间内完成：{elapsed:?}");
+    }
+
+    /// 四方向（含链式 subgraph 与长边虚节点反例）每元素 `[y, y+h] ⊆ [0, card_h]`；
+    /// LR/RL 层内堆叠按含虚节点的元素数算行数；BT 公式为上界（紧于无 subgraph 情形）。
+    #[test]
+    fn flow_nodes_fit_within_card_height_all_directions() {
+        for (dir, kw) in [
+            (MmDirection::TB, "TD"),
+            (MmDirection::BT, "BT"),
+            (MmDirection::LR, "LR"),
+            (MmDirection::RL, "RL"),
+        ] {
+            for (name, body) in [
+                ("subgraph_chain", "subgraph S[组]\nA[开始] --> B[处理] --> C[完成]\nend\n"),
+                ("long_edge", "A-->B\nB-->C\nC-->D\nA-->C\nA-->D\n"),
+            ] {
+                let src = format!("flowchart {kw}\n{body}");
+                let g = crate::mermaid_graph(&src);
+                assert_eq!(g.direction, dir);
+                let (fe, _order, geom) = flow_test_geometry(&g);
+                let card_h = f32::from(crate::mermaid_card_height(&src));
+                for ei in 0..fe.elements.len() {
+                    let (_, fy) = orient(g.direction, geom.cx[ei], geom.cy[ei], geom.axis_ref);
+                    let bottom = fy + geom.ch[ei];
+                    assert!(fy >= -1e-3, "{dir:?}/{name} 节点 {} y={fy} 应 ≥0", fe.elements[ei].0);
+                    assert!(
+                        bottom <= card_h + 1e-3,
+                        "{dir:?}/{name} 节点 {} y+h={bottom} 超出卡高 {card_h}",
+                        fe.elements[ei].0
+                    );
+                }
+                if matches!(dir, MmDirection::LR | MmDirection::RL) && name == "long_edge" {
+                    assert_eq!(card_h, MM_TOP_PAD + 3. * MM_LANE + 8., "{dir:?} 长边虚节点层应计入卡高");
+                }
+            }
+        }
+        // LR 长边反例：layer1 有 3 个元素（B + 两条长边虚节点）→ 30 + 3*52 + 8 = 194。
+        assert_eq!(crate::mermaid_card_height("flowchart LR\nA-->B\nB-->C\nC-->D\nA-->C\nA-->D"), px(194.));
+        // RL 同（y 轴不受 subgraph 标题带影响）：单层单节点 → 90。
+        assert_eq!(crate::mermaid_card_height("flowchart LR\nsubgraph S[组]\nA-->B\nend"), px(90.));
+        assert_eq!(crate::mermaid_card_height("flowchart RL\nsubgraph S[组]\nA-->B\nend"), px(90.));
+        // BT 3 层无 subgraph：旧公式 30 + 3*84 + 8 = 290 少 42；修正 = 3*84 + 2*36 + 8 = 332。
+        assert_eq!(crate::mermaid_card_height("flowchart BT\nA-->B-->C"), px(332.));
+        // BT 全节点套 subgraph：公式是安全上界（非紧致，实际底边更小但所有节点仍在卡内）。
+        assert_eq!(crate::mermaid_card_height("flowchart BT\nsubgraph S[组]\nA-->B-->C\nend"), px(358.));
+    }
+
+    /// 自消息行高增加（自环+回指箭头下沿 y+15 不侵入下一行标签顶 y+h-17）。
+    #[test]
+    fn seq_self_message_row_height_prevents_next_row_overlap() {
+        let src = "sequenceDiagram\nA->>A: self\nA->>B: next";
+        let seq = crate::mermaid_seq(src);
+        assert_eq!(seq.rows.len(), 2);
+        let h_self = seq_row_h(&seq, &seq.rows[0]);
+        let h_next = seq_row_h(&seq, &seq.rows[1]);
+        assert_eq!(h_self, SEQ_SELF_MSG_H, "自消息行应取加高行高");
+        assert_eq!(h_next, SEQ_MSG_H, "普通消息行高不变");
+        assert_eq!(crate::mermaid_card_height(src), px(SEQ_HEADER_H + SEQ_SELF_MSG_H + SEQ_MSG_H + 16.));
+        // 自环折环到 y+10、回指箭头半宽 5 → 下沿 y+15；下一行标签上沿 = (y+h)-17。
+        assert!(15. <= h_self - 17., "自环箭头下沿不得侵入下一行标签顶（行高 {h_self}）");
+        assert!(h_self >= 15., "自环行高应容纳折环与箭头");
+    }
+
+    /// `sort_layer_by_barycenter` 线性排序与旧 O(k² log k) 参考实现等价且稳定。
+    #[test]
+    fn sort_layer_by_barycenter_matches_naive_reference() {
+        fn naive(layer: &[usize], adj: &[Vec<usize>], pos: &HashMap<usize, usize>) -> Vec<usize> {
+            let mut with_bary: Vec<(usize, usize)> = Vec::new();
+            for &ei in layer {
+                let mut sum = 0usize;
+                let mut cnt = 0usize;
+                for &nb in &adj[ei] {
+                    if let Some(p) = pos.get(&nb) {
+                        sum += *p;
+                        cnt += 1;
+                    }
+                }
+                let bary = if cnt > 0 { sum.checked_div(cnt).unwrap_or(0) } else { usize::MAX };
+                with_bary.push((ei, bary));
+            }
+            let mut sorted = layer.to_vec();
+            sorted.sort_by_key(|&ei| with_bary.iter().find(|(e, _)| *e == ei).map(|(_, b)| *b).unwrap_or(usize::MAX));
+            sorted
+        }
+        let adj: Vec<Vec<usize>> = vec![
+            vec![4],
+            vec![5],
+            vec![4, 5],
+            vec![],
+            vec![],
+            vec![],
+            vec![5],
+            vec![4],
+            vec![4, 5],
+        ];
+        let pos = HashMap::from([(4usize, 10usize), (5usize, 10usize)]);
+        let layers: Vec<Vec<usize>> = vec![
+            vec![0, 1, 2, 3],
+            vec![7, 6, 8],
+            vec![8, 7, 6, 2, 1, 0],
+            vec![3],
+            vec![],
+        ];
+        for layer in layers {
+            assert_eq!(
+                sort_layer_by_barycenter(&layer, &adj, &pos),
+                naive(&layer, &adj, &pos),
+                "层 {layer:?} 排序应与旧参考实现等价"
+            );
+        }
+    }
+
+    /// `node_sub_depths` 预计算与逐节点线性扫 subgraph 等价。
+    #[test]
+    fn node_sub_depths_matches_linear_subgraph_count() {
+        let mut g = mini_flow(&["A", "B", "C"], &[("A", "B")]);
+        g.subgraphs = vec![
+            MmSubgraph { id: "s0".into(), title: "s0".into(), depth: 0, nodes: vec!["A".into(), "B".into(), "C".into()] },
+            MmSubgraph { id: "s1".into(), title: "s1".into(), depth: 1, nodes: vec!["B".into(), "C".into()] },
+        ];
+        let depths = node_sub_depths(&g);
+        for n in &g.nodes {
+            let expected = g.subgraphs.iter().filter(|s| s.nodes.iter().any(|x| x == &n.id)).count();
+            assert_eq!(
+                depths.get(n.id.as_str()).copied().unwrap_or(0),
+                expected,
+                "节点 {} 嵌套深度应与线性扫一致",
+                n.id
+            );
+        }
+        assert_eq!(flow_extents(&g).2, 2);
     }
 
 }

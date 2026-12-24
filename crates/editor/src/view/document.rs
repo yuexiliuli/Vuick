@@ -767,6 +767,31 @@ impl CodeEditor {
         self.buffer.offset_for_char_column(line, column_char)
     }
 
+    /// 宿主导入/模式切换写回后恢复源码视口与选区（不置脏、不产生撤销、不发事件）：
+    /// `top_line=None` 时按恢复后的光标所在行定位视口顶；偏移先夹到缓冲边界、再向下
+    /// 取整到字符边界（避免多字节字符中部非法选区）；`anchor/head` 为同源字节偏移
+    /// （折叠光标时相等）。
+    pub fn restore_view_and_selection(
+        &mut self,
+        top_line: Option<usize>,
+        anchor: usize,
+        head: usize,
+    ) {
+        let a = self.buffer.clip(anchor);
+        let h = self.buffer.clip(head);
+        let (a, h) = {
+            let text = self.buffer.text();
+            (text.floor_char_boundary(a), text.floor_char_boundary(h))
+        };
+        self.selection = Selection::from_range(a, h);
+        // 程序化定位不并入撤销合并组（与 set_selection_range / set_caret_to 同姿势）。
+        self.undo.set_cooperative(false);
+        self.caret.kick();
+        let line = top_line.unwrap_or_else(|| self.buffer.line_of_offset(h));
+        let line = line.min(self.buffer.line_count().saturating_sub(1));
+        self.scroll_to_line(line);
+    }
+
     /// 选中字节区间（搜索跳转高亮/程序化选区）：滚动到可见并通知。
     pub fn set_selection_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         let s = self.buffer.clip(range.start);

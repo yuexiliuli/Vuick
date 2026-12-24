@@ -14,9 +14,11 @@ use std::rc::Rc;
 
 use gpui::{Pixels, Window, px};
 
-use crate::cache::{height_epoch, notdef_debug};
+use crate::cache::notdef_debug;
 use crate::element::*;
-use crate::model::{ImageSrcBlocks, PrebuildBlock, PrebuildPass1, WyDerived, WyRenderModel};
+use crate::model::{
+    BlockContentIdCache, ImageSrcBlocks, PrebuildBlock, PrebuildPass1, WyDerived, WyRenderModel,
+};
 use crate::prewarm::PrewarmSig;
 use crate::shape::{build_math_card_row, estimate_height, image_block_base_height};
 use crate::{WyRenderHost, docutil, theme::WyTheme};
@@ -24,7 +26,6 @@ use markdown::doc::{Doc, DocRow};
 use markdown::ir::IrKind;
 use markdown::parse::inline_style::{self, MathRegion};
 use markdown::parse::{BlockMeta, RowKind};
-use markdown_wysiwyg_mermaid::mermaid_card_height;
 
 /// 块布局的可变引用（`ensure_block_layout` 返回 / 缓存槽共用；对齐宿主 types.rs 别名）。
 pub(crate) type BlockLayoutRef = Rc<RefCell<BlockLayout>>;
@@ -64,6 +65,18 @@ pub fn regions_shift_ver(rd: &RefCell<WyRenderModel>) -> u64 {
 }
 pub fn fold_ver(rd: &RefCell<WyRenderModel>) -> u64 {
     rd.borrow().fold_ver.get()
+}
+
+/// 主题/字号代（见 [`crate::cache::height_epoch`] 与 `fold_plan` 缓存键）。
+pub fn theme_gen(rd: &RefCell<WyRenderModel>) -> u64 {
+    rd.borrow().theme_gen.get()
+}
+
+/// 数学块 source 内容代：非结构编辑就地修补 `math_regions[idx].source` 时递增。
+/// 仅进 `fold_plan` 的 key/marker_key（deltas 卡片高随 source 变化），不进 `fp_sets`
+/// （marker 集合与 source 内容无关）——最小有效失效，不触发全篇 derived 重建。
+pub fn math_source_ver(rd: &RefCell<WyRenderModel>) -> u64 {
+    rd.borrow().math_source_ver.get()
 }
 pub fn take_pending_patch_blocks(rd: &RefCell<WyRenderModel>) -> Option<Vec<usize>> {
     rd.borrow_mut().pending_patch_blocks.borrow_mut().take()
@@ -128,7 +141,10 @@ pub fn cooling_row(
 }
 /// 登记一次 notdef（推进真实平台重排计数 + 置冷却）。返回 `true` = 已达上限判定确无字形。
 pub fn cool_start(rd: &RefCell<WyRenderModel>, block: usize) -> bool {
-    let rdg = rd.borrow_mut();
+    let rdg = rd.borrow();
+    // 发现 notdef：表格单元格 / 数学回退缓存里的字形可能也是坏的（或对应旧字体代）→
+    // 换代并清空，保证冷却后的下一次真实重排不会命中旧坏行。
+    rdg.invalidate_glyph_caches();
     let mut m = rdg.notdef_retry.borrow_mut();
     let cnt = m.attempts.get(&block).copied().unwrap_or(0) + 1;
     if cnt >= crate::cache::NOTDEF_RETRY_ATTEMPTS {
@@ -175,11 +191,10 @@ pub fn mark_fallback_verified(rd: &RefCell<WyRenderModel>, block: usize) {
 }
 /// 回退校验冷却：只置冷却标志（不占 notdef 重试次数）。
 pub fn verify_cool(rd: &RefCell<WyRenderModel>, block: usize) {
-    rd.borrow_mut()
-        .notdef_retry
-        .borrow_mut()
-        .cooling
-        .insert(block);
+    let rdg = rd.borrow();
+    // 回退校验冷却同样会重新 shape：清字形缓存，防非零占位字形/旧测量被表格/回退缓存钉住。
+    rdg.invalidate_glyph_caches();
+    rdg.notdef_retry.borrow_mut().cooling.insert(block);
 }
 
 /// （仅宿主测试用）Pass2 光栅/冷却/预热计数器自增。宿主 `markdown_wysiwyg` 测试构建
@@ -223,6 +238,89 @@ pub fn ensure_block_layout(
         .map(|(_, l)| l.clone());
     let l = Rc::new(std::cell::RefCell::new(BlockLayout::empty()));
     *rd.borrow_mut().block_layout.borrow_mut() = Some((epoch, l.clone()));
+    (true, l, old)
+}
+
+/// 多宽度感知版 [`ensure_block_layout`]：同一布局趟会以多档真实宽度交替建帧
+/// （阅读栏宽 800 与面板宽 806.4）。结构编辑换 `struct_ver` 后，单槽旧布局会被
+/// 先建宽度覆写成「已含本次编辑」的新版本；后建宽度再拿它配上同一次编辑元数据时，
+/// 三段式尾部对齐判据失配 → 退化全篇重估。这里按 **宽度族键**（不含 `struct_ver`）
+/// 保留各宽度编辑前布局，仅接受与当前 `struct_ver` 同代或上一代（编辑元数据只描述
+/// 这一步迁移）的旧布局；主槽被显式清空（换主题/文档/测试强制重建）时清空副缓存。
+pub fn ensure_block_layout_for(
+    rd: &RefCell<WyRenderModel>,
+    n_blocks: usize,
+    epoch: u64,
+    family_key: u64,
+    struct_ver: u64,
+    content_gen: u64,
+) -> (bool, BlockLayoutRef, Option<BlockLayoutRef>) {
+    if let Some((e, l)) = &*rd.borrow().block_layout.borrow()
+        && *e == epoch
+        && l.borrow().n() == n_blocks
+    {
+        return (false, l.clone(), None);
+    }
+    // 同一宽度族、同代、同内容代的布局已在场（例如结构编辑后另一宽度又建帧）：
+    // 直接复用，避免拿已消费过的结构编辑元数据再跑一次 Pass1。`pending_patch_blocks`
+    // 在场时（非结构编辑的稀疏高修正尚未被本地宽度消费）不走此捷径，保持既有修补路径。
+    {
+        let rdg = rd.borrow();
+        if rdg.pending_patch_blocks.borrow().is_none()
+            && let Some(l) = rdg
+                .block_layout_cache
+                .borrow()
+                .iter()
+                .rev()
+                .find(|(f, sv, g, l)| {
+                    *f == family_key
+                        && *sv == struct_ver
+                        && *g == content_gen
+                        && l.borrow().n() == n_blocks
+                })
+                .map(|(_, _, _, l)| l.clone())
+        {
+            *rdg.block_layout.borrow_mut() = Some((epoch, l.clone()));
+            return (false, l, None);
+        }
+    }
+    let (old, clear_cache) = {
+        let rdg = rd.borrow();
+        let slot = rdg.block_layout.borrow();
+        match slot.as_ref() {
+            Some((_, primary)) => {
+                let family_old = rdg
+                    .block_layout_cache
+                    .borrow()
+                    .iter()
+                    .rev()
+                    .find(|(f, sv, _, l)| {
+                        *f == family_key
+                            && (*sv == struct_ver || sv.wrapping_add(1) == struct_ver)
+                            && l.borrow().n() > 0
+                    })
+                    .map(|(_, _, _, l)| l.clone());
+                (family_old.or_else(|| Some(primary.clone())), false)
+            }
+            None => (None, true),
+        }
+    };
+    let mut rdg = rd.borrow_mut();
+    if clear_cache {
+        rdg.block_layout_cache.borrow_mut().clear();
+    }
+    let l = Rc::new(std::cell::RefCell::new(BlockLayout::empty()));
+    *rdg.block_layout.borrow_mut() = Some((epoch, l.clone()));
+    {
+        let mut cache = rdg.block_layout_cache.borrow_mut();
+        cache.retain(|(f, _, _, _)| *f != family_key);
+        cache.push((family_key, struct_ver, content_gen, l.clone()));
+        const BLOCK_LAYOUT_CACHE_CAP: usize = 4;
+        if cache.len() > BLOCK_LAYOUT_CACHE_CAP {
+            let drop_n = cache.len() - BLOCK_LAYOUT_CACHE_CAP;
+            cache.drain(0..drop_n);
+        }
+    }
     (true, l, old)
 }
 
@@ -370,12 +468,7 @@ fn fold_plan_sets(
     rd: &RefCell<WyRenderModel>,
     derived: &Rc<RefCell<WyDerived>>,
 ) -> Rc<FoldPlanSets> {
-    let regions_ver = regions_ver(rd);
-    let shift_ver = regions_shift_ver(rd);
-    let fold_ver = fold_ver(rd);
-    let skey = regions_ver.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ shift_ver.wrapping_mul(0x296C_4EA9_6BE3_A5F1)
-        ^ fold_ver.wrapping_mul(0x517C_C1B7_2722_0A95);
+    let skey = rd.borrow().render_epoch().fp_sets_key();
     if let Some((k, s)) = &*rd.borrow().fp_sets.borrow()
         && *k == skey
     {
@@ -544,17 +637,13 @@ pub fn fold_plan(
     epoch: u64,
     mgen: u64,
 ) -> Rc<FoldPlan> {
-    let regions_ver = regions_ver(rd);
-    let fold_ver = fold_ver(rd);
-    let key = epoch
-        ^ regions_ver.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ mgen.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-        ^ fold_ver.wrapping_mul(0x517C_C1B7_2722_0A95);
-    let marker_key = regions_ver.wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ mgen.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
-        ^ fold_ver.wrapping_mul(0x517C_C1B7_2722_0A95);
-    if let Some((k, _m, p)) = &*rd.borrow().fold_plan.borrow()
+    let mut ep = rd.borrow().render_epoch();
+    // 调用方显式传入的 mgen（测试可传任意值观测键变化）= 覆盖快照内 math_gen。
+    ep.math_gen = mgen;
+    let (key, marker_key) = ep.fold_plan_keys(epoch);
+    if let Some((k, m, p)) = &*rd.borrow().fold_plan.borrow()
         && *k == key
+        && *m == marker_key
     {
         return p.clone();
     }
@@ -586,9 +675,15 @@ pub fn fold_reveal(
     let base_br = base.borrow();
     let block_ix_of =
         |srcline: usize| -> usize { base_br.block_index_for_src_line(srcline).unwrap_or(0) };
-    let zero_ix = |zeroed: &mut Vec<usize>, ix: usize| {
-        if !zeroed.contains(&ix) {
-            zeroed.push(ix);
+    // 连续行区间 → 块区间端点（`block_ix_of` 单调）：不再逐行查块，也免 zeroed.contains 去重。
+    let mut block_ranges: Vec<(usize, usize)> = Vec::new();
+    let push_line_range = |block_ranges: &mut Vec<(usize, usize)>,
+                           start_line: usize,
+                           end_line_excl: usize| {
+        if start_line < end_line_excl {
+            let a = block_ix_of(start_line);
+            let b = block_ix_of(end_line_excl - 1);
+            block_ranges.push((a.min(b), a.max(b)));
         }
     };
     {
@@ -600,23 +695,39 @@ pub fn fold_reveal(
             let reg = &d.math_regions[ridx];
             let rng = reg.range.clone();
             reveal.ranges.push(rng.clone());
-            zero_ix(&mut reveal.zeroed, block_ix_of(rng.start));
-            for l in rng.start + 1..rng.end {
-                zero_ix(&mut reveal.zeroed, block_ix_of(l));
-            }
+            push_line_range(&mut block_ranges, rng.start, rng.end);
         }
     }
     if let Some(rnge) = folded_body_at(&plan.sets.fold_bodies, plan.sets.fold_split, caret_line) {
         let rng = rnge.clone();
         reveal.ranges.push(rng.clone());
-        for l in rng.start + 1..rng.end {
-            zero_ix(&mut reveal.zeroed, block_ix_of(l));
+        push_line_range(&mut block_ranges, rng.start + 1, rng.end);
+    }
+    if !block_ranges.is_empty() {
+        block_ranges.sort_unstable_by_key(|&(a, b)| (a, b));
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(block_ranges.len());
+        for (a, b) in block_ranges {
+            if let Some(last) = merged.last_mut()
+                && a <= last.1.saturating_add(1)
+            {
+                last.1 = last.1.max(b);
+                continue;
+            }
+            merged.push((a, b));
+        }
+        for (a, b) in merged {
+            reveal.zeroed.extend(a..=b);
         }
     }
     if !reveal.zeroed.is_empty() {
+        // zeroed 与 deltas 均升序 → 双指针一趟求和（替代逐块 find）。
+        let mut di = 0usize;
         for &ix in &reveal.zeroed {
-            if let Some((_, v)) = plan.deltas.iter().find(|(i, _)| *i == ix) {
-                reveal.reveal_delta_sum += v;
+            while di < plan.deltas.len() && plan.deltas[di].0 < ix {
+                di += 1;
+            }
+            if di < plan.deltas.len() && plan.deltas[di].0 == ix {
+                reveal.reveal_delta_sum += plan.deltas[di].1;
             }
         }
     }
@@ -783,8 +894,8 @@ fn row_uses_fallback(ts: &gpui::WindowTextSystem, _base: &gpui::Font, srow: &Sha
     }
     let mut known = false;
     let mut unknown = false;
-    for wl in srow.wrapped.iter() {
-        for r in &wl.unwrapped_layout.runs {
+    let mut scan = |runs: &[gpui::ShapedRun]| -> bool {
+        for r in runs {
             if ts.get_font_for_id(r.font_id).is_some() {
                 known = true;
             } else {
@@ -792,6 +903,21 @@ fn row_uses_fallback(ts: &gpui::WindowTextSystem, _base: &gpui::Font, srow: &Sha
             }
             if known && unknown {
                 return true;
+            }
+        }
+        false
+    };
+    for wl in srow.wrapped.iter() {
+        if scan(&wl.unwrapped_layout.runs) {
+            return true;
+        }
+    }
+    if let Some(te) = srow.table_edit.as_ref() {
+        for rr in &te.rows {
+            for cell in &rr.cells {
+                if scan(&cell.line.runs) {
+                    return true;
+                }
             }
         }
     }
@@ -1001,7 +1127,8 @@ pub fn pass1_base_layout(
                 }
                 src.push_str(&doc.line_str(srcline + 1 + k as usize));
             }
-            f32::from(mermaid_card_height(&src)) * mermaid_zoom_of(rd, srcline)
+            f32::from(crate::mermaid_cache::card_height(rd, &src))
+                * mermaid_zoom_of(rd, srcline)
         } else if meta.kind == RowKind::Image {
             let src = markdown::parse::parse_image_line(doc.line_str(srcline).trim())
                 .map(|(_, s)| s)
@@ -1019,6 +1146,15 @@ pub fn pass1_base_layout(
     }
     let tail_ok =
         matches!(old_n, Some(n_old) if k <= n && j <= n_old && n_old - j == n - k && keep <= n_old);
+    #[cfg(any(test, feature = "test-mode"))]
+    {
+        rd.borrow().pass1_calls.set(rd.borrow().pass1_calls.get() + 1);
+        if !tail_ok {
+            rd.borrow()
+                .pass1_fallback_blocks
+                .set(rd.borrow().pass1_fallback_blocks.get() + (n - k) as u64);
+        }
+    }
     if tail_ok {
         let old_ref = old_holder
             .as_ref()
@@ -1174,7 +1310,7 @@ pub fn prebuild_block_height(
     line_h: Pixels,
 ) -> f32 {
     if let Some(src) = &pb.mermaid {
-        f32::from(mermaid_card_height(src))
+        f32::from(crate::mermaid_cache::card_height(rd, src))
     } else if pb.kind == RowKind::Image {
         let src: &str = pb.image_src.as_deref().unwrap_or_default();
         image_block_base_height(rd, src, avail, line_h)
@@ -1328,7 +1464,7 @@ fn pass2_shape_band(
             } else {
                 // cid（全内容指纹）只在真正 shape 的块上算（P1-C1：指纹含整块字节，
                 // 命中/巨块/cooling 分支不消费它——提前算会让带内巨块每帧整块重 hash）。
-                let cid = block_content_id(doc, k);
+                let cid = block_content_id_cached(rd, doc, k);
                 let r = rows_map.remove(&k).expect("未命中 / caret 行应已被物化");
                 let is_caret = !matches!(r.kind, IrKind::Code | IrKind::Table | IrKind::Image)
                     && caret_line == r.src_line;
@@ -1425,16 +1561,18 @@ fn band_hit_test(
     Vec<usize>,
     std::collections::HashMap<usize, std::rc::Rc<ShapedRow>>,
 ) {
-    let gen_changed = rd.borrow().frame.borrow().as_ref().is_some_and(|f| {
-        (f.rgen, f.igen, f.mgen, f.zgen)
-            != (
-                content_gen(rd),
-                images_gen(rd),
-                math_gen(rd),
-                mermaid_zoom_gen(rd),
-            )
-    });
+    let (epoch_now, gen_changed) = {
+        let rdg = rd.borrow();
+        let epoch_now = rdg.render_epoch();
+        let changed = rdg
+            .frame
+            .borrow()
+            .as_ref()
+            .is_some_and(|f| !f.matches_epoch(&epoch_now));
+        (epoch_now, changed)
+    };
     let rdg = rd.borrow_mut();
+    let content_gen_v = epoch_now.content_gen;
     let mut row_cache = rdg.shape_rows.borrow_mut();
     let notdef = &rdg.notdef_retry;
     let mut need_row: Vec<usize> = Vec::new();
@@ -1445,7 +1583,15 @@ fn band_hit_test(
             continue;
         }
         let srcline = base.borrow().src_line(k) as usize;
-        let cid = block_content_id(doc, k);
+        let (cid, hit) =
+            cached_block_content_id_in(&rdg.block_content_ids, content_gen_v, doc, k);
+        if hit {
+            rdg.content_id_cache_hits
+                .set(rdg.content_id_cache_hits.get() + 1);
+        } else {
+            rdg.content_id_cache_misses
+                .set(rdg.content_id_cache_misses.get() + 1);
+        }
         if caret_line == srcline {
             need_row.push(k);
         } else if let Some(rc) = row_cache.get(cid, shape_key) {
@@ -1510,7 +1656,7 @@ fn giant_fast_row(
     }
     // 陈旧钉：粗指纹（首+次末行）在「中段键入」中稳定 → 旧权威行继续可见（内容滞后至
     // settle），不闪回占位板；形态终态由 settle 以全内容键重放权威行。
-    let pid = giant_block_id(doc, k);
+    let pid = giant_pin_key(doc, k, shape_key);
     let stale = {
         let rdg = rd.borrow();
         let pw = rdg.prewarm.borrow();
@@ -1551,11 +1697,11 @@ fn giant_placeholder_row(
         sub_heights: Vec::new(),
         byte_map: std::rc::Rc::new(Vec::new()),
         editable: false,
-        multi_offsets: Vec::new(),
-        code_ranges: Vec::new(),
+        multi_offsets: std::rc::Rc::new(Vec::new()),
+        code_ranges: std::rc::Rc::new(Vec::new()),
         lh: rd.borrow().theme.code_line(),
         x_off: px(config::markdown::CONTENT_EDGE_PAD_X_PX),
-        align_offsets: Vec::new(),
+        align_offsets: std::rc::Rc::new(Vec::new()),
         height: px(height),
         top: px(0.),
         kind: IrKind::Code,
@@ -1564,7 +1710,7 @@ fn giant_placeholder_row(
         table_edit: None,
         image: None,
         mm: None,
-        extra: RowExtra::default(),
+        extra: std::rc::Rc::new(RowExtra::default()),
     }
 }
 
@@ -1688,6 +1834,48 @@ pub fn block_content_id(doc: &Doc, block: usize) -> u64 {
     h.finish()
 }
 
+/// 缓存查询核心：命中返回 `(cid, true)`；否则现算并按内容代写入 `(cid, false)`。
+fn cached_block_content_id_in(
+    cache: &RefCell<BlockContentIdCache>,
+    content_gen_v: u64,
+    doc: &Doc,
+    block: usize,
+) -> (u64, bool) {
+    {
+        let c = cache.borrow();
+        if c.0 == content_gen_v
+            && let Some(&cid) = c.1.get(&block)
+        {
+            return (cid, true);
+        }
+    }
+    let cid = block_content_id(doc, block);
+    let mut c = cache.borrow_mut();
+    if c.0 != content_gen_v {
+        c.0 = content_gen_v;
+        c.1.clear();
+    }
+    c.1.insert(block, cid);
+    (cid, false)
+}
+
+/// 内容代键缓存版 [`block_content_id`]（生产热路径用；内容代不变时 O(1) 命中，避免
+/// 每帧/每带重复逐 chunk hash 整块源码）。
+pub fn block_content_id_cached(rd: &RefCell<WyRenderModel>, doc: &Doc, block: usize) -> u64 {
+    let rdg = rd.borrow();
+    let content_gen_v = rdg.content_gen.get();
+    let (cid, hit) =
+        cached_block_content_id_in(&rdg.block_content_ids, content_gen_v, doc, block);
+    if hit {
+        rdg.content_id_cache_hits
+            .set(rdg.content_id_cache_hits.get() + 1);
+    } else {
+        rdg.content_id_cache_misses
+            .set(rdg.content_id_cache_misses.get() + 1);
+    }
+    cid
+}
+
 /// 巨型代码块「钉住行」键（巨块快速路径/静止权威整形专用）：**保留旧首+次末行指纹**
 /// （旧 `block_content_id` 配方）。与 [`block_content_id`]（全内容）分道：巨块钉的语义是
 /// 「编辑中内容滞后、静止后再补」——巨型码块内键入只改中段、首/次末行不变 → 本键稳定 →
@@ -1709,6 +1897,16 @@ pub fn giant_block_id(doc: &Doc, block: usize) -> u64 {
         let srcn = (src0 + m.aux as usize - 1).min(doc.line_starts().len().saturating_sub(1));
         h.write(doc.line_str(srcn).as_bytes());
     }
+    h.finish()
+}
+
+/// 巨型代码块钉住行键：粗内容指纹 + 整形键（宽/缩放）。不同宽度/缩放档的权威行不得
+/// 互相钉住复用（旧实现只键粗指纹，换宽后仍显示旧宽排版行，几何/折行错位）。
+pub fn giant_pin_key(doc: &Doc, block: usize, shape_key: u64) -> u64 {
+    use std::hash::Hasher as _;
+    let mut h = rustc_hash::FxHasher::default();
+    h.write_u64(giant_block_id(doc, block));
+    h.write_u64(shape_key);
     h.finish()
 }
 
@@ -1799,7 +1997,8 @@ pub fn build_frame(
     let doc = host.doc();
     let n = doc.block_count();
     let padding = px(config::markdown::CONTENT_EDGE_PAD_X_PX);
-    let rgen = content_gen(rd);
+    let re = rd.borrow().render_epoch();
+    let rgen = re.content_gen;
 
     if n == 0 {
         return empty_frame(rd, line_h, padding, rgen, band, width);
@@ -1808,12 +2007,14 @@ pub fn build_frame(
     let (band_lo, band_hi) = band;
     let avail = (f32::from(width) - f32::from(padding) * 2.).max(1.);
     let width_bits = f32::from(width).to_bits();
-    let igen = images_gen(rd);
-    let mgen = math_gen(rd);
+    let igen = re.images_gen;
+    let mgen = re.math_gen;
 
     let _t_setup = crate::prof::begin();
-    let epoch = height_epoch(struct_ver(rd), width_bits, mermaid_zoom_gen(rd));
-    let (rebuilt, base, old_layout) = ensure_block_layout(rd, n, epoch);
+    let epoch = re.layout_key(width_bits);
+    let family_key = re.layout_family_key(width_bits);
+    let (rebuilt, base, old_layout) =
+        ensure_block_layout_for(rd, n, epoch, family_key, re.struct_ver, re.content_gen);
     if !rebuilt {
         if let Some(ixs) = take_pending_patch_blocks(rd)
         {
@@ -1871,12 +2072,18 @@ pub fn build_frame(
             plan.delta_pref.clone(),
         )
     } else {
-        let eff: Vec<(usize, f32)> = plan
-            .deltas
-            .iter()
-            .copied()
-            .filter(|(ix, _)| !reveal.zeroed.contains(ix))
-            .collect();
+        // `plan.deltas` 与 `reveal.zeroed` 均升序 → 双指针线性过滤（替代逐条 contains）。
+        let mut eff: Vec<(usize, f32)> = Vec::with_capacity(plan.deltas.len());
+        let mut zi = 0usize;
+        for &(ix, v) in plan.deltas.iter() {
+            while zi < reveal.zeroed.len() && reveal.zeroed[zi] < ix {
+                zi += 1;
+            }
+            if zi < reveal.zeroed.len() && reveal.zeroed[zi] == ix {
+                continue;
+            }
+            eff.push((ix, v));
+        }
         let s: f32 = eff.iter().map(|&(_, v)| v).sum();
         let pref = build_delta_pref(&eff);
         (
@@ -1889,7 +2096,7 @@ pub fn build_frame(
 
     let (i0, mut i1) = find_band_range(&base, &deltas, &delta_pref, band_lo, band_hi, n);
 
-    let shape_key = (width_bits as u64) ^ mermaid_zoom_gen(rd);
+    let shape_key = re.shape_key(width_bits);
     let mut shaped = pass2_shape_band(
         rd,
         host,
@@ -1947,20 +2154,21 @@ pub fn build_frame(
         &reveal,
     );
     crate::prof::end("wy.build_frame", _t_bf);
-    Frame {
+    Frame::new(
         padding,
         line_h,
         rows,
         base,
         deltas,
-        total: px(total),
+        delta_pref,
+        px(total),
         band,
         width,
         rgen,
         igen,
         mgen,
-        zgen: mermaid_zoom_gen(rd),
-    }
+        re.mermaid_zoom_gen,
+    )
 }
 
 /// 空文档（0 块）占位帧。
@@ -1973,10 +2181,11 @@ fn empty_frame(
     band: (f32, f32),
     width: Pixels,
 ) -> Frame {
-    Frame {
+    let re = rd.borrow().render_epoch();
+    Frame::from_deltas(
         padding,
         line_h,
-        rows: vec![ShapedRow {
+        vec![ShapedRow {
             src_line: 0,
             src_lines: 0..1,
             wrapped: std::rc::Rc::new(Vec::new()),
@@ -1984,11 +2193,11 @@ fn empty_frame(
             sub_heights: vec![line_h],
             byte_map: std::rc::Rc::new(Vec::new()),
             editable: false,
-            multi_offsets: Vec::new(),
-            code_ranges: Vec::new(),
+            multi_offsets: std::rc::Rc::new(Vec::new()),
+            code_ranges: std::rc::Rc::new(Vec::new()),
             lh: line_h,
             x_off: px(0.),
-            align_offsets: Vec::new(),
+            align_offsets: std::rc::Rc::new(Vec::new()),
             height: line_h,
             top: px(0.),
             kind: IrKind::Blank,
@@ -1997,21 +2206,21 @@ fn empty_frame(
             table_edit: None,
             image: None,
             mm: None,
-            extra: RowExtra::default(),
+            extra: std::rc::Rc::new(RowExtra::default()),
         }],
-        base: std::rc::Rc::new(std::cell::RefCell::new(BlockLayout::new(
+        std::rc::Rc::new(std::cell::RefCell::new(BlockLayout::new(
             vec![f32::from(line_h)],
             vec![0],
         ))),
-        deltas: std::rc::Rc::from(vec![]),
-        total: line_h,
+        std::rc::Rc::from(vec![]),
+        line_h,
         band,
         width,
         rgen,
-        igen: images_gen(rd),
-        mgen: math_gen(rd),
-        zgen: mermaid_zoom_gen(rd),
-    }
+        re.images_gen,
+        re.math_gen,
+        re.mermaid_zoom_gen,
+    )
 }
 
 /// **D1 滚动预热**：把「当前带 + 滚动方向的下一量子带」内尚未整形的块提前 shape 进
@@ -2026,7 +2235,7 @@ pub fn prewarm_band(
     settle_giant_blocks(rd, host, window, frame, scroll_top);
     let q = 512.;
     let width_bits = f32::from(frame.width).to_bits();
-    let sk = (width_bits as u64) ^ mermaid_zoom_gen(rd);
+    let sk = rd.borrow().render_epoch().shape_key(width_bits);
     let caret_line = docutil::row_col(host.doc(), host.caret()).0;
     let plan = fold_plan_rc(rd);
     let doc = host.doc();
@@ -2105,10 +2314,11 @@ pub fn prewarm_band(
         // P1-C1：全内容指纹较重——先把廉价门（blocked/big/caret）判完才查缓存（查缓存要
         // 算整块字节 hash），大块/巨块的 `cache_miss` 结果反正被 `!big` 丢弃，不必白算。
         if !blocked && !big && caret_line != srcline {
+            let cid = block_content_id_cached(rd, doc, k);
             let cache_miss = {
                 let rdg = rd.borrow_mut();
                 let mut rc = rdg.shape_rows.borrow_mut();
-                rc.get(block_content_id(doc, k), sk).is_none()
+                rc.get(cid, sk).is_none()
             };
             if cache_miss {
                 if let Some(r) = doc.rows_in_block_window(k, k).into_iter().next() {
@@ -2130,11 +2340,7 @@ pub fn prewarm_band(
                         &base_font,
                     );
                     if !shaped_row_has_notdef(&row) {
-                        rd.borrow_mut().shape_rows.borrow_mut().put(
-                            block_content_id(doc, k),
-                            sk,
-                            row,
-                        );
+                        rd.borrow_mut().shape_rows.borrow_mut().put(cid, sk, row);
                     }
                 }
                 done += 1;
@@ -2194,7 +2400,10 @@ pub fn settle_giant_blocks(
         st.pending_giant.remove(pos)
     };
     let doc = host.doc();
-    let sk = (f32::from(frame.width).to_bits() as u64) ^ mermaid_zoom_gen(rd);
+    let sk = rd
+        .borrow()
+        .render_epoch()
+        .shape_key(f32::from(frame.width).to_bits());
     let avail = (f32::from(frame.width) - f32::from(frame.padding) * 2.).max(1.);
     if let Some(r) = doc.rows_in_block_window(k, k).into_iter().next() {
         // 同 prewarm_band：临时 `Ref` 活到整条调用结束，先 clone 落局部让借用当场 drop，
@@ -2214,8 +2423,8 @@ pub fn settle_giant_blocks(
         // settle 权威行：以**全内容指纹**入 `shape_rows`（宿主 `shape_rows_has` 与正常内容寻址
         // 缓存同键读回，快路径 `giant_fast_row` 也按它命中权威行），另以粗指纹钉住
         // （`giant_pin`）供巨块内键入期间「陈旧可见」复用。
-        let full = block_content_id(doc, k);
-        let pid = giant_block_id(doc, k);
+        let full = block_content_id_cached(rd, doc, k);
+        let pid = giant_pin_key(doc, k, sk);
         if let Ok(mut b) = frame.base.try_borrow_mut() {
             b.set(k, f32::from(row.height));
         }
@@ -2269,6 +2478,34 @@ mod tests {
             find_band_range(&base, &deltas, &build_delta_pref(&deltas), 250., 260., 4),
             (2, 3)
         );
+    }
+
+    #[test]
+    fn block_content_id_cache_reuses_within_gen_and_invalidates_on_gen_bump() {
+        let doc = markdown::doc::Doc::open("段落甲\n\n段落乙\n".into());
+        let rd = RefCell::new(WyRenderModel::new(test_theme()));
+        let a1 = block_content_id_cached(&rd, &doc, 0);
+        let a2 = block_content_id_cached(&rd, &doc, 0);
+        assert_eq!(a1, a2);
+        {
+            let rdg = rd.borrow();
+            assert_eq!(rdg.content_id_cache_misses.get(), 1, "首查 miss 一次");
+            assert_eq!(rdg.content_id_cache_hits.get(), 1, "同代再查应命中缓存");
+        }
+        {
+            let rdg = rd.borrow();
+            rdg.content_gen.set(rdg.content_gen.get() + 1);
+        }
+        let a3 = block_content_id_cached(&rd, &doc, 0);
+        assert_eq!(a3, a1, "内容未变仅换代：值应相同");
+        {
+            let rdg = rd.borrow();
+            assert_eq!(
+                rdg.content_id_cache_misses.get(),
+                2,
+                "内容代变化后首查应重新计算（整表惰性失效）"
+            );
+        }
     }
 
     #[test]
@@ -2771,6 +3008,68 @@ mod tests {
     /// `pin_giant` 只是 `insert`（无 cap 无逐出），17 个不同 pid 连续钉全留在 map（长会话
     /// 巨块钉只涨不降、孤儿条目永不回收）→ 三个断言全失败 = 红。
     #[test]
+    fn giant_pin_key_includes_shape_key() {
+        let (doc, _base, b0, _b1) = two_giant_code_blocks_fixture();
+        let k1 = giant_pin_key(&doc, b0, 7);
+        let k2 = giant_pin_key(&doc, b0, 8);
+        assert_ne!(
+            k1, k2,
+            "同一巨块不同整形键（宽/缩放）不得共用钉住行键"
+        );
+        assert_eq!(
+            k1,
+            giant_pin_key(&doc, b0, 7),
+            "同块同整形键应稳定"
+        );
+    }
+
+    #[test]
+    fn retain_src_line_window_clears_inclusive_offsets_and_drag_slots() {
+        let m = WyRenderModel::new(test_theme());
+        {
+            let b = &m.h_scroll.code;
+            let mut s = b.scroll.borrow_mut();
+            for line in 0..4usize {
+                s.insert(line, line as f32 * 10.);
+            }
+            // 窗口 [1..=2] 内的拖拽槽必须清空。
+            *b.drag.borrow_mut() = Some((2, 5.));
+        }
+        {
+            let b = &m.h_scroll.table;
+            b.scroll.borrow_mut().insert(2, 99.);
+            // 窗口外（line 0 < 1）拖拽槽保留。
+            *b.drag.borrow_mut() = Some((0, 7.));
+        }
+        m.h_scroll.retain_src_line_window(1, 1);
+        {
+            let b = &m.h_scroll.code;
+            let s = b.scroll.borrow();
+            assert_eq!(s.get(&0), Some(&0.), "窗口下界之前保留");
+            assert!(!s.contains_key(&1), "闭区间下界 1 应清");
+            assert!(!s.contains_key(&2), "闭区间上界 2 应清");
+            assert_eq!(s.get(&3), Some(&30.), "窗口上界之后保留");
+            assert_eq!(*b.drag.borrow(), None, "窗口内 line=2 的拖拽槽应清");
+        }
+        {
+            let b = &m.h_scroll.table;
+            assert!(!b.scroll.borrow().contains_key(&2));
+            assert_eq!(*b.drag.borrow(), Some((0, 7.)), "窗口外 line=0 拖拽槽保留");
+        }
+        // max_nl=0：只清 edit_line 单点。
+        {
+            let b = &m.h_scroll.code;
+            b.scroll.borrow_mut().insert(1, 11.);
+            b.scroll.borrow_mut().insert(2, 22.);
+        }
+        m.h_scroll.retain_src_line_window(1, 0);
+        let b = &m.h_scroll.code;
+        let s = b.scroll.borrow();
+        assert!(!s.contains_key(&1));
+        assert_eq!(s.get(&2), Some(&22.), "max_nl=0 不得清到下一行");
+    }
+
+    #[test]
     fn giant_pin_has_cap_and_evicts_oldest() {
         const CAP: usize = 16; // 实现将加常量 GIANT_PIN_CAP = 16（测试侧硬编码，K133）
         let rd = RefCell::new(WyRenderModel::new(test_theme()));
@@ -2861,11 +3160,11 @@ mod tests {
             sub_heights: Vec::new(),
             byte_map: std::rc::Rc::new(Vec::new()),
             editable: false,
-            multi_offsets: Vec::new(),
-            code_ranges: Vec::new(),
+            multi_offsets: std::rc::Rc::new(Vec::new()),
+            code_ranges: std::rc::Rc::new(Vec::new()),
             lh: gpui::px(20.8),
             x_off: gpui::px(0.),
-            align_offsets: Vec::new(),
+            align_offsets: std::rc::Rc::new(Vec::new()),
             height: gpui::px(20.8),
             top: gpui::px(0.),
             kind: IrKind::Code,
@@ -2874,7 +3173,7 @@ mod tests {
             table_edit: None,
             image: None,
             mm: None,
-            extra: RowExtra::default(),
+            extra: std::rc::Rc::new(RowExtra::default()),
         }
     }
 }

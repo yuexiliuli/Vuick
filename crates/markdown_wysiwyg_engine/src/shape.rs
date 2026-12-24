@@ -30,7 +30,6 @@ use markdown::parse::recognition;
 use markdown::parse::{BlockMeta, RowAlign, RowKind, RunKind, TableAlign};
 use markdown::parse::unescape_image_value;
 use markdown_wysiwyg_math::{MathSlot, splice_math_text, visual_block_line_for_index};
-use markdown_wysiwyg_mermaid::{MmTheme, mermaid_card_height, mm_layout, scale_mm_layout};
 use syntax::{CodeLineRuns, github_theme_cached, parse_code_lines, resolve_line_styles_with};
 
 /// 引述（非警报）正文的**左缘缩进**（px，`x_off`）：
@@ -299,11 +298,11 @@ pub fn shape_text_row(
         sub_heights,
         byte_map: std::rc::Rc::new(map2),
         editable,
-        multi_offsets: Vec::new(),
-        code_ranges,
+        multi_offsets: std::rc::Rc::new(Vec::new()),
+        code_ranges: std::rc::Rc::new(code_ranges),
         lh: st.lh,
         x_off,
-        align_offsets: Vec::new(),
+        align_offsets: std::rc::Rc::new(Vec::new()),
         height,
         top: px(0.),
         kind,
@@ -312,19 +311,21 @@ pub fn shape_text_row(
         table_edit: None,
         image: None,
         mm: None,
-        extra: RowExtra {
+        extra: std::rc::Rc::new(RowExtra {
             inline_maths,
             ..Default::default()
-        },
+        }),
     }
 }
 
-/// EPUB 行对齐的逐可视行水平移量（px）：相对**内容盒**（`avail`，= 帧宽 − 两内衬）
-/// 按行宽右/中推，`row.x_off`（额外左缩进，标题 gutter 等）已计入，使齐平的几何以
-/// 「内容盒中心/右缘」为基准：`Right` = (avail − 行宽) − x_off、`Center` =
+/// EPUB 行对齐的**逐视觉子行**水平移量（px）：相对**内容盒**（`avail`，= 帧宽 − 两内衬）
+/// 按每条软折行子行的实际宽右/中推，`row.x_off`（额外左缩进，标题 gutter 等）已计入，
+/// 使齐平的几何以「内容盒中心/右缘」为基准：`Right` = (avail − 行宽) − x_off、`Center` =
 /// (avail − 行宽)/2 − x_off；不足（行过期宽/行外缩进吞噬）时钳到 0（保持左对齐）。
 /// 对齐来源 = `row.align`（`%%ALIGN:X%%` 指令）优先；EPUB 阅读模式下**标题**默认居中
 /// （对齐 A 侧 `row.rs` 的 `align.or(if epub { 标题居中 })`）。普通行（无对齐）恒空。
+/// 返回值按「全部 `WrappedLine` × 各自 `wrap_boundaries`」展平存放（与
+/// [`crate::element::geom::text_visual_line_at`] 同一索引）。
 pub fn align_offsets_for(
     kind: IrKind,
     row_align: Option<RowAlign>,
@@ -346,13 +347,14 @@ pub fn align_offsets_for(
     if avail <= 0. {
         return Vec::new();
     }
-    wrapped
-        .iter()
-        .map(|wl| {
-            let slack = ((avail - f32::from(wl.width())) * factor - x_off).max(0.);
-            px(slack)
-        })
-        .collect()
+    let mut out = Vec::new();
+    for wl in wrapped.iter() {
+        for width in crate::element::geom::wrapped_visual_widths(wl) {
+            let slack = ((avail - width) * factor - x_off).max(0.);
+            out.push(px(slack));
+        }
+    }
+    out
 }
 
 /// 文本行的装饰化入口（在 [`shape_text_row`] 之上叠加：警报标记剥除、列表/任务
@@ -420,12 +422,12 @@ pub fn shape_text_row_decorated(
     let wrap_w = (f32::from(width) - 2. * pad - gutter_x).max(1.);
     let mut srow = shape_text_row(rd, host, r.clone(), window, width, theme, base_font, wrap_w);
     if let Some(g @ RowGutter::Alert { .. }) = &alert {
-        srow.extra.gutter = Some(g.clone());
+        std::rc::Rc::make_mut(&mut srow.extra).gutter = Some(g.clone());
         srow.x_off = px(84.);
     }
     if let Some(g) = bullet_g {
         let is_check = matches!(g, RowGutter::Check { .. });
-        srow.extra.gutter = Some(g);
+        std::rc::Rc::make_mut(&mut srow.extra).gutter = Some(g);
         srow.x_off = px(if is_check { 24. } else { 18. } + quote_off);
     }
     if matches!(r.kind, IrKind::Heading(_)) {
@@ -433,16 +435,23 @@ pub fn shape_text_row_decorated(
     }
     if !srow.align_offsets.is_empty() || r.align.is_some() || host.is_epub() {
         let avail = wrap_w + gutter_x;
-        srow.align_offsets =
-            align_offsets_for(r.kind, r.align, host.is_epub(), &srow.wrapped, avail, f32::from(srow.x_off));
+        srow.align_offsets = std::rc::Rc::new(align_offsets_for(
+            r.kind,
+            r.align,
+            host.is_epub(),
+            &srow.wrapped,
+            avail,
+            f32::from(srow.x_off),
+        ));
     }
     if srow.editable {
-        srow.extra.links = link_hits(&raw, srow.byte_map.as_slice());
+        std::rc::Rc::make_mut(&mut srow.extra).links =
+            link_hits(&raw, srow.byte_map.as_slice());
     }
     if !r.notes.is_empty() || !r.note_defs.is_empty() {
-        srow.extra.note_markers = note_marker_hits(&r);
+        std::rc::Rc::make_mut(&mut srow.extra).note_markers = note_marker_hits(&r);
     }
-    srow.extra.inline_images = inline_image_hits(&r, &srow, &raw);
+    std::rc::Rc::make_mut(&mut srow.extra).inline_images = inline_image_hits(&r, &srow, &raw);
     srow
 }
 
@@ -662,12 +671,9 @@ pub fn shape_code_row(
             .get(&r.src_line)
             .copied()
             .unwrap_or(1.0);
-        let height = px(f32::from(mermaid_card_height(&source)) * zoom);
-        let area_w = (f32::from(width)
-            - 2. * f32::from(px(config::markdown::CONTENT_EDGE_PAD_X_PX)))
-        .max(1.);
-        let mut mm = mm_layout(window, &MmTheme::from(theme), &source, 0., 0., area_w);
-        scale_mm_layout(&mut mm, zoom, area_w);
+        let (card_h, mm_rc) =
+            crate::mermaid_cache::shape_card(rd, window, theme, &source, zoom, width);
+        let height = px(f32::from(card_h) * zoom);
         return ShapedRow {
             src_line: r.src_line,
             src_lines: r.lines.clone(),
@@ -676,11 +682,11 @@ pub fn shape_code_row(
             sub_heights: vec![height],
             byte_map: std::rc::Rc::new(Vec::new()),
             editable: false,
-            multi_offsets: Vec::new(),
-            code_ranges: Vec::new(),
+            multi_offsets: std::rc::Rc::new(Vec::new()),
+            code_ranges: std::rc::Rc::new(Vec::new()),
             lh: px(0.),
             x_off: px(0.),
-            align_offsets: Vec::new(),
+            align_offsets: std::rc::Rc::new(Vec::new()),
             height,
             top: px(0.),
             kind,
@@ -688,11 +694,11 @@ pub fn shape_code_row(
             table: None,
             table_edit: None,
             image: None,
-            mm: Some(std::rc::Rc::new(mm)),
-            extra: RowExtra {
+            mm: Some(mm_rc),
+            extra: std::rc::Rc::new(RowExtra {
                 card: Some(BlockCard::Mermaid),
                 ..Default::default()
-            },
+            }),
         };
     }
     let fs = theme.code_size();
@@ -799,11 +805,11 @@ pub fn shape_code_row(
         sub_heights,
         byte_map: std::rc::Rc::new(r.byte_map),
         editable,
-        multi_offsets,
-        code_ranges: Vec::new(),
+        multi_offsets: std::rc::Rc::new(multi_offsets),
+        code_ranges: std::rc::Rc::new(Vec::new()),
         lh,
         x_off: px(config::markdown::CONTENT_EDGE_PAD_X_PX),
-        align_offsets: Vec::new(),
+        align_offsets: std::rc::Rc::new(Vec::new()),
         height,
         top: px(0.),
         kind,
@@ -812,7 +818,7 @@ pub fn shape_code_row(
         table_edit: None,
         image: None,
         mm: None,
-        extra: RowExtra::default(),
+        extra: std::rc::Rc::new(RowExtra::default()),
     }
 }
 
@@ -828,26 +834,145 @@ pub fn shape_table_row(
     theme: &WyTheme,
     base_font: &gpui::Font,
 ) -> ShapedRow {
+    shape_table_row_inner(r, None, window, font_size, theme, base_font)
+}
+
+/// 带单元格排版缓存的表格整形入口（`shape_docrow` 生产路径消费）。
+pub fn shape_table_row_cached(
+    r: DocRow,
+    rd: &RefCell<WyRenderModel>,
+    window: &mut Window,
+    font_size: Pixels,
+    theme: &WyTheme,
+    base_font: &gpui::Font,
+) -> ShapedRow {
+    shape_table_row_inner(r, Some(rd), window, font_size, theme, base_font)
+}
+
+fn shape_table_cell_line(
+    rd: Option<&RefCell<WyRenderModel>>,
+    window: &mut Window,
+    text: &gpui::SharedString,
+    font: gpui::Font,
+    color: gpui::Hsla,
+    font_size: Pixels,
+) -> gpui::ShapedLine {
+    match rd {
+        Some(rd) => shape_table_cell_line_cached(
+            rd,
+            window.text_system(),
+            text,
+            font,
+            color,
+            font_size,
+        ),
+        None => shape_table_cell_line_with_ts(
+            None,
+            window.text_system(),
+            text,
+            font,
+            color,
+            font_size,
+        ),
+    }
+}
+
+/// 表格单元格排版（缓存入口；测试可直接以 `WindowTextSystem` 驱动）。
+/// 缓存键含字形代次 `glyph_gen`；含 `.notdef` 的坏行不入缓存（下一轮必重排自愈），
+/// notdef 重试/主题/字号变化经 `invalidate_glyph_caches` 换代并清空。
+pub fn shape_table_cell_line_cached(
+    rd: &RefCell<WyRenderModel>,
+    ts: &gpui::WindowTextSystem,
+    text: &gpui::SharedString,
+    font: gpui::Font,
+    color: gpui::Hsla,
+    font_size: Pixels,
+) -> gpui::ShapedLine {
+    shape_table_cell_line_with_ts(Some(rd), ts, text, font, color, font_size)
+}
+
+fn shape_table_cell_line_with_ts(
+    rd: Option<&RefCell<WyRenderModel>>,
+    ts: &gpui::WindowTextSystem,
+    text: &gpui::SharedString,
+    font: gpui::Font,
+    color: gpui::Hsla,
+    font_size: Pixels,
+) -> gpui::ShapedLine {
+    let generation = rd.map(|rd| rd.borrow().glyph_gen.get()).unwrap_or(0);
+    let key = crate::model::TableCellShapeKey {
+        text: text.clone(),
+        font: font.clone(),
+        font_size_bits: f32::from(font_size).to_bits(),
+        color_bits: crate::model::hsla_bits(color),
+        generation,
+    };
+    if let Some(rd) = rd {
+        let rdg = rd.borrow();
+        let hit = rdg.table_cell_cache.borrow().get(&key);
+        if let Some(line) = hit {
+            rdg.table_cell_cache_hits
+                .set(rdg.table_cell_cache_hits.get() + 1);
+            return line;
+        }
+    }
+    let run = [gpui::TextRun {
+        len: text.len(),
+        font,
+        color,
+        ..Default::default()
+    }];
+    let line = ts.shape_line(text.clone(), font_size, &run, None);
+    if let Some(rd) = rd {
+        let rdg = rd.borrow();
+        rdg.table_cell_shapes
+            .set(rdg.table_cell_shapes.get() + 1);
+        // 含 glyph id=0（冷启动回退未命中）的坏行不得入缓存：notdef 重试下一帧须重新
+        // shape 新字形，否则缓存会长期钉住坏 glyph-id。
+        if !crate::element::layout_has_notdef(&line) {
+            rdg.table_cell_cache.borrow_mut().put(key, line.clone());
+        }
+    }
+    line
+}
+
+fn shape_table_row_inner(
+    r: DocRow,
+    rd: Option<&RefCell<WyRenderModel>>,
+    window: &mut Window,
+    font_size: Pixels,
+    theme: &WyTheme,
+    base_font: &gpui::Font,
+) -> ShapedRow {
     let kind = r.kind;
-    let (header, rows, aligns) = match &r.payload {
+    let (mut header, rows, aligns) = match &r.payload {
         DocPayload::Table(t) => (t.header.clone(), t.rows.clone(), t.aligns.clone()),
         _ => (Vec::new(), Vec::new(), Vec::new()),
     };
     let ncols = header.len().max(1);
+    header.resize(ncols, gpui::SharedString::default());
     let mut widths: Vec<f32> = (0..ncols).map(|_| 48.).collect();
-    let shape_regular = |window: &mut Window, c: &gpui::SharedString| -> gpui::ShapedLine {
-        let run = [gpui::TextRun {
-            len: c.len(),
-            font: base_font.clone(),
-            color: theme.text,
-            ..Default::default()
-        }];
-        window
-            .text_system()
-            .shape_line(c.clone(), font_size, &run, None)
-    };
-    for (ci, c) in header.iter().enumerate() {
-        let line = shape_regular(window, c);
+    let mut bold_font = base_font.clone();
+    bold_font.weight = gpui::FontWeight::BOLD;
+    let mut bold_color = theme.text;
+    bold_color.a = 0.9;
+    let regular_font = base_font.clone();
+    let regular_color = theme.text;
+    // 表头只按加粗样式 shape 一次：列宽（按实际绘制字重）、绘制、notdef 扫描共用同一份。
+    let header_shapes: Vec<gpui::ShapedLine> = header
+        .iter()
+        .map(|c| {
+            shape_table_cell_line(
+                rd,
+                window,
+                c,
+                bold_font.clone(),
+                bold_color,
+                font_size,
+            )
+        })
+        .collect();
+    for (ci, line) in header_shapes.iter().enumerate() {
         widths[ci] = widths[ci].max(f32::from(line.width()) + 20.);
     }
     let rows2: Vec<Vec<gpui::SharedString>> = rows
@@ -861,7 +986,14 @@ pub fn shape_table_row(
     for row in &rows2 {
         let mut shapes = Vec::with_capacity(ncols);
         for c in row {
-            shapes.push(shape_regular(window, c));
+            shapes.push(shape_table_cell_line(
+                rd,
+                window,
+                c,
+                regular_font.clone(),
+                regular_color,
+                font_size,
+            ));
         }
         rows_shapes.push(shapes);
     }
@@ -876,37 +1008,21 @@ pub fn shape_table_row(
         + px(config::markdown::TABLE_SCROLLBAR_RESERVE_PX);
     let mut aligns2 = aligns.clone();
     aligns2.resize(ncols, TableAlign::Left);
-    let mappings: Option<Vec<markdown::doc::TableRowMap>> =
-        r.table_rows.as_ref().map(|m| m.as_ref().clone());
+    let mappings = r.table_rows.clone();
+    let has_non_ascii = header.iter().any(|s| !s.is_ascii())
+        || rows2.iter().any(|row| row.iter().any(|s| !s.is_ascii()));
 
     let mut trow_edit: Vec<TableRowCellsLayout> = Vec::new();
     let mk_row = |window: &mut Window,
                   src_line: usize,
-                  texts: Vec<gpui::SharedString>,
+                  texts: &[gpui::SharedString],
                   maps: &[markdown::doc::TableCellMap],
-                  lines: Option<Vec<gpui::ShapedLine>>| {
-        let is_header = lines.is_none();
-        let mut lines = lines.unwrap_or_default().into_iter();
+                  lines: Vec<gpui::ShapedLine>| {
+        let mut lines = lines.into_iter();
         let mut cells = Vec::with_capacity(texts.len());
-        for (ci, c) in texts.iter().enumerate() {
+        for (ci, _c) in texts.iter().enumerate() {
             let col_w = widths.get(ci).copied().unwrap_or(0.);
-            let line = if is_header {
-                let mut font = base_font.clone();
-                let mut color = theme.text;
-                font.weight = gpui::FontWeight::BOLD;
-                color.a = 0.9;
-                let run = [gpui::TextRun {
-                    len: c.len(),
-                    font,
-                    color,
-                    ..Default::default()
-                }];
-                window
-                    .text_system()
-                    .shape_line(c.clone(), font_size, &run, None)
-            } else {
-                take_data_line_or_placeholder(window, &mut lines, font_size)
-            };
+            let line = take_data_line_or_placeholder(window, &mut lines, font_size);
             let w = f32::from(line.width());
             let text_x = match aligns2.get(ci).copied().unwrap_or(TableAlign::Left) {
                 TableAlign::Center => ((col_w - w) / 2.).max(0.),
@@ -935,9 +1051,9 @@ pub fn shape_table_row(
     trow_edit.push(mk_row(
         window,
         r.src_line,
-        header.clone(),
+        &header,
         head_maps.unwrap_or(&[]),
-        None,
+        header_shapes,
     ));
     let mut rows_shapes_iter = rows_shapes.into_iter();
     for (k, texts) in rows2.iter().enumerate() {
@@ -950,9 +1066,9 @@ pub fn shape_table_row(
         trow_edit.push(mk_row(
             window,
             src_line,
-            texts.clone(),
+            texts,
             maps,
-            Some(rows_shapes_iter.next().unwrap_or_default()),
+            rows_shapes_iter.next().unwrap_or_default(),
         ));
     }
     let editable = !trow_edit.is_empty();
@@ -960,15 +1076,15 @@ pub fn shape_table_row(
         src_line: r.src_line,
         src_lines: r.lines.clone(),
         wrapped: std::rc::Rc::new(Vec::new()),
-        has_non_ascii: false,
+        has_non_ascii,
         sub_heights: vec![height],
         byte_map: std::rc::Rc::new(Vec::new()),
         editable,
-        multi_offsets: Vec::new(),
-        code_ranges: Vec::new(),
+        multi_offsets: std::rc::Rc::new(Vec::new()),
+        code_ranges: std::rc::Rc::new(Vec::new()),
         lh: row_h,
         x_off: px(if r.quoted.is_some() { QUOTE_TEXT_INDENT_PX } else { 0. }),
-        align_offsets: Vec::new(),
+        align_offsets: std::rc::Rc::new(Vec::new()),
         height,
         top: px(0.),
         kind,
@@ -976,18 +1092,18 @@ pub fn shape_table_row(
         table_edit: if trow_edit.is_empty() {
             None
         } else {
-            Some(TableCellsLayout { rows: trow_edit })
+            Some(std::rc::Rc::new(TableCellsLayout { rows: trow_edit }))
         },
-        table: Some(ShapedTable {
+        table: Some(std::rc::Rc::new(ShapedTable {
             widths,
             total_w,
             row_h,
             header_texts: header,
             rows_texts: rows2,
-        }),
+        })),
         image: None,
         mm: None,
-        extra: RowExtra::default(),
+        extra: std::rc::Rc::new(RowExtra::default()),
     }
 }
 
@@ -1115,24 +1231,24 @@ pub fn shape_image_row(
         sub_heights,
         byte_map: std::rc::Rc::new(r.byte_map),
         editable,
-        multi_offsets: Vec::new(),
-        code_ranges: Vec::new(),
+        multi_offsets: std::rc::Rc::new(Vec::new()),
+        code_ranges: std::rc::Rc::new(Vec::new()),
         lh: cap_lh,
         x_off: px(x_off),
-        align_offsets: Vec::new(),
+        align_offsets: std::rc::Rc::new(Vec::new()),
         height,
         top: px(0.),
         kind,
         quoted: r.quoted.is_some(),
         table: None,
         table_edit: None,
-        image: Some(ShapedImage {
+        image: Some(std::rc::Rc::new(ShapedImage {
             src,
             w,
             h: f32::from(img_h),
-        }),
+        })),
         mm: None,
-        extra: RowExtra::default(),
+        extra: std::rc::Rc::new(RowExtra::default()),
     }
 }
 
@@ -1168,10 +1284,33 @@ pub fn shape_docrow(
 ) -> ShapedRow {
     match r.kind {
         IrKind::Code => shape_code_row(r, rd, host, window, theme, width),
-        IrKind::Table => shape_table_row(r, window, theme.font_size, theme, base_font),
+        IrKind::Table => {
+            shape_table_row_cached(r, rd, window, theme.font_size, theme, base_font)
+        }
         IrKind::Image => shape_image_row(r, rd, host, window, theme, base_font, avail),
         _ => shape_text_row_decorated(r, rd, host, window, width, theme, base_font),
     }
+}
+
+/// 块级数学公式的排版槽键（与行内 `inline:` 键空间隔离）。
+///
+/// 行内公式键恒以 `inline:` 起头（由 math crate `inline_math_key` 生成）；块公式
+/// 若原样用 `latex.trim()` 当键，源码碰巧以 `inline:` 开头的块公式（如 `$$inline:x$$`）
+/// 会与行内 `$x$` 的键碰撞，且 `on_math_ready` 按 `starts_with("inline:")` 判定会误走
+/// 行内分支。这里对块键做**单射转义**：凡以 `inline:` 或 `block:` 起头的源统一加
+/// `block:` 前缀（其余普通公式保持原样，兼容既有键）；输出永不以 `inline:` 起头，
+/// 与行内键空间严格不交。
+pub fn block_math_key_ref(latex: &str) -> std::borrow::Cow<'_, str> {
+    let t = latex.trim();
+    if t.starts_with("inline:") || t.starts_with("block:") {
+        std::borrow::Cow::Owned(format!("block:{t}"))
+    } else {
+        std::borrow::Cow::Borrowed(t)
+    }
+}
+
+pub fn block_math_key(latex: &str) -> gpui::SharedString {
+    block_math_key_ref(latex).into_owned().into()
 }
 
 /// 数学块卡片的显示行：源码按换行 + LaTeX `\\`（行断）切成多行，逐段做 Unicode
@@ -1281,11 +1420,11 @@ pub fn build_math_card_row(
         sub_heights: vec![height],
         byte_map: std::rc::Rc::new(Vec::new()),
         editable: false,
-        multi_offsets: Vec::new(),
-        code_ranges: Vec::new(),
+        multi_offsets: std::rc::Rc::new(Vec::new()),
+        code_ranges: std::rc::Rc::new(Vec::new()),
         lh: px(0.),
         x_off: px(0.),
-        align_offsets: Vec::new(),
+        align_offsets: std::rc::Rc::new(Vec::new()),
         height,
         top,
         kind: IrKind::Paragraph,
@@ -1294,12 +1433,12 @@ pub fn build_math_card_row(
         table_edit: None,
         image: None,
         mm: None,
-        extra: RowExtra {
+        extra: std::rc::Rc::new(RowExtra {
             card: Some(BlockCard::Math {
                 align: reg.align,
                 latex: reg.source.clone(),
             }),
             ..Default::default()
-        },
+        }),
     }
 }

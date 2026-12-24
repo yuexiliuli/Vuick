@@ -64,6 +64,58 @@ pub(crate) use paint::*;
 pub use hit::NoteMarkerHit;
 pub(crate) use hit::*;
 
+/// 行内链接的 hand 光标 hitbox 几何（元素局部坐标；`origin` = 内容列原点）。
+/// 与引擎 `link_hit_at` 同口径：未拉伸 `WrappedLine::position_for_index` 的 `p.y`
+/// 用带内局部 helper 取逐视觉子行对齐移量，y 叠 `text_y_off + text_row_shift`。
+fn link_hit_bounds(
+    f: &Frame,
+    origin: gpui::Point<gpui::Pixels>,
+) -> Vec<gpui::Bounds<gpui::Pixels>> {
+    let mut hits = Vec::new();
+    for row in &f.rows {
+        if row.extra.links.is_empty() || row.wrapped.is_empty() {
+            continue;
+        }
+        let Some(w0) = row.wrapped.first() else {
+            continue;
+        };
+        let ox = origin.x + f.padding + row.x_off;
+        let oy = origin.y + row.top + px(text_y_off(row) + text_row_shift(row));
+        for lk in &row.extra.links {
+            let (Some(p0), Some(p1)) = (
+                w0.position_for_index(lk.disp.start, row.lh),
+                w0.position_for_index(lk.disp.end, row.lh),
+            ) else {
+                continue;
+            };
+            let aln0 = text_align_offset_for_band_local(row, 0, f32::from(p0.y));
+            let aln1 = text_align_offset_for_band_local(row, 0, f32::from(p1.y));
+            if p0.y == p1.y {
+                hits.push(Bounds::new(
+                    point(ox + aln0 + p0.x, oy + p0.y),
+                    size((p1.x - p0.x).max(px(2.)), row.lh),
+                ));
+            } else {
+                // 折行链接：头段到所在视觉子行行尾、尾段从行首起（各用自身对齐移量）。
+                let lh = f32::from(row.lh).max(1e-3);
+                let vis0 = ((f32::from(p0.y).max(0.)) / lh).floor() as usize;
+                let head_w = px(wrapped_visual_width_at(w0, vis0));
+                let head = Bounds::new(
+                    point(ox + aln0 + p0.x, oy + p0.y),
+                    size((head_w - p0.x).max(px(2.)), row.lh),
+                );
+                let tail = Bounds::new(
+                    point(ox + aln1, oy + p1.y),
+                    size(p1.x.max(px(2.)), row.lh),
+                );
+                hits.push(head);
+                hits.push(tail);
+            }
+        }
+    }
+    hits
+}
+
 /// 元素：auto-grow、宿主滚动。
 pub(crate) struct WyEditorElement {
     pub editor: Entity<WyEditor>,
@@ -147,16 +199,13 @@ impl Element for WyEditorElement {
             // 比例 0.2×窗宽 ≈ ≥100px）的宽度只在与缓存内容代一致时按探针（不建帧、不覆写
             // 缓存、返回现成帧总高）——真实宽度的测量趟自然落到缓存命中或唯一一次建帧，
             // 内容真实变化（rgen 等换代）的窄宽仍会正常建帧（极小面板不退化）。
-            let rgen = e.content_gen();
-            let igen = e.images_gen();
-            let mgen = e.math_gen();
-            let zgen = e.mermaid_zoom_gen();
-            let content_stale = {
+            let (rgen, igen, mgen, zgen, content_stale) = {
                 let rd = e.rd.borrow();
+                let re = rd.render_epoch();
                 let f = rd.frame.borrow();
-                f.as_ref().is_none_or(|f| {
-                    f.rgen != rgen || f.igen != igen || f.mgen != mgen || f.zgen != zgen
-                })
+                let stale = f.as_ref().is_none_or(|f| !f.matches_epoch(&re));
+                let (rgen, igen, mgen, zgen) = re.frame_gens();
+                (rgen, igen, mgen, zgen, stale)
             };
             let probe = !width_definite
                 || (f32::from(width) < WY_PROBE_MIN_WIDTH_PX && !content_stale);
@@ -258,10 +307,13 @@ impl Element for WyEditorElement {
         self.editor.update(cx, |e, _| e.set_shape_band(Some(band)));
 
         // 带移动 / 内容 / 宽度 / 图片/数学/mermaid缩放 变化 → 按新状态重建窗口化帧。
-        let rgen = self.editor.read(cx).content_gen();
-        let igen = self.editor.read(cx).images_gen();
-        let mgen = self.editor.read(cx).math_gen();
-        let zgen = self.editor.read(cx).mermaid_zoom_gen();
+        let (rgen, igen, mgen, zgen) = self
+            .editor
+            .read(cx)
+            .rd
+            .borrow()
+            .render_epoch()
+            .frame_gens();
         // 帧宽必须由**元素真实布局宽**推导（与 measure 同式），不能沿用当前活跃帧宽：
         // gpui 同趟可能以多档宽度测量（800/843），活跃帧可能是上一档；否则 prepaint
         // 与最终布局宽错配，且 width 永不触发重建判定。
@@ -762,43 +814,10 @@ impl WyEditorElement {
         origin: gpui::Point<gpui::Pixels>,
         window: &mut Window,
     ) -> Vec<gpui::Hitbox> {
-        let mut link_grips = Vec::new();
-        for row in &f.rows {
-            if row.extra.links.is_empty() || row.wrapped.is_empty() {
-                continue;
-            }
-            let Some(w0) = row.wrapped.first() else {
-                continue;
-            };
-            let ox = origin.x + f.padding + row.x_off
-                + row.align_offsets.first().copied().unwrap_or(px(0.));
-            let oy = origin.y + row.top + px(text_row_shift(row));
-            for lk in &row.extra.links {
-                let (Some(p0), Some(p1)) = (
-                    w0.position_for_index(lk.disp.start, row.lh),
-                    w0.position_for_index(lk.disp.end, row.lh),
-                ) else {
-                    continue;
-                };
-                if p0.y == p1.y {
-                    let hit = Bounds::new(
-                        point(ox + p0.x, oy + p0.y),
-                        size((p1.x - p0.x).max(px(2.)), row.lh),
-                    );
-                    link_grips.push(window.insert_hitbox(hit, HitboxBehavior::Normal));
-                } else {
-                    // 折行链接：头段到行尾、尾段从行首起。
-                    let head = Bounds::new(
-                        point(ox + p0.x, oy + p0.y),
-                        size((w0.width() - p0.x).max(px(2.)), row.lh),
-                    );
-                    let tail = Bounds::new(point(ox, oy + p1.y), size(p1.x.max(px(2.)), row.lh));
-                    link_grips.push(window.insert_hitbox(head, HitboxBehavior::Normal));
-                    link_grips.push(window.insert_hitbox(tail, HitboxBehavior::Normal));
-                }
-            }
-        }
-        link_grips
+        link_hit_bounds(f, origin)
+            .into_iter()
+            .map(|hit| window.insert_hitbox(hit, HitboxBehavior::Normal))
+            .collect()
     }
 
     /// 逐行绘制：先给所有可见引述行画灰底带 + 左指示条，再逐行按类型自绘。

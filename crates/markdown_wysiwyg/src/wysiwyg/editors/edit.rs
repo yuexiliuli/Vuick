@@ -9,6 +9,14 @@ use crate::markdown::parse::recognition;
 /// `outdent`/回车对齐逻辑按前导空格处理，4 空格 = 一层缩进，单位一致。
 pub(crate) const TAB_INDENT: &str = "    ";
 
+/// 区域所属块的行跨度（含围栏/分隔行）：`block_regions` 按此跨度起点升序。
+pub(crate) fn block_region_owner_span(r: &BlockRegion) -> (usize, usize) {
+    match r {
+        BlockRegion::Code { lo, hi } => (lo.saturating_sub(1), hi.saturating_add(1)),
+        BlockRegion::Table { header, dhi, .. } => (*header, *dhi),
+    }
+}
+
 /// WyEditor 编辑核心 / 撤销重做 / 区域导航 / 光标移动（M2.1 自 mod.rs 拆出）。
 impl WyEditor {
     /* ---------- 光标 ↔ 源辅助 ---------- */
@@ -319,13 +327,16 @@ impl WyEditor {
         match m.kind {
             RowKind::Code => {
                 let lo = m.src_line as usize + 1;
-                let hi = lo + m.aux.max(1) as usize - 1;
+                // 空代码块（aux=0）没有内容行：hi = lo - 1 = src_line（lo > hi）。
+                // `is_fence_line` 照旧：开围栏 lo-1、闭围栏 hi+1（= src_line+1）。
+                let hi = lo.saturating_add(m.aux as usize).saturating_sub(1);
                 Some(BlockRegion::Code { lo, hi })
             }
             RowKind::Table => {
                 let header = m.src_line as usize;
                 let dlo = header + 2;
-                let dhi = header + 1 + m.aux.max(1) as usize;
+                // aux = 数据行数；0 数据行时 dhi = header+1（仅表头 + 分隔行，dlo > dhi）。
+                let dhi = header + 1 + m.aux as usize;
                 Some(BlockRegion::Table { header, dlo, dhi })
             }
             _ => None,
@@ -349,21 +360,40 @@ impl WyEditor {
     /// B4：结构编辑后的 `block_regions` **增量更新**——替代每键 O(块数) 整表重建
     /// [`Self::rebuild_block_regions`]（6MB/10 万块 debug ~5.9ms/键）。
     ///
-    /// 结构编辑是**局部**的：只影响「编辑线所在块」及其直接后继（Enter 分裂、退格合并、
-    /// 围栏跨界至多涉及这两块）。做法：把既有区域按**所属块**（区域回到块 = 围栏开行/
-    /// 表头行，再经 `line_block` 稠密查）分类——窗口 `[edit_blk, edit_blk+2)` 内 → 丢弃、
-    /// 由新 doc 重算；窗口之前 → 原样保留（块内容/行号未变）；窗口之后 → 整行号平移
-    /// `line_delta`。序列仍按 src_line 升序（上方保留 < 窗口新派生 < 下方平移）。
-    /// 首建/整篇重置仍走 [`Self::rebuild_block_regions`]。
-    fn update_block_regions_after_edit(&mut self, edit_line: usize, line_delta: i64) {
-        let doc = &self.doc;
-        let n = doc.block_count();
-        let span = |r: &BlockRegion| -> (usize, usize) {
-            match r {
-                BlockRegion::Code { lo, hi } => (*lo, *hi),
-                BlockRegion::Table { header, dlo, dhi } => (*header.min(dlo), *dhi),
-            }
-        };
+    /// 结构编辑是**局部**的：只有与「被删/被换行窗」`[edit_line, edit_line+removed_nl]`
+    /// 相交的旧块可能变化（Enter 分裂、退格合并、围栏跨界、块被整段删除），以及
+    /// 「插入行窗」`[edit_line, edit_line+inserted_nl]` 内新出现的块（粘贴多个代码/
+    /// 表格块也全部在此窗内重算）。做法：旧区域按**所属块行跨度**（代码含上下围栏
+    /// `lo-1..=hi+1`；表格 `header..=dhi`）分类——完全在编辑线上方（owner_hi <
+    /// edit_line）原样保留；完全在旧窗口之后（owner_lo > old_end）整行号平移
+    /// `line_delta`；与旧窗口相交（触及围栏/表边界或块内容，无法证明局部安全，如删除
+    /// 开围栏暴露下游表格/代码块）→ 整表重建 [`Self::rebuild_block_regions`]。保留区域
+    /// 还须与新 doc 块元数据一致（防下游解析变化）否则同样整表重建。通过校验后重算新
+    /// doc 中从 `edit_line` 所在块到 `inserted_nl` 末尾所在块的全部区域，按所属块首行
+    /// 有序插回（与已平移的同首行区域去重：插入尾部未变的下一块）。
+    /// 块数剧变（|Δ|>2）或编辑块 kind/src/aux 变化（`geo_same=false`）也回退整表重建。
+    fn update_block_regions_after_edit(
+        &mut self,
+        edit_line: usize,
+        line_delta: i64,
+        removed_nl: usize,
+        inserted_nl: usize,
+        prev_count: usize,
+        geo_same: bool,
+    ) {
+        let n = self.doc.block_count();
+        if n == 0 {
+            self.block_regions.clear();
+            return;
+        }
+        // 块数剧变（一次替换/粘贴产生/删除大量块）或编辑块 kind/src/aux 变化（块被吞并/
+        // 分裂/变成表格/围栏等）→ 局部窗口假设无法确保覆盖全部变化，直接整表重建
+        // （O(块数)，仅结构编辑的稀有路径）。
+        if prev_count.abs_diff(n) > 2 || !geo_same {
+            self.rebuild_block_regions();
+            return;
+        }
+        // 区域所属块行跨度（含围栏/分隔行）统一走 `block_region_owner_span`（唯一真源）。
         let shift = |r: &BlockRegion, d: i64| -> BlockRegion {
             let sh = |x: usize| (x as i64 + d).max(0) as usize;
             match r {
@@ -378,56 +408,165 @@ impl WyEditor {
                 },
             }
         };
-        // 1) 旧区域按**行号**分类（不查新 doc 块：编辑线下方的行号已平移，反查会错位）：
-        //    完全在编辑线上方 → 保留（内容/行号未变）；完全在下方 → 整行号平移；
-        //    跨编辑线（含编辑线）→ 只可能是被编辑块的区域 → 丢弃，交给 2) 重算。
+        let old_end = edit_line.saturating_add(removed_nl);
+        // 1) 旧区域分类 + 安全校验（不持新 doc 借用做 mut 重建）：
+        //    - 与旧窗口相交的旧区域触及围栏/表边界或块内容 → 无法证明局部安全
+        //      （删除开围栏暴露下游表格/代码块等）→ 整表重建。
+        //    - 编辑线上方区域原样保留、旧窗口之后整行号平移。
+        //    - 保留区域必须仍与新文档块元数据一致（防新围栏吞并下游旧块、表格向后延伸等）。
         let mut kept: Vec<BlockRegion> = Vec::with_capacity(self.block_regions.len());
-        for &r in &self.block_regions {
-            let (mn, mx) = span(&r);
-            if mx < edit_line {
-                kept.push(r);
-            } else if mn > edit_line {
-                kept.push(shift(&r, line_delta));
+        let needs_rebuild = {
+            let doc = &self.doc;
+            let mut bad = false;
+            for &r in &self.block_regions {
+                let (mn, mx) = block_region_owner_span(&r);
+                if mn <= old_end && mx >= edit_line {
+                    bad = true;
+                    break;
+                }
+                if mx < edit_line {
+                    kept.push(r);
+                } else if mn > old_end {
+                    kept.push(shift(&r, line_delta));
+                } else {
+                    bad = true;
+                    break;
+                }
             }
-            // else：跨编辑线 → 由窗口重算
+            if !bad {
+                for r in &kept {
+                    let line = match r {
+                        BlockRegion::Code { lo, .. } => lo.saturating_sub(1),
+                        BlockRegion::Table { header, .. } => *header,
+                    };
+                    let bi = doc.block_index_for_line(line);
+                    let matches = doc
+                        .block_meta(bi)
+                        .and_then(|m| Self::region_for_block_meta(&m))
+                        .as_ref()
+                        == Some(r);
+                    if !matches {
+                        bad = true;
+                        break;
+                    }
+                }
+            }
+            bad
+        };
+        if needs_rebuild {
+            self.rebuild_block_regions();
+            return;
         }
-        // 2) 新 doc 重算受影响窗口块 [edit_blk, edit_blk+2)（Enter 分裂 / 删除合并 / 围栏
-        //    ——至多涉及编辑线所在块及其直接后继两 3 块）；块序升序，按首行插回排序序列。
-        let edit_blk = doc.block_index_for_line(edit_line).min(n.saturating_sub(1));
-        let win_hi = (edit_blk + 2).min(n);
-        for i in edit_blk..win_hi {
+        // 2) 新 doc 重算受影响块：编辑线所在块 ..= 插入行窗末行所在块（覆盖粘贴多个块时
+        //    窗内全部代码/表格块）。块序升序，按所属块首行插回排序序列。
+        let doc = &self.doc;
+        let last_line = doc.line_starts().len().saturating_sub(1);
+        let start_blk = doc.block_index_for_line(edit_line.min(last_line)).min(n - 1);
+        let end_line = edit_line.saturating_add(inserted_nl).min(last_line);
+        let end_blk = doc.block_index_for_line(end_line).min(n - 1);
+        for i in start_blk..=end_blk {
             let Some(m) = doc.block_meta(i) else { continue };
             let Some(r) = Self::region_for_block_meta(&m) else {
                 continue;
             };
-            let rl = span(&r).0;
-            let pos = kept.partition_point(|k| span(k).1 < rl);
+            if kept.contains(&r) {
+                continue;
+            }
+                let rk = block_region_owner_span(&r).0;
+                let pos = kept.partition_point(|k| block_region_owner_span(k).0 < rk);
             kept.insert(pos, r);
         }
         self.block_regions = kept;
     }
 
     /// `line` 所在的可编辑块区域（代码内容行 / 表格表头+数据行）。
+    /// `block_regions` 按所属块行跨度起点升序且互不重叠 → 二分候选（O(log n)）替代线性扫。
     fn region_content(&self, line: usize) -> Option<BlockRegion> {
-        self.block_regions.iter().copied().find(|r| match r {
-            BlockRegion::Code { lo, hi } => line >= *lo && line <= *hi,
-            BlockRegion::Table { header, dlo, dhi } => {
-                line == *header || (line >= *dlo && line <= *dhi)
+        let regions = &self.block_regions;
+        let idx = regions.partition_point(|r| block_region_owner_span(r).0 <= line);
+        let r = *regions.get(idx.checked_sub(1)?)?;
+        match r {
+            BlockRegion::Code { lo, hi } if line >= lo && line <= hi => Some(r),
+            BlockRegion::Table { header, dlo, dhi }
+                if line == header || (line >= dlo && line <= dhi) =>
+            {
+                Some(r)
             }
-        })
+            _ => None,
+        }
     }
 
     /// `line` 是否为可编辑块区域的**围栏行**（代码 ``` 标记行 / 表格分隔行；只读）。
+    /// 围栏行恒落在所属区域块跨度内；相邻块可首尾相接 → 二分后检查末两个候选。
     fn is_fence_line(&self, line: usize) -> bool {
-        self.block_regions.iter().any(|r| match r {
-            BlockRegion::Code { lo, hi } => (line + 1 == *lo) || (line > 0 && line - 1 == *hi),
-            BlockRegion::Table { dlo, .. } => line + 1 == *dlo,
-        })
+        let regions = &self.block_regions;
+        let idx = regions.partition_point(|r| block_region_owner_span(r).0 <= line);
+        let start = idx.saturating_sub(2);
+        for r in &regions[start..idx] {
+            let (mn, mx) = block_region_owner_span(r);
+            if line < mn || line > mx {
+                continue;
+            }
+            let hit = match r {
+                BlockRegion::Code { lo, hi } => {
+                    line + 1 == *lo || (line > 0 && line - 1 == *hi)
+                }
+                BlockRegion::Table { dlo, .. } => line + 1 == *dlo,
+            };
+            if hit {
+                return true;
+            }
+        }
+        false
     }
 
     /// `line` 是否落在可编辑块区域的**内容行**内（可编辑）。
     fn in_block_content(&self, line: usize) -> bool {
         self.region_content(line).is_some()
+    }
+
+    /// （仅测试）围栏行判定（空代码块开/闭围栏仍只读）。
+    #[cfg(test)]
+    pub(crate) fn is_fence_line_for_test(&self, line: usize) -> bool {
+        self.is_fence_line(line)
+    }
+
+    /// （仅测试）行是否落在块内容区内（空代码块闭围栏不得当内容行）。
+    #[cfg(test)]
+    pub(crate) fn in_block_content_for_test(&self, line: usize) -> bool {
+        self.in_block_content(line)
+    }
+
+    /// （仅测试）`region_content` 二分探针：返回
+    /// `(二分命中, 线性参考命中, 二分比较次数, 区域总数)`；并 `debug_assert` 与生产
+    /// `in_block_content` 同结果，供 batch3b 断言 O(log n) 而非 O(n)。
+    #[cfg(test)]
+    pub(crate) fn region_query_probe_for_test(&self, line: usize) -> (bool, bool, usize, usize) {
+        let regions = &self.block_regions;
+        let mut probes = 0usize;
+        let idx = regions.partition_point(|r| {
+            probes += 1;
+            block_region_owner_span(r).0 <= line
+        });
+        let binary_hit = match idx.checked_sub(1).and_then(|i| regions.get(i).copied()) {
+            Some(BlockRegion::Code { lo, hi }) => line >= lo && line <= hi,
+            Some(BlockRegion::Table { header, dlo, dhi }) => {
+                line == header || (line >= dlo && line <= dhi)
+            }
+            None => false,
+        };
+        let linear_hit = regions.iter().any(|r| match r {
+            BlockRegion::Code { lo, hi } => line >= *lo && line <= *hi,
+            BlockRegion::Table { header, dlo, dhi } => {
+                line == *header || (line >= *dlo && line <= *dhi)
+            }
+        });
+        debug_assert_eq!(
+            binary_hit,
+            self.in_block_content(line),
+            "二分探针必须与生产 region_content 同结果 (line={line})"
+        );
+        (binary_hit, linear_hit, probes, regions.len())
     }
 
     /// 表格内容行：取离 `col` 最近的单元格内容边界 `(start, end)`（相对行首）。
@@ -540,8 +679,9 @@ impl WyEditor {
         // 不再每键拼一份 6MB 整串再分配/复制（旧 `next` String + Arc 包装是 6MB 文档
         // ~5-6ms/键的根因）；`content` 字段随之取消，rope 为唯一真源。
         let edit_line = self.row_col(r.start).0;
-        // 编辑前该行内容（region 签名对比用；非结构性编辑行边界不变）。
+        // 编辑前该行内容（region 签名对比用；非结构性编辑行边界不变）与插入列。
         let old_line = self.doc.line_str(edit_line);
+        let start_col = r.start.saturating_sub(self.line_start(edit_line));
         let prev_count = self.doc.block_count();
         // 编辑前被编辑块的几何（kind/src_line/aux）——用于判定是否需要降级为结构编辑：
         // 代码/表格**内容行**的非换行键入块数/几何都变 → 走非结构路径（Patch + 局部
@@ -571,7 +711,16 @@ impl WyEditor {
             edit_line, edit_blk, prev_count, structural, old_cid, &removed, text,
         );
         // —— 内容派生（derived）的增量判定（详见 `update_derived_after_edit`）——
-        self.update_derived_after_edit(edit_line, &old_line, structural, text, &removed);
+        self.update_derived_after_edit(
+            edit_line,
+            &old_line,
+            start_col,
+            structural,
+            geo_same,
+            text,
+            &removed,
+            prev_count,
+        );
 
         self.caret = (r.start + inserted_len).min(self.len());
         self.sel_anchor = None;
@@ -584,10 +733,7 @@ impl WyEditor {
         // 输入/删除/粘贴 → 静止期常亮（blink 暂停，先亮住再继续闪）。
         self.caret_phase.kick();
         *self.rd.borrow_mut().frame.borrow_mut() = None;
-        {
-            let rd = self.rd.borrow_mut();
-            rd.content_gen.set(rd.content_gen.get().wrapping_add(1));
-        }
+        self.rd.borrow().invalidate_content();
         crate::prof::end("wy.replace_range", _t_rr);
         cx.emit(WyEvent::Changed);
         cx.notify();
@@ -824,22 +970,13 @@ impl WyEditor {
             .struct_line_delta
             .set(text.matches('\n').count() as i64 - removed.matches('\n').count() as i64);
         if structural {
-            {
-                let rd = self.rd.borrow_mut();
-                rd.struct_ver.set(rd.struct_ver.get().wrapping_add(1));
-            }
+            self.rd.borrow().invalidate_struct();
             *self.rd.borrow_mut().pending_patch_blocks.borrow_mut() = None;
             // 结构编辑：块行号/身份可能位移 → 数学位图钉随行号作废。
             self.clear_math_pins();
-            // 结构编辑：被替换/插入**行窗**内的 src_line 旧键会误套到同线新块（把旧
-            // 代码块的横向滚动/缩放残留到新块）→ 按窗清块视图态；窗外块内容未变保留。
-            self.clear_src_line_view_state(
-                edit_line,
-                removed
-                    .matches('\n')
-                    .count()
-                    .max(text.matches('\n').count()),
-            );
+            // 结构编辑：以 src_line 为键的视图态按编辑几何平移（上方保留、旧窗口丢弃、
+            // 下方随 line_delta 平移）——由 `update_derived_after_edit` 统一做（需
+            // start_col / old_line_len）。
             // fold_plan deltas 增量平移的编辑信息：被编辑块旧下标 + 块数净增。
             self.rd.borrow_mut().struct_blk_old.set(edit_blk);
             self.rd
@@ -891,13 +1028,17 @@ impl WyEditor {
     /// `$` 有无翻转）不再整篇重建（见 [`Self::maybe_patch_sig_changed_plain`]）。
     /// 子项 4：结构编辑纯插入且未新建命中折叠键标题 → 行号平移（含标题折叠体），
     /// **跨行删除/合并** 回退整篇重建。
+    #[allow(clippy::too_many_arguments)]
     fn update_derived_after_edit(
         &mut self,
         edit_line: usize,
         old_line: &str,
+        start_col: usize,
         structural: bool,
+        geo_same: bool,
         text: &str,
         removed: &str,
+        prev_count: usize,
     ) {
         {
             let rd = self.rd.borrow_mut();
@@ -920,13 +1061,14 @@ impl WyEditor {
             let line_delta =
                 (text.matches('\n').count() as i64) - (removed.matches('\n').count() as i64);
             let removed_nl = removed.matches('\n').count();
+            let inserted_nl = text.matches('\n').count();
+            // 以 src_line 为键的视图态（代码/表格/数学横向滚动、mermaid 缩放、数学自然宽）：
+            // 旧窗口丢弃 + 窗外随 line_delta 平移（上方保留），不把旧块状态误套同线新块。
+            self.shift_view_state_after_edit(edit_line, old_line.len(), start_col, removed, text);
             let (shift_ok, content_changed) =
                 self.shift_derived_after_edit(edit_line, line_delta, removed_nl);
             if !shift_ok {
-                {
-                    let rd = self.rd.borrow_mut();
-                    rd.regions_ver.set(rd.regions_ver.get().wrapping_add(1));
-                }
+                self.rd.borrow().invalidate_regions();
             } else if self.edit_window_creates_folded_heading(edit_line, text.matches('\n').count())
                 || self.edit_window_creates_region_marker(edit_line, text.matches('\n').count())
             {
@@ -937,10 +1079,7 @@ impl WyEditor {
                 // `edit_window_creates_region_marker`）。
                 // （Cut-1a：跨行删除/合并的边界语义已由 `shift_derived_after_edit` 的
                 // 显式区域边界判定承担——纯文本合并不再无谓整建。）
-                {
-                    let rd = self.rd.borrow_mut();
-                    rd.regions_ver.set(rd.regions_ver.get().wrapping_add(1));
-                }
+                self.rd.borrow().invalidate_regions();
             } else {
                 // 成功平移 / 局部重扫回填：region 结构不变、只是行号动 → 递增 `fp_sets`
                 // 缓存键的行号平移分量（集合命中旧行号即错）。局部重扫改动了区域
@@ -957,8 +1096,15 @@ impl WyEditor {
                 }
             }
             // B4：`block_regions` 增量更新（编辑线附近重算 + 其余平移），不再每键
-            // O(块数) 整表扫描（6MB/10 万块 debug ~5.9ms/键）。
-            self.update_block_regions_after_edit(edit_line, line_delta);
+            // O(块数) 整表扫描（6MB/10 万块 debug ~5.9ms/键）；块数剧变回退整表重建。
+            self.update_block_regions_after_edit(
+                edit_line,
+                line_delta,
+                removed_nl,
+                inserted_nl,
+                prev_count,
+                geo_same,
+            );
         } else {
             // 非结构性：代码/表格区域布局不变 → `block_regions` 复用，跳过
             // `rebuild_block_regions` 的 O(块数) 整表扫描（6MB/6 万块 debug ~2.3ms/键，
@@ -972,10 +1118,7 @@ impl WyEditor {
                 if self.maybe_patch_sig_changed_plain(edit_line, old_line, &new_line) {
                     // 本地已修补，`regions_ver` 不递增（derived Rc 跨键复用）。
                 } else {
-                    {
-                        let rd = self.rd.borrow_mut();
-                        rd.regions_ver.set(rd.regions_ver.get().wrapping_add(1));
-                    }
+                    self.rd.borrow().invalidate_regions();
                 }
             } else {
                 let _t_m = crate::prof::begin();
@@ -986,6 +1129,69 @@ impl WyEditor {
                 crate::prof::end("wy.rr.math", _t_m);
             }
         }
+    }
+
+    /// 结构编辑后的源行键视图态映射：
+    /// - 纯插入（`removed` 空）且 `start_col == 0`：旧 `edit_line` 及之后全部平移；
+    /// - 纯插入行尾（`start_col >= old_line_len`）：旧 `edit_line` 保留，其后平移；
+    /// - 纯插入行中：旧 `edit_line` 丢弃，其后平移；
+    /// - 删除/替换：旧 `edit_line` 丢弃；严格在 `edit_line..edit_line+removed_nl`
+    ///   内旧行丢弃；若 `removed` 以换行结尾，则旧 `edit_line+removed_nl`（区间末端
+    ///   下一行）未被触碰 → 随 `line_delta` 平移；否则该末行被改/合并 → 丢弃；
+    ///   更后的行一律平移 `line_delta`。
+    fn shift_view_state_after_edit(
+        &mut self,
+        edit_line: usize,
+        old_line_len: usize,
+        start_col: usize,
+        removed: &str,
+        text: &str,
+    ) {
+        let removed_nl = removed.matches('\n').count();
+        let inserted_nl = text.matches('\n').count();
+        let line_delta = inserted_nl as i64 - removed_nl as i64;
+        let shift = move |l: usize| -> usize { (l as i64 + line_delta).max(0) as usize };
+        let pure_insert = removed.is_empty();
+        let ends_with_nl = removed.ends_with('\n');
+        let old_end_line = edit_line.saturating_add(removed_nl);
+        self.remap_src_line_view_state_by(&|l: usize| -> Option<usize> {
+            if l < edit_line {
+                return Some(l);
+            }
+            if pure_insert {
+                if inserted_nl == 0 {
+                    // 同一行内插入：行首/行尾保留该行键；行中内容已改 → 丢弃该行。
+                    if l == edit_line && start_col > 0 && start_col < old_line_len {
+                        return None;
+                    }
+                    return Some(l);
+                }
+                if start_col == 0 {
+                    return Some(shift(l));
+                }
+                if l == edit_line {
+                    return if start_col >= old_line_len {
+                        Some(l)
+                    } else {
+                        None
+                    };
+                }
+                return Some(shift(l));
+            }
+            // 删除/替换：旧编辑行必被改。
+            if l == edit_line {
+                return None;
+            }
+            if removed_nl > 0 {
+                if l < old_end_line {
+                    return None;
+                }
+                if l == old_end_line && !ends_with_nl {
+                    return None;
+                }
+            }
+            Some(shift(l))
+        });
     }
 
     /// M5-B3-1 子项 3：非结构编辑、行签名变化，但可**精确判定**区域结构未变——
@@ -1076,6 +1282,9 @@ impl WyEditor {
         };
         if d2.math_regions[idx].source != new_source {
             d2.math_regions[idx].source = new_source;
+            // 数学块 source 变了 → 推进最小有效版本（只进 fold_plan 缓存键），使卡片
+            // 高度/整篇总高下一帧即按新公式重算（否则沿用旧缓存高度）。
+            self.rd.borrow().invalidate_math_source();
         }
     }
 
@@ -1180,10 +1389,7 @@ impl WyEditor {
             }
         }
         // 折叠态变化 → `fold_plan` 缓存失效（滚动/带移动间不重算，但折叠变必须重建）。
-        {
-            let rd = self.rd.borrow_mut();
-            rd.fold_ver.set(rd.fold_ver.get().wrapping_add(1));
-        }
+        self.rd.borrow().invalidate_fold();
         // M5-B3-1 子项 4：标题折叠体列表是 `fold_plan` sets 输入之一、按 `fold_ver`
         // 进缓存键——这里**就地**重扫进 `derived`（`regions_ver` 键不变 → 不整篇重建；
         // 折叠翻转本身稀有，允许一次 O(n) 全扫 + `text_shared`；逐键输入/Enter 不再触达）。
@@ -1295,6 +1501,7 @@ impl WyEditor {
         let removed = self.doc.slice_str(r.clone());
         let edit_line = self.row_col(r.start).0;
         let old_line = self.doc.line_str(edit_line);
+        let start_col = r.start.saturating_sub(self.line_start(edit_line));
         let prev_count = self.doc.block_count();
         let edit_blk = self.doc.block_index_for_line(edit_line);
         let prev_geo = self
@@ -1315,17 +1522,23 @@ impl WyEditor {
         self.invalidate_after_edit(
             edit_line, edit_blk, prev_count, structural, old_cid, &removed, text,
         );
-        self.update_derived_after_edit(edit_line, &old_line, structural, text, &removed);
+        self.update_derived_after_edit(
+            edit_line,
+            &old_line,
+            start_col,
+            structural,
+            geo_same,
+            text,
+            &removed,
+            prev_count,
+        );
         self.caret = target_caret.min(self.len());
         self.sel_anchor = None;
         self.marked = None;
         // 撤销/重做等净逆操作落地 → 静止期常亮。
         self.caret_phase.kick();
         *self.rd.borrow_mut().frame.borrow_mut() = None;
-        {
-            let rd = self.rd.borrow_mut();
-            rd.content_gen.set(rd.content_gen.get().wrapping_add(1));
-        }
+        self.rd.borrow().invalidate_content();
         crate::prof::end("wy.replace_range", _t_rr);
         cx.emit(WyEvent::Changed);
         cx.notify();
@@ -1683,8 +1896,12 @@ impl WyEditor {
             let seg_start = self.line_start(line) + lo;
             let seg_end = self.line_start(line) + hi;
             if self.caret < seg_end {
-                let n = self.doc.rope().ceil_char_boundary(self.caret + 1);
-                self.caret = n.min(seg_end).max(seg_start + 1);
+                // 先钳到段内（光标可能位于段前标记字节，如标题 `# ` 之后），再从该处
+                // 前进一个 UTF-8 字符：`ceil_char_boundary(base+1)` 保证落在字符边界
+                // （旧实现 `max(seg_start+1)` 会在段前光标/多字节首字符处落进字符中部）。
+                let base = self.caret.max(seg_start);
+                let n = self.doc.rope().ceil_char_boundary(base + 1);
+                self.caret = n.min(seg_end).max(seg_start);
             } else {
                 // 段尾 → 下一**可视**行段首（跳过围栏行）。
                 self.caret = self.next_segment_start(line);
@@ -1787,25 +2004,45 @@ impl WyEditor {
         }
     }
 
-    /// 光标行内“可视列”（段内渲染列）——上下保持列。
+    /// 光标行内“可视列”（段内**字符**列，非字节）——上下移动保持列。`col` 由
+    /// `row_col` 给出的是行内字节偏移，多字节字符（CJK）若按字节当列，上/下移动会
+    /// 跳列甚至落到字符中部；这里按段内前缀 `chars().count()` 折算真实字符列。
     fn visual_col(&self) -> usize {
-        let (line, col) = self.row_col(self.caret);
-        if let Some((lo, _)) = self.editable_segment(line) {
-            col.saturating_sub(lo)
+        let (line, _) = self.row_col(self.caret);
+        if let Some((lo, hi)) = self.editable_segment(line) {
+            let ls = self.line_start(line);
+            let seg_start = ls + lo;
+            let seg_end = ls + hi;
+            let caret = self.caret.max(seg_start).min(seg_end);
+            let byte_col = caret.saturating_sub(seg_start);
+            self.doc
+                .slice_str(seg_start..seg_start + byte_col)
+                .chars()
+                .count()
         } else {
             0
         }
     }
 
-    /// 目标行按“可视列”落位（限段）。
+    /// 目标行按“可视列”（字符列）落位（限段）：取第 `col` 个字符的字节边界；超过
+    /// 目标段字符数则落段尾（含末列，旧实现按字节截断且 `−1` 丢末列）。返回必为
+    /// UTF-8 字符边界。
     fn place_in_line(&self, line: usize, col: usize) -> usize {
         let ls = self.line_start(line);
         let le = self.line_end(line);
         if let Some((lo, hi)) = self.editable_segment(line) {
             let seg_start = ls + lo;
             let seg_end = ls + hi;
-            let cap = (seg_end.saturating_sub(seg_start + 1)).min(80);
-            (seg_start + col.min(cap)).min(seg_end).min(le)
+            let text = self.doc.slice_str(seg_start..seg_end);
+            if col == 0 {
+                return seg_start.min(le);
+            }
+            for (i, (off, _)) in text.char_indices().enumerate() {
+                if i == col {
+                    return (seg_start + off).min(seg_end).min(le);
+                }
+            }
+            seg_end.min(le)
         } else {
             le.max(ls)
         }

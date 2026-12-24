@@ -29,10 +29,11 @@ use gpui::{
     IntoElement, ParentElement, SharedString, StatefulInteractiveElement, Styled, StyledText,
     VisualContext, Window,
 };
+use shell_core::model::{ActiveTextSurface, WySurfaceRole};
 use shell_core::{MediaReader, SearchScopeTab};
 use shell_scan::{
     contains_ci, folder_scan_collect, highlight_ranges, scan_line_hits, FolderScanUpdate,
-    FolderSearchScan, SearchLineHit, SidebarSearchScan,
+    FolderSearchScan, SearchLineHit, SidebarSearchScan, SidebarSearchSurface,
 };
 use ui::icon::{Icon, IconName};
 use ui::input::Input;
@@ -731,9 +732,12 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
         cx.notify();
     }
 
-    /// 跳转到命中行并高亮命中词：源码编辑区 = 光标落行 + 选中命中区间（选中即高亮、
-    /// `reveal_caret` 滚动可见）；只读预览 / WYSIWYG / 统一组件 = `set_scroll_target` +
-    /// `highlight_search`（命中词临时高亮）。大文档后台打开尚未挂载（空缓冲）→ 跳过定位。
+    /// 跳转到命中行并高亮命中词：按 `active_text_surface` 分派——
+    /// - WyEditor（live2 / pending md_wy / 全屏或 EPUB 只读预览）：可见 Wy 面
+    ///   `set_scroll_target` + `highlight_search`（命中词临时高亮），不写隐藏源码选区；
+    /// - 源码编辑区（普通源码 / 分屏源码面）：光标落行 + 选中命中区间（选中即高亮、
+    ///   `reveal_caret` 滚动可见）；分屏可附带 `md_wy` 搜索高亮；
+    /// - 冻结 / 占位 / 媒体面：no-op。大文档后台打开尚未挂载（空缓冲）→ 跳过定位。
     fn jump_tab_to_hit(
         &mut self,
         ti: usize,
@@ -742,33 +746,48 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
         q_owned: &str,
         cx: &mut Context<Self>,
     ) {
-        let model = self.model.borrow();
-        let Some(tab) = model.tabs.get(ti) else {
-            return;
+        let (surface, split_md_wy) = {
+            let model = self.model.borrow();
+            let Some(tab) = model.tabs.get(ti) else {
+                return;
+            };
+            let surface = tab.active_text_surface(cx);
+            let split_md_wy = if matches!(&surface, ActiveTextSurface::SourceEditor { .. })
+                && tab.payload.preview_on
+                && !tab.payload.preview_fullscreen
+            {
+                tab.payload.md_wy.clone()
+            } else {
+                None
+            };
+            (surface, split_md_wy)
         };
-        if tab.payload.readonly_preview {
-            if let Some(wy) = tab.payload.md_wy.clone() {
-                wy.update(cx, |v, cx| {
+        match surface {
+            ActiveTextSurface::WyEditor(v) => {
+                v.entity.update(cx, |v, cx| {
                     v.set_scroll_target(li);
                     v.highlight_search(li, q_owned, cx);
                 });
             }
-            return;
-        }
-        if let Some(l2) = tab.live2.clone() {
-            l2.update(cx, |v, cx| v.highlight_search(li, q_owned, cx));
-        }
-        if let Some(wy) = tab.payload.md_wy.clone() {
-            wy.update(cx, |v, cx| v.highlight_search(li, q_owned, cx));
-        }
-        let ed = tab.payload.editor.clone();
-        ed.update(cx, |ed, cx| {
-            if ed.char_count() == 0 {
-                return; // 大文档后台打开尚未挂载 → 跳过定位（文件回到顶部，随后内容到达）
+            ActiveTextSurface::SourceEditor {
+                entity,
+                editable: true,
+                frozen: false,
+            } => {
+                if let Some(wy) = split_md_wy {
+                    wy.update(cx, |v, cx| v.highlight_search(li, q_owned, cx));
+                }
+                entity.update(cx, |ed, cx| {
+                    if ed.char_count() == 0 {
+                        return; // 大文档后台打开尚未挂载 → 跳过定位（文件回到顶部，随后内容到达）
+                    }
+                    ed.set_caret_to(ed.offset_for_line_col(li, 0));
+                    ed.set_selection_range(range, cx);
+                });
             }
-            ed.set_caret_to(ed.offset_for_line_col(li, 0));
-            ed.set_selection_range(range, cx);
-        });
+            // 冻结源码 / 只读源码 / 占位 / 媒体：no-op。
+            _ => {}
+        }
     }
 
     /// 文件名命中（跨所有打开文件）：相当于「打开文件」快速选择器，点击激活选项卡。
@@ -1126,13 +1145,54 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
     /// （memmem 快路径，零逐行分配）；非 ASCII 查询词回退 [`find_ci`] 字符级折叠扫描。
     /// 结果缓存在共享模型 `search_scan`，编辑/加载/切文档时宿主清空重扫。
     fn sidebar_search_scan(&mut self, q: &str, cx: &App) -> Rc<SidebarSearchScan> {
+        let active = self.model.borrow().active_tab;
+        // 可见内容面 + 内容代号（O(1) 取，不物化正文）：缓存键含 tab/query/surface/
+        // content_gen——live2 编辑、预览/只读面切换、源码编辑都会推进代号或换面 → 必失效。
+        let (surface, content_gen) = {
+            let model = self.model.borrow();
+            let Some(tab) = model.tabs.get(active) else {
+                return Rc::new(SidebarSearchScan {
+                    query: q.to_string(),
+                    tab: active,
+                    surface: SidebarSearchSurface::Source,
+                    content_gen: 0,
+                    file_tabs: Vec::new(),
+                    line_hits: Vec::new(),
+                });
+            };
+            match tab.active_text_surface(cx) {
+                ActiveTextSurface::WyEditor(v) => {
+                    let surface = match v.role {
+                        WySurfaceRole::Live => SidebarSearchSurface::WyLive,
+                        WySurfaceRole::PendingReadonly => SidebarSearchSurface::WyPendingReadonly,
+                        WySurfaceRole::PreviewReadonly => SidebarSearchSurface::WyPreviewReadonly,
+                    };
+                    (surface, v.entity.read(cx).content_gen())
+                }
+                ActiveTextSurface::SourceEditor { entity, .. } => {
+                    (SidebarSearchSurface::Source, entity.read(cx).version())
+                }
+                // 媒体保持旧口径（读源码编辑区版本；正文分支按 readonly_preview 取镜像）。
+                ActiveTextSurface::MediaReader => (
+                    SidebarSearchSurface::Source,
+                    tab.payload.editor.read(cx).version(),
+                ),
+                // pending/占位无可见正文：独立 Placeholder 面身份（不得与源码面同键——
+                // 占位期缓存的空结果在迁移回源码面时必须失效重扫）。
+                ActiveTextSurface::None => (SidebarSearchSurface::Placeholder, 0),
+            }
+        };
         // 先提纯 owned Rc 再 if-let（`search_scan` 在共享模型，if-let 掮获的 Ref
         // 临时会跨过 `borrow_mut` 判定，运行期双借 panic）。
         let scan = self.model.borrow().search_scan.clone();
         if let Some(s) = scan
-            && s.tab == self.model.borrow().active_tab && s.query == q {
-                return s;
-            }
+            && s.tab == active
+            && s.query == q
+            && s.surface == surface
+            && s.content_gen == content_gen
+        {
+            return s;
+        }
         self.model.borrow_mut().search_scan_count += 1;
 
         let mut file_tabs: Vec<usize> = Vec::new();
@@ -1152,30 +1212,64 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
                 file_tabs.push(ti);
             }
         }
-        // 行内容命中（仅当前活动文档；readonly 走 content 镜像，可编辑走编辑器 Rope
-        // 一次物化）。文件名已占的配额扣掉后，剩余额度交给行内容扫描（共用 CAP）。
+        // 行内容命中（仅当前活动文档，按可见面取内容源）：
+        // - WyEditor 可见面（live2 / pending md_wy / 全屏或 EPUB 预览 md_wy）：读最新
+        //   `WyEditor::text()`（已 LF 归一化）；
+        // - 源码面（普通源码 / 分屏源码面）：`editor.value()` 一次性物化后按 `&str` 扫；
+        // - 媒体保持旧口径；占位面无可见正文不扫。
         let remaining = config::limits::SEARCH_RESULT_CAP.saturating_sub(file_tabs.len());
-        if remaining > 0
-            && let Some(tab) = self.model.borrow().tabs.get(self.model.borrow().active_tab) {
-                if tab.payload.readonly_preview {
-                    // 只读预览：直接借内容镜像（零物化；打开时已 LF 归一化）。
-                    scan_line_hits(tab.payload.content.as_ref(), q, remaining, &mut line_hits);
-                } else {
-                    // 可编辑正文：`value()` 一次性物化（LF 归一化，与预测/命中一致）。
-                    // 相比逐行迭代 Rope（`iter_lines` 每行 `slice_line` O(log N)/行 →
-                    // 139k 行 debug 实测超 1.7s；`lines(LF)` 虽 O(N) 但 debug 全遍历
-                    // 仍 ~0.7s），物化 6.4MB ≈ 5ms、一次换取 O(N) 纯 `&str` 扫描——
-                    // 防抖后每次只付一次，远快于逐行 Rope 迭代。整篇只物化一次后
-                    // 借 `&str` 逐行扫（见 `scan_line_hits`：命中前零分配，唯一每行
-                    // 分配是命中片段的 `trim` 副本，≤ remaining 次）。
-                    let content = tab.payload.editor.read(cx).value();
-                    scan_line_hits(&content, q, remaining, &mut line_hits);
+        if remaining > 0 {
+            let model = self.model.borrow();
+            if let Some(tab) = model.tabs.get(active) {
+                match tab.active_text_surface(cx) {
+                    ActiveTextSurface::WyEditor(v) => {
+                        // 可见 Wy 正文（live2 最新文本 / pending 只读 md_wy / 预览 md_wy）。
+                        // `text()` 为 SharedString 共享视图，扫描期间只借 `&str` 逐行扫。
+                        let text = v.entity.read(cx).text();
+                        scan_line_hits(text.as_ref(), q, remaining, &mut line_hits);
+                    }
+                    ActiveTextSurface::SourceEditor { entity, .. } => {
+                        if tab.payload.readonly_preview {
+                            // EPUB 初装回退源码面：仍借只读内容镜像（打开时已 LF 归一化）。
+                            scan_line_hits(
+                                tab.payload.content.as_ref(),
+                                q,
+                                remaining,
+                                &mut line_hits,
+                            );
+                        } else {
+                            // 可编辑正文 / 分屏源码面：`value()` 一次性物化（LF 归一化，
+                            // 与预测/命中一致）。物化 6.4MB ≈ 5ms、一次换取 O(N) 纯
+                            // `&str` 扫描（远快于逐行 Rope 迭代），防抖后每次只付一次。
+                            let content = entity.read(cx).value();
+                            scan_line_hits(&content, q, remaining, &mut line_hits);
+                        }
+                    }
+                    ActiveTextSurface::MediaReader => {
+                        // 媒体保持旧口径：readonly 走内容镜像，否则走编辑器 Rope。
+                        if tab.payload.readonly_preview {
+                            scan_line_hits(
+                                tab.payload.content.as_ref(),
+                                q,
+                                remaining,
+                                &mut line_hits,
+                            );
+                        } else {
+                            let content = tab.payload.editor.read(cx).value();
+                            scan_line_hits(&content, q, remaining, &mut line_hits);
+                        }
+                    }
+                    // pending 占位面（live2/md_wy 均未就绪）：无可见正文，不扫描隐藏源码。
+                    ActiveTextSurface::None => {}
                 }
             }
+        }
 
         let scan = std::rc::Rc::new(SidebarSearchScan {
             query: q.to_string(),
-            tab: self.model.borrow().active_tab,
+            tab: active,
+            surface,
+            content_gen,
             file_tabs,
             line_hits,
         });

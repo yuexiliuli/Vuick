@@ -209,9 +209,9 @@ impl WyEditor {
             .unwrap_or(px(800.));
         let band = self.shape_band().unwrap_or((0., 5000.));
         self.rd.borrow_mut().theme.set_font_size(new_fs);
+        self.invalidate_theme_dependent_layout();
         *self.rd.borrow_mut().block_layout.borrow_mut() = None;
-        self.rd.borrow_mut().shape_rows.borrow_mut().clear();
-        self.rd.borrow_mut().notdef_retry.borrow_mut().clear();
+        self.rd.borrow().invalidate_shaping_caches();
         // 3) 渲染期重建窗口化帧 → 拿到新布局的精确块 top/height。
         let frame = element::build_frame(&*self, window, width, band);
         // 4) 锚点块在新布局里的精确位置 = 恢复目标（元素局部 y）。
@@ -562,6 +562,70 @@ impl WyEditor {
     /// `math_pins`/`notdef_retry` 已在编辑管道同期清理（见 `invalidate_after_edit`）；
     /// `folded_headings` 按**文本键**存、不随行号错位（改标题文本键自然失效，折叠体
     /// 由 derived 平移/重建）→ 无需清理（结构编辑失效机理对照）。
+    /// 结构编辑后按源行映射重排以 `src_line` 为键的 5 类视图态（三段横向滚动含拖拽
+    /// 槽、数学自然宽、mermaid 缩放）：`None` 丢弃该旧键，`Some(new_line)` 搬迁/保留。
+    /// 映射由编辑几何给出（见 `edit.rs::shift_view_state_after_edit`）；mermaid 键集
+    /// 变化时递增缩放代，确保依赖 `mermaid_zoom_gen` 的布局代/帧缓存同步失效。
+    pub(crate) fn remap_src_line_view_state_by(&mut self, map: &dyn Fn(usize) -> Option<usize>) {
+        {
+            let rd = self.rd.borrow();
+            rd.h_scroll.remap_src_lines(map);
+            {
+                let mut w = rd.math_natural_w.borrow_mut();
+                let old = std::mem::take(&mut *w);
+                for (l, v) in old {
+                    if let Some(nl) = map(l) {
+                        w.insert(nl, v);
+                    }
+                }
+            }
+            {
+                let mut z = rd.mermaid_zoom.borrow_mut();
+                if !z.is_empty() {
+                    let old = std::mem::take(&mut *z);
+                    let mut changed = false;
+                    for (l, v) in old {
+                        match map(l) {
+                            Some(nl) => {
+                                if nl != l {
+                                    changed = true;
+                                }
+                                z.insert(nl, v);
+                            }
+                            None => changed = true,
+                        }
+                    }
+                    if changed {
+                        rd.mermaid_zoom_gen
+                            .set(rd.mermaid_zoom_gen.get().wrapping_add(1));
+                    }
+                }
+            }
+        }
+        // 焦点 mermaid 卡同样以 src_line 为键：按同一映射平移，并校验新行仍是 mermaid
+        // 围栏块（块被改成别的类型/删除 → 清焦点，避免缩错卡）。
+        if let Some(old) = self.focused_mermaid {
+            self.focused_mermaid = map(old).filter(|&nl| self.is_mermaid_fence_line(nl));
+        }
+    }
+
+    /// `line` 是否为 mermaid 围栏块的开围栏行（块元数据 Code 且块首行就是 `line`）。
+    fn is_mermaid_fence_line(&self, line: usize) -> bool {
+        if line >= self.doc.line_starts().len() {
+            return false;
+        }
+        let bi = self.doc.block_index_for_line(line);
+        let Some(m) = self.doc.block_meta(bi) else {
+            return false;
+        };
+        m.kind == crate::markdown::parse::RowKind::Code
+            && m.src_line as usize == line
+            && self.doc.line_str(line).trim_start().starts_with("```mermaid")
+    }
+
+    /// 仅测试用：零平移的窗口清理旧入口（生产结构编辑已改用
+    /// [`Self::remap_src_line_view_state_by`] 按行映射平移）。
+    #[cfg(test)]
     pub(crate) fn clear_src_line_view_state(&self, edit_line: usize, max_nl: usize) {
         // P3 / Slice C：三段横向滚动（code/table/math）窗口 retain 收进
         // `HScrollState::retain_src_line_window`（窗口语义与次序不变）；`math_natural_w` /
@@ -707,6 +771,17 @@ impl WyEditor {
     pub(crate) fn block_layout_epoch(&self) -> Option<u64> {
         self.rd.borrow().block_layout.borrow().as_ref().map(|(e, _)| *e)
     }
+    /// （仅测试）当前缓存折叠计划的 `(key, marker_key)`（主题/字号失效断言用）。
+    #[cfg(test)]
+    pub(crate) fn fold_plan_cached_keys(&self) -> Option<(u64, u64)> {
+        self.rd
+            .borrow()
+            .fold_plan
+            .borrow()
+            .as_ref()
+            .map(|(k, m, _)| (*k, *m))
+    }
+
     /// （仅测试）第 `i` 块的基础布局高（不含动态增量）——断言稀疏覆写后的带外/带内
     /// 图片块高（Frame::block_height 只对完整帧，这里读编辑器基表本体）。
     #[cfg(test)]

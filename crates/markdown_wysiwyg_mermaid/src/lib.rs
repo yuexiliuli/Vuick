@@ -31,14 +31,17 @@ mod parse;
 // `paint_mermaid_layout` 供 element paint，parse 三入口供 shape 期判定与 host 测试；
 // `arrow_base` 与 `ARROW_LEN_PX` 被 host element 测试复算箭头基部共用。
 pub use layout::{
-    mm_layout, scale_mm_layout, mermaid_card_height, arrow_base, MmSeqActivation, MmSeqColumn,
-    MmSeqLayout,
+    mm_layout, mm_layout_from_parsed, scale_mm_layout, mermaid_card_height,
+    mermaid_card_height_parsed, arrow_base, MmSeqActivation, MmSeqColumn, MmSeqLayout,
 };
 pub(crate) use layout::SEQ_NOTE_H;
 #[cfg(test)]
 pub(crate) use layout::accent_idx_for;
 pub use paint::paint_mermaid_layout;
-pub use parse::{diagram_kind, mermaid_graph, mermaid_seq, MmDiagramKind};
+pub use parse::{
+    diagram_kind, mermaid_graph, mermaid_seq, parse_call_count, parse_mermaid,
+    reset_parse_call_count, MermaidParsed, MmDiagramKind,
+};
 
 use gpui::{Font, Hsla, Pixels, px};
 use std::collections::HashMap;
@@ -205,7 +208,16 @@ pub struct MmGraph {
 
 impl MmGraph {
     pub(crate) fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.edges.is_empty()
+        self.nodes.is_empty()
+            && self.edges.is_empty()
+            && self.subgraphs.is_empty()
+            && self.styles.is_empty()
+    }
+
+    /// 是否存在可布局/绘制的节点或边（仅空 subgraph / classDef/style 指令 → false）：
+    /// 布局与卡高按空图处理（保留最小空图高度，空图 hint 不越出卡高）。
+    pub(crate) fn has_drawable_content(&self) -> bool {
+        !self.nodes.is_empty() || !self.edges.is_empty()
     }
 }
 

@@ -28,6 +28,8 @@ impl WyEditor {
         markdown_wysiwyg_engine::frame::set_image_size(&self.rd, &self.doc, src, size);
     }
 
+    /// 图片尺寸代数；保留旧读口供测试/诊断。
+    #[allow(dead_code)]
     pub(crate) fn images_gen(&self) -> u64 {
         self.rd.borrow().images_gen.get()
     }

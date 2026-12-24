@@ -169,7 +169,11 @@ pub struct Frame {
     pub base: std::rc::Rc<std::cell::RefCell<BlockLayout>>,
     /// 本帧动态高度覆盖：`(块下标, 相对基础高的增量)`，按下标升序。
     /// 折叠 body → −base（0 高）；数学卡片 → 卡高−base。滚动期间内容代不变即恒定。
-    pub deltas: std::rc::Rc<[(usize, f32)]>,
+    /// 与 `delta_pref` 成对维护（私有 + 构造器，外部无法构造失配对）。
+    deltas: std::rc::Rc<[(usize, f32)]>,
+    /// `deltas` 的前缀和表：`delta_pref[p]` = 前 p 项增量之和（长 = `deltas.len()+1`）。
+    /// 构建帧时与 `deltas` 同一次算好；`block_top`/`src_line_top`/命中兜底查询 O(log d)。
+    delta_pref: std::rc::Rc<[f32]>,
     pub total: Pixels,
     /// 本帧可视带（元素局部 y）；帧缓存键之一。
     pub band: (f32, f32),
@@ -186,15 +190,100 @@ pub struct Frame {
 }
 
 impl Frame {
-    /// `i` 左侧动态增量之和（按升序 `(块下标,增量)` 稀疏表二分）。
+    /// 帧缓存代四元组（与统一 [`crate::cache::RenderEpoch::frame_gens`] 同口径）。
+    pub fn frame_gens(&self) -> (u64, u64, u64, u64) {
+        (self.rgen, self.igen, self.mgen, self.zgen)
+    }
+
+    /// 本帧是否对应当前渲染代快照（四元组全等）。
+    pub fn matches_epoch(&self, epoch: &crate::cache::RenderEpoch) -> bool {
+        self.frame_gens() == epoch.frame_gens()
+    }
+}
+
+impl Frame {
+    /// 构造帧（`deltas` 与 `delta_pref` 必须成对：长度 = deltas+1 且末项等于总和）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        padding: Pixels,
+        line_h: Pixels,
+        rows: Vec<ShapedRow>,
+        base: std::rc::Rc<std::cell::RefCell<BlockLayout>>,
+        deltas: std::rc::Rc<[(usize, f32)]>,
+        delta_pref: std::rc::Rc<[f32]>,
+        total: Pixels,
+        band: (f32, f32),
+        width: Pixels,
+        rgen: u64,
+        igen: u64,
+        mgen: u64,
+        zgen: u64,
+    ) -> Self {
+        debug_assert_eq!(
+            delta_pref.len(),
+            deltas.len() + 1,
+            "Frame: delta_pref 长度必须 = deltas.len()+1"
+        );
+        debug_assert!(
+            (delta_pref.last().copied().unwrap_or(0.)
+                - deltas.iter().map(|&(_, d)| d).sum::<f32>())
+            .abs()
+                < 0.01,
+            "Frame: delta_pref 末项必须等于 deltas 总和"
+        );
+        Self {
+            padding,
+            line_h,
+            rows,
+            base,
+            deltas,
+            delta_pref,
+            total,
+            band,
+            width,
+            rgen,
+            igen,
+            mgen,
+            zgen,
+        }
+    }
+
+    /// 由有序 deltas 现算前缀和表构造帧（测试/空帧用；生产复用 `FoldPlan.delta_pref`）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_deltas(
+        padding: Pixels,
+        line_h: Pixels,
+        rows: Vec<ShapedRow>,
+        base: std::rc::Rc<std::cell::RefCell<BlockLayout>>,
+        deltas: std::rc::Rc<[(usize, f32)]>,
+        total: Pixels,
+        band: (f32, f32),
+        width: Pixels,
+        rgen: u64,
+        igen: u64,
+        mgen: u64,
+        zgen: u64,
+    ) -> Self {
+        let delta_pref = build_delta_pref(&deltas);
+        Self::new(
+            padding, line_h, rows, base, deltas, delta_pref, total, band, width, rgen, igen, mgen,
+            zgen,
+        )
+    }
+
+    /// `i` 左侧动态增量之和（按升序 `(块下标,增量)` 稀疏表二分 + 前缀和 O(1)）。
     fn delta_prefix(&self, i: usize) -> f32 {
         let d = &self.deltas;
+        debug_assert_eq!(self.delta_pref.len(), d.len() + 1, "前缀和表须与增量表对齐");
         let k = d.partition_point(|&(ix, _)| ix < i);
-        d[..k].iter().map(|&(_, v)| v).sum()
+        self.delta_pref[k]
     }
-    /// 下标恰为 `i` 的动态增量（无则 0）。
+    /// 下标恰为 `i` 的动态增量（有序表二分；无则 0）。
     fn delta_at(&self, i: usize) -> f32 {
-        self.deltas.iter().find(|(ix, _)| *ix == i).map(|&(_, v)| v).unwrap_or(0.)
+        match self.deltas.binary_search_by_key(&i, |&(ix, _)| ix) {
+            Ok(pos) => self.deltas[pos].1,
+            Err(_) => 0.,
+        }
     }
     /// 全篇块总数。（供测试；生产用 `base.n()`。）
     #[allow(dead_code)]
@@ -709,10 +798,12 @@ pub struct ShapedRow {
     /// （仅多源码行可编辑块，当前为代码块）每源码行在其整块渲染文本
     /// （代码行以 `\n` 连接）中的**起始渲染字节偏移**；长度 = 源码行数。
     /// 空 = 普通单源码行文本块（段落等折行仍只映射一行，用 `byte_map` 全宽映射）。
-    pub multi_offsets: Vec<usize>,
+    /// **`Rc`**：行缓存命中时帧行只浅克隆，避免整行深拷贝重数据。
+    pub multi_offsets: std::rc::Rc<Vec<usize>>,
     /// （仅文本行；已按 [`markdown::layout::expand_bg_over_whitespace`] 扩展空白）行内代码
     /// （反引号）在渲染文本中的字节区间——paint 前自绘圆角 pill 底。空 = 无行内代码。
-    pub code_ranges: Vec<Range<usize>>,
+    /// **`Rc`**：与行缓存共享（命中零深拷贝）。
+    pub code_ranges: std::rc::Rc<Vec<Range<usize>>>,
     /// 该行实际行高（正文=para_line、标题=heading_line、代码=code_line 等）。
     pub lh: Pixels,
     /// 文本在内容区内的**额外左缩进**（padding 之外；引述=边条+内衬）。编辑可点行
@@ -720,8 +811,8 @@ pub struct ShapedRow {
     pub x_off: Pixels,
     /// 行对齐（EPUB `%%ALIGN:X%%` / Heading 居中）的**逐可视行**水平移量（px；
     /// 与 `wrapped[i]` 对齐，`i` 超出取 0）：平日在内容盒内按此行宽右/中推。空 =
-    /// 无对齐（普通行，恒左对齐，行为与改造前逐位一致）。
-    pub align_offsets: Vec<Pixels>,
+    /// 无对齐（普通行，恒左对齐，行为与改造前逐位一致）。**`Rc`**：命中共享。
+    pub align_offsets: std::rc::Rc<Vec<Pixels>>,
     pub height: Pixels,
     pub top: Pixels,
     /// 块语义（paint 按类型分派：代码面板/表格网格/图片）。
@@ -729,16 +820,20 @@ pub struct ShapedRow {
     /// 是否属引用区（`>` 前缀行；含 kind==Quote 与引号内结构行）。paint 据此画
     /// 引号灰底带 + 左指示条（2026-11-13）。
     pub quoted: bool,
-    /// Table 块的网格数据（带外块为 None）。
-    pub table: Option<ShapedTable>,
+    /// Table 块的网格数据（带外块为 None）。**`Rc`**：缓存命中浅克隆共享，
+    /// `(*rc).clone()` 不再深拷贝 `widths`/`rows_texts`。
+    pub table: Option<std::rc::Rc<ShapedTable>>,
     /// Table 块的单元格编辑排版（带外块为 None；表格可编辑靠它，`byte_map` 仍空）。
-    pub table_edit: Option<TableCellsLayout>,
-    /// Image 块的显示数据（带外块 / 加载失败仍 Some 显示 alt）。
-    pub image: Option<ShapedImage>,
+    /// **`Rc`**：`TableCellsLayout`（含逐格 `ShapedLine`）命中零拷贝共享。
+    pub table_edit: Option<std::rc::Rc<TableCellsLayout>>,
+    /// Image 块的显示数据（带外块 / 加载失败仍 Some 显示 alt）。**`Rc`**：共享。
+    pub image: Option<std::rc::Rc<ShapedImage>>,
     /// mermaid 卡片的已排布局（卡片相对坐标；shape 期算好，paint 直接画，免每帧重排）。
     pub mm: Option<std::rc::Rc<MmLayout>>,
     /// 每行的增强装饰/内嵌数据（列表 gutter、链接、行内数学/图片、块级卡片）。
-    pub extra: RowExtra,
+    /// **`Rc`**：含多组 Vec（links/note_markers/inline_maths/inline_images），
+    /// 缓存命中浅克隆共享（构造期 `Rc::make_mut` 修改）。
+    pub extra: std::rc::Rc<RowExtra>,
 }
 
 /// 整行整形结果是否含 `.notdef`（扫描全部折行布局的 glyph id=0）。命中缓存的行与
@@ -750,7 +845,102 @@ pub fn shaped_row_has_notdef(row: &ShapedRow) -> bool {
     if !row.has_non_ascii {
         return false;
     }
-    row.wrapped
+    if row
+        .wrapped
         .iter()
         .any(|wl| layout_has_notdef(&wl.unwrapped_layout))
+    {
+        return true;
+    }
+    row.table_edit.as_ref().is_some_and(|te| {
+        te.rows.iter().any(|rr| {
+            rr.cells
+                .iter()
+                .any(|c| layout_has_notdef(&c.line))
+        })
+    })
+}
+
+#[cfg(test)]
+mod frame_delta_tests {
+    use super::*;
+
+    #[test]
+    fn frame_delta_prefix_matches_linear_and_invariants_hold() {
+        let n = 10_000usize;
+        let base = std::rc::Rc::new(std::cell::RefCell::new(BlockLayout::new(
+            vec![10.; n],
+            (0..n as u32).collect(),
+        )));
+        let mut deltas: Vec<(usize, f32)> = Vec::new();
+        for i in (0..n).step_by(2) {
+            deltas.push((i, if i % 4 == 0 { -4. } else { 6. }));
+        }
+        let frame = Frame::from_deltas(
+            gpui::px(12.),
+            gpui::px(20.),
+            Vec::new(),
+            base.clone(),
+            deltas.clone().into_boxed_slice().into(),
+            gpui::px(10. * n as f32),
+            (0., 1000.),
+            gpui::px(600.),
+            0,
+            0,
+            0,
+            0,
+        );
+        // 结构断言优先：前缀和表与 deltas 严格同步（长度 + 每项累加）+ 二分/前缀查询
+        // 与线性参考一致；不依赖墙钟（避免 CI 抖动误报）。
+        assert_eq!(
+            frame.delta_pref.len(),
+            frame.deltas.len() + 1,
+            "delta_pref 与 deltas 必须成对同步"
+        );
+        let mut running = 0f32;
+        assert_eq!(frame.delta_pref[0], 0.);
+        for (i, &(_, d)) in frame.deltas.iter().enumerate() {
+            running += d;
+            assert!(
+                (frame.delta_pref[i + 1] - running).abs() < 0.01,
+                "delta_pref[{}] 应为前 {} 项前缀和 {}，实得 {}",
+                i + 1,
+                i + 1,
+                running,
+                frame.delta_pref[i + 1]
+            );
+        }
+        let base_tops: Vec<f32> = {
+            let b = base.borrow();
+            (0..n).map(|i| b.top(i)).collect()
+        };
+        let mut linear = 0f32;
+        let mut di = 0usize;
+        for i in 0..n {
+            while di < deltas.len() && deltas[di].0 < i {
+                linear += deltas[di].1;
+                di += 1;
+            }
+            assert!(
+                (frame.block_top(i) - (base_tops[i] + linear)).abs() < 0.01,
+                "block_top({i}) 前缀和与线性累加不一致"
+            );
+            let at = if i % 2 == 0 {
+                if i % 4 == 0 { -4. } else { 6. }
+            } else {
+                0.
+            };
+            assert!(
+                (frame.block_height(i) - (10. + at)).abs() < 0.01,
+                "block_height({i}) 应 = 基础高 + delta（二分查找）"
+            );
+        }
+        // 边界：0 块 / n 块 top 与 delta 总和闭合。
+        assert_eq!(frame.block_top(0), 0.);
+        let full_sum: f32 = deltas.iter().map(|&(_, d)| d).sum();
+        assert!(
+            (frame.block_top(n) - (base.borrow().total() + full_sum)).abs() < 0.01,
+            "block_top(n) 应等于基础总高 + 全部 delta 之和"
+        );
+    }
 }

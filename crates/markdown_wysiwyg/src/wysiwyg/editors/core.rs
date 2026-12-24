@@ -107,16 +107,22 @@ impl WyEditor {
         }
     }
 
+    /// 主题/字号变化的公共失效：推进 `theme_gen`（进 `height_epoch` / `fold_plan`
+    /// 缓存键）并清 `fold_plan`（折叠体/数学卡高度随字体重算，旧计划 deltas 失效）。
+    pub(crate) fn invalidate_theme_dependent_layout(&self) {
+        self.rd.borrow().invalidate_theme();
+    }
+
     /// 覆盖主题。
     pub fn set_theme(&mut self, theme: WyTheme) {
         self.rd.borrow_mut().theme = theme;
+        self.invalidate_theme_dependent_layout();
         *self.rd.borrow_mut().frame.borrow_mut() = None;
         // 基础布局存的是 px 真值，主题/字号变化量纲改变 → 代置失效位（否则带外沿用
         // 旧字号的固定 px 高，行高与带内新字号不一致，滚动跳变）。
         *self.rd.borrow_mut().block_layout.borrow_mut() = None;
-        // 整形行内容同样依赖主题（字号/颜色/字体）→ 整体清空。
-        self.rd.borrow_mut().shape_rows.borrow_mut().clear();
-        self.rd.borrow_mut().notdef_retry.borrow_mut().clear();
+        // 整形行内容同样依赖主题（字号/颜色/字体）→ 整体清空（含字形/notdef 缓存）。
+        self.rd.borrow().invalidate_shaping_caches();
     }
 
     /// 显式设置字号（应用把全局字号同步进来；变更新帧缓存）。不读窗口 text_style，
@@ -131,12 +137,12 @@ impl WyEditor {
         // 对齐 view/editor。
         self.capture_zoom_anchor();
         self.rd.borrow_mut().theme.set_font_size(size);
+        self.invalidate_theme_dependent_layout();
         *self.rd.borrow_mut().frame.borrow_mut() = None;
         // 同 `set_theme`：字号变 → 基础布局（px）失效。
         *self.rd.borrow_mut().block_layout.borrow_mut() = None;
         // 字号变 → 行整形（宽/高）也失效。
-        self.rd.borrow_mut().shape_rows.borrow_mut().clear();
-        self.rd.borrow_mut().notdef_retry.borrow_mut().clear();
+        self.rd.borrow().invalidate_shaping_caches();
     }
 
     /// 从全局主题**重建整份调色主题**（应用「切换黑白主题」后调用）：WyTheme 在
@@ -213,7 +219,7 @@ impl WyEditor {
         }
         self.epub = on;
         *self.rd.borrow_mut().frame.borrow_mut() = None;
-        self.rd.borrow_mut().shape_rows.borrow_mut().clear();
+        self.rd.borrow().invalidate_shaping_caches();
     }
 
     /// 当前是否 EPUB 阅读模式（只读 EPUB 宿主）。
@@ -253,12 +259,11 @@ impl WyEditor {
     ) {
         self.memory_images = images;
         self.rd.borrow_mut().image_sizes.borrow_mut().clear();
-        { let rd = self.rd.borrow_mut(); rd.images_gen.set(rd.images_gen.get().wrapping_add(1)); }
+        self.rd.borrow().invalidate_images();
         // 内存图尺寸全量作废 → 基础布局里图片块高全部失效：强制整篇重建。
         *self.rd.borrow_mut().block_layout.borrow_mut() = None;
         *self.rd.borrow_mut().frame.borrow_mut() = None;
-        self.rd.borrow_mut().shape_rows.borrow_mut().clear();
-        self.rd.borrow_mut().notdef_retry.borrow_mut().clear();
+        self.rd.borrow().invalidate_shaping_caches();
         self.rd.borrow_mut().pending_image_srcs.borrow_mut().clear();
     }
 
@@ -329,6 +334,13 @@ impl WyEditor {
     /// 聚焦句柄（元素命中/宿主聚焦用）。
     pub(crate) fn focus_handle(&self) -> FocusHandle {
         self.focus.clone()
+    }
+
+    /// 当前是否有编辑卡内嵌输入区持有焦点（图片卡链接/文本框或数学卡内嵌编辑器）。
+    /// app 层菜单/根 `PasteNormalized` 路由到可见 `WyEditor` 后据此判断：本次粘贴若
+    /// 落在卡片输入框内，焦点必须留在卡片，不得抢回文档主焦点。
+    pub fn edit_card_focused(&self, window: &mut Window, cx: &gpui::App) -> bool {
+        self.image_edit_input_focused(window, cx) || self.math_edit_focused(window, cx)
     }
 
     /// 覆盖源并重建文档模型（load 路径：一次性 O(n)）。rope COW 为唯一源，不再旁挂
@@ -444,6 +456,20 @@ impl WyEditor {
             log.clear();
         }
         self.focused_mermaid = None;
+        // 换源：所有以旧文档 src_line 为键的视图态（三段横向滚动含拖拽槽、数学自然宽、
+        // mermaid 逐块缩放）整批清空——同 line 的新代码/表格/数学块不得继承旧状态。
+        // mermaid 缩放表非空时推进缩放代，使依赖 zgen 的布局代/帧缓存同步失效。
+        {
+            let rd = self.rd.borrow();
+            rd.h_scroll.clear_all();
+            rd.math_natural_w.borrow_mut().clear();
+            let mut zoom = rd.mermaid_zoom.borrow_mut();
+            if !zoom.is_empty() {
+                zoom.clear();
+                rd.mermaid_zoom_gen
+                    .set(rd.mermaid_zoom_gen.get().wrapping_add(1));
+            }
+        }
         // 换源：图片编辑卡片/悬浮态/选中态随行号失效 → 关闭（含行内图）。
         self.image_edit = None;
         self.image_edit_anchor.clear();
@@ -458,7 +484,7 @@ impl WyEditor {
         self.math_edit_drag.set(None);
         self.math_edit_delta.set(point(px(0.), px(0.)));
         *self.rd.borrow_mut().frame.borrow_mut() = None;
-        { let rd = self.rd.borrow_mut(); rd.content_gen.set(rd.content_gen.get().wrapping_add(1)); }
+        self.rd.borrow().invalidate_content();
         self.rd.borrow_mut().math_dollar_cnt.set(r.math_dollar_cnt);
         self.rd.borrow_mut().alert_marker_cnt.set(r.alert_marker_cnt);
         self.rd.borrow_mut().struct_ver.set(0);
@@ -511,9 +537,8 @@ impl WyEditor {
         self.image_cache_dirty.set(true);
         // 全新内容：派生/数学清单/基础布局全量失效（新代 → 下帧全篇重建）。
         *self.rd.borrow_mut().block_layout.borrow_mut() = None;
-        self.rd.borrow_mut().shape_rows.borrow_mut().clear();
-        self.rd.borrow_mut().notdef_retry.borrow_mut().clear();
-        { let rd = self.rd.borrow_mut(); rd.regions_ver.set(rd.regions_ver.get().wrapping_add(1)); }
+        self.rd.borrow().invalidate_shaping_caches();
+        self.rd.borrow().invalidate_regions();
         self.rd.borrow_mut().regions_shift_ver.set(0);
         *self.rd.borrow_mut().fp_sets.borrow_mut() = None;
         *self.rd.borrow_mut().pending_patch_blocks.borrow_mut() = None;
@@ -620,10 +645,9 @@ impl WyEditor {
         // 基准目录变化 → 重新解析图片尺寸（此前按旧基准解析的作废；真实尺寸由图片行
         // 首次进带惰性重读，见 `lazy_ensure_image_size`）。
         self.rd.borrow_mut().image_sizes.borrow_mut().clear();
-        { let rd = self.rd.borrow_mut(); rd.images_gen.set(rd.images_gen.get().wrapping_add(1)); }
+        self.rd.borrow().invalidate_images();
         *self.rd.borrow_mut().frame.borrow_mut() = None;
-        self.rd.borrow_mut().shape_rows.borrow_mut().clear();
-        self.rd.borrow_mut().notdef_retry.borrow_mut().clear();
+        self.rd.borrow().invalidate_shaping_caches();
         // 图片尺寸全量作废 → 基础布局里图片块高全部失效：强制整篇重建（pass1 按占位高
         // 重估，图片高变更走 `pending_image_srcs` 稀疏覆写，这里必须整体作废进代重建）。
         // 并清掉残留覆写收录，防旧 src 在本目录下误打。
@@ -880,7 +904,7 @@ impl WyEditor {
     }
 
     /// 全选。
-    pub(crate) fn select_all(&mut self) {
+    pub fn select_all(&mut self) {
         self.sel_anchor = Some(0);
         self.caret = self.len();
         self.caret_phase.kick();
@@ -1138,12 +1162,12 @@ impl WyEditor {
     }
 
     /// 复制：写入平台剪贴板（由 `on_action(Copy)` 装配）。
-    pub(crate) fn copy(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+    pub fn copy(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         cx.write_to_clipboard(gpui::ClipboardItem::new_string(self.selected_text()));
     }
 
     /// 剪切：复制 + 删除选区。
-    pub(crate) fn cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn cut(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editable {
             return;
         }
@@ -1153,30 +1177,52 @@ impl WyEditor {
         self.replace_range(range, "", cx);
     }
 
-    /// 粘贴：用剪贴板文本替换选区（若为空则插入光标处）。
-    /// 数学编辑卡内嵌编辑器聚焦时（`paste_into_focused_math_edit`）先把剪贴板路由给它
-    /// ——否则焦点在卡片上按 Ctrl+V 会把内容误粘到文档正文（P10 实测）。
-    /// 图片编辑卡（链接/文本输入框）聚焦时同理先路由到卡片输入框（`paste_into_focused_image_edit`）。
-    pub(crate) fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// 粘贴文本：归一化换行后用 `text` 替换选区（若为空则插入光标处），返回是否实际消费。
+    /// 复用 `paste` 的分发顺序：只读（不可编辑）直接拒绝；先图片编辑卡输入框（链接/文本），
+    /// 再数学编辑卡内嵌编辑器，最后才是文档选区替换/插入。供 shell / 菜单直接调用，不读剪贴板。
+    pub fn paste_text(
+        &mut self,
+        window: &mut Window,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.editable {
+            return false;
+        }
+        crate::prof::op_start("paste");
+        let normalized: std::borrow::Cow<'_, str> = if text.contains('\r') {
+            std::borrow::Cow::Owned(text.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(text)
+        };
+        let text = normalized.as_ref();
+        if self.paste_into_focused_image_edit(window, text, cx) {
+            return true;
+        }
+        if self.paste_into_focused_math_edit(window, text, cx) {
+            return true;
+        }
+        let range = self.selection().unwrap_or(self.caret..self.caret);
+        if text.is_empty() && range.start == range.end {
+            return false;
+        }
+        self.replace_range(range, text, cx);
+        true
+    }
+
+    /// 粘贴：读取平台剪贴板 → 归一化换行 → `paste_text`（保留卡片路由与只读门控）。
+    /// 数学编辑卡内嵌编辑器聚焦时先把剪贴板路由给它（否则焦点在卡片上按 Ctrl+V 会把内容
+    /// 误粘到文档正文，P10 实测）；图片编辑卡（链接/文本输入框）聚焦时同理先路由到卡片。
+    pub fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.editable {
             return;
         }
-        crate::prof::op_start("paste");
         let text = cx
             .read_from_clipboard()
             .map(|i| i.text().unwrap_or_default())
             .unwrap_or_default();
-        if self.paste_into_focused_image_edit(window, &text, cx) {
-            return;
-        }
-        if self.paste_into_focused_math_edit(window, &text, cx) {
-            return;
-        }
-        let range = self.selection().unwrap_or(self.caret..self.caret);
-        if text.is_empty() && range.start == range.end {
-            return;
-        }
-        self.replace_range(range, &text, cx);
+        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+        let _ = self.paste_text(window, &normalized, cx);
     }
 
     /// 直输/提交（可测）：`range`（UTF-16 文档区间）为 `None` 时替换当前 marked、

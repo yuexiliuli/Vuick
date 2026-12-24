@@ -587,6 +587,29 @@ fn snap_to_char_boundary(s: &str, mut i: usize) -> usize {
     i
 }
 
+#[cfg(test)]
+thread_local! {
+    static SPLICE_MAP_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// `map.partition_point(|&s| s < target).min(display_len)` 的手写二分：语义等价
+/// （`map` 单调不减），供 `cfg(test)` 统计比较次数用结构性断言抓 O(F·L) 退化。
+fn display_map_lower_bound(map: &[usize], target: usize, display_len: usize) -> usize {
+    let mut lo = 0usize;
+    let mut hi = map.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        #[cfg(test)]
+        SPLICE_MAP_PROBES.with(|c| c.set(c.get() + 1));
+        if map[mid] < target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo.min(display_len)
+}
+
 /// Replace each inline formula's `$…$` glyphs with an invisible spacer the caller paints the
 /// typeset image over. Takes `hidden_runs` output (`display`, `runs`, `map` — the display→source
 /// byte map of length `display.len() + 1`) and the line's `formulas` as `(source range, spacer
@@ -609,17 +632,10 @@ pub fn splice_inline_math(
     let mut cursor = 0; // display byte offset consumed so far
     for (src, n) in formulas {
         // The display range covering this span: first display offset reaching the span's
-        // start, up to the first reaching its end (`map` is monotonic non-decreasing).
-        let d0 = map
-            .iter()
-            .position(|&s| s >= src.start)
-            .unwrap_or(display.len())
-            .min(display.len());
-        let d1 = map
-            .iter()
-            .position(|&s| s >= src.end)
-            .unwrap_or(display.len())
-            .min(display.len());
+        // start, up to the first reaching its end (`map` is monotonic non-decreasing，用
+        // 二分避免每个公式线性扫全表 → O(F·L))。
+        let d0 = display_map_lower_bound(map, src.start, display.len());
+        let d1 = display_map_lower_bound(map, src.end, display.len());
         // 防御：d0/d1 折到字符边界并保证 [d0..d1) 非短路（防止多字节字符串在中间切片
         // 崩溃；`cursor=d1` 也必须是边界，否则下段切片起点即崩）。正确源坐标调用天然
         // 落在边界上，本折纯保险。
@@ -906,6 +922,87 @@ mod tests {
         // 渲染坐标 span 3..6（修复前调用方误传的形态）。
         let _ = splice_inline_math(display, &[run(display.len())], &map, &[(3..6, 3)], &run(0));
         // 到达此即算通过：任何切片都不得崩溃。
+    }
+
+    #[test]
+    fn splice_multi_formula_multibyte_offsets() {
+        // 多字节显示文本 + 非恒等源偏移（前导 2 字节）。
+        let display = "前 $x$ 中 $y$ 后🚀";
+        let map: Vec<usize> = (0..=display.len()).map(|i| 2 + i).collect();
+        let d1 = display.find("$x$").unwrap();
+        let d2 = display.find("$y$").unwrap();
+        let formulas = vec![
+            (2 + d1..2 + d1 + 3, 3usize),
+            (2 + d2..2 + d2 + 3, 4usize),
+        ];
+        let (nd, nr, nm, places) = splice_inline_math(
+            display,
+            &[run(display.len())],
+            &map,
+            &formulas,
+            &run(0),
+        );
+        assert_eq!(places.len(), 2);
+        assert_eq!(places[0].display_off, d1);
+        assert_eq!(places[0].source, formulas[0].0);
+        assert_eq!(places[1].display_off, d2); // 替换等长时位置不变；宽度按项断言
+        assert_eq!(places[1].source, formulas[1].0);
+        // 前一个公式 spacer 宽度 3 与原 `$x$` 等长；第二个 spacer 4 比 `$y$` 多 1 字节。
+        let want_nd = format!(
+            "{}   {}    {}",
+            &display[..d1],
+            &display[d1 + 3..d2],
+            &display[d2 + 3..]
+        );
+        assert_eq!(nd, want_nd);
+        assert_eq!(nm.len(), nd.len() + 1, "byte_map 长度 = 显示文本长+1");
+        assert_eq!(runs_len(&nr), nd.len(), "runs 应铺满显示文本");
+        assert_eq!(*nm.last().unwrap(), 2 + display.len(), "哨兵 = 源段尾");
+        // 多字节字符前的普通文本映射保持原源偏移（2 + 显示字节位）。
+        let prefix_bytes = display[..d1].len();
+        for i in 0..prefix_bytes {
+            assert_eq!(nm[i], 2 + i);
+        }
+        // spacer 字节全部映射回公式源起点。
+        for i in places[0].display_off..places[0].display_off + places[0].len {
+            assert_eq!(nm[i], 2 + d1);
+        }
+    }
+
+    #[test]
+    fn splice_many_formulas_bounded_work() {
+        // 旧实现每公式 `.position` 线性扫全 map → O(F·L)；10k 公式 × 40k 字节病态。
+        // 用二分探针数做结构性断言（不靠墙钟，避免慢机/release 误红）：每次公式
+        // 两次二分各 ≤ log2(map.len())+1 次比较；若退化为线性扫描探针数会爆上界
+        // （或彻底绕过该 helper 则探针数为 0，下界断言也红）。
+        let n = 10_000usize;
+        let unit = "$x$ ";
+        let display = unit.repeat(n);
+        let formulas: Vec<(Range<usize>, usize)> = (0..n)
+            .map(|i| {
+                let s = i * unit.len();
+                (s..s + 3, 1usize)
+            })
+            .collect();
+        let map: Vec<usize> = (0..=display.len()).collect();
+        SPLICE_MAP_PROBES.with(|c| c.set(0));
+        let (nd, nr, nm, places) = splice_inline_math(
+            &display,
+            &[run(display.len())],
+            &map,
+            &formulas,
+            &run(0),
+        );
+        let probes = SPLICE_MAP_PROBES.with(|c| c.get());
+        assert_eq!(places.len(), n);
+        assert_eq!(nm.len(), nd.len() + 1);
+        assert_eq!(runs_len(&nr), nd.len());
+        let max_probes = 2 * n as u64 * (map.len().ilog2() as u64 + 2);
+        assert!(probes > 0, "二分探针计数应被命中（防绕过 helper 的假绿）");
+        assert!(
+            probes <= max_probes,
+            "splice_inline_math {n} 公式二分探针 {probes} 超出 O(F·log L) 上界 {max_probes}（旧 O(F·L) 病态）"
+        );
     }
 
     #[test]

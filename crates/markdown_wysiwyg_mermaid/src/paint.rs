@@ -30,6 +30,10 @@ pub fn paint_mermaid_layout(
     }
 }
 
+/// 空图提示相对卡片左上角的纵向偏移与行高（测试断言 hint 不得越出空图卡高）。
+pub(crate) const EMPTY_HINT_TOP: f32 = 40.;
+pub(crate) const EMPTY_HINT_LINE_H: f32 = 16.;
+
 fn paint_empty_hint(window: &mut Window, theme: &MmTheme, ox: f32, oy: f32, area_w: f32, cx: &mut App) {
     let hint: SharedString = "空图 / 暂不支持的类型".into();
     let mut reduced = theme.muted;
@@ -38,8 +42,8 @@ fn paint_empty_hint(window: &mut Window, theme: &MmTheme, ox: f32, oy: f32, area
     let hline = window.text_system().shape_line(hint, px(12.), &hrun, None);
     let hw = f32::from(hline.width());
     let _ = hline.paint(
-        point(px(ox + (area_w - hw) / 2.), px(oy + 40.)),
-        px(16.),
+        point(px(ox + (area_w - hw) / 2.), px(oy + EMPTY_HINT_TOP)),
+        px(EMPTY_HINT_LINE_H),
         gpui::TextAlign::Left,
         None,
         window,
@@ -325,18 +329,22 @@ fn paint_edge(
     }
     if matches!(e.kind, MmEdgeKind::BothArrow | MmEdgeKind::BothThick) {
         let first = *pts.first().unwrap();
-        let d = dir_of(&pts);
-        arrow_head(window, first, (-d.0, -d.1), color, z);
+        let d = source_arrow_dir(&pts);
+        arrow_head(window, first, d, color, z);
     }
 }
 
-fn dir_of(pts: &[(f32, f32)]) -> (f32, f32) {
-    let a = pts[pts.len() - 2];
-    let b = pts[pts.len() - 1];
+/// 双向箭头源端方向：沿**首段**向量反向（箭头尖端在源节点边缘、指回源节点）。
+/// 不能用末段方向——弧线/折线首末段切向可以不同（如出射段水平、入射段竖直）。
+pub(crate) fn source_arrow_dir(pts: &[(f32, f32)]) -> (f32, f32) {
+    if pts.len() < 2 {
+        return (0., 0.);
+    }
+    let (a, b) = (pts[0], pts[1]);
     let dx = b.0 - a.0;
     let dy = b.1 - a.1;
     let l = (dx * dx + dy * dy).sqrt().max(1e-3);
-    (dx / l, dy / l)
+    (-dx / l, -dy / l)
 }
 
 /// 绘制用折线（宿主坐标）：复刻「线到基部、箭头到节点」的端点回缩，`paint_edge` 与单测
@@ -795,14 +803,17 @@ fn paint_message(
     let color = { let mut c = theme.mermaid_border; c.a = 0.9; c };
     let width = 1.2 * z;
     if (ax - bx).abs() < 1. {
-        // 自环：向右画一个小折环。
-        let r = 14. * z;
-        let pts = [(ax, y - 2. * z), (ax + r, y - 2. * z), (ax + r, y + 10. * z), (ax, y + 10. * z)];
+        // 自环：向右画一个小折环，末端箭头指回生命线，并在环上方画消息标签。
+        let (pts, dir, label_x) = self_loop_geom(ax, y, z);
         if dotted {
-            dashed_path(window, &[pts[0], pts[1], pts[2], pts[3]], color, width, 3. * z, 3. * z);
+            dashed_path(window, &pts, color, width, 3. * z, 3. * z);
         } else {
             stroke_poly(window, &pts, color, width);
         }
+        if head {
+            arrow_head(window, pts[3], dir, color, z);
+        }
+        stride_label(window, theme, label_x, y, text, z, cx);
     } else {
         let lo = ax.min(bx);
         let hi = ax.max(bx);
@@ -822,6 +833,21 @@ fn paint_message(
         }
         stride_label(window, theme, (x0 + x1) / 2., y, text, z, cx);
     }
+}
+
+/// 自环消息几何：向右小折环四点、末端箭头方向（向左指回生命线）、标签水平中心
+/// （折环中点）。`paint_message` 与单测共用，保证自环同样有箭头/标签。
+/// 垂直包围盒：折环 `y-2z..y+10z`，回指箭头（半宽 5z）到 `y+15z`——布局侧自消息行高
+/// `SEQ_SELF_MSG_H` 已按此加高，避免压到下一行标签。
+fn self_loop_geom(ax: f32, y: f32, z: f32) -> ([(f32, f32); 4], (f32, f32), f32) {
+    let r = 14. * z;
+    let pts = [
+        (ax, y - 2. * z),
+        (ax + r, y - 2. * z),
+        (ax + r, y + 10. * z),
+        (ax, y + 10. * z),
+    ];
+    (pts, (-1., 0.), ax + r / 2.)
 }
 
 fn stride_label(window: &mut Window, theme: &MmTheme, x: f32, y: f32, s: &str, z: f32, cx: &mut App) {
@@ -939,5 +965,50 @@ mod tests {
         let (head, tail) = split_poly_at_rect(&pts, 30., -5., 60., 5.);
         assert_eq!(head, pts.to_vec());
         assert!(tail.is_none(), "未穿矩形不应拆尾段");
+    }
+
+    /// 双向箭头源端方向取**首段**向量反向，不得用末段方向（弧线首末段切向可不同）。
+    #[test]
+    fn source_arrow_dir_uses_first_segment() {
+        // 首段向右 (1,0)、末段向下 (0,1)：源端箭头应向左 (-1,0)。
+        let pts = [(0., 0.), (10., 0.), (10., 10.)];
+        assert_eq!(source_arrow_dir(&pts), (-1., 0.), "源端方向应由首段向量取反");
+        // 首段向下 (0,1)、末段向上/斜向（不可发生但用于区分）——仍以首段为准。
+        let pts2 = [(0., 0.), (0., 10.), (30., 10.), (30., 20.)];
+        assert_eq!(source_arrow_dir(&pts2), (0., -1.));
+        // 斜首段归一化取反。
+        let d = source_arrow_dir(&[(10., 10.), (13., 14.), (0., 0.)]);
+        assert!((d.0 + 0.6).abs() < 1e-4 && (d.1 + 0.8).abs() < 1e-4, "斜首段方向 {d:?}");
+    }
+
+    /// 自环消息几何：折环四点闭合回生命线、末端箭头向左指回生命线、标签在环中点上方。
+    #[test]
+    fn self_loop_geom_has_arrow_and_label_center() {
+        let (ax, y, z) = (100., 40., 1.);
+        let (pts, dir, label_x) = self_loop_geom(ax, y, z);
+        assert_eq!(pts[0], (ax, y - 2. * z), "起点在生命线上");
+        assert_eq!(pts[3], (ax, y + 10. * z), "终点回到生命线");
+        assert!(pts[1].0 > ax && pts[2].0 > ax, "折环向右伸出");
+        assert_eq!(dir, (-1., 0.), "自环末端箭头向左指回生命线");
+        assert_eq!(label_x, ax + 7. * z, "标签在折环水平中点");
+    }
+
+    /// 自环+箭头包围盒不侵入下一行标签：自环下沿（含箭头半宽 5z）≤ 下一行标签上沿。
+    #[test]
+    fn self_loop_arrow_bbox_clears_next_row_label() {
+        let (ax, y, z) = (100., 40., 1.);
+        let (pts, dir, _) = self_loop_geom(ax, y, z);
+        let tip = pts[3];
+        let base = arrow_base(tip, dir, ARROW_LEN_PX * z);
+        let (px_, py_) = (dir.1 * 5. * z, -dir.0 * 5. * z);
+        let p1 = (base.0 + px_, base.1 + py_);
+        let p2 = (base.0 - px_, base.1 - py_);
+        let max_y = pts.iter().map(|p| p.1).chain([tip.1, p1.1, p2.1]).fold(f32::MIN, f32::max);
+        let next_label_top = y + crate::layout::SEQ_SELF_MSG_H * z - 17. * z;
+        assert!(
+            max_y <= next_label_top + 1e-4,
+            "自环+箭头包围盒下沿 {max_y} 不应压到下一行标签顶 {next_label_top}"
+        );
+        assert!(max_y <= y + crate::layout::SEQ_SELF_MSG_H * z + 1e-4, "自环+箭头应落在自消息行高内");
     }
 }

@@ -40,6 +40,7 @@ fn subscribe_live2<H: PreviewHost>(
                 // 命名 RefMut guard + 用完即 drop（借用约束），
                 // 否则宿主 `preview_schedule_session_flush` 在 guard 存活期 → E0502。
                 let mut model_sub = model_c.borrow_mut();
+                let mut changed = false;
                 if let Some(tab) = model_sub
                     .tabs
                     .iter_mut()
@@ -59,8 +60,15 @@ fn subscribe_live2<H: PreviewHost>(
                     if !tab.payload.dirty {
                         tab.payload.dirty = true;
                     }
+                    changed = true;
+                }
+                if changed {
+                    // live2 内容变更 → 侧边栏当前文件扫描缓存失效（下帧按新内容重扫）。
+                    model_sub.search_scan = None;
+                }
+                drop(model_sub);
+                if changed {
                     cx.notify();
-                    drop(model_sub);
                     // WYSIWYG 内容变更 → 防抖持久化（结构变化则即时，见宿主 session 模块）。
                     this.preview_schedule_session_flush(cx);
                 }
@@ -97,6 +105,14 @@ pub fn enter_live<H: PreviewHost>(
     // （无「空白→内容」闪烁）。加载完成前 `is_loaded()==false`，宿主读写文本
     // （保存/退出）回退源码编辑区（`tab_effective_text` / `commit_live` 已守卫）。
     const ASYNC_LOAD_MIN_BYTES: usize = 512 * 1024;
+    // 进入 live2 前捕获当前源码视口顶行与光标（字节偏移，选区活动端）：live2 装配/复用
+    // 完成后据此设置 `scroll_target` 与光标，避免切到 WYSIWYG 后跳回顶部；选区因
+    // WyEditor 现有公开面只有 `set_caret`（无公开选区 setter）按活动端折叠光标映射。
+    let (source_top_line, source_caret) = {
+        let ed = model.borrow().tabs[idx].payload.editor.read(cx);
+        let sel = ed.selection();
+        (ed.viewport_top_line(), sel.head())
+    };
     let rope = model.borrow().tabs[idx]
         .payload
         .editor
@@ -143,8 +159,15 @@ pub fn enter_live<H: PreviewHost>(
     if reuse.is_some() {
         LIVE_ON_MD_WY_REUSE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
-    let ed = if reuse.is_some() || async_load {
-        cx.new(|cx| WyEditor::new(window, cx))
+    let async_shell = reuse.is_some() || async_load;
+    let ed = if async_shell {
+        // 异步路径（复用预建 / ≥512KB open_from_rope）：加载窗口内为**只读空壳**——
+        // 模型级 editable=false 拦截输入/粘贴（不产生 op、不置脏），安装成功后再解锁。
+        cx.new(|cx| {
+            let mut ed = WyEditor::new(window, cx);
+            ed.set_editable(false);
+            ed
+        })
     } else {
         let text = SharedString::from(rope.to_string());
         cx.new(|cx| WyEditor::new(window, cx).with_text(text.as_ref()))
@@ -154,8 +177,7 @@ pub fn enter_live<H: PreviewHost>(
     ed.update(cx, |ed, _| ed.set_font_size(gpui::px(fs)));
     // 图片相对路径基于文件所在目录解析（与预览一致）
     let base_dir = model.borrow().tabs[idx]
-        .payload
-        .file_path
+        .payload.file_path
         .as_ref()
         .and_then(|p| p.parent())
         .map(|d| d.to_path_buf());
@@ -163,14 +185,37 @@ pub fn enter_live<H: PreviewHost>(
     // 开启编辑日志收集（方案2）：仅本 live2 实例缴存 op（右栏 `md_wy` 等不开启）。
     // 大文档后台加载的 `install_open` 会清空加载窗口内的陈旧 op（收集开关保留）。
     ed.update(cx, |ed, _| ed.capture_live_ops());
+    // 同步路径（`with_text` 已 loaded）：立即把源码视口/光标迁入 live2（阅读进度目标
+    // `live2_restore` 优先，由 advance_live2_restore 随后消费；此处先钉同一目标防闪顶）。
+    if !async_shell {
+        let initial_top = model
+            .borrow()
+            .tabs
+            .get(idx)
+            .and_then(|t| t.payload.live2_restore)
+            .unwrap_or(source_top_line);
+        ed.update(cx, |ed, _| {
+            ed.set_caret(source_caret);
+            if initial_top > 0 {
+                ed.set_scroll_target(initial_top);
+            }
+        });
+    }
     let ed_sub = subscribe_live2(model, &ed, cx);
+    let source_editor = model.borrow().tabs[idx].payload.editor.clone();
     let mut m = model.borrow_mut();
+    m.search_scan = None; // 有效可见面切换为 live2 → 搜索缓存失效
     let tab = &mut m.tabs[idx];
     tab.live2 = Some(ed.clone());
     tab._live2_sub = Some(ed_sub);
     tab.live_edit = true;
+    // 进入 live2 可见面：隐藏的右栏预览不再参与阅读进度收敛（由 live2_restore 负责）。
+    tab.payload.md_restore_pending = None;
     // 新 live 会话从「源快照」起，本会话编辑标记清 false（仅编辑才置位）。
     tab.live2_dirty = false;
+    tab.live_focus_restore = false;
+    tab.live_focus_restore_old_live2 = None;
+    tab.live_focus_restore_old_md_wy = None;
     // 源编辑区即将被 WYSIWYG 取代（隐藏/切离）：在此「被隐藏」生命周期点复位
     // 其鼠标拖选态（与 `commit_live` 同用 `cancel_mouse_drag` 统一钩子）。菜单
     // 点击漏进的 MouseDown 恰在切离前把 `dragging` 置位过（见 `commit_live` 注释），
@@ -208,13 +253,33 @@ pub fn enter_live<H: PreviewHost>(
                 else {
                     return;
                 };
-                ed_install.update(cx, |ed, _| ed.install_open(result));
+                // 源码进入快照 + 阅读进度目标（若有）：装配完成即把 live2 钉到该顶行并
+                // 放置光标，避免安装完成瞬间跳回顶部。
+                let restore_top = model_a
+                    .borrow()
+                    .tabs
+                    .get(cur_idx)
+                    .and_then(|t| t.payload.live2_restore)
+                    .unwrap_or(source_top_line);
+                ed_install.update(cx, |ed, _| {
+                    ed.install_open(result);
+                    ed.set_editable(true);
+                    ed.set_caret(source_caret);
+                    if restore_top > 0 {
+                        ed.set_scroll_target(restore_top);
+                    }
+                });
                 let mut m = model_a.borrow_mut();
                 let Some(tab) = m.tabs.get_mut(cur_idx) else {
                     return;
                 };
                 tab.payload.line_count = ed_install.read(cx).line_count();
                 tab.payload.char_count = ed_install.read(cx).char_count();
+                // 安装完成：允许下一帧把仍在源码/根/旧空壳上的焦点归还 live2
+                // （`advance_live_focus_restore`，不抢用户已移到其它独立面的焦点）。
+                tab.live_focus_restore = true;
+                tab.live_focus_restore_old_live2 = None;
+                tab.live_focus_restore_old_md_wy = None;
                 cx.notify();
             });
         })
@@ -238,13 +303,29 @@ pub fn enter_live<H: PreviewHost>(
                 else {
                     return;
                 };
-                ed_install.update(cx, |ed, _| ed.install_open(result));
+                let restore_top = model_a
+                    .borrow()
+                    .tabs
+                    .get(cur_idx)
+                    .and_then(|t| t.payload.live2_restore)
+                    .unwrap_or(source_top_line);
+                ed_install.update(cx, |ed, _| {
+                    ed.install_open(result);
+                    ed.set_editable(true);
+                    ed.set_caret(source_caret);
+                    if restore_top > 0 {
+                        ed.set_scroll_target(restore_top);
+                    }
+                });
                 let mut m = model_a.borrow_mut();
                 let Some(tab) = m.tabs.get_mut(cur_idx) else {
                     return;
                 };
                 tab.payload.line_count = ed_install.read(cx).line_count();
                 tab.payload.char_count = ed_install.read(cx).char_count();
+                tab.live_focus_restore = true;
+                tab.live_focus_restore_old_live2 = None;
+                tab.live_focus_restore_old_md_wy = None;
                 cx.notify();
             });
         })
@@ -252,8 +333,21 @@ pub fn enter_live<H: PreviewHost>(
     }
     m.status = SharedString::from("预览编辑测试：开（本项目 Doc 管线 WYSIWYG，初步实现）");
     m.status_ok = true;
-    let focus = gpui::Focusable::focus_handle(ed.read(cx), cx);
-    window.focus(&focus, cx);
+    if async_shell {
+        // 加载窗口内焦点保持源码编辑区（不送进未装空壳）；安装成功后由
+        // `live_focus_restore` 下一帧聚焦 live2。
+        let source_fh = {
+            let app: &gpui::App = cx;
+            gpui::Focusable::focus_handle(source_editor.read(app), app)
+        };
+        window.focus(&source_fh, cx);
+    } else {
+        let focus = gpui::Focusable::focus_handle(ed.read(cx), cx);
+        window.focus(&focus, cx);
+    }
+    drop(m);
+    // live_edit=true 后隐藏源码保持只读（source_editor_readonly 纳入 live_edit）。
+    sync_source_editor_readonly(model, idx, cx);
 }
 
 /// 大 Markdown 异步打开（>128KB）的**默认 live2 待装空壳**：在 `spawn_progressive_open`
@@ -287,6 +381,7 @@ pub fn enter_live_pending<H: PreviewHost>(
     let ed_sub = subscribe_live2(model, &ed, cx);
     {
         let mut m = model.borrow_mut();
+        m.search_scan = None; // 进入 pending live 占位/只读面 → 搜索缓存失效
         let Some(tab) = m.tabs.get_mut(idx) else {
             return;
         };
@@ -294,6 +389,7 @@ pub fn enter_live_pending<H: PreviewHost>(
         tab.live2 = Some(ed.clone());
         tab._live2_sub = Some(ed_sub);
         tab.live_edit = true;
+        tab.payload.md_restore_pending = None;
         tab.live2_dirty = false;
         tab.live_focus_restore = false;
         tab.begin_live_open_pending();
@@ -301,6 +397,8 @@ pub fn enter_live_pending<H: PreviewHost>(
             .editor
             .update(cx, |ed, _| ed.cancel_mouse_drag());
     }
+    // live_edit=true 后隐藏源码保持只读（pending 期间 loading_lock 之外也不解锁）。
+    sync_source_editor_readonly(model, idx, cx);
     cx.notify();
 }
 
@@ -332,14 +430,19 @@ pub fn abort_pending_live<H: 'static>(
 ) {
     let l2 = {
         let mut m = model.borrow_mut();
+        // 仅处理 pending 中的 tab：`report_open_failure` 会对所有同路径 tab 调用，
+        // 非 pending 既有 tab 的恢复目标/搜索缓存不得被误清（无 pending 即 no-op）。
+        if !m.tabs.get(idx).is_some_and(|t| t.live_open_pending.is_some()) {
+            return;
+        }
+        m.search_scan = None; // pending 取消/失败退出 → 搜索缓存失效
         let Some(tab) = m.tabs.get_mut(idx) else {
             return;
         };
-        let was_pending = tab.live_open_pending.is_some();
         tab.cancel_live_open_pending();
-        if !was_pending {
-            return;
-        }
+        // 退出 pending 后 live2 阅读恢复目标不再适用；清掉两字段避免悬挂。
+        tab.payload.live2_restore = None;
+        tab.payload.md_restore_pending = None;
         // 本 tab 可能正持有 pending 只读面（md_wy/空壳）焦点：请求宿主下一帧按
         // 焦点归属条件把焦点归还 live2（仍 live）或源码编辑区（已退回源码）。
         tab.live_focus_restore = true;
@@ -580,11 +683,14 @@ pub fn try_install_pending_live_from_md_wy<H: 'static>(
                     return;
                 }
                 tab.payload.live2_restore = None;
+                tab.payload.md_restore_pending = None;
                 tab.cancel_live_open_pending();
                 tab.live_focus_restore = true;
                 tab.live2_dirty = false;
                 tab.payload.line_count = ed_install.read(cx).line_count();
                 tab.payload.char_count = ed_install.read(cx).char_count();
+                // pending 最终安装完成 → 内容/可见面切换，搜索缓存失效。
+                m.search_scan = None;
                 true
             };
             if installed {

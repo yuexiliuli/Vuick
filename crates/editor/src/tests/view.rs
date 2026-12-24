@@ -3653,6 +3653,143 @@ fn ime_composition_replaces_marked_text_and_commits(cx: &mut TestAppContext) {
     assert_eq!(editor_text(&host, cx), "prefix 你好!");
 }
 
+/// 模拟 shell 右栏预览增量桥（`shell/src/app/sync.rs` A3）：取走 `take_last_edit`，
+/// 用编辑区当前文本 `[start, new_end)` 重放替换 `[start, old_end)` 到影子预览串。
+fn replay_last_edit_into(
+    preview: &mut String,
+    host: &Entity<Host>,
+    cx: &mut VisualTestContext,
+) -> (usize, usize, usize) {
+    let (dirty, new_text) = cx.update(|_, app| {
+        let ed = host.read(app).ed.clone();
+        let dirty = ed
+            .update(app, |ed, _| ed.take_last_edit())
+            .expect("编辑应记录 last_edit");
+        let new_text = ed.read(app).rope().slice(dirty.0..dirty.2).to_string();
+        (dirty, new_text)
+    });
+    preview.replace_range(dirty.0..dirty.1, &new_text);
+    dirty
+}
+
+#[gpui::test]
+fn ime_compose_commit_last_edit_is_physical_range(cx: &mut TestAppContext) {
+    // 回归（源码+预览模式 IME 提交残留）：组合期间每次 Atomic 已把组合文本增量同步
+    // 进预览；提交时 last_edit 旧实现取组合前锚点区间（2..2），预览桥按它重放
+    // `[2..2] -> [2..5]` 会把提交文本追加到残留组合文本后（"ni" + "你" = "你ni"）。
+    // 修复 = last_edit 取当前物理替换区间（组合文本 "ni" 2..4 → 提交文本 "你" 2..5）。
+    let (host, cx) = open(cx, "ab");
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    ed.update(cx, |ed, _| ed.set_caret_to(2));
+    settle(cx);
+
+    let mut preview = "ab".to_string();
+    cx.update(|window, app| {
+        ed.update(app, |ed, cx| {
+            ed.replace_and_mark_text_in_range(None, "n", None, window, cx);
+        });
+    });
+    replay_last_edit_into(&mut preview, &host, cx);
+    cx.update(|window, app| {
+        ed.update(app, |ed, cx| {
+            ed.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+        });
+    });
+    replay_last_edit_into(&mut preview, &host, cx);
+    cx.update(|window, app| {
+        ed.update(app, |ed, cx| {
+            ed.replace_text_in_range(None, "你", window, cx);
+        });
+    });
+    let commit_last = replay_last_edit_into(&mut preview, &host, cx);
+    assert_eq!(
+        commit_last,
+        (2, 4, 5),
+        "提交的 last_edit 必须是当前物理替换区间（组合文本 \"ni\" 2..4 → \"你\" 2..5），\
+         不是组合前锚点 2..2"
+    );
+    assert_eq!(editor_text(&host, cx), "ab你");
+    assert_eq!(
+        preview, "ab你",
+        "按 last_edit 重放后预览应逐字节等于源码（不得残留组合文本 'ni'）"
+    );
+    assert_eq!(preview, editor_text(&host, cx));
+}
+
+#[gpui::test]
+fn ime_compose_same_length_commit_last_edit_is_physical_range(cx: &mut TestAppContext) {
+    // 同长度替换/提交：组合文本已是最终提交文本（"你" 2..5 → "你" 2..5），
+    // last_edit 物理区间为 (2, 5, 5)；旧实现记组合前锚点 (2, 2, 5) 会让预览重复追加 "你"。
+    let (host, cx) = open(cx, "ab");
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    ed.update(cx, |ed, _| ed.set_caret_to(2));
+    settle(cx);
+
+    let mut preview = "ab".to_string();
+    cx.update(|window, app| {
+        ed.update(app, |ed, cx| {
+            ed.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+        });
+    });
+    replay_last_edit_into(&mut preview, &host, cx);
+    cx.update(|window, app| {
+        ed.update(app, |ed, cx| {
+            ed.replace_and_mark_text_in_range(None, "你", None, window, cx);
+        });
+    });
+    replay_last_edit_into(&mut preview, &host, cx);
+    cx.update(|window, app| {
+        ed.update(app, |ed, cx| {
+            ed.replace_text_in_range(None, "你", window, cx);
+        });
+    });
+    let commit_last = replay_last_edit_into(&mut preview, &host, cx);
+    assert_eq!(
+        commit_last,
+        (2, 5, 5),
+        "同长度提交的 last_edit 物理区间应为 2..5 → 2..5"
+    );
+    assert_eq!(editor_text(&host, cx), "ab你");
+    assert_eq!(preview, "ab你", "同长度提交后预览不得重复追加组合文本");
+    assert_eq!(preview, editor_text(&host, cx));
+}
+
+#[gpui::test]
+fn ime_compose_commit_over_selection_last_edit_is_physical_range(cx: &mut TestAppContext) {
+    // 组合替换非空选区后提交：锚点净旧文本是选区 "xx"（2 字节），但物理提交时
+    // 组合文本已被 Atomic 换成 "你"（3 字节）→ last_edit 必须为 2..5 → 2..5
+    // （旧实现按锚点净编辑算 old_end=4，会切进 "你" 字节中间）。
+    let (host, cx) = open(cx, "abxx");
+    focus(&host, cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    settle(cx);
+    cx.update(|_, cx| ed.update(cx, |ed, cx| ed.set_selection_range(2..4, cx)));
+    settle(cx);
+
+    cx.update(|window, app| {
+        ed.update(app, |ed, cx| {
+            ed.replace_and_mark_text_in_range(None, "你", None, window, cx);
+        });
+    });
+    cx.update(|window, app| {
+        ed.update(app, |ed, cx| {
+            ed.replace_text_in_range(None, "你", window, cx);
+        });
+    });
+    let commit_last = cx.update(|_, cx| {
+        ed.update(cx, |ed, _| ed.take_last_edit())
+            .expect("提交应记录 last_edit")
+    });
+    assert_eq!(
+        commit_last,
+        (2, 5, 5),
+        "替换选区组合提交的 last_edit 应为当前物理区间 2..5 → 2..5（不是锚点 2..4）"
+    );
+    assert_eq!(editor_text(&host, cx), "ab你");
+}
+
 #[gpui::test]
 fn ime_composition_commit_is_single_undo_group(cx: &mut TestAppContext) {
     // 回归（用户实测「中文一次撤销退回拼音中间态」）：组合每次更新（n→ni→你）逐条
@@ -9591,5 +9728,41 @@ fn long_line_multiline_construct_parse_origin_consistency(cx: &mut TestAppContex
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_long_hl_worker_parse_count()),
         parse_before
+    );
+}
+
+/// `restore_view_and_selection` 对多字节中部偏移必须先夹到缓冲边界再向下取整到字符
+/// 边界（避免非法选区）；越界仍夹到缓冲末尾。
+#[gpui::test]
+fn restore_view_and_selection_snaps_multibyte_offsets(cx: &mut TestAppContext) {
+    // 字节布局：a=0..1，中=1..4（2/3 在字符中部），b=4..5，\n=5..6，😀=6..10（7/9 中部），x=10..11
+    let (host, cx) = open(cx, "a中b\n😀x");
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.restore_view_and_selection(None, 2, 7));
+    });
+    let (sel, text) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.selection(), e.text_string())
+    });
+    assert_eq!(
+        (sel.anchor(), sel.head()),
+        (1, 6),
+        "多字节中部偏移应向下取整到字符边界（2→1, 7→6）"
+    );
+    assert!(
+        text.is_char_boundary(sel.anchor()) && text.is_char_boundary(sel.head()),
+        "恢复后的选区端点必须在字符边界上"
+    );
+    assert_eq!(sel.range(), 1..6);
+
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.restore_view_and_selection(None, 999, 999));
+    });
+    let sel2 = cx.update(|_, cx| ed.read(cx).selection());
+    assert_eq!(
+        (sel2.anchor(), sel2.head()),
+        (text.len(), text.len()),
+        "越界偏移仍应夹到缓冲末尾"
     );
 }

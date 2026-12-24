@@ -37,6 +37,42 @@ pub const LIVE_BODY_PAD_Y: f32 = 8.0;
 /// `SCROLL_TARGET_MAX_APPLIES` 同量级、并覆盖大文档两段式装配（~200ms≈12 帧）+ 收敛。
 pub const MD_RESTORE_WAIT_FRAMES: u32 = 90;
 
+/// 统一可见面中 `WyEditor` 的角色：实时可编辑 / pending 只读预览 / 全屏或分屏预览只读。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WySurfaceRole {
+    /// live2 实时可见面（可编辑）。
+    Live,
+    /// 大文档 pending 期只读 `md_wy` 预览面（live2 空壳尚未安装完成）。
+    PendingReadonly,
+    /// 右栏/全屏只读预览面（`md_wy`）。
+    PreviewReadonly,
+}
+
+/// 当前可见的 `WyEditor` 统一描述（实体 + 角色 + 是否可编辑）。
+#[derive(Clone)]
+pub struct VisibleWy {
+    pub entity: gpui::Entity<WyEditor>,
+    pub role: WySurfaceRole,
+    pub editable: bool,
+}
+
+/// 活动文本面：统一描述「当前这张选项卡的主文本输入/阅读面」。
+#[derive(Clone)]
+pub enum ActiveTextSurface {
+    /// 统一 `WyEditor` 面（live2 / pending 只读 md_wy / 全屏或 EPUB 预览只读 md_wy）。
+    WyEditor(VisibleWy),
+    /// 源码编辑区（`frozen=true` 表示该面被输入拦截层冻结展示，不可编辑）。
+    SourceEditor {
+        entity: gpui::Entity<editor::CodeEditor>,
+        editable: bool,
+        frozen: bool,
+    },
+    /// 媒体阅读器（PDF / 图片 / 视频）：不进入文本面。
+    MediaReader,
+    /// 无可用文本面（例如 pending 且 `md_wy` 尚未就绪的全宽占位）。
+    None,
+}
+
 /// 标题目录的跳转目标（侧边栏 `toc_item_frame` 主点击收起/滚动两用）：右栏统一组件
 /// `WyEditor`（只读预览，条目为源码行，`scroll_to_line`）。纯值类型，壳侧以重导出
 /// 维持既有路径。
@@ -54,11 +90,22 @@ pub enum MdTocScroll {
 pub struct MdScrollSync {
     pub tab: usize,
     pub editor_version: Option<u64>,
+    /// 当前同步基线对应的可见预览实体内身份（`md_wy` 的 `EntityId`）：预览 OFF 清实体
+    /// 后重开会换新实体，旧基线（旧预览块/驱动目标）不得跨实体误用 → 实体变化即重建基线。
+    pub preview_entity: Option<gpui::EntityId>,
     pub editor_block: Option<usize>,
     pub preview_block: Option<usize>,
     /// 我方（编辑器主导时）最近一次要求预览到达的目标块：预览重钉落位到该块是「按
     /// 我方命令跟上」，不得反被当成用户滚动预览而把编辑器拽回（来回跳动）。
     pub driven_preview_target: Option<usize>,
+    /// `driven_preview_target` 的收敛宽限帧数（与 `driven_editor_await` 对称）：预览达到
+    /// 目标块或宽限耗尽即释放目标；底部钳制/目标不可达导致目标块顶永不相等时，避免
+    /// `driven_preview_target` 永久悬挂锁死「预览→编辑器」反向同步。
+    pub driven_preview_await: u32,
+    /// `driven_preview_target` 因宽限耗尽被释放后的「静态回拉」抑制：预览被底部钳制
+    /// 无法到达目标块时，不得在释放当帧/后续静止帧把源码从用户所在位置静态拉回预览顶；
+    /// 待任一侧真实移动（预览自主跨块 / 编辑器用户滚动）或两侧对齐即清除并恢复双向同步。
+    pub driven_preview_timed_out: bool,
     /// 我方（预览主导时）最近一次要求编辑器到达的目标块：编辑器落位到该块是「按
     /// 我方命令跟上」，与 `driven_preview_target` 对称——否则编辑器跟随落位会被
     /// 误判成「编辑器先动 → 驱动预览」的反馈回声，把预览拽回（来回跳动/滚不下去）。
@@ -91,9 +138,12 @@ impl Default for MdScrollSync {
         Self {
             tab: usize::MAX,
             editor_version: None,
+            preview_entity: None,
             editor_block: None,
             preview_block: None,
             driven_preview_target: None,
+            driven_preview_await: 0,
+            driven_preview_timed_out: false,
             driven_editor_target: None,
             driven_editor_await: 0,
             scrub: false,
@@ -165,6 +215,16 @@ pub static LIVE_COMMIT_OPS_REPLAYED: std::sync::atomic::AtomicUsize =
 pub static LIVE_COMMIT_OPS_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// 源码编辑区视口/选区恢复锚（live2 退出写回源码后恢复用）：`top_line=None` 表示按
+/// 恢复后的光标所在行定位视口顶；选区为同源字节偏移 `(anchor, head)`（折叠光标时相等）。
+/// 恢复只改视口/选区，不置脏、不产生撤销。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceViewRestore {
+    pub top_line: Option<usize>,
+    pub anchor: usize,
+    pub head: usize,
+}
+
 /// `AppModel::commit_live` 的宿主收尾指令：模型/实体侧写回完成后，把**必须留在视图层**
 /// 的收尾（`on_next_frame` 清 `retired_live2`、右栏 `md_wy` 对齐 / 行级 diff 兜底）交给
 /// 宿主 shell 侧执行，逐路径与旧 `EditorApp::commit_live` 行为一致。
@@ -184,7 +244,13 @@ pub enum CommitLiveAlign {
     /// 已暂存 + 走到行级 diff 兜底：宿主先 `text_open::line_diff` 产 hunk 并应用到源码
     /// 编辑区，再对右栏 `md_wy` 做 diff 对齐（`md_wy_align_after_diff`）。行级 diff 计算
     /// 依赖 `text_open`（shell 既有依赖），留在宿主侧，本 crate 不新增依赖。
-    Diff { base: String, content: SharedString },
+    /// `restore` = 退出 live2 时捕获的源码视口/选区恢复锚：宿主应用 diff 写回（会收拢
+    /// 选区到 0）之后消费它恢复源码滚动/光标，与 Ops 臂的恢复语义一致。
+    Diff {
+        base: String,
+        content: SharedString,
+        restore: SourceViewRestore,
+    },
 }
 
 /// 外壳宿主「模型半」状态的统一容器。
@@ -452,6 +518,8 @@ impl AppModel {
     /// 视图层收尾（`on_next_frame` 清 `retired_live2`、右栏 `md_wy` 对齐 / 行级 diff
     /// 兜底）不在本方法——宿主据返回值 [`CommitLiveAlign`] 执行。
     pub fn commit_live(&mut self, idx: usize, cx: &mut App) -> CommitLiveAlign {
+        // 退出 live 会改变有效文本面/内容可见性 → 侧边栏当前文件扫描缓存失效。
+        self.search_scan = None;
         // 读取 + 拆 live2：直接持 `&mut self`，无需 RefCell（宿主调用时已持有模型守卫）。
         let (l2, l2_dirty) = match self.tabs.get_mut(idx) {
             Some(tab) => {
@@ -463,6 +531,10 @@ impl AppModel {
                     tab.live_focus_restore = true;
                     tab.live_focus_restore_old_live2 = tab.live2.clone();
                 }
+                // 退出 live 后 live2 可见面阅读恢复目标不再适用；隐藏 md_wy 不参与
+                // 收敛（md_restore_pending 由进入 live 时清位，这里兜底保证干净）。
+                tab.payload.live2_restore = None;
+                tab.payload.md_restore_pending = None;
                 // 本 live 会话是否有内容编辑（读后再清，供下方「未改动跳过写回」判定）。
                 let l2_dirty = tab.live2_dirty;
                 tab.live2_dirty = false;
@@ -499,18 +571,38 @@ impl AppModel {
             .editor
             .update(cx, |ed, _| ed.cancel_mouse_drag());
         // 大文档后台解析在途就退出：live2 尚无内容，不能写回（否则源码编辑区被清空）。
-        // 源码编辑区仍是权威源，直接丢弃空壳实体即可。
+        // 源码编辑区仍是权威源，直接丢弃空壳实体即可。手动 toggle ON 的异步空壳没有
+        // `live_open_pending`，也必须在这里申请焦点归还源码编辑区（否则原焦点若落在
+        // 空壳/根上会随实体移除而悬空）。
         if !l2.read(cx).is_loaded() {
+            let tab = &mut self.tabs[idx];
+            tab.live_focus_restore = true;
+            tab.live_focus_restore_old_live2 = Some(l2.clone());
             self.status = SharedString::from("预览编辑测试：关（加载中退出，未写回编辑区）");
             self.status_ok = false;
             return CommitLiveAlign::NoAlign;
         }
+        // 退出 live2 时捕获其当前视口/光标，写回源码后恢复源码滚动与光标（不再收拢到 0）：
+        // top 优先取当前视口顶块（帧就绪），帧未就绪回退待落地滚动目标；选区按 WyEditor
+        // 现有公开面只能取折叠光标 `caret()`（源码字节偏移，与写回后缓冲区同坐标）。
+        let source_restore = {
+            let w = l2.read(cx);
+            let top_line = w.top_source_line().or_else(|| w.scroll_target_line());
+            let caret = w.caret();
+            SourceViewRestore {
+                top_line,
+                anchor: caret,
+                head: caret,
+            }
+        };
         // 未改动（live 期间无任何内容编辑，`live2_dirty == false`）：live2 文本恒等于
         // 打开瞬间的源码 COW 快照（toggle ON 只从该快照建实体，无其它写入路径），
         // 整篇物化 + `set_text` 写回 + 喂右栏纯属 O(n) 浪费（大文档级联重排卡 7-8s）——
-        // 直接销毁实体切回（O(1)），源码编辑区仍是原内容、可继续编辑。
+        // 直接销毁实体切回（O(1)），源码编辑区仍是原内容、可继续编辑。内容未写回，但
+        // 仍需把 live2 里的滚动/光标迁回源码（隐藏源码可能停在进入前的旧位置）。
         if !l2_dirty {
             LIVE_COMMIT_SKIP_UNCHANGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.restore_source_view(idx, source_restore, cx);
             self.status = SharedString::from("预览编辑测试：关（未改动，无需写回）");
             self.status_ok = true;
             return CommitLiveAlign::NoAlign;
@@ -551,6 +643,8 @@ impl AppModel {
             if ok {
                 LIVE_COMMIT_OPS_REPLAYED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 LIVE_COMMIT_OPS_COUNT.fetch_add(ops.len(), std::sync::atomic::Ordering::Relaxed);
+                // 重放写回把选区收拢到 0 → 恢复 live2 退出时的源码视口/光标（不改脏/撤销）。
+                self.restore_source_view(idx, source_restore, cx);
                 self.status = SharedString::from("预览编辑（WYSIWYG）：关（内容已写回编辑区）");
                 self.status_ok = true;
                 return CommitLiveAlign::Ops {
@@ -577,7 +671,20 @@ impl AppModel {
         // diff 兜底写回后状态栏归位「内容已写回编辑区 / 正常」，防残留「关闭中」旧文案。
         self.status = SharedString::from("预览编辑（WYSIWYG）：关（内容已写回编辑区）");
         self.status_ok = true;
-        CommitLiveAlign::Diff { base, content }
+        CommitLiveAlign::Diff {
+            base,
+            content,
+            restore: source_restore,
+        }
+    }
+
+    /// 退出 live2 后把捕获的视口/光标恢复锚落到源码编辑区（不置脏、不产生撤销）。
+    fn restore_source_view(&mut self, idx: usize, restore: SourceViewRestore, cx: &mut App) {
+        if let Some(tab) = self.tabs.get(idx) {
+            tab.payload.editor.update(cx, |ed, _| {
+                ed.restore_view_and_selection(restore.top_line, restore.anchor, restore.head)
+            });
+        }
     }
 }
 
@@ -850,12 +957,160 @@ impl EditorTab {
         }
     }
 
-    /// 源码编辑区是否应保持只读：渐进加载锁、只读预览，或大 md pending live2 尚未
-    /// 安装完成（EOF 解锁后到 live2 安装成功/取消/失败前，隐藏源码仍不得被写入）。
+    /// 源码编辑区是否应保持只读：渐进加载锁、只读预览、大 md pending live2 尚未
+    /// 安装完成，或处于 live（WYSIWYG）态（隐藏源码不得被写入；退出 live 后解锁）。
     pub fn source_editor_readonly(&self) -> bool {
         self.payload.loading_lock
             || self.payload.readonly_preview
             || self.live_open_pending.is_some()
+            || self.live_edit
+    }
+
+    /// 当前可见的 `WyEditor` 面（严格对齐 `panes.rs::render_editor_pane` 与
+    /// `layout.rs::render_body` 的分支优先级）：
+    /// - 媒体阅读器不进入 Wy 面；
+    /// - `live_edit`：pending 时 live2 loaded → Live，否则 md_wy loaded → PendingReadonly，
+    ///   否则 None（全宽占位）；无 pending 时 live2 loaded → Live，未 loaded → None
+    ///   （可见面是冻结源码，不是 Wy）；
+    /// - 非 live：readonly_preview（EPUB）且 md_wy loaded → PreviewReadonly；
+    ///   preview_on && preview_fullscreen && md_wy loaded → PreviewReadonly；
+    ///   preview_on && !preview_fullscreen → 分屏可见 md_wy（返回 PreviewReadonly，若存在）；
+    ///   其余 None。
+    pub fn visible_wy_editor(&self, cx: &gpui::App) -> Option<VisibleWy> {
+        if self.payload.reader.is_reader() {
+            return None;
+        }
+        if self.live_edit {
+            if self.live_open_pending.is_some() {
+                if let Some(l2) = &self.live2
+                    && l2.read(cx).is_loaded()
+                {
+                    return Some(VisibleWy {
+                        entity: l2.clone(),
+                        role: WySurfaceRole::Live,
+                        editable: true,
+                    });
+                }
+                if let Some(wy) = &self.payload.md_wy
+                    && wy.read(cx).is_loaded()
+                {
+                    return Some(VisibleWy {
+                        entity: wy.clone(),
+                        role: WySurfaceRole::PendingReadonly,
+                        editable: false,
+                    });
+                }
+                return None;
+            }
+            if let Some(l2) = &self.live2
+                && l2.read(cx).is_loaded()
+            {
+                return Some(VisibleWy {
+                    entity: l2.clone(),
+                    role: WySurfaceRole::Live,
+                    editable: true,
+                });
+            }
+            return None;
+        }
+        if self.payload.readonly_preview {
+            if let Some(wy) = &self.payload.md_wy
+                && wy.read(cx).is_loaded()
+            {
+                return Some(VisibleWy {
+                    entity: wy.clone(),
+                    role: WySurfaceRole::PreviewReadonly,
+                    editable: false,
+                });
+            }
+            return None;
+        }
+        if self.payload.preview_on && self.payload.preview_fullscreen {
+            if let Some(wy) = &self.payload.md_wy
+                && wy.read(cx).is_loaded()
+            {
+                return Some(VisibleWy {
+                    entity: wy.clone(),
+                    role: WySurfaceRole::PreviewReadonly,
+                    editable: false,
+                });
+            }
+            return None;
+        }
+        if self.payload.preview_on
+            && let Some(wy) = &self.payload.md_wy
+        {
+            return Some(VisibleWy {
+                entity: wy.clone(),
+                role: WySurfaceRole::PreviewReadonly,
+                editable: false,
+            });
+        }
+        None
+    }
+
+    /// 当前活动文本面（主输入/阅读面）：对齐 render 分支——
+    /// - 媒体阅读器 → MediaReader；
+    /// - live_edit：pending 时跟随可见 Wy（live2/md_wy/占位 None）；无 pending 且 live2
+    ///   loaded → Live；live2 未 loaded → 冻结源码（可编辑门关）；
+    /// - 非 live：readonly_preview 或全屏预览且 md_wy 存在 → PreviewReadonly（md_wy 未
+    ///   loaded 时为不可编辑只读 Wy 面拦截，绝不回退隐藏源码编辑区）；
+    ///   分屏预览（preview_on && !fullscreen）→ 左侧源码编辑区；其余源码编辑区。
+    pub fn active_text_surface(&self, cx: &gpui::App) -> ActiveTextSurface {
+        if self.payload.reader.is_reader() {
+            return ActiveTextSurface::MediaReader;
+        }
+        if self.live_edit {
+            if self.live_open_pending.is_some() {
+                return match self.visible_wy_editor(cx) {
+                    Some(v) => ActiveTextSurface::WyEditor(v),
+                    None => ActiveTextSurface::None,
+                };
+            }
+            if let Some(l2) = &self.live2 {
+                if l2.read(cx).is_loaded() {
+                    return ActiveTextSurface::WyEditor(VisibleWy {
+                        entity: l2.clone(),
+                        role: WySurfaceRole::Live,
+                        editable: true,
+                    });
+                }
+                return ActiveTextSurface::SourceEditor {
+                    entity: self.payload.editor.clone(),
+                    editable: false,
+                    frozen: true,
+                };
+            }
+            let frozen = self.payload.loading_lock;
+            return ActiveTextSurface::SourceEditor {
+                entity: self.payload.editor.clone(),
+                editable: !frozen && !self.source_editor_readonly(),
+                frozen,
+            };
+        }
+        if self.payload.readonly_preview
+            || (self.payload.preview_on && self.payload.preview_fullscreen)
+        {
+            if let Some(v) = self.visible_wy_editor(cx) {
+                return ActiveTextSurface::WyEditor(v);
+            }
+            // 全屏/只读预览渲染的是 md_wy 宿主（`md_wy_preview()==Some`）：md_wy 未 loaded
+            // （大 txt/md 后台装配在途）时也不得落回隐藏源码编辑区——返回不可编辑只读 Wy
+            // 面，paste/菜单/undo/find/goto 写动作 no-op 到 wy 而非隐藏源码。
+            if let Some(wy) = &self.payload.md_wy {
+                return ActiveTextSurface::WyEditor(VisibleWy {
+                    entity: wy.clone(),
+                    role: WySurfaceRole::PreviewReadonly,
+                    editable: false,
+                });
+            }
+        }
+        let frozen = self.payload.loading_lock;
+        ActiveTextSurface::SourceEditor {
+            entity: self.payload.editor.clone(),
+            editable: !frozen && !self.source_editor_readonly(),
+            frozen,
+        }
     }
 
     /// 建立大 md 默认 live2 的 pending 状态：取全局新代次写入 `live_open_gen`，
@@ -915,6 +1170,12 @@ pub struct MdWyInstall {
     /// 预览 ≠ 编辑区全文，`sync` 增量桥**禁止**把编辑区坐标增量打到 prefix（会错位），
     /// 改走「作废在途整篇 + 异步整篇重喂」；整篇就绪带守卫换入全文后置 `None`。
     pub pending_full: Option<(usize, usize)>,
+    /// 单飞合并：在途整篇解析尚未结束时，编辑触发的待重喂最新快照（仅保留最新一份）。
+    /// 在途任务结束（成功/过期）后若仍非空，只启动一次该最新快照的 follow-up。
+    pub pending_full_rope: Option<ropey::Rope>,
+    /// 预览 OFF→ON 的滚动恢复锚（OFF 关闭前预览顶源码行）：ON 重建 `md_wy` 后经
+    /// `set_scroll_target` 恢复；与安装状态共用本状态包（`Default` 取 None，随选项卡搬迁）。
+    pub scroll_restore: Option<usize>,
 }
 
 /// 选项卡拖拽携带的数据：目标选项卡下标 + 当前显示名 + 真实 laid-out 尺寸。

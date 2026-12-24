@@ -10,7 +10,7 @@ use std::ops::Range;
 use gpui::{Bounds, Pixels, Point, point, px, size};
 
 use crate::element::*;
-use crate::element::geom::{code_group_at, code_group_top, group_from_rend, group_len, render_point_of, source_to_display, table_cell_at_src, table_cell_index, table_cell_x0, table_row_at, table_row_top, text_band_at, text_row_shift, text_y_off};
+use crate::element::geom::{code_group_at, code_group_top, group_from_rend, group_len, render_point_of, source_to_display, table_cell_at_src, table_cell_index, table_cell_x0, table_row_at, table_row_top, text_align_offset_for_band_local, text_row_shift, text_visual_location_at, text_y_off, wrapped_visual_width_at};
 use crate::frame::reading_col_shift;
 use crate::model::{HScrollKind, WyRenderModel};
 use crate::{WyRenderHost, docutil};
@@ -212,11 +212,9 @@ pub fn caret_geometry(
         let target = col.min(line_end.saturating_sub(line_start));
         let dcol = source_to_display(&r.byte_map, target);
         let p = render_point_of(&r.wrapped, r.lh, dcol);
-        let aln = r
-            .align_offsets
-            .get(text_band_at(r, f32::from(p.y)))
-            .copied()
-            .unwrap_or(px(0.));
+        // `p.y` 是 `WrappedLine` 未拉伸的视觉子行坐标（不含带内撑高 shift）→ 直接用
+        // 带内局部索引取对齐移量（不得再喂 `text_visual_line_at` 的渲染坐标契约）。
+        let aln = text_align_offset_for_band_local(r, 0, f32::from(p.y));
         let caret_shift = caret_shift_for(r, rd, f);
         return (
             true,
@@ -292,17 +290,17 @@ pub fn source_offset_at_local(
                 return (ls + local).min(le);
             }
             if let Some(w0) = r.wrapped.first() {
-                let sub_y = (rel_y - top - text_y_off(r) - text_row_shift(r)).max(0.);
-                let aln = r
-                    .align_offsets
-                    .get(text_band_at(r, sub_y))
-                    .copied()
-                    .unwrap_or(px(0.));
+                // `text_visual_location_at` 的契约是渲染文本区 y（含撑高 shift）：这里只
+                // 扣 `top + text_y_off`，**不得**先扣 `text_row_shift`（否则 shift 叠减）。
+                let text_y = (rel_y - top - text_y_off(r)).max(0.);
+                let loc = text_visual_location_at(r, text_y);
+                let aln = loc.align;
                 let rel_x = (f32::from(p.x) - f32::from(frame.padding) - f32::from(r.x_off)
                     - f32::from(aln))
                     .max(0.);
-                let rel = point(px(rel_x), px(sub_y));
-                let dcol = match w0.closest_index_for_position(rel, r.lh) {
+                let wl = r.wrapped.get(loc.band).unwrap_or(w0);
+                let rel = point(px(rel_x), px(loc.local_y));
+                let dcol = match wl.closest_index_for_position(rel, r.lh) {
                     Ok(i) | Err(i) => i,
                 };
                 let local = display_to_source(&r.byte_map, dcol);
@@ -486,8 +484,9 @@ pub fn inline_image_box_local(
     let w0 = row.wrapped.first()?;
     let p0 = w0.position_for_index(ii.display_off, row.lh)?;
     let p1 = w0.position_for_index(ii.display_off + ii.len.max(1), row.lh)?;
-    let x = f.padding + row.x_off + p0.x;
-    let y = row.top + p0.y;
+    let aln = text_align_offset_for_band_local(row, 0, f32::from(p0.y));
+    let x = f.padding + row.x_off + aln + p0.x;
+    let y = row.top + px(text_y_off(row) + text_row_shift(row)) + p0.y;
     let show_w = (p1.x - p0.x).max(px(6.));
     Some(Bounds::new(point(x, y), size(show_w, row.lh)))
 }
@@ -788,23 +787,15 @@ pub fn link_hit_at(
             ) else {
                 continue;
             };
-            // 逐可视带水平对齐移量（与 paint_text_row 逐带 `align_offsets[k]` 一致）：
-            // head/tail 各按其所在带取，避免「跨带链接 + 标题对齐」时上下两段各错位。
-            // band 查找姿势同本文件 `source_offset_at_local`（`text_band_at` 吃块首相对 y）。
-            let a0 = r
-                .align_offsets
-                .get(text_band_at(r, f32::from(p0.y).max(0.)))
-                .copied()
-                .unwrap_or(px(0.));
-            let a1 = r
-                .align_offsets
-                .get(text_band_at(r, f32::from(p1.y).max(0.)))
-                .copied()
-                .unwrap_or(px(0.));
+            // 逐视觉子行水平对齐移量（与 paint_text_row 展平 `align_offsets` 一致）：
+            // head/tail 各按其所在视觉子行取，避免「跨子行链接 + 对齐」时上下两段错位。
+            // p.y 是未拉伸视觉子行坐标 → 用带内局部索引 helper，不喂渲染坐标入口。
+            let a0 = text_align_offset_for_band_local(r, 0, f32::from(p0.y));
+            let a1 = text_align_offset_for_band_local(r, 0, f32::from(p1.y));
             let ox0 = f32::from(frame.padding) + f32::from(r.x_off) + f32::from(a0);
             let ox1 = f32::from(frame.padding) + f32::from(r.x_off) + f32::from(a1);
-            let p0y = top + text_row_shift(r) + f32::from(p0.y);
-            let p1y = top + text_row_shift(r) + f32::from(p1.y);
+            let p0y = top + text_y_off(r) + text_row_shift(r) + f32::from(p0.y);
+            let p1y = top + text_y_off(r) + text_row_shift(r) + f32::from(p1.y);
             let contains = if f32::from(p0.y) == f32::from(p1.y) {
                 let x0 = ox0 + f32::from(p0.x);
                 let x1 = ox1 + f32::from(p1.x);
@@ -813,10 +804,13 @@ pub fn link_hit_at(
                     && f32::from(p.x) >= x0
                     && f32::from(p.x) <= x1
             } else {
+                let lh = f32::from(r.lh).max(1e-3);
+                let vis0 = ((f32::from(p0.y).max(0.)) / lh).floor() as usize;
+                let head_w = px(wrapped_visual_width_at(w0, vis0));
                 let head_ok = py >= p0y
                     && py < p0y + f32::from(r.lh)
                     && f32::from(p.x) >= ox0 + f32::from(p0.x)
-                    && f32::from(p.x) <= ox0 + f32::from(w0.width());
+                    && f32::from(p.x) <= ox0 + f32::from(head_w);
                 let tail_ok = py >= p1y
                     && py < p1y + f32::from(r.lh)
                     && f32::from(p.x) >= ox1
@@ -859,11 +853,12 @@ fn note_marker_local_rects(f: &Frame, row: &ShapedRow) -> Vec<(NoteMarker, Bound
         ) else {
             continue;
         };
-        let b0 = (f32::from(p0.y) / f32::from(row.lh)).round() as usize;
-        let b1 = (f32::from(p1.y) / f32::from(row.lh)).round() as usize;
-        let a0 = row.align_offsets.get(b0).copied().unwrap_or(px(0.));
-        let a1 = row.align_offsets.get(b1).copied().unwrap_or(px(0.));
-        let oy = f32::from(row.top) + text_row_shift(row);
+        let lh = f32::from(row.lh).max(1e-3);
+        let b0 = ((f32::from(p0.y).max(0.)) / lh).round() as usize;
+        let b1 = ((f32::from(p1.y).max(0.)) / lh).round() as usize;
+        let a0 = text_align_offset_for_band_local(row, 0, f32::from(p0.y));
+        let a1 = text_align_offset_for_band_local(row, 0, f32::from(p1.y));
+        let oy = f32::from(row.top) + text_y_off(row) + text_row_shift(row);
         if b0 == b1 {
             out.push((
                 mk.clone(),
@@ -876,9 +871,10 @@ fn note_marker_local_rects(f: &Frame, row: &ShapedRow) -> Vec<(NoteMarker, Bound
                 ),
             ));
         } else {
+            let head_w = wrapped_visual_width_at(w0, b0);
             let head = Bounds::new(
                 point(px(ox + f32::from(a0) + f32::from(p0.x)), px(oy + f32::from(p0.y))),
-                size(px((f32::from(w0.width()) - f32::from(p0.x)).max(2.)), row.lh),
+                size(px((head_w - f32::from(p0.x)).max(2.)), row.lh),
             );
             let tail = Bounds::new(
                 point(px(ox + f32::from(a1)), px(oy + f32::from(p1.y))),
@@ -1311,20 +1307,20 @@ mod tests {
             link_w > 12. && link_w < 100.,
             "夹具行宽须落在可区分区间（>12 使旧区左缘点可命中、<100 使对齐点区分得开），实得 {link_w}"
         );
-        let frame = Frame {
-            padding: px(12.),
-            line_h: px(20.),
-            rows: vec![row],
-            base: Rc::new(RefCell::new(BlockLayout::new(vec![20.], vec![0u32]))),
-            deltas: Rc::new([]),
-            total: px(20.),
-            band: (0., 1000.),
-            width: px(600.),
-            rgen: 0,
-            igen: 0,
-            mgen: 0,
-            zgen: 0,
-        };
+        let frame = Frame::from_deltas(
+            px(12.),
+            px(20.),
+            vec![row],
+            Rc::new(RefCell::new(BlockLayout::new(vec![20.], vec![0u32]))),
+            Rc::new([]),
+            px(20.),
+            (0., 1000.),
+            px(600.),
+            0,
+            0,
+            0,
+            0,
+        );
         let rd = RefCell::new(WyRenderModel::new(test_theme()));
         let stub = StubHost::new();
         let py = 10.0f32;
@@ -1378,11 +1374,11 @@ mod tests {
             sub_heights: vec![px(20.)],
             byte_map: Rc::new(vec![0; text.len() + 1]),
             editable: true,
-            multi_offsets: Vec::new(),
-            code_ranges: Vec::new(),
+            multi_offsets: Rc::new(Vec::new()),
+            code_ranges: Rc::new(Vec::new()),
             lh: px(20.),
             x_off: px(0.),
-            align_offsets: vec![px(100.)],
+            align_offsets: Rc::new(vec![px(100.)]),
             height: px(20.),
             top: px(0.),
             kind: IrKind::Paragraph,
@@ -1391,13 +1387,13 @@ mod tests {
             table_edit: None,
             image: None,
             mm: None,
-            extra: RowExtra {
+            extra: Rc::new(RowExtra {
                 links: vec![RowLink {
                     disp: 0..text.len(),
                     target: LinkHit::Url("https://example.com".into()),
                 }],
                 ..Default::default()
-            },
+            }),
         }
     }
 

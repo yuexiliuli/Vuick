@@ -29,7 +29,9 @@ pub use rows::{parse_image_line, parse_ref, split_table_cells_mapped, text_segme
 /// 图片 alt/src 的保存侧转义反解（`\]`/`\(`/`\)`/`\\`）；跨 crate（wysiwyg/引擎）消费。
 pub use rows::unescape_image_value;
 #[allow(unused_imports)] // 兼容重导出：ImgRef/parse_ref 走类型推断、inline_style_mapped/split_table_cells 供 markdown 测试消费
-pub(crate) use rows::{ImgRef, inline_style_mapped, split_table_cells};
+pub(crate) use rows::{
+    ImgRef, extract_notes_mapped, inline_style_mapped, split_table_cells, strip_align_directive,
+};
 #[allow(unused_imports)] // 兼容重导出：citation_index_from_rows 在 preview 迁移到 PreviewRow 后仅 parse 测试消费
 pub use citations::{CitationIndex, citation_index_from_rows, scan_citations};
 #[allow(unused_imports)] // 兼容重导出：BlocksIter 为公开类型但内部无人逐名引用；scan_blocks 供 markdown 级 #[cfg(test)] 重导出消费

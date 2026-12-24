@@ -154,15 +154,15 @@ impl CodeEditor {
             old_text: old_text.into(),
             new_text: text.into(),
         };
-        // 净编辑几何先取再 move（防 push_edit 移走后借用冲突）；head 与真实应用一致。
-        let old_end = net.replaced_range().end;
-        let start = net.start;
         // 「整段组合 = 单一撤销单元」：Typing 意图、组合前选区、单条净编辑。
         self.undo.start_tx(EditIntent::Typing, before_sel);
         self.undo.push_edit(net);
         // 组合提交永不与后续打字合并（对齐 ui/input「IME 组合提交：各自独立一组」）。
         self.undo.set_cooperative(false);
-        self.last_edit = Some((start, old_end, head));
+        // last_edit 记**物理**提交替换区间（当前组合文本 → 提交文本），供预览增量
+        // 同步；组合前锚点的净编辑区间只用于撤销单元（组合期间每次 Atomic 已把组合
+        // 文本同步进预览，再按组合前区间重放会残留/重复组合文本）。
+        self.last_edit = Some((edit.start, edit.replaced_range().end, head));
         self.selection.place(head);
         self.caret.kick();
         self.reveal_caret();

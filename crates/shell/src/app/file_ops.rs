@@ -35,6 +35,49 @@ pub enum MediaKind {
     Video,
 }
 
+/// 保存 / 另存为异步续体的目标快照：发起时固定选项卡身份（`CodeEditor` 实体 id）与
+/// 当前有效文本的内容版本。原生保存对话框 await 返回后据此重新定位并判断「等待期间
+/// 是否又被编辑」，绝不按旧下标或旧文本快照盲写（重排 / 关闭 / 新建 tab 竞态）。
+#[derive(Clone, Copy, Debug)]
+pub(super) struct SaveTarget {
+    /// 发起时选项卡的 `CodeEditor` 实体身份（重排后仍可定位原 tab）。
+    pub(super) tab_id: gpui::EntityId,
+    /// 发起时当前有效文本的内容版本（见 [`tab_content_version_in`]）。
+    pub(super) version: u64,
+}
+
+/// 选项卡当前有效文本的内容版本（与 `AppModel::tab_effective_text` 同口径）：
+/// `readonly_preview` 且 md_wy 已装载 → md_wy `content_gen`；`live_edit` 且 live2 已装载
+/// → live2 `content_gen`（WYSIWYG 编辑推进）；其余回退源码编辑区 `CodeEditor::version`
+/// （每次缓冲编辑推进；pending/预览滞后均以源码全文为权威）。高 4 位混入面类别
+/// （源码 / live2 无文本面），防源码 ↔ live2 切换后两套版本号数值偶合。加载锁期返回 0
+/// （保存前置已拒绝，不参与比较）。
+fn tab_content_version_in(model: &AppModel, idx: usize, cx: &App) -> u64 {
+    let Some(t) = model.tabs.get(idx) else {
+        return 0;
+    };
+    if model.tab_loading_locked(idx) {
+        return 0;
+    }
+    const LIVE_TAG: u64 = 0x8000_0000_0000_0000;
+    const VER_MASK: u64 = 0x0FFF_FFFF_FFFF_FFFF;
+    if t.payload.readonly_preview {
+        if let Some(wy) = &t.payload.md_wy {
+            let wy = wy.read(cx);
+            if wy.is_loaded() {
+                return LIVE_TAG | (wy.content_gen() & VER_MASK);
+            }
+        }
+    }
+    if t.live_edit
+        && let Some(l2) = &t.live2
+        && l2.read(cx).is_loaded()
+    {
+        return LIVE_TAG | (l2.read(cx).content_gen() & VER_MASK);
+    }
+    t.payload.editor.read(cx).version() & VER_MASK
+}
+
 /// 测试探针（`cfg(test)`）：大文档渐进打开消费者的「统一 notify」次数（= 批数）与
 /// 收到/应用的块消息数。P1b 回归断言「批级装配确实把 per-chunk 重绘降为 per-batch」，
 /// 且块消息无一丢失（两者相等则每批只收到 1 块的极端时序下也不少于块数）。
@@ -49,6 +92,11 @@ pub(crate) static PROGRESSIVE_OPEN_CHUNKS: std::sync::atomic::AtomicUsize =
 /// notify = 2（首块挂载 + 收尾）+ ticks（每次进度一跳）。
 #[cfg(test)]
 pub(crate) static PROGRESSIVE_OPEN_TICKS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+/// 测试探针（`cfg(test)`）：EPUB 后台解析完成/失败回主线程落地回调次数（含目标占位
+/// 已关闭的 no-op 路径）——测试据此确定异步回调已执行，不依赖状态文案（no-op 不改状态）。
+#[cfg(test)]
+pub(crate) static EPUB_ASYNC_RESOLVED: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
 /// 生产者 → 消费者的消息（大文档分块打开的异步通道）。
@@ -444,33 +492,62 @@ impl EditorApp {
         match saved {
             ReadingProgress::Markdown { top_line } => {
                 shell_core::rp_diag::mark_preview_pending(key);
-                let editor = self.model.borrow().tabs[idx].payload.editor.clone();
+                let (editor, wy, is_md, live_edit, pending_open, split_preview, live_gen) = {
+                    let model = self.model.borrow();
+                    let Some(tab) = model.tabs.get(idx) else {
+                        return;
+                    };
+                    (
+                        tab.payload.editor.clone(),
+                        tab.payload.md_wy.clone(),
+                        tab.payload
+                            .file_path
+                            .as_deref()
+                            .is_some_and(Self::is_markdown_path),
+                        tab.live_edit,
+                        tab.live_open_pending.is_some(),
+                        tab.payload.preview_on && !tab.payload.preview_fullscreen,
+                        tab.live_open_gen,
+                    )
+                };
                 // Fix A：编辑区恢复之外，**同时**把右栏预览滚到存档块（对齐 EPUB 姿势）。
                 // 目标写进 WyEditor `scroll_target` 由其 prepaint 自钉（小文档已同步喂源 →
                 // 立即生效）；大文档两段式**空壳装配期**该目标会被 `advance_pending_scroll`
                 // 丢弃（空文档 `scroll_to_line_impl` 返 NAN / 宿主未挂载 → 清 scroll_target，
                 // markdown_wysiwyg view.rs:123-127/150-154，而 `install_open` 不动 target）、
-                // 保底靠下方 Fix B 的 `md_restore_pending` 护栏兜住「预览→编辑区」回拉。
-                if let Some(wy) = self
-                    .model
-                    .borrow()
-                    .tabs
-                    .get(idx)
-                    .and_then(|t| t.payload.md_wy.clone())
-                {
+                // 保底靠 Fix B 的 `md_restore_pending` 护栏兜住「预览→编辑区」回拉。
+                // 保留给退出 live 后的右栏预览恢复。
+                if let Some(wy) = wy {
                     wy.update(cx, |wy, _| wy.set_scroll_target(top_line));
                 }
-                // Fix B：进入「md 阅读进度恢复在途」守卫窗口——预览未收敛到存档块前，
-                // sync 的「预览自主跨块跟随 / 静态预览回拉编辑器」（scroll.rs:192-201/215-224）
-                // 一律不发（编辑器恢复位是这段的权威面，真机「49→2 拉回顶部」即此）。
-                // 收敛/超时由宿主每帧 `advance_md_restore_window` 清位归还正常双向同步。
-                self.model.borrow_mut().tabs[idx].payload.md_restore_pending = Some((top_line, 0));
-                // live（WYSIWYG）可见面恢复：默认打开即 WYSIWYG 时，源码编辑区与右栏
-                // `md_wy` 均不可见，存档进度只落隐藏面 = 真机「重开不清位」缺口。目标行
-                // 记入 `payload.live2_restore`，宿主逐帧 `advance_live2_restore` 等 live2
-                // 装配完成（`is_loaded()`，大文档两段式空壳期 `set_scroll_target` 会被
-                // `advance_pending_scroll` 丢弃）后一次钉到该行并清位。
-                self.model.borrow_mut().tabs[idx].payload.live2_restore = Some(top_line);
+                {
+                    let mut model = self.model.borrow_mut();
+                    let Some(tab) = model.tabs.get_mut(idx) else {
+                        return;
+                    };
+                    // live（WYSIWYG）可见面恢复：Markdown 默认打开即 live2，源码编辑区与
+                    // 右栏 `md_wy` 均不可见 → 目标行记入 `live2_restore`，宿主逐帧
+                    // `advance_live2_restore` 等 live2 装配完成后一次钉到该行并清位。
+                    // txt 不走 live2（按路径身份区分，不因存档 variant 同为 Markdown 误设）。
+                    if is_md {
+                        tab.payload.live2_restore = Some(top_line);
+                    } else {
+                        tab.payload.live2_restore = None;
+                    }
+                    // Fix B：`md_restore_pending` 仅给真正需要「预览→源码」同步的分屏/
+                    // 预览路径（如 txt 分屏预览、或 pending 已取消后的 md 预览态）；默认
+                    // Markdown 打开会进入 live2（小文档 enter_live 在 apply 之后），由
+                    // `live2_restore` 负责，不因默认 md live 设置。
+                    let needs_md_restore = split_preview
+                        && !live_edit
+                        && !pending_open
+                        && (!is_md || live_gen != 0);
+                    tab.payload.md_restore_pending = if needs_md_restore {
+                        Some((top_line, 0))
+                    } else {
+                        None
+                    };
+                }
                 // 回调里按**编辑区实体**重新定位选项卡而非记住的下标——next-frame 到达前
                 // 若有其它 tab 被关/开，下标已搬移（回调读旧 idx 会白丢恢复），实体身份
                 // 恒可靠；回调体会在选项卡集合里没找到该实体时安全早退（tab 已关/已搬走）。
@@ -879,12 +956,14 @@ impl EditorApp {
         // 这里（未编辑换装守卫已在上方早退，`line_count` 已是整篇）**重新按存档驱动**到
         // 真实行：既修复「停回顶部」，也把首块行数夹取的位置修正到整篇真实行。
         drop(model); // 释放 RefCell 借（RefMut 有 Drop，默认活到函数尾），才能再借 &mut self
+        // EOF 整篇换装/收尾 → 内容可见面已变，侧边栏当前文件扫描缓存失效。
+        self.model.borrow_mut().search_scan = None;
         self.set_tab_loading_lock(idx, false, cx);
-        // 无 pending/非 live 场景（pending 已取消后 early 全文长度与 EOF 源码失配）：
-        // 源码已不 loading 后按长度对账重喂右栏，防 early 晚到装旧后长期陈旧。
-        if Self::is_markdown_path(p) {
-            shell_preview::mdwy::md_wy_reconcile_non_pending(&self.model, idx, cx);
-        }
+        // 无 pending/非 live 场景：源码已不 loading 后对**所有文本预览**（Markdown / 纯文本）
+        // 按长度/就绪对账重喂右栏——防 early 晚到装旧长期陈旧，也补齐加载中创建预览（如
+        // txt 在 loading_lock 期 toggle ON 只建了未加载空壳）的整篇装配。Markdown 已有
+        // EOF 整篇 install 时此处同长直接返回，不重复解析。
+        shell_preview::mdwy::md_wy_reconcile_non_pending(&self.model, idx, cx);
         if swapped {
             self.apply_reading_progress(idx, window, cx);
         }
@@ -1496,6 +1575,10 @@ impl EditorApp {
         tab.live2 = None;
         tab._live2_sub = None;
         tab.live2_dirty = false;
+        // 旧阅读进度恢复目标全部清位（随后 apply 按新文件重设）。
+        tab.payload.reading_restore = None;
+        tab.payload.md_restore_pending = None;
+        tab.payload.live2_restore = None;
         // 编辑区置为提示文本（只读阅读，不参与文本编辑）
         tab.payload.editor.update(cx, |ed, _cx| {
             ed.set_text("");
@@ -1551,6 +1634,18 @@ impl EditorApp {
         self.model.borrow_mut().status =
             SharedString::from(format!("正在解析 EPUB：{}…", p.display()));
         self.model.borrow_mut().status_ok = true;
+        // 发起时捕获占位 tab 的编辑器实体身份：后台解析完成/失败前用户可能关闭占位、
+        // 拖拽重排或新建未命名 tab——返回后必须按身份重新定位原占位 tab，绝不按旧 idx
+        // 覆盖/删除别的 tab。占位 tab 不存在（异常调用）→ 不启动后台解析。
+        let Some(tab_id) = self
+            .model
+            .borrow()
+            .tabs
+            .get(idx)
+            .map(|t| t.payload.editor.entity_id())
+        else {
+            return;
+        };
         let entity = cx.entity();
         // 后台解析线程与主线程落地各持一份路径克隆（互不 move 同一 PathBuf）。
         let bg_path = p.clone();
@@ -1565,15 +1660,23 @@ impl EditorApp {
                     Ok(doc) => doc,
                     Err(e) => {
                         let _ = cx.update_window_entity(&entity, move |this, window, cx| {
+                            #[cfg(test)]
+                            EPUB_ASYNC_RESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             this.model.borrow_mut().status =
                                 SharedString::from(format!("打开失败：{e}"));
                             this.model.borrow_mut().status_ok = false;
-                            // 解析失败：若占位卡仍在（本 spawn 建的、尚未被用户关/换）→ 移除，
-                            // 不留空白卡。竞态：idx 已越界或已被换成别的文件 → index 守卫静默跳过。
-                            if this.model.borrow().tabs.get(idx).is_some()
-                                && this.model.borrow().tabs[idx].payload.file_path.is_none()
-                            {
-                                this.remove_tab(idx, window, cx);
+                            // 解析失败：按发起时实体身份重新定位占位卡；仍在且仍是本次打开
+                            // 的占位卡（未被关闭/重排成别的实体/替换成别的文件）→ 移除；
+                            // 占位已关、新 tab 顶替旧下标 → 静默 no-op（不删别人的 tab）。
+                            if let Some(cur_idx) = this.tab_index_for_editor_id(tab_id) {
+                                let still_placeholder =
+                                    this.model.borrow().tabs.get(cur_idx).is_some_and(|t| {
+                                        t.payload.file_path.is_none()
+                                            || t.payload.file_path.as_deref() == Some(p.as_path())
+                                    });
+                                if still_placeholder {
+                                    this.remove_tab(cur_idx, window, cx);
+                                }
                             }
                             cx.notify();
                         });
@@ -1581,13 +1684,20 @@ impl EditorApp {
                     }
                 };
                 let _ = cx.update_window_entity(&entity, move |this, window, cx| {
-                    // 目标占位卡仍在（我们 make_tab 的、未换文件）→ 装载；已被关闭/替换 → 丢弃。
-                    let alive = this.model.borrow().tabs.get(idx).is_some_and(|t| {
+                    #[cfg(test)]
+                    EPUB_ASYNC_RESOLVED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    // 目标占位卡仍在（我们 make_tab 的、未换文件）→ 按身份重定位后的当前
+                    // 下标装载（期间重排也能落到原占位 tab）；已被关闭/替换 → 丢弃结果，
+                    // 绝不覆盖同下标的其它 tab。
+                    let Some(cur_idx) = this.tab_index_for_editor_id(tab_id) else {
+                        return;
+                    };
+                    let alive = this.model.borrow().tabs.get(cur_idx).is_some_and(|t| {
                         t.payload.file_path.is_none()
                             || t.payload.file_path.as_deref() == Some(p.as_path())
                     });
                     if alive {
-                        this.load_epub(idx, &p, doc, window, cx);
+                        this.load_epub(cur_idx, &p, doc, window, cx);
                     }
                 });
             })
@@ -1897,13 +2007,61 @@ impl EditorApp {
         cx.notify();
     }
 
-    pub(super) fn write_to_path(
-        &mut self,
+    /// 选项卡当前有效文本的内容版本（与 `tab_effective_text` 同口径；见
+    /// [`tab_content_version_in`]）。对话框 await 前快照 + 返回后比对。
+    pub(super) fn tab_content_version(&self, idx: usize, cx: &App) -> u64 {
+        tab_content_version_in(&self.model.borrow(), idx, cx)
+    }
+
+    /// 按当前下标构造保存目标快照（实体身份 + 内容版本）；下标越界 → `None`。
+    pub(super) fn tab_save_target(&self, idx: usize, cx: &App) -> Option<SaveTarget> {
+        let model = self.model.borrow();
+        let tab = model.tabs.get(idx)?;
+        Some(SaveTarget {
+            tab_id: tab.payload.editor.entity_id(),
+            version: tab_content_version_in(&model, idx, cx),
+        })
+    }
+
+    /// 另存为对话框 await 前快照：默认文件名 + 目标身份/内容版本（owned；等待期间不持
+    /// `&self`）。返回后经 [`Self::finish_save_tab_as`] 按身份重定位、重读最新有效文本落盘。
+    pub(super) fn save_tab_as_target(
+        &self,
         idx: usize,
+        cx: &App,
+    ) -> Option<(String, SaveTarget)> {
+        let file_name = self.tab_file_name(idx);
+        let target = self.tab_save_target(idx, cx)?;
+        Some((file_name, target))
+    }
+
+    /// 另存为对话框返回后的落地核心（生产异步回调与测试注入共用）：按 `target` 身份
+    /// 重定位并写当前有效文本；仅版本未变才清 dirty。
+    pub(super) fn finish_save_tab_as(
+        &mut self,
+        target: SaveTarget,
         path: &std::path::Path,
-        text: String,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.write_to_path(target, path, cx)
+    }
+
+    /// 写盘核心（按 `target` 身份 + 内容版本而非旧下标/旧快照）：
+    /// - 按 `target.tab_id` 重新定位当前下标（重排后仍落到原 tab）；tab 已关闭/身份不符
+    ///   → 中止，不写任何 tab；
+    /// - 重新读取当前有效文本（含等待期间的新编辑）写盘，绝不用旧快照覆盖磁盘；
+    /// - 仅当写入文本仍等于当前有效文本且内容版本未变（等待期间未再编辑）时清 dirty；
+    ///   期间被编辑 → 保留 dirty（写盘内容仍是最新文本）。
+    pub(super) fn write_to_path(
+        &mut self,
+        target: SaveTarget,
+        path: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // 按发起时实体身份重新定位（不信任旧下标）：已关闭/替换 → 中止，不写任何 tab。
+        let Some(idx) = self.tab_index_for_editor_id(target.tab_id) else {
+            return false;
+        };
         // 异步另存为对话框返回时 tab 可能已进入加载锁：拒绝把旧快照/prefix 写盘。
         if self.model.borrow().tab_loading_locked(idx) {
             self.model.borrow_mut().status =
@@ -1912,6 +2070,9 @@ impl EditorApp {
             cx.notify();
             return false;
         }
+        // 重新读取当前有效文本（与保存路径统一口径：live2 读 WyEditor 实时内容）。
+        let text = self.model.borrow().tab_effective_text(idx, cx);
+        let version_now = self.tab_content_version(idx, cx);
         // 按源编码把缓冲 UTF-8 转回字节写盘（None=纯 UTF-8 现状；GBK/UTF-16 等原编码
         // 回写，含 BOM 还原——文档编码随文档走，「另存为」沿用同一 source_encoding）。
         let enc = self
@@ -1926,10 +2087,23 @@ impl EditorApp {
         // 此前漏走裸 fs::write（审查 shell#1，修复 2026-11-16）。
         match base::util::atomic_write(path, &bytes) {
             Ok(()) => {
+                // 写盘完成后再按身份复验一次（防写盘期间任何重入改 tab 集合/顺序）。
+                let Some(idx_now) = self.tab_index_for_editor_id(target.tab_id) else {
+                    return false;
+                };
+                // 清 dirty 仅当：发起时版本 == 写前版本 == 写后版本（等待期间未再编辑）
+                // 且写入文本仍等于当前有效文本；期间被编辑 → 保留 dirty。
+                let version_after = self.tab_content_version(idx_now, cx);
+                let current_text = self.model.borrow().tab_effective_text(idx_now, cx);
+                let clean_now = target.version == version_now
+                    && target.version == version_after
+                    && current_text == text;
                 let mut model = self.model.borrow_mut();
-                if let Some(tab) = model.tabs.get_mut(idx) {
+                if let Some(tab) = model.tabs.get_mut(idx_now) {
                     tab.payload.file_path = Some(path.to_path_buf());
-                    tab.payload.dirty = false;
+                    if clean_now {
+                        tab.payload.dirty = false;
+                    }
                 }
                 drop(model);
                 self.model.borrow_mut().status =
@@ -1955,53 +2129,59 @@ impl EditorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let model = self.model.borrow();
-        let Some(tab) = model.tabs.get(idx) else {
-            return false;
-        };
-        // PDF 选项卡（待保存模型）：**绝不允许**走文本 `write_to_path`（编辑区为空，
-        // 那会把 PDF 整文件覆写成空文本）。改为触发 `PdfViewer::save`（待存注释合并 +
-        // 内存工作副本原子写盘）；无待存 → 视为已保存。
-        if let MediaReader::Pdf(pdf) = &tab.payload.reader {
-            let dirty = pdf.read(cx).is_dirty();
-            if !dirty {
+        let (file_path, target) = {
+            let model = self.model.borrow();
+            let Some(tab) = model.tabs.get(idx) else {
+                return false;
+            };
+            // PDF 选项卡（待保存模型）：**绝不允许**走文本 `write_to_path`（编辑区为空，
+            // 那会把 PDF 整文件覆写成空文本）。改为触发 `PdfViewer::save`（待存注释合并 +
+            // 内存工作副本原子写盘）；无待存 → 视为已保存。
+            if let MediaReader::Pdf(pdf) = &tab.payload.reader {
+                let dirty = pdf.read(cx).is_dirty();
+                if !dirty {
+                    drop(model);
+                    self.model.borrow_mut().status =
+                        SharedString::from("已保存（无未保存修改）");
+                    self.model.borrow_mut().status_ok = true;
+                    return true;
+                }
+                // save 异步完成：成功清 dirty + notify（observe 同步 tab dirty 圆点回落；
+                // 失败经 last_modify_error → observe toast）。此处不写「保存中」状态
+                // （异步完成时刻不再收口 status，避免留下过期的「正在保存…」文案）。
+                return pdf.update(cx, |v, cx| v.save(cx));
+            }
+            // 只读预览（图片/视频/EPUB；`reset_common_tab_fields` 同源置位）无「保存模型」：
+            // 视为已保存（仿 PDF 无待存语义），**绝不**走文本 `write_to_path`——编辑区为空，
+            // 那会把原始媒体文件原子覆写成 0 字节（P0-A1 数据丢失）。
+            if tab.payload.readonly_preview {
                 drop(model);
-                self.model.borrow_mut().status = SharedString::from("已保存（无未保存修改）");
+                self.model.borrow_mut().status =
+                    SharedString::from("已保存（只读预览无保存模型）");
                 self.model.borrow_mut().status_ok = true;
                 return true;
             }
-            // save 异步完成：成功清 dirty + notify（observe 同步 tab dirty 圆点回落；
-            // 失败经 last_modify_error → observe toast）。此处不写「保存中」状态
-            // （异步完成时刻不再收口 status，避免留下过期的「正在保存…」文案）。
-            return pdf.update(cx, |v, cx| v.save(cx));
-        }
-        // 只读预览（图片/视频/EPUB；`reset_common_tab_fields` 同源置位）无「保存模型」：
-        // 视为已保存（仿 PDF 无待存语义），**绝不**走文本 `write_to_path`——编辑区为空，
-        // 那会把原始媒体文件原子覆写成 0 字节（P0-A1 数据丢失）。
-        if tab.payload.readonly_preview {
-            drop(model);
-            self.model.borrow_mut().status = SharedString::from("已保存（只读预览无保存模型）");
-            self.model.borrow_mut().status_ok = true;
-            return true;
-        }
-        // 渐进读盘未到 EOF：编辑区只有空/首块 prefix，保存会覆写原文件截断全文 → 拒绝。
-        if tab.payload.loading_lock {
-            drop(model);
-            self.model.borrow_mut().status =
-                SharedString::from("正在打开大文档，加载完成前无法保存");
-            self.model.borrow_mut().status_ok = false;
-            cx.notify();
-            return false;
-        }
-        let Some(p) = tab.payload.file_path.clone() else {
-            drop(model);
+            // 渐进读盘未到 EOF：编辑区只有空/首块 prefix，保存会覆写原文件截断全文 → 拒绝。
+            if tab.payload.loading_lock {
+                drop(model);
+                self.model.borrow_mut().status =
+                    SharedString::from("正在打开大文档，加载完成前无法保存");
+                self.model.borrow_mut().status_ok = false;
+                cx.notify();
+                return false;
+            }
+            let target = SaveTarget {
+                tab_id: tab.payload.editor.entity_id(),
+                version: tab_content_version_in(&model, idx, cx),
+            };
+            (tab.payload.file_path.clone(), target)
+        };
+        let Some(p) = file_path else {
             return self.save_tab_as(idx, window, cx);
         };
-        drop(model);
-        // WYSIWYG（live2）模式下源码编辑区不再实时镜像（去 O(n)）——直接读 WyEditor
-        // 的 rope 文本（等效实时内容），否则保存的是陈旧/空内容。
-        let text = self.model.borrow().tab_effective_text(idx, cx);
-        self.write_to_path(idx, &p, text, cx)
+        // write_to_path 内部重新读取当前有效文本（live2 → WyEditor 实时内容），
+        // 并按目标身份/版本校验后清 dirty。
+        self.write_to_path(target, &p, cx)
     }
 
     pub(super) fn save_tab_as(
@@ -2087,9 +2267,12 @@ impl EditorApp {
         {
             return false;
         }
-        let file_name = self.tab_file_name(idx);
-        // 同 `save_tab`：WYSIWYG 开启时读 WyEditor 实时内容，而非陈旧的编辑区。
-        let text = self.model.borrow().tab_effective_text(idx, cx);
+        // await 前快照：默认文件名 + 目标身份（CodeEditor 实体 id）+ 当前有效文本版本。
+        // 不预取文本快照用于写盘——对话框等待期间用户可能继续编辑；返回后按身份重定位
+        // 并重新读取当前有效文本写盘。
+        let Some((file_name, target)) = self.save_tab_as_target(idx, cx) else {
+            return false;
+        };
         let entity = cx.entity();
         window
             .spawn(cx, async move |cx| {
@@ -2103,7 +2286,7 @@ impl EditorApp {
                 };
                 let file = file.path().to_path_buf();
                 let _ = cx.update_window_entity(&entity, |this, _window, cx| {
-                    this.write_to_path(idx, &file, text, cx);
+                    this.finish_save_tab_as(target, &file, cx);
                 });
             })
             .detach();
@@ -2135,34 +2318,50 @@ impl EditorApp {
         // 分支已被 InputState 自收口取代而删除；图片卡同源（`paste_into_focused_image_edit`
         // 方法仍由 WYSIWYG 自身 `paste` 使用，见 markdown_wysiwyg/core.rs:1146，非死代码）。
         let active = self.model.borrow().active_tab;
-        let model = self.model.borrow();
-        let Some(tab) = model.tabs.get(active) else {
-            return;
-        };
-        if tab.payload.loading_lock
-            || tab.live_open_pending.is_some()
-            || model.tab_loading_locked(active)
-        {
-            drop(model);
-            self.model.borrow_mut().status =
-                SharedString::from("正在打开大文档，加载完成前不可编辑");
-            self.model.borrow_mut().status_ok = false;
-            cx.notify();
-            return;
-        }
-        // 数学编辑卡（内嵌 `CodeEditor`，**非** InputState）聚焦：Ctrl+V 落到 app 根后
-        // 必须把剪贴板路由进卡内输入区，而不是误粘进源码编辑区（与 live2 WYSIWYG 自身
-        // `paste` 同口径；换行归一化由 CodeEditor `paste_text` 承担）。
-        if let Some(live) = tab.live2.as_ref() {
-            let routed = live.update(cx, |w, cx| {
-                w.paste_into_focused_math_edit(window, &text, cx)
-            });
-            if routed {
+        let surface = {
+            let model = self.model.borrow();
+            let Some(tab) = model.tabs.get(active) else {
+                return;
+            };
+            if tab.payload.loading_lock
+                || tab.live_open_pending.is_some()
+                || model.tab_loading_locked(active)
+            {
+                drop(model);
+                self.model.borrow_mut().status =
+                    SharedString::from("正在打开大文档，加载完成前不可编辑");
+                self.model.borrow_mut().status_ok = false;
+                cx.notify();
                 return;
             }
+            tab.active_text_surface(cx)
+        };
+        // 按当前可见文本面分派：WyEditor 可编辑面走公开 `paste_text`（内部自会路由图片/
+        // 数学编辑卡与文档选区）；只读 Wy / 冻结 / 占位 / 媒体面一律 no-op，绝不误写隐藏源码。
+        match surface {
+            shell_core::model::ActiveTextSurface::WyEditor(v) if v.editable => {
+                let consumed = v
+                    .entity
+                    .update(cx, |wy, cx| wy.paste_text(window, &text, cx));
+                // 菜单/根 `PasteNormalized` 不经过 WyEditor 自身的 wy-paste 键绑定（那条
+                // 只在焦点已落可见 Wy 时触发）；粘贴成功落 live2 后把焦点归还可见 Wy 主焦点
+                // 句柄（与菜单 Undo/Redo 的聚焦路径一致），后续键盘/Ctrl+A/C/V 立即生效。
+                // 若本次粘贴实际路由进图片/数学编辑卡内嵌输入框，焦点须留在卡片，不抢走。
+                if consumed && !v.entity.read(cx).edit_card_focused(window, cx) {
+                    let focus = gpui::Focusable::focus_handle(v.entity.read(cx), cx);
+                    window.focus(&focus, cx);
+                }
+            }
+            shell_core::model::ActiveTextSurface::SourceEditor {
+                entity,
+                editable: true,
+                frozen: false,
+            } => {
+                entity.update(cx, |editor, cx| {
+                    editor.paste_text(&text, cx);
+                });
+            }
+            _ => {}
         }
-        tab.payload.editor.update(cx, |editor, cx| {
-            editor.paste_text(&text, cx);
-        });
     }
 }

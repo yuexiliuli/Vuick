@@ -40,7 +40,7 @@ fn prebuild_pass1_matches_first_build_pass1(cx: &mut TestAppContext) {
             let tl = rd.theme.para_line();
             drop(rd);
             // —— 既有串行首建 path（参考）——
-            let (rebuilt, base, _) = e.ensure_block_layout(n, height_epoch(0, wbits, 0));
+            let (rebuilt, base, _) = e.ensure_block_layout(n, height_epoch(0, wbits, 0, 0));
             assert!(rebuilt, "首建应重建");
             pass1_base_layout(e.doc(), e, n, &base, None, &theme, avail, tl);
             let h = (0..n).map(|i| base.borrow().height(i)).collect::<Vec<_>>();
@@ -49,7 +49,7 @@ fn prebuild_pass1_matches_first_build_pass1(cx: &mut TestAppContext) {
             *e.rd.borrow_mut().block_layout.borrow_mut() = None;
             let pre = build_prebuild_pass1(e.doc());
             e.rd.borrow_mut().prebuild_slot.replace(Some(pre));
-            let (rebuilt2, base2, _) = e.ensure_block_layout(n, height_epoch(0, wbits, 0));
+            let (rebuilt2, base2, _) = e.ensure_block_layout(n, height_epoch(0, wbits, 0, 0));
             assert!(rebuilt2);
             assert!(
                 pass1_from_prebuild(e, &base2, &theme, avail, tl),

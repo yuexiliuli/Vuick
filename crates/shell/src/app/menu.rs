@@ -907,19 +907,64 @@ impl EditorApp {
         window.focus(&focus, cx);
     }
 
-    /// 编辑类命令助手：先 `focus_active_editor` 把焦点还给当前激活选项卡编辑区，再向
-    /// 窗口派发编辑动作。右键「编辑」菜单（`edit_items`）与命令面板命令表（`palette.rs`）
-    /// 共 5×2 个同构闭包（Undo/Redo/Cut/Copy/SelectAll）此前各自手抄，收敛于此。两处
-    /// 目标解析一致（都走 `focus_active_editor` 的 active_tab），故直接共用；
-    /// 粘贴（Paste）走 `paste_normalized` 不在此列。
+    /// 编辑类命令助手：按 `active_text_surface` 分派编辑动作（Undo/Redo/Cut/Copy/
+    /// SelectAll；粘贴走 `paste_normalized` 不在此列）。右键「编辑」菜单（`edit_items`）与
+    /// 命令面板命令表（`palette.rs`）共 5×2 个同构闭包收敛于此。
+    /// - 可编辑 WyEditor（live2）→ 直接调用公开 `undo/redo/copy/cut/select_all`，并聚焦
+    ///   可见 Wy（不向隐藏源码派发）；只读 Wy 写动作 no-op，copy/select_all 允许；
+    /// - 可编辑源码面 → 原聚焦 + `base::actions` 派发（既有源码菜单行为不变）；
+    /// - 冻结 / 占位 / 媒体面 → no-op。
     pub(super) fn dispatch_editor_action(
         this: &mut Self,
         window: &mut Window,
         cx: &mut Context<Self>,
         action: Box<dyn gpui::Action>,
     ) {
-        Self::focus_active_editor(this, window, cx);
-        window.dispatch_action(action, cx);
+        let active = this.model.borrow().active_tab;
+        let surface = {
+            let model = this.model.borrow();
+            model.tabs.get(active).map(|t| t.active_text_surface(cx))
+        };
+        match surface {
+            Some(shell_core::model::ActiveTextSurface::WyEditor(v)) => {
+                // 焦点落到可见 Wy 面（与源码路径 `focus_active_editor` 对齐；只读面同样
+                // 可聚焦阅读/复制）。
+                let focus = gpui::Focusable::focus_handle(v.entity.read(cx), cx);
+                window.focus(&focus, cx);
+                let is_copy = action.as_any().is::<Copy>();
+                let is_select_all = action.as_any().is::<SelectAll>();
+                if !v.editable {
+                    // 只读 Wy：写动作（undo/redo/cut/paste）no-op；copy/select_all 可允许。
+                    if is_copy {
+                        v.entity.update(cx, |wy, cx| wy.copy(window, cx));
+                    } else if is_select_all {
+                        v.entity.update(cx, |wy, _cx| wy.select_all());
+                    }
+                    return;
+                }
+                if action.as_any().is::<Undo>() {
+                    v.entity.update(cx, |wy, cx| wy.undo(cx));
+                } else if action.as_any().is::<Redo>() {
+                    v.entity.update(cx, |wy, cx| wy.redo(cx));
+                } else if is_copy {
+                    v.entity.update(cx, |wy, cx| wy.copy(window, cx));
+                } else if action.as_any().is::<Cut>() {
+                    v.entity.update(cx, |wy, cx| wy.cut(window, cx));
+                } else if is_select_all {
+                    v.entity.update(cx, |wy, _cx| wy.select_all());
+                }
+            }
+            Some(shell_core::model::ActiveTextSurface::SourceEditor {
+                editable: true,
+                frozen: false,
+                ..
+            }) => {
+                Self::focus_active_editor(this, window, cx);
+                window.dispatch_action(action, cx);
+            }
+            // 只读源码 / 冻结 / 占位 / 媒体：no-op（不向不可见面派发编辑动作）。
+            _ => {}
+        }
     }
 
     /// 菜单按钮组（文件/编辑/查看/帮助），并入自绘标题栏使用。

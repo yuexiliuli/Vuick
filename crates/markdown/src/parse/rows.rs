@@ -6,14 +6,18 @@
 //! （`blocks*` / `citations` 经门面重导出）。
 
 use std::ops::Range;
-use std::sync::OnceLock;
 
 use gpui::{Image, SharedString};
-use regex::Regex;
 
 use super::cells;
 use super::cells::is_backslash_escaped;
 use super::inline_style::blockquote_prefix;
+use super::recognition::Seek;
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static INLINE_SCAN_PROBES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// 样式段列表：`(字节区间, 样式类别)`（行内解析的通用产物）。
 pub(crate) type StyledRuns = Vec<(Range<usize>, RunKind)>;
@@ -309,13 +313,173 @@ impl Row {
     }
 }
 
-fn inline_styles_re() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(
-            r"`(?<code>[^`\n]+)`|\*\*(?<bold>[^*\n]+)\*\*|~~(?<strike>[^~\n]+)~~|\*(?<em>[^*\n]+)\*|!\[(?<img>[^\]]*)\]\([^)\n]*\)|\[(?<link>[^\]]+)\]\([^)\n]*\)",
-        )
-        .unwrap()
+/// 一次行内记号匹配：整体源区间 + 内部（渲染文本）源区间 + 样式类型。
+struct InlineMatch {
+    span: Range<usize>,
+    inner: Range<usize>,
+    kind: RunKind,
+}
+
+/// 在字节位置 `i`（须为 UTF-8 字符边界）尝试所有行内记号，按原正则的优先级
+/// 顺序：代码 → 粗体 → 删除线 → 斜体 → 图片 → 链接。所有 delimiter 都跳过
+/// 奇数反斜杠转义的写法（`\*` / `` \` `` / `\[` / `\]` / `\)` 等）。
+///
+/// `nxt_rb`/`nxt_rp` 是 `]` / `)` 的摊还 O(1) 游标（查询起点随主循环单调不减）：
+/// 大量未闭合 `[` / `(` 时不再对尾部反复重扫（旧 O(L²) 病态，2026-12-21）。
+fn inline_match_at<F, G>(
+    src: &str,
+    i: usize,
+    nxt_rb: &mut Seek<F>,
+    nxt_rp: &mut Seek<G>,
+) -> Option<InlineMatch>
+where
+    F: Fn(usize) -> bool,
+    G: Fn(usize) -> bool,
+{
+    let b = src.as_bytes();
+    let len = b.len();
+    let c = *b.get(i)?;
+
+    // 行内代码：`...`（内容非空、不含换行；delimiter 跳过转义）
+    if c == b'`' && !is_backslash_escaped(b, i) {
+        let mut j = i + 1;
+        while j < len {
+            match b[j] {
+                b'\n' => break,
+                b'`' if !is_backslash_escaped(b, j) => {
+                    if j > i + 1 {
+                        return Some(InlineMatch {
+                            span: i..j + 1,
+                            inner: i + 1..j,
+                            kind: RunKind::InlineCode,
+                        });
+                    }
+                    break;
+                }
+                _ => {}
+            }
+            j += 1;
+        }
+    }
+
+    // 粗体：**...**（内容非空、不含未转义的 `*` 与换行）
+    if c == b'*'
+        && b.get(i + 1) == Some(&b'*')
+        && !is_backslash_escaped(b, i)
+        && !is_backslash_escaped(b, i + 1)
+    {
+        let start = i + 2;
+        let mut j = start;
+        while j < len {
+            if b[j] == b'\n' {
+                break;
+            }
+            if b[j] == b'*' {
+                if is_backslash_escaped(b, j) {
+                    j += 1;
+                    continue;
+                }
+                if b.get(j + 1) == Some(&b'*') && !is_backslash_escaped(b, j + 1) {
+                    if j > start {
+                        return Some(InlineMatch {
+                            span: i..j + 2,
+                            inner: start..j,
+                            kind: RunKind::Bold,
+                        });
+                    }
+                    break;
+                }
+                break;
+            }
+            j += 1;
+        }
+    }
+
+    // 删除线：~~...~~
+    if c == b'~'
+        && b.get(i + 1) == Some(&b'~')
+        && !is_backslash_escaped(b, i)
+        && !is_backslash_escaped(b, i + 1)
+    {
+        let start = i + 2;
+        let mut j = start;
+        while j < len {
+            if b[j] == b'\n' {
+                break;
+            }
+            if b[j] == b'~' {
+                if is_backslash_escaped(b, j) {
+                    j += 1;
+                    continue;
+                }
+                if b.get(j + 1) == Some(&b'~') && !is_backslash_escaped(b, j + 1) {
+                    if j > start {
+                        return Some(InlineMatch {
+                            span: i..j + 2,
+                            inner: start..j,
+                            kind: RunKind::Strikethrough,
+                        });
+                    }
+                    break;
+                }
+                break;
+            }
+            j += 1;
+        }
+    }
+
+    // 斜体：*...*
+    if c == b'*' && !is_backslash_escaped(b, i) {
+        let start = i + 1;
+        let mut j = start;
+        while j < len {
+            if b[j] == b'\n' {
+                break;
+            }
+            if b[j] == b'*' {
+                if is_backslash_escaped(b, j) {
+                    j += 1;
+                    continue;
+                }
+                if j > start {
+                    return Some(InlineMatch {
+                        span: i..j + 1,
+                        inner: start..j,
+                        kind: RunKind::Italic,
+                    });
+                }
+                break;
+            }
+            j += 1;
+        }
+    }
+
+    // 图片 / 链接：`![alt](src)` / `[text](url)`；`]` 结束 alt/text（跳过转义），
+    // 随后必须紧跟 `(`，`)` 结束 src（跳过转义，src 内不含换行）。
+    let (icon_start, content_start, allow_empty, kind) =
+        if c == b'!' && b.get(i + 1) == Some(&b'[') && !is_backslash_escaped(b, i) {
+            (i, i + 2, true, RunKind::Image)
+        } else if c == b'[' && !is_backslash_escaped(b, i) {
+            (i, i + 1, false, RunKind::Link)
+        } else {
+            return None;
+        };
+    let close_bracket = nxt_rb.closer(content_start)?;
+    if !allow_empty && close_bracket == content_start {
+        return None;
+    }
+    if b.get(close_bracket + 1) != Some(&b'(') {
+        return None;
+    }
+    // `)` 闭包抑制换行：游标谓词同时命中换行，命中换行即视为本行内未闭合。
+    let close_paren = match nxt_rp.closer(close_bracket + 2) {
+        Some(k) if b[k] == b')' => k,
+        _ => return None,
+    };
+    Some(InlineMatch {
+        span: icon_start..close_paren + 1,
+        inner: content_start..close_bracket,
+        kind,
     })
 }
 
@@ -334,13 +498,9 @@ pub(crate) fn inline_style(src: &str) -> (SharedString, Vec<(Range<usize>, RunKi
 /// （相对 `src`），`map[out.len()]` = `src.len()`（行尾哨兵）。
 ///
 /// `pub(crate)`：底座 `markdown::doc` 复用它给统一行 [`DocRow`] 装配编辑映射。
-pub(crate) fn inline_style_mapped(
-    src: &str,
-) -> MappedStyleResult {
-    // 快路径：`inline_styles_re` 的每个匹配都以 `` ` `` / `*` / `~` / `[` 起始。
-    // 一行不含这些字节 → 正则恒无匹配 → 直拷原文 + 恒等映射（与慢路径零匹配
-    // 产物逐字节一致）。省掉 debug 下每行 `regex::captures_iter` 的常数开销——这是
-    // 大文档滚动每带新进块、输入每键重建可视行时 `shape_docrow` 单价的主成分。
+pub(crate) fn inline_style_mapped(src: &str) -> MappedStyleResult {
+    // 快路径：所有行内记号都以 `` ` `` / `*` / `~` / `[` 起始。一行不含这些
+    // 字节 → 必然零匹配 → 直拷原文 + 恒等映射（与慢路径零匹配产物逐字节一致）。
     if !src.bytes().any(|b| matches!(b, b'`' | b'*' | b'~' | b'[')) {
         let map: Vec<usize> = (0..=src.len()).collect();
         return (src.into(), Vec::new(), map);
@@ -348,39 +508,43 @@ pub(crate) fn inline_style_mapped(
     let mut out = String::with_capacity(src.len());
     let mut runs = Vec::new();
     let mut map: Vec<usize> = Vec::with_capacity(src.len() + 1);
+    // `]`/`)` 的摊还游标：未闭合 `[`/`(` 成片时每字节最多扫描一次。
+    let b = src.as_bytes();
+    let mut nxt_rb = Seek::new(b.len(), |k: usize| {
+        #[cfg(test)]
+        INLINE_SCAN_PROBES.with(|c| c.set(c.get() + 1));
+        b[k] == b']' && !is_backslash_escaped(b, k)
+    });
+    let mut nxt_rp = Seek::new(b.len(), |k: usize| {
+        #[cfg(test)]
+        INLINE_SCAN_PROBES.with(|c| c.set(c.get() + 1));
+        b[k] == b'\n' || (b[k] == b')' && !is_backslash_escaped(b, k))
+    });
     let mut last = 0usize;
-    for cap in inline_styles_re().captures_iter(src) {
-        let m = cap.get(0).expect("整体匹配必然存在");
-        let span = m.range();
-        // 记号前的普通文本：直拷，map 一一对应。
-        for (i, _) in src[last..span.start].bytes().enumerate() {
-            map.push(last + i);
-        }
-        out.push_str(&src[last..span.start]);
-        // 记号包裹的内容（inner 的源字节区间由命名捕获给出——正则捕获的
-        // start/end 是原串字节偏移）。
-        let (inner_s, inner, kind) = if let Some(c) = cap.name("code") {
-            (c.start(), c.as_str(), RunKind::InlineCode)
-        } else if let Some(c) = cap.name("bold") {
-            (c.start(), c.as_str(), RunKind::Bold)
-        } else if let Some(c) = cap.name("strike") {
-            (c.start(), c.as_str(), RunKind::Strikethrough)
-        } else if let Some(c) = cap.name("em") {
-            (c.start(), c.as_str(), RunKind::Italic)
-        } else if let Some(c) = cap.name("img") {
-            (c.start(), c.as_str(), RunKind::Image)
-        } else if let Some(c) = cap.name("link") {
-            (c.start(), c.as_str(), RunKind::Link)
+    let mut pos = 0usize;
+    while pos < src.len() {
+        if let Some(m) = inline_match_at(src, pos, &mut nxt_rb, &mut nxt_rp) {
+            // 记号前的普通文本：直拷，map 一一对应。
+            for (i, _) in src[last..m.span.start].bytes().enumerate() {
+                map.push(last + i);
+            }
+            out.push_str(&src[last..m.span.start]);
+            let inner = &src[m.inner.clone()];
+            for i in 0..inner.len() {
+                map.push(m.inner.start + i);
+            }
+            let start = out.len();
+            out.push_str(inner);
+            runs.push((start..out.len(), m.kind));
+            last = m.span.end;
+            pos = last;
         } else {
-            unreachable!("inline_styles_re 的匹配必然落入某个命名捕获组")
-        };
-        for i in 0..inner.len() {
-            map.push(inner_s + i);
+            pos += src[pos..]
+                .chars()
+                .next()
+                .map(|ch| ch.len_utf8())
+                .unwrap_or(1);
         }
-        let start = out.len();
-        out.push_str(inner);
-        runs.push((start..out.len(), kind));
-        last = span.end;
     }
     for (i, _) in src[last..].bytes().enumerate() {
         map.push(last + i);
@@ -417,22 +581,57 @@ pub(crate) fn strip_align_directive(line: &str) -> (Option<RowAlign>, &str) {
 /// - `[!<数字>]`：注释**定义**（`Row.note_defs`，跳到文内对应位置）。
 ///
 /// 显示文本都剥掉标记字符（`[^1]`/`[!1]` → `[1]`），记录 `(字节区间, 注记号)`；
-/// marker 之后的既有样式段区间整体左移 1 字节（被剥字符删掉）。
+/// `InlineCode` 样式段内的 `[^1]`/`[!1]` 视为代码字面量，整体跳过（不删字符、不登记）。
+/// 既有样式段按每个 marker 删除的 1 字节做区间变换（start/end 独立按是否 > cut 左移，
+/// 覆盖 start==cut 与包含 marker 的 run）。
 pub(crate) fn extract_notes(
     text: SharedString,
-    mut runs: Vec<(Range<usize>, RunKind)>,
+    runs: Vec<(Range<usize>, RunKind)>,
 ) -> ExtractNotesResult {
-    let src = text.as_ref();
+    let (out, runs, notes, note_defs, _map) = extract_notes_core(text.as_ref(), runs, None);
+    (out.into(), runs, notes, note_defs)
+}
+
+/// [`extract_notes`] 的映射变体：同时把输入的「渲染字节 → 源字节」映射表按同一套
+/// 删字符语义裁剪，返回 `(输出文本, 样式段, 新映射, 正文引用, 定义标记)`。
+/// 新映射长度恒为 `输出文本.len()+1`；末项哨兵保留输入映射的源段尾。
+pub(crate) fn extract_notes_mapped(
+    text: SharedString,
+    runs: Vec<(Range<usize>, RunKind)>,
+    map: &[usize],
+) -> (SharedString, StyledRuns, Vec<usize>, NoteMarkers, NoteMarkers) {
+    let (out, runs, notes, note_defs, out_map) =
+        extract_notes_core(text.as_ref(), runs, Some(map));
+    (out.into(), runs, out_map, notes, note_defs)
+}
+
+/// [`extract_notes`] / [`extract_notes_mapped`] 的共同实现。
+fn extract_notes_core(
+    src: &str,
+    runs: Vec<(Range<usize>, RunKind)>,
+    map: Option<&[usize]>,
+) -> (String, StyledRuns, NoteMarkers, NoteMarkers, Vec<usize>) {
     let mut out = String::with_capacity(src.len());
     let mut notes: Vec<(Range<usize>, usize)> = Vec::new();
     let mut note_defs: Vec<(Range<usize>, usize)> = Vec::new();
+    let mut out_map: Vec<usize> = if map.is_some() {
+        Vec::with_capacity(src.len() + 1)
+    } else {
+        Vec::new()
+    };
     // 注记标记 `[n]` 静态 accent 高亮（回归：P4-2 注记迁入 WYSIWYG 后标号变回正文色）。
     // 标记的显示区间（`out` 的当前字节位）就地收集成 `RunKind::NoteMarker`，循环后与
     // 既有 runs 做无重叠 break-merge（同 WYSIWYG `shape::style_links_in_runs` 的切分），
     // 防止「标记嵌在加粗/链接里」时 `runs_to_text_runs` 的顺延 `i` 把后加的标记 run
     // 吞掉 → 高亮丢失。
     let mut marker_runs: Vec<(Range<usize>, RunKind)> = Vec::new();
+    // 所有 marker 的源起点（按出现顺序升序），用于末尾一次线性变换既有 runs，
+    // 不再每遇一个 marker 就扫全部 runs（O(R·M)）。
+    let mut marker_cuts: Vec<usize> = Vec::new();
     let chars: Vec<(usize, char)> = src.char_indices().collect();
+    // `runs` 按 start 升序且互不重叠；marker 扫描位置单调递增，游标线性推进，
+    // 避免每个 marker 都遍历全 runs（O(R·M)）。
+    let mut run_cursor = 0usize;
     let mut ci = 0usize;
     while ci < chars.len() {
         let (idx, ch) = chars[ci];
@@ -451,45 +650,87 @@ pub(crate) fn extract_notes(
                     }
                 }
                 if nxt > dstart && chars.get(nxt).is_some_and(|&(_, c)| c == ']') {
-                    let digits: String =
-                        src[chars[dstart].0..chars[nxt - 1].0 + 1].chars().collect();
-                    let n: usize = digits.parse().unwrap_or(0);
-                    let mark_start = out.len();
-                    out.push('[');
-                    out.push_str(&digits);
-                    out.push(']');
-                    let mark_end = out.len();
-                    let entry = (mark_start..mark_end, n);
-                    marker_runs.push((mark_start..mark_end, RunKind::NoteMarker));
-                    if is_def {
-                        note_defs.push(entry);
-                    } else {
-                        notes.push(entry);
+                    let marker_src_end = chars[nxt].0 + 1;
+                    // InlineCode 段内的标记是代码字面量：按普通字符原样输出。
+                    while run_cursor < runs.len() && runs[run_cursor].0.end <= idx {
+                        run_cursor += 1;
                     }
-                    // 标记字符被删 → marker 之后的区间整体左移 1 字节。
-                    let cut = idx;
-                    for r in runs.iter_mut() {
-                        if r.0.start > cut {
-                            r.0.start -= 1;
-                            r.0.end -= 1;
+                    let in_code = run_cursor < runs.len()
+                        && runs[run_cursor].1 == RunKind::InlineCode
+                        && runs[run_cursor].0.start <= idx
+                        && marker_src_end <= runs[run_cursor].0.end;
+                    if !in_code {
+                        let digits: String =
+                            src[chars[dstart].0..chars[nxt - 1].0 + 1].chars().collect();
+                        let n: usize = digits.parse().unwrap_or(0);
+                        let mark_start = out.len();
+                        out.push('[');
+                        if let Some(m) = map {
+                            out_map.push(m.get(idx).copied().unwrap_or(idx));
                         }
+                        for &(d_idx, d_ch) in &chars[dstart..nxt] {
+                            if let Some(m) = map {
+                                for b in 0..d_ch.len_utf8() {
+                                    let p = d_idx + b;
+                                    out_map.push(m.get(p).copied().unwrap_or(p));
+                                }
+                            }
+                            out.push(d_ch);
+                        }
+                        out.push(']');
+                        if let Some(m) = map {
+                            let p = chars[nxt].0;
+                            out_map.push(m.get(p).copied().unwrap_or(p));
+                        }
+                        let mark_end = out.len();
+                        let entry = (mark_start..mark_end, n);
+                        marker_runs.push((mark_start..mark_end, RunKind::NoteMarker));
+                        marker_cuts.push(idx);
+                        if is_def {
+                            note_defs.push(entry);
+                        } else {
+                            notes.push(entry);
+                        }
+                        ci = nxt + 1;
+                        continue;
                     }
-                    ci = nxt + 1;
-                    continue;
                 }
             }
         }
         out.push(ch);
+        if let Some(m) = map {
+            for b in 0..ch.len_utf8() {
+                let p = idx + b;
+                out_map.push(m.get(p).copied().unwrap_or(p));
+            }
+        }
         ci += 1;
     }
+    if let Some(m) = map {
+        out_map.push(*m.last().unwrap_or(&src.len()));
+    }
+    // 一次变换既有 runs：按 marker 源起点做「删除字节计数」映射；start/end 独立判断
+    // 是否 > cut（start==cut 的 `[` 仍保留在原位，不减）。
+    let runs: Vec<(Range<usize>, RunKind)> = if marker_cuts.is_empty() {
+        runs
+    } else {
+        runs.into_iter()
+            .filter_map(|(rg, kind)| {
+                let shift = |p: usize| p - marker_cuts.partition_point(|&c| c < p);
+                let s = shift(rg.start);
+                let e = shift(rg.end);
+                (s < e).then_some((s..e, kind))
+            })
+            .collect()
+    };
     let runs = merge_marker_runs(out.len(), runs, &marker_runs);
-    (out.into(), runs, notes, note_defs)
+    (out, runs, notes, note_defs, out_map)
 }
 
-/// 把注记标记区间以 [`RunKind::NoteMarker`] 并入既有 runs，产出**互不重叠**、完全
-/// 铺满 `[0, text_len)` 的样式段：段内被标记区间**整段**覆盖 → NoteMarker（标记优先），
-/// 否则取覆盖它的既有 run（加粗/链接等）；两不沾 → 普通文本。边界取「既有 run 边界 ∪
-/// 标记区间边界」，旧 run 越界（剥记号后区间未收敛）段直接丢弃。
+/// 把注记标记区间以 [`RunKind::NoteMarker`] 并入既有 runs，产出**互不重叠**的样式段：
+/// 段内被标记区间**整段**覆盖 → NoteMarker（标记优先），否则取覆盖它的既有 run
+/// （加粗/链接等）；两不沾 → 普通文本。边界取「既有 run 边界 ∪ 标记区间边界」，
+/// 指针随分段端点单调推进（线性于 runs+markers，不再每段线性 find）。
 fn merge_marker_runs(
     text_len: usize,
     old: Vec<(Range<usize>, RunKind)>,
@@ -498,34 +739,59 @@ fn merge_marker_runs(
     if extra.is_empty() {
         return old;
     }
-    let mut breaks: Vec<usize> = vec![0, text_len];
+    let mut breaks: Vec<usize> = Vec::with_capacity(2 + 2 * (old.len() + extra.len()));
+    breaks.push(0);
+    breaks.push(text_len);
     for (rg, _) in &old {
-        breaks.push(rg.start);
-        breaks.push(rg.end);
+        breaks.push(rg.start.min(text_len));
+        breaks.push(rg.end.min(text_len));
     }
     for (rg, _) in extra {
-        breaks.push(rg.start);
-        breaks.push(rg.end);
+        breaks.push(rg.start.min(text_len));
+        breaks.push(rg.end.min(text_len));
     }
     breaks.sort_unstable();
     breaks.dedup();
     let mut out: Vec<(Range<usize>, RunKind)> = Vec::new();
+    let mut ei = 0usize;
+    let mut oi = 0usize;
     for w in breaks.windows(2) {
-        let a = w[0].min(text_len);
-        let b = w[1].min(text_len);
+        let a = w[0];
+        let b = w[1];
         if a >= b {
             continue;
         }
-        let kind = extra
-            .iter()
-            .find(|(rg, _)| rg.start <= a && b <= rg.end)
-            .map(|(_, k)| *k)
-            .or_else(|| old.iter().find(|(rg, _)| rg.start <= a && b <= rg.end).map(|(_, k)| *k));
-        if let Some(k) = kind {
-            out.push((a..b, k));
+        while ei < extra.len() && extra[ei].0.end <= a {
+            ei += 1;
+        }
+        if ei < extra.len() && extra[ei].0.start <= a && b <= extra[ei].0.end {
+            out.push((a..b, extra[ei].1));
+            continue;
+        }
+        while oi < old.len() && old[oi].0.end <= a {
+            oi += 1;
+        }
+        if oi < old.len() && old[oi].0.start <= a && b <= old[oi].0.end {
+            out.push((a..b, old[oi].1));
         }
     }
     out
+}
+
+/// 预览解析器的 ATX 标题判定：`#{1,6}` 后跟非空内容即标题（保留无空格
+/// `#中文标题` 写法）；排除 Rust 属性 / 内嵌属性 / Shebang（`#[...]`、
+/// `#![...]`、`#!...`）——`#` 后紧邻 `[` 或 `!` 不算标题。
+/// 调用方传入已 `trim_start` 的行；`rows` / `blocks` / 增量扫描共用同一判定。
+pub(crate) fn heading_hashes(t: &str) -> Option<u8> {
+    let hashes = t.chars().take_while(|&c| c == '#').count();
+    if !(1..=6).contains(&hashes) || t.len() <= hashes {
+        return None;
+    }
+    let rest = &t[hashes..];
+    if rest.starts_with('[') || rest.starts_with('!') {
+        return None;
+    }
+    Some(hashes as u8)
 }
 
 /// 段落文本的行首/行尾修整：剥掉**尾部**空白，但**保留行首** ASCII 空格/Tab 与全角
@@ -543,10 +809,14 @@ pub(crate) fn trim_paragraph(line: &str) -> &str {
 
 /// 一行源码 → 该行传给 [`inline_style_mapped`] 的**文本段**及其在行内的字节偏移。
 ///
-/// 逐类型镜像 [`parse_to_rows`] 的段派生（标题剥 `#`、列表剥前缀、引述剥 `>`、
-/// 段落剥行首空格/Tab），供底座 [`crate::markdown::doc`] 为统一行装配
+/// 逐类型镜像 [`parse_to_rows`] 的段派生（EPUB 对齐指令剥离、标题剥 `#`、列表剥前缀、
+/// 引述逐层剥 `>` 前缀、段落剥行尾空白），供底座 [`crate::markdown::doc`] 为统一行装配
 /// 「渲染字节 → 源字节」编辑映射。非文本行（代码/表格/图片/分隔线/空行）返回 `None`。
 pub fn text_segment(line: &str, kind: RowKind) -> Option<(usize, &str)> {
+    // 顶层 `parse_to_rows` 在分类前就剥掉 `%%ALIGN:X%%`；偏移按原行计，需加回指令长度。
+    let (_, after_dir) = strip_align_directive(line);
+    let base = line.len() - after_dir.len();
+    let line = after_dir;
     let lead = line.len() - line.trim_start().len();
     let t = &line[lead..];
     match kind {
@@ -555,9 +825,8 @@ pub fn text_segment(line: &str, kind: RowKind) -> Option<(usize, &str)> {
             if seg.is_empty() {
                 return None;
             }
-            // 行首 blank 不再剥 → 渲染文本从源字节 0 起（off=0），byte_map 恒等；
-            // byte_map 直接把渲染位置换算回源 = 所见即所得（P1）。
-            Some((0, seg))
+            // 行首 blank 不再剥 → 渲染文本从源字节 base 起；byte_map 把渲染位置换算回源。
+            Some((base, seg))
         }
         RowKind::Heading(_) => {
             let hashes = t.chars().take_while(|&c| c == '#').count();
@@ -566,23 +835,63 @@ pub fn text_segment(line: &str, kind: RowKind) -> Option<(usize, &str)> {
             if seg.is_empty() {
                 return None;
             }
-            Some((lead + hashes + (body.len() - seg.len()), seg))
+            Some((
+                base + lead + hashes + (body.len() - seg.len()),
+                seg,
+            ))
         }
         RowKind::Bullet => {
-            let (_, content) = list_prefix(t)?;
+            let (_, content0) = list_prefix(t)?;
+            // 列表项内容里也可能包裹对齐指令（`- %%ALIGN:LEFT%%内容`）。
+            let (_, content) = strip_align_directive(content0);
             if content.is_empty() {
                 return None;
             }
-            let off = lead + (content.as_ptr() as usize - t.as_ptr() as usize);
+            let inner_dir = content0.len() - content.len();
+            let off = base + lead + (content0.as_ptr() as usize - t.as_ptr() as usize) + inner_dir;
             Some((off, content))
         }
         RowKind::Quote => {
-            let rest = t.trim_start_matches('>').trim_start();
-            if rest.is_empty() {
+            // 镜像 `parse_quote_region` + `parse_rows_inside`：
+            // 1) 剥 blockquote_prefix（可连续多级 `> > `，单级至多吞一个空格）；
+            // 2) trim_start 得到 body；
+            // 3) 剥 body 内对齐指令；
+            // 4) 若仍有残留 `>`（如 `>  >` 双空格）按 residual 分支再剥一次；
+            // 否则按段落分支（保留行首空白，仅去行尾）。
+            let mut off = base;
+            let mut s = line;
+            if let Some(p) = blockquote_prefix(s) {
+                off += p;
+                s = &s[p..];
+            }
+            let ws = s.len() - s.trim_start().len();
+            off += ws;
+            s = &s[ws..];
+            let (_, after_inner_dir) = strip_align_directive(s);
+            let inner_dir = s.len() - after_inner_dir.len();
+            off += inner_dir;
+            s = after_inner_dir;
+            let ws2 = s.len() - s.trim_start().len();
+            let t2_off = off + ws2;
+            let t2 = &s[ws2..];
+            if t2.starts_with('>') {
+                let after_gt = t2.trim_start_matches('>');
+                let gt_len = t2.len() - after_gt.len();
+                let rest_ws = after_gt.len() - after_gt.trim_start().len();
+                let rest0 = after_gt.trim_start();
+                let rest0_off = t2_off + gt_len + rest_ws;
+                let (_, rest) = strip_align_directive(rest0);
+                let rest_dir = rest0.len() - rest.len();
+                if rest.is_empty() {
+                    return None;
+                }
+                return Some((rest0_off + rest_dir, rest));
+            }
+            let seg = trim_paragraph(s);
+            if seg.is_empty() {
                 return None;
             }
-            let off = lead + (rest.as_ptr() as usize - t.as_ptr() as usize);
-            Some((off, rest))
+            Some((off, seg))
         }
         _ => None,
     }
@@ -937,23 +1246,61 @@ pub fn parse_image_line(t: &str) -> Option<(String, String)> {
 /// 返回（引号区内全部渲染行，消费的源码行数）。
 fn parse_quote_region(region: &[&str], base: usize) -> (Vec<Row>, usize) {
     let mut j = 0;
-    while j < region.len() && region[j].trim_start().starts_with('>') {
+    while j < region.len() {
+        let raw = region[j].trim_end_matches('\r');
+        // 与顶层 `parse_to_rows` 同一前置：先剥 EPUB 对齐指令，再判是否 `>` 引用行
+        // （否则 `%%ALIGN:LEFT%%> q` 顶层进引用分支、此处在原始行上判 `>` 失败 →
+        // 返回 consumed=0 → 调用方 `idx += consumed` 原地踏步死循环）。
+        let (_, line) = strip_align_directive(raw);
+        if !line.trim_start().starts_with('>') {
+            break;
+        }
         j += 1;
     }
     let mut body: Vec<&str> = Vec::with_capacity(j);
     let mut offs: Vec<usize> = Vec::with_capacity(j);
+    // 围栏状态：引用内代码块只剥 `>` 前缀（blockquote_prefix 含至多一个分隔空格），
+    // 保留代码行自身缩进，不能被 `trim_start` 吃掉（否则 `>     let x` 丢四空格）。
+    let mut code_fence: Option<char> = None;
     for raw in &region[..j] {
         let raw = raw.trim_end_matches('\r');
-        match blockquote_prefix(raw) {
+        // 行首对齐指令剥掉后，其后所有偏移都需回加指令字节长（相对真实源行）。
+        let (_, line) = strip_align_directive(raw);
+        let dir_off = raw.len() - line.len();
+        match blockquote_prefix(line) {
             Some(p) => {
-                let body0 = &raw[p..];
-                let b = body0.trim_start();
-                offs.push(p + (body0.len() - b.len()));
-                body.push(b);
+                let body0 = &line[p..];
+                if let Some(fc) = code_fence {
+                    // 代码内容行/闭合围栏行：仅剥 `>` 前缀，保留内容缩进。
+                    offs.push(dir_off + p);
+                    body.push(body0);
+                    if let Some((c, _)) = fence_len(body0.trim_start()) && c == fc {
+                        code_fence = None;
+                    }
+                } else {
+                    let b = body0.trim_start();
+                    offs.push(dir_off + p + (body0.len() - b.len()));
+                    body.push(b);
+                    // 与 parse_rows_inside 相同顺序：先剥对齐指令，再判围栏开头。
+                    let probe = strip_align_directive(b).1.trim_start();
+                    if let Some((c, _)) = fence_len(probe) {
+                        code_fence = Some(c);
+                    }
+                }
             }
             None => {
-                offs.push(0);
-                body.push(raw);
+                offs.push(dir_off);
+                body.push(line);
+                if let Some(fc) = code_fence {
+                    if let Some((c, _)) = fence_len(line.trim_start()) && c == fc {
+                        code_fence = None;
+                    }
+                } else {
+                    let probe = strip_align_directive(line).1.trim_start();
+                    if let Some((c, _)) = fence_len(probe) {
+                        code_fence = Some(c);
+                    }
+                }
             }
         }
     }
@@ -1001,9 +1348,9 @@ fn parse_rows_inside(body: &[&str], offs: &[usize], base: usize) -> (Vec<Row>, u
             idx += 1;
             continue;
         }
-        // 标题：`#{1,6} ` 后跟内容
-        let hashes = t.chars().take_while(|&c| c == '#').count();
-        if (1..=6).contains(&hashes) && t.len() > hashes {
+        // 标题：`#{1,6}` 后跟内容（排除 `#[...]` / `#!...`）
+        if let Some(hashes) = heading_hashes(t) {
+            let hashes = hashes as usize;
             let (raw, runs) = inline_style(t[hashes..].trim_start());
             let (text, runs, notes, note_defs) = extract_notes(raw, runs);
             let mut row = Row::new(
@@ -1128,9 +1475,9 @@ pub fn parse_to_rows(src: &str) -> Vec<Row> {
             idx += 1;
             continue;
         }
-        // 标题：`#{1,6} ` 后跟内容
-        let hashes = t.chars().take_while(|&c| c == '#').count();
-        if (1..=6).contains(&hashes) && t.len() > hashes {
+        // 标题：`#{1,6}` 后跟内容（排除 `#[...]` / `#!...`）
+        if let Some(hashes) = heading_hashes(t) {
+            let hashes = hashes as usize;
             let (raw, runs) = inline_style(t[hashes..].trim_start());
             let (text, runs, notes, note_defs) = extract_notes(raw, runs);
             rows.push(

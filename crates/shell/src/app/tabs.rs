@@ -227,11 +227,13 @@ impl EditorApp {
                                 .and_then(|t| t.payload.file_path.clone());
                             match path {
                                 Some(p) => {
-                                    // 走统一口径：live2 开启时读 WyEditor 实时内容
-                                    // （否则关闭保存的是陈旧的源码编辑区，丢整段编辑）。
-                                    let text =
-                                        this.model.borrow().tab_effective_text(idx, cx);
-                                    (Some(this.write_to_path(idx, &p, text, cx)), false)
+                                    // 按目标身份 + 内容版本写下当前有效文本（write_to_path
+                                    // 内部重定位并重读 live2/WyEditor 实时内容）。
+                                    let saved = match this.tab_save_target(idx, cx) {
+                                        Some(target) => this.write_to_path(target, &p, cx),
+                                        None => false,
+                                    };
+                                    (Some(saved), false)
                                 }
                                 None => (None, true),
                             }
@@ -255,7 +257,10 @@ impl EditorApp {
         };
         if should_close {
             let _ = cx.update_window_entity(app, |this, window, cx| {
-                this.remove_tab(idx, window, cx);
+                // 移除前再按身份复验一次（不按早期 `idx` 误删重排后的别的 tab）。
+                if let Some(cur_idx) = this.tab_index_for_editor_id(tab_id) {
+                    this.remove_tab(cur_idx, window, cx);
+                }
             });
             TabCloseOutcome::Closed
         } else {
@@ -365,28 +370,69 @@ impl EditorApp {
     /// 其它路径关闭 / 写入失败）→ 该 tab 保持打开（不误关）。
     /// await 前后都按「发起时选项卡身份」复验（P1-33：对话框异步等待期间可能拖拽重排 /
     /// 另路关闭，await 返回后须按身份复验再操作）。
+    /// 未命名关闭「另存为」await 前快照：按发起时实体身份取默认文件名 + 目标身份/内容
+    /// 版本（不预取文本快照——等待期间的新编辑须在返回后重新读取落盘）。加载未完成时
+    /// 拒绝另存为并保持标签（不弹对话框、不写出空/prefix 文件）。
+    pub(super) fn begin_save_unnamed_and_close(
+        &mut self,
+        tab_id: gpui::EntityId,
+        cx: &mut Context<Self>,
+    ) -> Option<(String, super::file_ops::SaveTarget)> {
+        let idx = self.tab_index_for_editor_id(tab_id)?;
+        if self.model.borrow().tab_loading_locked(idx) {
+            self.model.borrow_mut().status =
+                SharedString::from("正在打开大文档，加载完成前无法另存为");
+            self.model.borrow_mut().status_ok = false;
+            cx.notify();
+            return None;
+        }
+        let file_name = self.tab_file_name(idx);
+        let target = self.tab_save_target(idx, cx)?;
+        Some((file_name, target))
+    }
+
+    /// 未命名关闭路径「另存为对话框返回后的落地核心」（生产异步回调与测试注入共用）：
+    /// 按 `target` 身份重定位并写当前有效文本；仅在版本未变（等待期间未再编辑）而清
+    /// dirty 后才关闭该 tab。身份已不在 / 写失败 / 期间被编辑（保留 dirty）→ 不关闭，
+    /// 返回 false（安全中止，不误关含未保存态/别家 tab）。
+    pub(super) fn finish_save_unnamed_and_close(
+        &mut self,
+        target: super::file_ops::SaveTarget,
+        path: &std::path::Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.write_to_path(target, path, cx) {
+            return false;
+        }
+        // 写盘成功后再按身份复验：仅在 dirty 已清（版本未变、无新编辑）时移除该 tab。
+        let Some(cur_idx) = self.tab_index_for_editor_id(target.tab_id) else {
+            return false;
+        };
+        let clean = self
+            .model
+            .borrow()
+            .tabs
+            .get(cur_idx)
+            .is_some_and(|t| !t.payload.dirty);
+        if !clean {
+            return false;
+        }
+        self.remove_tab(cur_idx, window, cx);
+        true
+    }
+
     async fn save_unnamed_and_close_async(
         cx: &mut AsyncWindowContext,
         app: &gpui::Entity<Self>,
         tab_id: gpui::EntityId,
     ) -> bool {
-        // await 另存为对话框前先按身份取推进所需快照（文件名 + live2 实时文本）；对话框
-        // 异步期间不能持 `&mut self`，先按身份取出 owned 值。加载未完成时拒绝另存为
-        // 并保持标签（不弹对话框、不写出空/prefix 文件）。
-        let Some((file_name, text)) = cx
+        // await 另存为对话框前按身份取快照（文件名 + 目标身份/内容版本）；对话框异步
+        // 期间不能持 `&mut self`，先按身份取 owned 值。加载未完成时拒绝另存为并保持
+        // 标签（不弹对话框、不写出空/prefix 文件）。
+        let Some((file_name, target)) = cx
             .update_window_entity(app, |this, _w, cx| {
-                let idx = this.tab_index_for_editor_id(tab_id)?;
-                if this.model.borrow().tab_loading_locked(idx) {
-                    this.model.borrow_mut().status =
-                        SharedString::from("正在打开大文档，加载完成前无法另存为");
-                    this.model.borrow_mut().status_ok = false;
-                    cx.notify();
-                    return None;
-                }
-                Some((
-                    this.tab_file_name(idx),
-                    this.model.borrow().tab_effective_text(idx, cx),
-                ))
+                this.begin_save_unnamed_and_close(tab_id, cx)
             })
             .unwrap_or(None)
         else {
@@ -401,27 +447,11 @@ impl EditorApp {
             return false; // 另存为对话框取消 → 取消关闭
         };
         let file = file.path().to_path_buf();
-        // P1-33：对话框 await 返回后按身份复验当前下标；已不在（被其它路径关闭）→ 放弃
-        // （不把写到/关闭错选项卡）。
-        let Some(idx) = cx
-            .update_window_entity(app, |this, _w, _cx| {
-                this.tab_index_for_editor_id(tab_id)
-            })
-            .unwrap_or(None)
-        else {
-            return false;
-        };
-        let saved = cx
-            .update_window_entity(app, |this, _window, cx| {
-                this.write_to_path(idx, &file, text.clone(), cx)
-            })
-            .unwrap_or(false);
-        if saved {
-            let _ = cx.update_window_entity(app, |this, window, cx| {
-                this.remove_tab(idx, window, cx);
-            });
-        }
-        saved
+        // 对话框 await 返回后按身份重定位 + 重读最新文本 + 版本/脏守卫（见 finish 核心）。
+        cx.update_window_entity(app, |this, window, cx| {
+            this.finish_save_unnamed_and_close(target, &file, window, cx)
+        })
+        .unwrap_or(false)
     }
 
     /// 动作体在 `AppModel::remove_tab`。glue 转发。

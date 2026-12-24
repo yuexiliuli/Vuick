@@ -24,10 +24,98 @@
 
 use gpui::{Hsla, RenderImage, Rgba};
 use kimg::{Frame, RgbaImage};
-use ratex_layout::{LayoutOptions, layout, to_display_list};
+use ratex_layout::{LayoutOptions, layout, to_display_list, validate_layout};
 use ratex_parser::parse;
 use ratex_render::{RenderOptions, render_to_png};
 use std::sync::Arc;
+
+use crate::MAX_MATH_INPUT_CHARS;
+
+/// 光栅位图单边策略上限（设备像素）：ratex `checked_pixmap_size` 只限总像素；
+/// 这里保留 16384 单边上限兜底极端 1px 宽长条（防驱动纹理尺寸上限），
+/// 主要预算仍由 [`MAX_RASTER_PIXELS`] 总像素上限承担（9000×100 等长矮公式不受限）。
+const MAX_RASTER_WIDTH: u32 = 16384;
+const MAX_RASTER_HEIGHT: u32 = 16384;
+/// 光栅位图总像素硬上限（对应 64 MiB RGBA，与 ratex `MAX_PNG_PIXELS` 一致）：
+/// 解码全量像素前即拒绝，防巨型分配。
+const MAX_RASTER_PIXELS: u64 = 16 * 1024 * 1024;
+
+/// 输入字符数上限检查（按 Unicode 字符计，与 `math_to_unicode` 共用同一 4096 边界）：
+/// 超限返回 `false`，调用方安全回退 Unicode 文本，不做 parse/layout/render。
+fn latex_within_input_limit(latex: &str) -> bool {
+    latex.chars().take(MAX_MATH_INPUT_CHARS + 1).count() <= MAX_MATH_INPUT_CHARS
+}
+
+/// 输出尺寸/像素上限检查：0 边、单边超限、总像素超限均拒绝。
+fn raster_limits_ok(w: u32, h: u32) -> bool {
+    if w == 0 || h == 0 || w > MAX_RASTER_WIDTH || h > MAX_RASTER_HEIGHT {
+        return false;
+    }
+    u64::from(w) * u64::from(h) <= MAX_RASTER_PIXELS
+}
+
+/// 按布局尺寸（em 单位）计算并检查输出像素尺寸：在调用 `render_to_png` 分配画布前，
+/// 就拒绝超限公式（计算式与 ratex 内部 `checked_pixmap_size` 对齐，含 dpr clamp）。
+/// 合法性语义同 ratex：`width >= 0`、`height/depth` 有限、`height + depth >= 0`
+/// （`\raisebox{-1em}{x}` 等下移盒的 `height` 可为负，不能单独拒绝）。
+fn checked_raster_dims(
+    lbox_width: f64,
+    lbox_height: f64,
+    lbox_depth: f64,
+    font_size: f32,
+    padding: f32,
+    dpr: f32,
+) -> Option<(u32, u32)> {
+    if !lbox_width.is_finite()
+        || lbox_width < 0.0
+        || !lbox_height.is_finite()
+        || !lbox_depth.is_finite()
+    {
+        return None;
+    }
+    let total_h = lbox_height + lbox_depth;
+    if !total_h.is_finite()
+        || total_h < 0.0
+        || !font_size.is_finite()
+        || font_size <= 0.0
+        || !padding.is_finite()
+        || padding < 0.0
+        || !dpr.is_finite()
+        || dpr <= 0.0
+    {
+        return None;
+    }
+    let dpr = dpr.clamp(0.01, 16.0);
+    let em_px = font_size * dpr;
+    let pad_px = padding * dpr;
+    let w = (lbox_width as f32 * em_px + 2.0 * pad_px).ceil();
+    let h = (total_h as f32 * em_px + 2.0 * pad_px).ceil();
+    if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    if w > u32::MAX as f32 || h > u32::MAX as f32 {
+        return None;
+    }
+    let (w, h) = ((w as u32).max(1), (h as u32).max(1));
+    raster_limits_ok(w, h).then_some((w, h))
+}
+
+/// 只读 PNG 头（IHDR）取宽高，不触发全量像素解码；供解码前输出分配护栏使用。
+/// 完整性校验：PNG 签名、至少完整 IHDR 块（8 sig + 4 len + 4 type + 13 data + 4 crc = 33）、
+/// IHDR chunk length 必须恰为 13（宽 4 + 高 4 + 位深/色型/压缩/滤波/隔行 5）。
+fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if png.len() < 33
+        || !png.starts_with(&PNG_SIG)
+        || u32::from_be_bytes(png[8..12].try_into().ok()?) != 13
+        || png.get(12..16) != Some(&b"IHDR"[..])
+    {
+        return None;
+    }
+    let w = u32::from_be_bytes(png[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(png[20..24].try_into().ok()?);
+    Some((w, h))
+}
 
 /// 一个排版好的公式：位图 + 逻辑（pre-DPR）px 尺寸。
 pub struct Rendered {
@@ -79,9 +167,24 @@ fn rasterize(
     if !dpr.is_finite() || dpr <= 0.0 {
         return None;
     }
+    // 入口护栏：超长输入 / 非法字号边距在 parse 前直接失败（安全回退 Unicode）。
+    if !font_size.is_finite()
+        || font_size <= 0.0
+        || !padding.is_finite()
+        || padding < 0.0
+        || !latex_within_input_limit(latex)
+    {
+        return None;
+    }
     let nodes = parse(latex).ok()?;
     let lbox = layout(&nodes, &LayoutOptions::default());
+    // 不可信输入护栏：在 `to_display_list` 生成绘制项前校验输出工作量预算，
+    // 防恶意 `\begin{array}{:c:}\rule{1em}{1000000000em}\end{array}` 等展开巨量
+    // DisplayItem（先 OOM/挂死，输入长度上限拦不住）。
+    validate_layout(&lbox).ok()?;
     let dl = to_display_list(&lbox);
+    // 画布分配前护栏：按布局尺寸先拒绝超限输出，避免 render_to_png 分配巨型 pixmap。
+    checked_raster_dims(dl.width, dl.height, dl.depth, font_size, padding, dpr)?;
     let opts = RenderOptions {
         font_size,
         padding,
@@ -89,8 +192,16 @@ fn rasterize(
         ..Default::default()
     };
     let png = render_to_png(&dl, &opts).ok()?;
+    // 全量 RGBA 解码前护栏：先读 PNG 头尺寸，超限/畸形输出直接拒绝。
+    let (png_w, png_h) = png_dimensions(&png)?;
+    if !raster_limits_ok(png_w, png_h) {
+        return None;
+    }
     let rgba = kimg::load_from_memory(&png).ok()?.into_rgba8();
     let (w, h) = rgba.dimensions();
+    if !raster_limits_ok(w, h) || (w, h) != (png_w, png_h) {
+        return None;
+    }
     let mut bytes = rgba.into_raw();
     // RaTeX 光栅黑底白字 → 重着色为 `rgb`、透明底：像素明度反转成字形 alpha
     // （白底 → 0、黑字形 → 255），填 `rgb`。gpui RenderImage 是 straight（非预乘）
@@ -221,5 +332,145 @@ mod tests {
     fn failed_latex_is_none() {
         // `\frac` 缺分母 → 布局失败，返回 None（调用方回退 Unicode 排版）。
         assert!(rasterize(r"\frac{1}", 22.0, 2.0, [0, 0, 0], INLINE_PAD, 1.0).is_none());
+    }
+
+    #[test]
+    fn malicious_dashed_array_rejected_before_display_list() {
+        // 恶意输入：虚线列分隔符 × 超高 rule 会让 to_display_list 生成巨量 DisplayItem。
+        // 回归必须命中 validate_layout（先证 parse/layout 成功，避免 parse 拒绝造成假绿）。
+        let malicious = r"\begin{array}{:c:}\rule{1em}{1000000000em}\end{array}";
+        let nodes = parse(malicious).expect("恶意样例应可解析，确保命中 validate_layout");
+        let lbox = layout(&nodes, &LayoutOptions::default());
+        assert!(
+            validate_layout(&lbox).is_err(),
+            "validate_layout 应拒绝超限输出工作量"
+        );
+        let start = std::time::Instant::now();
+        let out = rasterize(malicious, 22.0, 2.0, [0, 0, 0], INLINE_PAD, 1.0);
+        assert!(out.is_none(), "应在 to_display_list 前快速失败");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "校验必须快速返回，不能展开巨量 DisplayItem：{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn negative_raisebox_height_is_accepted() {
+        // `\raisebox{-1em}{x}` 布局 height 可为负；按 ratex checked_pixmap_size 语义
+        // 只要求 width>=0、height/depth 有限、height+depth>=0，不应被误拒。
+        assert!(
+            checked_raster_dims(1.0, -1.0, 2.0, 22.0, PAD, 2.0).is_some(),
+            "负 height 但 height+depth>=0 应接受"
+        );
+        assert!(
+            checked_raster_dims(1.0, 1.0, -2.0, 22.0, PAD, 2.0).is_none(),
+            "height+depth<0 应拒绝"
+        );
+        assert!(checked_raster_dims(1.0, f64::NAN, 1.0, 22.0, PAD, 2.0).is_none());
+        assert!(checked_raster_dims(1.0, 1.0, f64::INFINITY, 22.0, PAD, 2.0).is_none());
+        let (bytes, w, h) = rasterize(
+            r"\raisebox{-1em}{x}",
+            22.0,
+            2.0,
+            [0, 0, 0],
+            INLINE_PAD,
+            1.0,
+        )
+        .expect("负 raisebox 应成功渲染");
+        assert!(w > 0 && h > 0);
+        assert_eq!(bytes.len(), w as usize * h as usize * 4);
+    }
+
+    #[test]
+    fn overlong_latex_input_rejected_before_raster() {
+        // 边界：字符数（非字节数）与 math_to_unicode 共用 4096 上限。
+        // 用零宽 `{}` 构造超长输入：若入口拦截失效，它会因尺寸极小/零宽而非宽度被拒，
+        // 从而能区分「入口拦截」与「尺寸上限拦截」（旧用例的 4097 个 x 会被超宽拒绝=假绿）。
+        let near = "{}".repeat(MAX_MATH_INPUT_CHARS / 2);
+        assert_eq!(near.chars().count(), MAX_MATH_INPUT_CHARS);
+        assert!(latex_within_input_limit(&near));
+        let over = "{}".repeat(MAX_MATH_INPUT_CHARS / 2 + 1);
+        assert_eq!(over.chars().count(), MAX_MATH_INPUT_CHARS + 2);
+        assert!(!latex_within_input_limit(&over));
+        assert!(
+            rasterize(&over, 22.0, 2.0, [0, 0, 0], INLINE_PAD, 1.0).is_none(),
+            "零宽超长输入必须在入口直接失败"
+        );
+        // 近限零宽输入未被入口拦截且尺寸小：应能正常光栅，证明上面的 None 非尺寸拒绝。
+        assert!(
+            rasterize(&near, 22.0, 2.0, [0, 0, 0], INLINE_PAD, 1.0).is_some(),
+            "近限零宽输入应可渲染"
+        );
+        // 多字节字符按字符计：4097 个 `α` 字节数更大，但字符数也越界。
+        let multi = "α".repeat(MAX_MATH_INPUT_CHARS + 1);
+        assert!(!latex_within_input_limit(&multi));
+        assert!(latex_within_input_limit(&"α".repeat(MAX_MATH_INPUT_CHARS)));
+    }
+
+    #[test]
+    fn raster_output_limits_and_png_header_guard() {
+        // 演算：MAX_RASTER_WIDTH=16384、MAX_RASTER_PIXELS=16,777,216
+        // 16384 × 1024 = 16,777,216（恰到上限，接受）；高度 +1 越界（拒绝）。
+        let max_h_by_pixels = (MAX_RASTER_PIXELS / u64::from(MAX_RASTER_WIDTH)) as u32;
+        assert_eq!(max_h_by_pixels, 1024);
+        assert!(raster_limits_ok(MAX_RASTER_WIDTH, max_h_by_pixels));
+        assert!(!raster_limits_ok(MAX_RASTER_WIDTH, max_h_by_pixels + 1));
+        assert!(!raster_limits_ok(MAX_RASTER_WIDTH + 1, 1));
+        assert!(!raster_limits_ok(1, MAX_RASTER_HEIGHT + 1));
+        assert!(!raster_limits_ok(0, 1));
+        assert!(!raster_limits_ok(1, 0));
+        // 布局尺寸超限在 render_to_png 前被拒（不实际生成巨图）。
+        assert!(checked_raster_dims(1.0e9, 1.0, 0.0, 22.0, PAD, 2.0).is_none());
+        assert!(checked_raster_dims(1.0, 1.0e9, 0.0, 22.0, PAD, 2.0).is_none());
+        assert!(checked_raster_dims(f64::INFINITY, 1.0, 0.0, 22.0, PAD, 2.0).is_none());
+        assert!(checked_raster_dims(1.0, 1.0, 0.0, 22.0, PAD, 2.0).is_some());
+
+        // 手工构造完整 33 字节 PNG IHDR 头（不生成图片）：chunk length 必须为 13。
+        let png_header = |chunk_len: u32, w: u32, h: u32| {
+            let mut b = vec![0u8; 33];
+            b[..8].copy_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+            b[8..12].copy_from_slice(&chunk_len.to_be_bytes());
+            b[12..16].copy_from_slice(b"IHDR");
+            b[16..20].copy_from_slice(&w.to_be_bytes());
+            b[20..24].copy_from_slice(&h.to_be_bytes());
+            b
+        };
+        let ok_png = png_header(13, 10, 20);
+        let dims = png_dimensions(&ok_png).expect("有效 IHDR 应解析出尺寸");
+        assert_eq!(dims, (10, 20));
+        assert!(raster_limits_ok(dims.0, dims.1));
+        let huge_png = png_header(13, MAX_RASTER_WIDTH + 1, 1);
+        let huge_dims = png_dimensions(&huge_png).expect("IHDR 仍可解析");
+        assert!(!raster_limits_ok(huge_dims.0, huge_dims.1));
+        assert!(
+            png_dimensions(&png_header(0, 10, 20)).is_none(),
+            "IHDR chunk length=0 应拒绝"
+        );
+        assert!(png_dimensions(&png_header(12, 10, 20)).is_none());
+        // 非 IHDR 类型拒绝：去掉 `type == "IHDR"` 检查会命中 `Some((10, 20))` 而变红。
+        let mut wrong_type = png_header(13, 10, 20);
+        wrong_type[12..16].copy_from_slice(b"IDAT");
+        assert!(
+            png_dimensions(&wrong_type).is_none(),
+            "非 IHDR 块类型应拒绝"
+        );
+        assert!(png_dimensions(&[0u8; 24]).is_none());
+        // 截断的 IHDR 不足 33 字节也应拒绝。
+        assert!(png_dimensions(&ok_png[..24]).is_none());
+    }
+
+    #[test]
+    fn raster_limits_accept_narrow_long_formula() {
+        // 9000×100 长矮公式：旧单边 8192 会误拒；现单边 16384 + 总像素上限。
+        assert!(raster_limits_ok(9000, 100));
+        assert!(raster_limits_ok(100, 9000));
+        assert!(raster_limits_ok(MAX_RASTER_WIDTH, 1));
+        assert!(!raster_limits_ok(MAX_RASTER_WIDTH + 1, 1));
+        assert!(!raster_limits_ok(1, MAX_RASTER_HEIGHT + 1));
+        // 单边在限内但总像素超限 → 仍拒绝（依赖总像素预算）。
+        assert!(!raster_limits_ok(MAX_RASTER_WIDTH, 2000));
+        // 16384 × 2000 = 32,768,000 > 16,777,216。
+        assert_eq!(u64::from(MAX_RASTER_WIDTH) * 2000, 32_768_000);
     }
 }

@@ -31,7 +31,9 @@ use markdown_wysiwyg::WyEditor;
 use session_store::{ReadingProgress, reading_progress};
 
 use crate::host::AppHost;
-use crate::model::AppModel;
+use crate::model::{
+    ActiveTextSurface, AppModel, MediaReader, WySurfaceRole,
+};
 
 /// 假宿主：只读标志 + 订阅，满足 `AppHost` 最小面（`is_test_build=true` → 测试不落盘，
 /// 内存 map 承担观测量）。`detached/session_persist` 镜像 `shell init.rs` 各窗口族的真实取值。
@@ -228,4 +230,229 @@ fn live_edit_reading_progress_reads_live2_not_source(cx: &mut TestAppContext) {
         Some(ReadingProgress::Markdown { top_line: live2_top }),
         "RED: live_edit 期间阅读进度应以 live2 视口顶行 {live2_top} 为准（当前取隐藏源码编辑区顶行 {src_top}）"
     );
+}
+
+/// 在测试上下文里创建 WyEditor 实体：`Some(text)` = 已 loaded；`None` = 未 loaded 空壳。
+fn make_wy(cx: &mut TestAppContext, text: Option<&str>) -> Entity<WyEditor> {
+    let holder: std::rc::Rc<std::cell::RefCell<Option<Entity<WyEditor>>>> =
+        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let h2 = holder.clone();
+    let (_host, mut vcx) = cx.add_window_view(move |window, cx| {
+        let wy = match text {
+            Some(t) => cx.new(|cx| WyEditor::new(window, cx).with_text(t)),
+            None => cx.new(|cx| WyEditor::new(window, cx)),
+        };
+        *h2.borrow_mut() = Some(wy.clone());
+        WyHost { wy }
+    });
+    let _ = &mut vcx;
+    holder.borrow().clone().expect("WyEditor 实体应已创建")
+}
+
+/// 可见面/活动文本面统一 API 各状态：live2 / pending md_wy / pending 占位 /
+/// live2 未 loaded 冻结源码 / 分屏源码 / 全屏预览 / EPUB / PDF / live 只读门。
+#[gpui::test]
+fn visible_and_active_surface_cover_states(cx: &mut TestAppContext) {
+    let marker = cx.new(|_| Marker);
+    let host = TestHost {
+        entity_id: marker.entity_id(),
+        weak: marker.downgrade().into(),
+        detached: false,
+        session_persist: true,
+    };
+    let path = std::env::temp_dir().join(format!("gpui-surface-{}.md", std::process::id()));
+    let (mut model, idx) = model_with_file_tab(cx, &host, &path);
+
+    // 1) live2 loaded → Live(editable=true)，隐藏源码只读。
+    let live = make_wy(cx, Some("# live body\n"));
+    let md_wy = make_wy(cx, Some("# preview body\n"));
+    cx.update(|_cx| {
+        let t = &mut model.tabs[idx];
+        t.live_edit = true;
+        t.live2 = Some(live.clone());
+        t.payload.md_wy = Some(md_wy.clone());
+    });
+    assert!(model.tabs[idx].source_editor_readonly(), "live_edit 时隐藏源码应只读");
+    cx.update(|cx| {
+        let tab = &model.tabs[idx];
+        let v = tab.visible_wy_editor(&*cx).expect("live2 可见");
+        assert_eq!(v.entity.entity_id(), live.entity_id());
+        assert_eq!(v.role, WySurfaceRole::Live);
+        assert!(v.editable);
+        match tab.active_text_surface(&*cx) {
+            ActiveTextSurface::WyEditor(av) => {
+                assert_eq!(av.entity.entity_id(), live.entity_id());
+                assert_eq!(av.role, WySurfaceRole::Live);
+                assert!(av.editable);
+            }
+            _ => panic!("live2 loaded 时应为 WyEditor(Live)"),
+        }
+    });
+
+    // 2) pending + live2 未装 + md_wy loaded → PendingReadonly（聚焦/活动走只读 md_wy）。
+    let pending_shell = make_wy(cx, None);
+    cx.update(|_cx| {
+        let t = &mut model.tabs[idx];
+        t.live2 = Some(pending_shell.clone());
+        t.live_edit = true;
+        t.begin_live_open_pending();
+    });
+    cx.update(|cx| {
+        let tab = &model.tabs[idx];
+        let v = tab.visible_wy_editor(&*cx).expect("pending md_wy 可见");
+        assert_eq!(v.entity.entity_id(), md_wy.entity_id());
+        assert_eq!(v.role, WySurfaceRole::PendingReadonly);
+        assert!(!v.editable);
+        match tab.active_text_surface(&*cx) {
+            ActiveTextSurface::WyEditor(av) => {
+                assert_eq!(av.entity.entity_id(), md_wy.entity_id());
+                assert_eq!(av.role, WySurfaceRole::PendingReadonly);
+                assert!(!av.editable);
+            }
+            _ => panic!("pending md_wy loaded 时应为 WyEditor(PendingReadonly)"),
+        }
+    });
+
+    // 3) pending 且 md_wy 未 loaded（空壳）→ 全宽占位：visible None / active None。
+    let unloaded_md = make_wy(cx, None);
+    cx.update(|_cx| model.tabs[idx].payload.md_wy = Some(unloaded_md.clone()));
+    cx.update(|cx| {
+        let tab = &model.tabs[idx];
+        assert!(tab.visible_wy_editor(&*cx).is_none(), "pending 占位阶段无可聚焦 Wy 面");
+        assert!(
+            matches!(tab.active_text_surface(&*cx), ActiveTextSurface::None),
+            "pending 占位阶段活动面应为 None"
+        );
+    });
+
+    // 4) 非 pending 但 live2 未 loaded（手动 toggle ON 后台装配在途）→ 可见冻结源码。
+    let unloaded_live = make_wy(cx, None);
+    cx.update(|_cx| {
+        let t = &mut model.tabs[idx];
+        t.cancel_live_open_pending();
+        t.payload.md_wy = Some(md_wy.clone());
+        t.live2 = Some(unloaded_live);
+    });
+    cx.update(|cx| {
+        let tab = &model.tabs[idx];
+        assert!(tab.visible_wy_editor(&*cx).is_none(), "live2 未 loaded 时 Wy 不可见");
+        match tab.active_text_surface(&*cx) {
+            ActiveTextSurface::SourceEditor { editable, frozen, .. } => {
+                assert!(frozen, "live2 未 loaded 应冻结展示源码");
+                assert!(!editable, "冻结源码不可编辑");
+            }
+            _ => panic!("live2 未 loaded 应为冻结 SourceEditor"),
+        }
+    });
+
+    // 5) 退出 live + 分屏预览：visible 为 md_wy（PreviewReadonly），active 为左侧可编辑源码。
+    cx.update(|_cx| {
+        let t = &mut model.tabs[idx];
+        t.live_edit = false;
+        t.live2 = None;
+        t.payload.md_wy = Some(md_wy.clone());
+        t.payload.preview_on = true;
+        t.payload.preview_fullscreen = false;
+        t.payload.readonly_preview = false;
+        t.payload.loading_lock = false;
+    });
+    assert!(!model.tabs[idx].source_editor_readonly(), "退出 live 后源码应解除只读");
+    cx.update(|cx| {
+        let tab = &model.tabs[idx];
+        let v = tab.visible_wy_editor(&*cx).expect("分屏预览可见 md_wy");
+        assert_eq!(v.entity.entity_id(), md_wy.entity_id());
+        assert_eq!(v.role, WySurfaceRole::PreviewReadonly);
+        match tab.active_text_surface(&*cx) {
+            ActiveTextSurface::SourceEditor { entity, editable, frozen } => {
+                assert_eq!(entity.entity_id(), tab.payload.editor.entity_id());
+                assert!(editable && !frozen, "分屏左栏源码编辑区可编辑");
+            }
+            _ => panic!("分屏预览活动文本面应为左侧 SourceEditor"),
+        }
+    });
+
+    // 6) 全屏预览 → visible/active 均为 md_wy PreviewReadonly。
+    cx.update(|_cx| model.tabs[idx].payload.preview_fullscreen = true);
+    cx.update(|cx| {
+        let tab = &model.tabs[idx];
+        let v = tab.visible_wy_editor(&*cx).expect("全屏预览可见 md_wy");
+        assert_eq!(v.role, WySurfaceRole::PreviewReadonly);
+        match tab.active_text_surface(&*cx) {
+            ActiveTextSurface::WyEditor(av) => {
+                assert_eq!(av.entity.entity_id(), md_wy.entity_id());
+                assert_eq!(av.role, WySurfaceRole::PreviewReadonly);
+            }
+            _ => panic!("全屏预览活动面应为 WyEditor(PreviewReadonly)"),
+        }
+    });
+
+    // 6b) 全屏预览且 md_wy 未 loaded（后台装配在途）：visible 仍 None，但 active 必须
+    // 为不可编辑只读 Wy 面（不得回退隐藏源码编辑区）。
+    let unloaded_fullscreen = make_wy(cx, None);
+    cx.update(|_cx| {
+        model.tabs[idx].payload.md_wy = Some(unloaded_fullscreen.clone());
+    });
+    cx.update(|cx| {
+        let tab = &model.tabs[idx];
+        assert!(
+            tab.visible_wy_editor(&*cx).is_none(),
+            "全屏未 loaded md_wy 时 visible_wy_editor 仍 None"
+        );
+        match tab.active_text_surface(&*cx) {
+            ActiveTextSurface::WyEditor(av) => {
+                assert_eq!(av.entity.entity_id(), unloaded_fullscreen.entity_id());
+                assert_eq!(av.role, WySurfaceRole::PreviewReadonly);
+                assert!(!av.editable, "未 loaded md_wy 面必须不可编辑");
+            }
+            _ => panic!("全屏未 loaded md_wy 活动面应为不可编辑 WyEditor(PreviewReadonly)"),
+        }
+    });
+    cx.update(|_cx| {
+        model.tabs[idx].payload.md_wy = Some(md_wy.clone());
+    });
+
+    // 7) EPUB（readonly_preview + md_wy loaded）→ PreviewReadonly。
+    cx.update(|_cx| {
+        let t = &mut model.tabs[idx];
+        t.payload.readonly_preview = true;
+        t.payload.preview_on = true;
+        t.payload.preview_fullscreen = true;
+    });
+    cx.update(|cx| {
+        let tab = &model.tabs[idx];
+        let v = tab.visible_wy_editor(&*cx).expect("EPUB 可见 md_wy");
+        assert_eq!(v.role, WySurfaceRole::PreviewReadonly);
+        assert!(matches!(
+            tab.active_text_surface(&*cx),
+            ActiveTextSurface::WyEditor(_)
+        ));
+    });
+
+    // 8) PDF（MediaReader）→ 不吃 Wy 面：visible None / active MediaReader。
+    let pdf = cx.update(|cx| {
+        cx.new(|cx| {
+            pdf::PdfViewer::new(
+                std::path::PathBuf::from("nonexistent-surface-test.pdf"),
+                cx,
+            )
+        })
+    });
+    cx.update(|_cx| {
+        let t = &mut model.tabs[idx];
+        t.payload.reader = MediaReader::Pdf(pdf);
+        t.payload.readonly_preview = true;
+        t.payload.preview_on = true;
+        t.payload.preview_fullscreen = true;
+    });
+    cx.update(|cx| {
+        let tab = &model.tabs[idx];
+        assert!(tab.visible_wy_editor(&*cx).is_none(), "媒体阅读器无可见 Wy 面");
+        assert!(
+            matches!(tab.active_text_surface(&*cx), ActiveTextSurface::MediaReader),
+            "PDF 活动文本面应为 MediaReader"
+        );
+    });
+
+    let _ = std::fs::remove_file(&path);
+    let _ = &host;
 }

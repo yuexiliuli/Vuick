@@ -1499,7 +1499,12 @@
         }
         // 切回后继续编辑/保存语义正常（真实编辑路径未被误伤）：再编辑一次并核对内容。
         let inserted2 = "追加。";
-        cx.update(|_w, cx| editor.update(cx, |ed, cx| ed.insert_text(inserted2, cx)));
+        cx.update(|_w, cx| {
+            editor.update(cx, |ed, cx| {
+                ed.set_caret_to(0);
+                ed.insert_text(inserted2, cx);
+            });
+        });
         for _ in 0..2 {
             cx.run_until_parked();
         }
@@ -3009,13 +3014,25 @@
             "滚动到标题 300 后顶行不应为 0（实际 {before}）"
         );
         // 整篇就绪 → 带守卫换入全文（同 `md_wy_spawn_early_install` 完成回调的落地）。
+        // 真实流式路径此刻读盘未 EOF：`loading_lock=true` 保护换装（无 pending 时
+        // reconcile 的「源码长度失配即重喂」兜底不得把全文退回 prefix）；随后 EOF
+        // 用整篇 rope 换装编辑区并解锁（触发再对账，此时两侧同长、应保持全文）。
         let wy_open = markdown_wysiwyg::WyEditor::open_from_str(full.clone().into());
         cx.update(|_, cx| {
             app.update(cx, |app, cx| {
                 let idx = app.model.borrow().active_tab;
+                app.model.borrow_mut().tabs[idx].payload.loading_lock = true;
                 let wy = app.model.borrow().tabs[idx].payload.md_wy.clone().unwrap();
                 // seq=1：`ensure_md_wy(false)` → invalidate 即代号 1（等价早装启动代号）。
                 app.md_wy_install_full_swap(idx, &wy, wy_open, 1, cx);
+                // EOF：编辑区一次换成整篇 rope，并解锁（同 `finish_file_text` 收尾）。
+                let full_rope = ropey::Rope::from(full.as_str());
+                app.model.borrow().tabs[idx].payload.editor.update(cx, |ed, cx| {
+                    ed.set_rope_with_stats(full_rope, 0, Default::default());
+                    cx.notify();
+                });
+                app.model.borrow_mut().tabs[idx].payload.loading_lock = false;
+                shell_preview::mdwy::md_wy_reconcile_non_pending(&app.model, idx, cx);
             });
         });
         let mut after: Option<usize> = None;
@@ -3501,6 +3518,14 @@
             "$$\nXYa + b\n$$\n尾行\n",
             "卡片粘贴写回 live2 文档（Edited 订阅，围栏形态保留）：live={live_text:?}"
         );
+        let card_still_focused = cx.update(|window, cx| {
+            let fh = card.read(cx).focus_handle();
+            window.focused(cx).as_ref() == Some(&fh)
+        });
+        assert!(
+            card_still_focused,
+            "粘贴路由进数学卡后焦点必须留在卡片输入区（不得抢回 live2 主焦点）"
+        );
         let _ = std::fs::remove_file(&md);
     }
 
@@ -3599,6 +3624,14 @@
             live_text.as_str(),
             src,
             "live2 文档不得被误粘（图片卡点保存才写回源码）：live={live_text:?}"
+        );
+        let card_still_focused = cx.update(|window, cx| {
+            let fh = link.read(cx).focus_handle(cx);
+            window.focused(cx).as_ref() == Some(&fh)
+        });
+        assert!(
+            card_still_focused,
+            "粘贴路由进图片卡链接框后焦点必须留在卡片（不得抢回 live2 主焦点）"
         );
         let _ = std::fs::remove_file(&md);
     }

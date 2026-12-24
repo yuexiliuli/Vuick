@@ -53,28 +53,54 @@ impl EditorApp {
         }
     }
 
-    /// Ctrl+G：活动文本选项卡打开跳转行卡片（`ed.open_goto`）；非文本选项卡
-    /// （PDF/图片/视频/EPUB/音乐整窗）→ toast「当前选项卡不支持跳转行」，不崩、不开卡。
+    /// Ctrl+G：按 `active_text_surface` 分派——仅可编辑源码面打开跳转行卡片
+    /// （`ed.open_goto`）；Wy 面（live2/pending md_wy/全屏预览/EPUB）统一 toast
+    /// 「当前 WYSIWYG 模式暂不支持跳转行」且不得对隐藏源码开卡；媒体/音乐整窗保持
+    /// 原「当前选项卡不支持跳转行」toast；冻结/占位面 no-op。
     /// （旧命令面板 GoToLine 已被编辑区顶部居中卡片取代，见 `crates/editor/src/goto.rs`。）
     pub(super) fn goto_line_in_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 把「媒体/只读判定 + 编辑器克隆」提到共享 guard 作用域内取完即释放——
-        // 否则命名 `model: Ref` 会拦后续 `&mut self`（E0502），先量后放。
-        let (is_media, ed) = {
+        let (surface, readonly_preview) = {
             let active = self.model.borrow().active_tab;
             let model = self.model.borrow();
             let Some(tab) = model.tabs.get(active) else {
                 return; // 零选项卡欢迎页 → 静默
             };
-            (tab.payload.reader.is_reader() || tab.payload.readonly_preview, tab.payload.editor.clone())
+            (tab.active_text_surface(cx), tab.payload.readonly_preview)
         };
         // 守卫对齐 find 的判定：音乐整窗 / MediaReader / EPUB 只读预览。
-        if self.model.borrow().music_mode || is_media {
+        if self.model.borrow().music_mode {
             self.goto_line_toast("当前选项卡不支持跳转行");
             cx.notify();
             return;
         }
-        ed.update(cx, |ed, cx| ed.open_goto(window, cx));
-        cx.notify();
+        match surface {
+            shell_core::model::ActiveTextSurface::SourceEditor {
+                entity,
+                editable: true,
+                frozen: false,
+            } => {
+                entity.update(cx, |ed, cx| ed.open_goto(window, cx));
+                cx.notify();
+            }
+            shell_core::model::ActiveTextSurface::WyEditor(_) => {
+                self.goto_line_toast("当前 WYSIWYG 模式暂不支持跳转行");
+                cx.notify();
+            }
+            shell_core::model::ActiveTextSurface::MediaReader => {
+                self.goto_line_toast("当前选项卡不支持跳转行");
+                cx.notify();
+            }
+            // 只读源码面：EPUB 初装（md_wy 未就绪）等只读预览保持旧提示；冻结/占位 no-op。
+            shell_core::model::ActiveTextSurface::SourceEditor {
+                editable: false,
+                frozen: false,
+                ..
+            } if readonly_preview => {
+                self.goto_line_toast("当前选项卡不支持跳转行");
+                cx.notify();
+            }
+            _ => {}
+        }
     }
 
     /// 非文本选项卡 Ctrl+G「不支持跳转行」提示（进入 toast，替换上一条同款提示，不堆积）。
@@ -101,57 +127,90 @@ impl EditorApp {
         );
     }
 
-    /// Ctrl+F：活动文本选项卡打开查找条；非文本选项卡（PDF/图片/视频/EPUB/音乐整窗）
-    /// → toast「当前选项卡不支持查找」，不崩、不开条。
+    /// Ctrl+F：按 `active_text_surface` 分派——仅可编辑源码面打开查找条
+    /// （`ed.open_find`）；Wy 面（live2/pending md_wy/全屏预览/EPUB）统一 toast
+    /// 「当前 WYSIWYG 模式暂不支持查找」且不得对隐藏源码开条；媒体/音乐整窗保持
+    /// 原「当前选项卡不支持查找」toast；冻结/占位面 no-op。
     pub(super) fn find_in_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        // 同 `goto_line_in_active_tab`——判定 + 克隆在 guard 作用域内取完即放。
-        let (is_media, ed) = {
+        let (surface, readonly_preview) = {
             let active = self.model.borrow().active_tab;
             let model = self.model.borrow();
             let Some(tab) = model.tabs.get(active) else {
                 return; // 零选项卡欢迎页 → 静默
             };
-            (tab.payload.reader.is_reader() || tab.payload.readonly_preview, tab.payload.editor.clone())
+            (tab.active_text_surface(cx), tab.payload.readonly_preview)
         };
         // 守卫对齐 goto_line 的判定：音乐整窗 / MediaReader / EPUB 只读预览。
-        if self.model.borrow().music_mode || is_media {
+        if self.model.borrow().music_mode {
             self.find_toast("当前选项卡不支持查找");
             cx.notify();
             return;
         }
-        ed.update(cx, |ed, cx| ed.open_find(window, cx));
-        cx.notify();
+        match surface {
+            shell_core::model::ActiveTextSurface::SourceEditor {
+                entity,
+                editable: true,
+                frozen: false,
+            } => {
+                entity.update(cx, |ed, cx| ed.open_find(window, cx));
+                cx.notify();
+            }
+            shell_core::model::ActiveTextSurface::WyEditor(_) => {
+                self.find_toast("当前 WYSIWYG 模式暂不支持查找");
+                cx.notify();
+            }
+            shell_core::model::ActiveTextSurface::MediaReader => {
+                self.find_toast("当前选项卡不支持查找");
+                cx.notify();
+            }
+            // 只读源码面：EPUB 初装（md_wy 未就绪）等只读预览保持旧提示；冻结/占位 no-op。
+            shell_core::model::ActiveTextSurface::SourceEditor {
+                editable: false,
+                frozen: false,
+                ..
+            } if readonly_preview => {
+                self.find_toast("当前选项卡不支持查找");
+                cx.notify();
+            }
+            _ => {}
+        }
     }
 
-    /// F3 / Shift+F3：活动文本选项卡复用上次查询 → 下一个 / 上一个；无上次查询不动作。
-    /// 非文本选项卡不 toast（同 VS Code：查找快捷键对非文本源静默）。
+    /// F3 / Shift+F3：按 `active_text_surface` 分派——仅可编辑源码面复用上次查询
+    /// → 下一个 / 上一个；Wy 面/非文本/冻结/占位静默（不得对隐藏源码步进）。
     pub(super) fn find_step_in_active_tab(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
         next: bool,
     ) {
-        // 同 `goto_line_in_active_tab`——判定 + 克隆在 guard 作用域内取完即放。
-        let (is_media, ed) = {
+        let surface = {
             let active = self.model.borrow().active_tab;
             let model = self.model.borrow();
             let Some(tab) = model.tabs.get(active) else {
                 return;
             };
-            (tab.payload.reader.is_reader() || tab.payload.readonly_preview, tab.payload.editor.clone())
+            tab.active_text_surface(cx)
         };
-        if self.model.borrow().music_mode || is_media {
+        if self.model.borrow().music_mode {
             return;
         }
-        ed.update(cx, |ed, cx| {
-            if next {
-                ed.find_next(cx);
-            } else {
-                ed.find_prev(cx);
-            }
-        });
+        if let shell_core::model::ActiveTextSurface::SourceEditor {
+            entity,
+            editable: true,
+            frozen: false,
+        } = surface
+        {
+            entity.update(cx, |ed, cx| {
+                if next {
+                    ed.find_next(cx);
+                } else {
+                    ed.find_prev(cx);
+                }
+            });
+            cx.notify();
+        }
         let _ = window;
-        cx.notify();
     }
 
     /// Find「不支持查找」提示（进入 toast，替换上一条同款提示，不堆积）。

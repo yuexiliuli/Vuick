@@ -4455,7 +4455,8 @@ async fn large_md_eof_pending_install_window_blocks_root_paste_and_unlocks(
     assert_eq!(live_after, live_before, "被拒粘贴不得改变 live2 空壳/内容");
     assert!(!status_ok_after, "根粘贴拒绝应置失败状态提示");
 
-    // 继续泵到 live2 安装完成 → 源码只读解除、live2 可编辑且内容=源码全文。
+    // 继续泵到 live2 安装完成 → 默认 live 态（live_edit=true）隐藏源码保持只读，
+    // live2 可编辑且内容=源码全文。
     let mut installed = false;
     for _ in 0..800 {
         cx.run_until_parked();
@@ -4471,8 +4472,9 @@ async fn large_md_eof_pending_install_window_blocks_root_paste_and_unlocks(
                     l.is_loaded() && l.is_editable() && l.text() == content
                 });
                 t.live_open_pending.is_none()
+                    && t.live_edit
                     && live_ok
-                    && !ed.is_readonly()
+                    && ed.is_readonly()
                     && ed.value() == content
                     && t.payload.line_count == t.live2.as_ref().unwrap().read(cx).line_count()
                     && t.payload.char_count == t.live2.as_ref().unwrap().read(cx).char_count()
@@ -4484,7 +4486,7 @@ async fn large_md_eof_pending_install_window_blocks_root_paste_and_unlocks(
     }
     assert!(
         installed,
-        "pending live2 安装完成后应解除源码只读并落定全文/统计"
+        "pending live2 安装完成后应保持隐藏源码只读、live2 可编辑并落定全文/统计"
     );
     // 安装完成后恢复正常编辑：聚焦 live2 后真实 Ctrl+V 生效。
     cx.update(|window, cx| {
@@ -4513,6 +4515,39 @@ async fn large_md_eof_pending_install_window_blocks_root_paste_and_unlocks(
         live_text_after.contains("AFTER_INSTALL") && live_text_after.len() > content.len(),
         "安装完成后 live2 应恢复可编辑（len={}）",
         live_text_after.len()
+    );
+    // 退出 live 路径：提交写回后源码只读解锁且写回内容不丢。
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.preview_toggle_live_test(window, cx));
+    });
+    for _ in 0..20 {
+        cx.run_until_parked();
+        let _ = cx.cx.refresh();
+        cx.run_until_parked();
+    }
+    let (live_edit_after, live2_after, source_readonly_after, source_text_after) =
+        cx.update(|_, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            let t = &m.tabs[idx];
+            (
+                t.live_edit,
+                t.live2.is_some(),
+                t.payload.editor.read(cx).is_readonly(),
+                t.payload.editor.read(cx).value().to_string(),
+            )
+        });
+    assert!(
+        !live_edit_after && !live2_after,
+        "退出 live 后应回到源码态（live_edit={live_edit_after}, live2={live2_after}）"
+    );
+    assert!(
+        !source_readonly_after,
+        "退出 live 后隐藏源码应解除只读、恢复可编辑"
+    );
+    assert!(
+        source_text_after.contains("AFTER_INSTALL"),
+        "退出 live 的写回应包含 live2 编辑内容（不丢）"
     );
     let _ = std::fs::remove_file(&p);
 }
@@ -5699,4 +5734,664 @@ async fn finish_file_text_stale_generation_is_ignored(cx: &mut TestAppContext) {
     );
     assert_eq!(lock_after, lock_before, "陈旧 finish 不得改动当前锁状态");
     let _ = std::fs::remove_file(&p);
+}
+
+/// batch4D1：EPUB 异步解析成功回调按「发起时编辑器实体身份」定位占位 tab——
+/// 占位被关闭、同下标新建未命名 tab 并输入文本后，解析完成不得覆盖新 tab。
+#[gpui::test]
+async fn epub_async_success_after_placeholder_closed_keeps_new_tab(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let edit_epub =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/测试epub.epub");
+    assert!(edit_epub.exists(), "测试 EPUB 应存在（target/测试epub.epub）");
+    crate::app::file_ops::EPUB_ASYNC_RESOLVED.store(0, std::sync::atomic::Ordering::Relaxed);
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_file(edit_epub.to_str().unwrap(), window, cx));
+    });
+    let placeholder_id = cx.update(|_, cx| {
+        app.read(cx).model.borrow().tabs[1].payload.editor.entity_id()
+    });
+    // 尚未泵异步解析即关闭占位（tabs=[tab0, 占位1] → [tab0]），再新建未命名 tab。
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.remove_tab(1, window, cx));
+    });
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.new_tab(window, cx));
+    });
+    let new_tab_id = cx.update(|_, cx| {
+        let ed = {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            assert_eq!(m.tabs.len(), 2, "关闭占位+新建后应 2 tab");
+            m.tabs[1].payload.editor.clone()
+        };
+        ed.update(cx, |ed, cx| ed.insert_text("保留文本", cx));
+        ed.entity_id()
+    });
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    // 泵到后台解析完成回主线程（目标占位已关 → 回调 no-op，不依赖状态文案，用探针判完成）。
+    let mut finished = false;
+    for _ in 0..2000 {
+        cx.run_until_parked();
+        finished = crate::app::file_ops::EPUB_ASYNC_RESOLVED
+            .load(std::sync::atomic::Ordering::Relaxed)
+            > 0;
+        if finished {
+            break;
+        }
+    }
+    assert!(finished, "EPUB 后台解析完成回调应已执行");
+    let (n, text, path, epub_imgs, new_id_alive, placeholder_alive) = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let m = a.model.borrow();
+        let t = m.tabs.get(1).map(|t| &t.payload);
+        (
+            m.tabs.len(),
+            t.map(|p| p.editor.read(cx).value().to_string())
+                .unwrap_or_default(),
+            t.and_then(|p| p.file_path.clone()),
+            t.map(|p| p.epub_images.len()).unwrap_or(0),
+            m.tabs
+                .iter()
+                .any(|t| t.payload.editor.entity_id() == new_tab_id),
+            m.tabs
+                .iter()
+                .any(|t| t.payload.editor.entity_id() == placeholder_id),
+        )
+    });
+    assert_eq!(n, 2, "成功回调不得误删/误增 tab");
+    assert!(new_id_alive, "新建未命名 tab 应保留");
+    assert!(!placeholder_alive, "占位 tab 应已关闭");
+    assert_eq!(
+        text, "保留文本",
+        "新未命名 tab 内容必须保留（不得被 EPUB 结果覆盖）"
+    );
+    assert_eq!(path, None, "新 tab 不应被改成 EPUB 路径");
+    assert_eq!(epub_imgs, 0, "新 tab 不应被装上 EPUB 图片表");
+}
+
+/// batch4D1：EPUB 异步解析失败回调按实体身份定位占位——占位关闭+新 tab 顶替旧下标后，
+/// 失败清理不得删除新 tab。
+#[gpui::test]
+async fn epub_async_failure_after_placeholder_closed_keeps_new_tab(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "vuick-batch4d1-epub-bad-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let bad = dir.join("bad.epub");
+    std::fs::write(&bad, b"not an epub").unwrap();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_file(bad.to_str().unwrap(), window, cx));
+    });
+    // 关闭占位（idx=1）→ 新建未命名 tab 并输入文本。
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.remove_tab(1, window, cx));
+    });
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.new_tab(window, cx));
+    });
+    let new_tab_id = cx.update(|_, cx| {
+        let ed = {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            m.tabs[1].payload.editor.clone()
+        };
+        ed.update(cx, |ed, cx| ed.insert_text("失败保留", cx));
+        ed.entity_id()
+    });
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let mut finished = false;
+    for _ in 0..2000 {
+        cx.run_until_parked();
+        finished = cx.update(|_, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            m.status.starts_with("打开失败")
+        });
+        if finished {
+            break;
+        }
+    }
+    assert!(finished, "坏 EPUB 后台解析应回传打开失败");
+    let (n, text, path, new_id_alive, status_ok) = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let m = a.model.borrow();
+        let t = m.tabs.get(1).map(|t| &t.payload);
+        (
+            m.tabs.len(),
+            t.map(|p| p.editor.read(cx).value().to_string())
+                .unwrap_or_default(),
+            t.and_then(|p| p.file_path.clone()),
+            m.tabs
+                .iter()
+                .any(|t| t.payload.editor.entity_id() == new_tab_id),
+            m.status_ok,
+        )
+    });
+    assert!(!status_ok, "失败分支应置失败状态");
+    assert_eq!(n, 2, "失败清理不得删除顶替旧下标的新 tab");
+    assert!(new_id_alive, "新未命名 tab 应保留");
+    assert_eq!(text, "失败保留", "新 tab 内容必须保留");
+    assert_eq!(path, None, "新 tab 不应被改成 EPUB 路径");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// batch4D1：EPUB 异步解析期间拖拽重排 → 成功回调按实体身份找到原占位 tab 的新下标
+/// 并装载，绝不按旧下标覆盖移位后的别的 tab。
+#[gpui::test]
+async fn epub_async_success_after_reorder_updates_original_tab(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let epub =
+        std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/测试epub.epub");
+    assert!(epub.exists(), "测试 EPUB 应存在（target/测试epub.epub）");
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_file(epub.to_str().unwrap(), window, cx));
+    });
+    let placeholder_id = cx.update(|_, cx| {
+        app.read(cx).model.borrow().tabs[1].payload.editor.entity_id()
+    });
+    // 重排：占位（idx1）移到 0 → [占位, tab0]。
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| app.reorder_tab(1, 0, cx));
+    });
+    let mut finished = false;
+    for _ in 0..2000 {
+        cx.run_until_parked();
+        finished = cx.update(|_, cx| {
+            let a = app.read(cx);
+            a.model.borrow().status.starts_with("已打开 EPUB")
+        });
+        if finished {
+            break;
+        }
+    }
+    assert!(finished, "EPUB 后台解析成功应回传");
+    let (target_idx, target_path, target_imgs, other_path, other_imgs) =
+        cx.update(|_, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            let target_idx = m
+                .tabs
+                .iter()
+                .position(|t| t.payload.editor.entity_id() == placeholder_id);
+            let target = target_idx.map(|i| &m.tabs[i].payload);
+            let other = m.tabs.iter().find(|t| t.payload.editor.entity_id() != placeholder_id);
+            (
+                target_idx,
+                target.and_then(|p| p.file_path.clone()),
+                target.map(|p| p.epub_images.len()).unwrap_or(0),
+                other.and_then(|t| t.payload.file_path.clone()),
+                other.map(|t| t.payload.epub_images.len()).unwrap_or(0),
+            )
+        });
+    assert_eq!(target_idx, Some(0), "原占位 tab 应按身份落在重排后的下标 0");
+    assert_eq!(
+        target_path.as_deref(),
+        Some(epub.as_path()),
+        "重排后成功回调仍应更新原占位 tab 的路径"
+    );
+    assert!(target_imgs > 0, "原占位 tab 应装上 EPUB 图片表");
+    assert_eq!(other_path, None, "移位后的另一 tab 不得被写入 EPUB 路径");
+    assert_eq!(other_imgs, 0, "移位后的另一 tab 不得被装载 EPUB");
+}
+
+/// batch4D1：另存为对话框挂起期间编辑文本 → 返回后按实体重定位并写入**最新**有效
+/// 文本；因版本已变，不得误清 dirty。
+#[gpui::test]
+async fn save_tab_as_dialog_edit_writes_latest_and_keeps_dirty(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "vuick-batch4d1-save-as-edit-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("doc.txt");
+    std::fs::write(&p, "初始内容\n").unwrap();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_file(p.to_str().unwrap(), window, cx));
+    });
+    for _ in 0..5 {
+        cx.run_until_parked();
+    }
+    let idx = cx.update(|_w, cx| app.read(cx).model.borrow().active_tab);
+    let (file_name, target) = cx.update(|_, cx| {
+        app.read(cx)
+            .save_tab_as_target(idx, cx)
+            .expect("有效 tab 应可生成另存为目标快照")
+    });
+    assert!(file_name.contains("doc.txt"), "默认文件名应来自当前文档，实际={file_name}");
+    // 模拟原生对话框挂起期间用户继续编辑：版本推进 + dirty 置真。
+    let latest = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let ed = a.model.borrow().tabs[idx].payload.editor.clone();
+        ed.update(cx, |ed, cx| ed.insert_text("新增", cx));
+        ed.read(cx).value().to_string()
+    });
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let (dirty_before_return, version_now) = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let m = a.model.borrow();
+        (m.tabs[idx].payload.dirty, a.tab_content_version(idx, cx))
+    });
+    assert!(dirty_before_return, "挂起期间编辑应置 dirty");
+    assert_ne!(version_now, target.version, "编辑应推进内容版本");
+    // 对话框返回选定新路径 → 落地核心写盘。
+    let out = dir.join("out.txt");
+    let saved = cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.finish_save_tab_as(target, &out, cx)
+        })
+    });
+    assert!(saved, "按身份重定位后保存应成功");
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        latest,
+        "写盘必须使用对话框挂起期间的最新有效文本（不得写旧快照）"
+    );
+    let (path_after, dirty_after, text_after) = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let m = a.model.borrow();
+        let t = &m.tabs[idx].payload;
+        (
+            t.file_path.clone(),
+            t.dirty,
+            t.editor.read(cx).value().to_string(),
+        )
+    });
+    assert_eq!(path_after.as_deref(), Some(out.as_path()), "原 tab 路径应更新为新路径");
+    assert!(dirty_after, "挂起期间被编辑 → 版本已变，不得误清 dirty");
+    assert_eq!(text_after, latest, "tab 内容应保持最新文本");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// batch4D1：另存为对话框挂起期间 tab 重排 → 返回后按实体重定位，把内容/路径写回
+/// 原 tab（不按旧下标写到移位后的另一 tab）。
+#[gpui::test]
+async fn save_tab_as_dialog_reorder_writes_original_tab(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "vuick-batch4d1-save-as-reorder-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("doc.txt");
+    std::fs::write(&p, "原正文\n").unwrap();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_file(p.to_str().unwrap(), window, cx));
+    });
+    for _ in 0..5 {
+        cx.run_until_parked();
+    }
+    let other_id = cx.update(|_, cx| {
+        app.read(cx).model.borrow().tabs[0].payload.editor.entity_id()
+    });
+    let target_id = cx.update(|_, cx| {
+        app.read(cx).model.borrow().tabs[1].payload.editor.entity_id()
+    });
+    let (_, target) = cx.update(|_, cx| {
+        app.read(cx).save_tab_as_target(1, cx).unwrap()
+    });
+    // 挂起期间重排：目标 tab 1 → 0（[目标, 原 tab0]）。
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| app.reorder_tab(1, 0, cx));
+    });
+    let out = dir.join("out.txt");
+    let saved = cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.finish_save_tab_as(target, &out, cx))
+    });
+    assert!(saved, "重排后仍应按实体写回原 tab");
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "原正文\n",
+        "写盘内容应为原 tab 的有效文本"
+    );
+    let (target_idx, target_path, other_path, other_text) = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let m = a.model.borrow();
+        let target_idx = m
+            .tabs
+            .iter()
+            .position(|t| t.payload.editor.entity_id() == target_id);
+        let other = m
+            .tabs
+            .iter()
+            .find(|t| t.payload.editor.entity_id() == other_id)
+            .map(|t| &t.payload);
+        (
+            target_idx,
+            target_idx.and_then(|i| m.tabs[i].payload.file_path.clone()),
+            other.and_then(|p| p.file_path.clone()),
+            other.map(|p| p.editor.read(cx).value().to_string()),
+        )
+    });
+    assert_eq!(target_idx, Some(0), "目标 tab 重排后应在下标 0");
+    assert_eq!(target_path.as_deref(), Some(out.as_path()), "路径应写到原目标 tab");
+    assert_eq!(other_path, None, "移位后的另一 tab 不得被写入路径");
+    assert_eq!(other_text.as_deref(), Some(""), "另一 tab 内容不得被改动");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// batch4D1：另存为对话框挂起期间原 tab 被关闭并由新建未命名 tab 顶替旧下标 →
+/// 返回后身份不在应安全中止，不写盘、不改新 tab。
+#[gpui::test]
+async fn save_tab_as_dialog_closed_target_aborts_without_writing(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "vuick-batch4d1-save-as-closed-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let p = dir.join("doc.txt");
+    std::fs::write(&p, "原正文\n").unwrap();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_file(p.to_str().unwrap(), window, cx));
+    });
+    for _ in 0..5 {
+        cx.run_until_parked();
+    }
+    let (_, target) = cx.update(|_, cx| {
+        app.read(cx).save_tab_as_target(1, cx).unwrap()
+    });
+    // 关闭目标 tab（idx1），新建未命名 tab 顶替旧下标并输入文本。
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.remove_tab(1, window, cx));
+    });
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.new_tab(window, cx));
+    });
+    let new_id = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let ed = a.model.borrow().tabs[1].payload.editor.clone();
+        ed.update(cx, |ed, cx| ed.insert_text("新 tab 内容", cx));
+        ed.entity_id()
+    });
+    let out = dir.join("out.txt");
+    let saved = cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.finish_save_tab_as(target, &out, cx))
+    });
+    assert!(!saved, "目标实体身份已不在应安全中止返回 false");
+    assert!(!out.exists(), "身份不符不得写盘");
+    let (n, path, text, dirty, id_alive) = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let m = a.model.borrow();
+        let t = m.tabs.get(1).map(|t| &t.payload);
+        (
+            m.tabs.len(),
+            t.and_then(|p| p.file_path.clone()),
+            t.map(|p| p.editor.read(cx).value().to_string())
+                .unwrap_or_default(),
+            t.map(|p| p.dirty).unwrap_or(false),
+            m.tabs.iter().any(|t| t.payload.editor.entity_id() == new_id),
+        )
+    });
+    assert_eq!(n, 2, "新 tab 应保留");
+    assert!(id_alive, "新建未命名 tab 身份应保留");
+    assert_eq!(path, None, "新 tab 不得被写入旧目标路径");
+    assert_eq!(text, "新 tab 内容", "新 tab 内容不得被改动");
+    assert!(dirty, "新 tab dirty 应保持");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// batch4D1：未命名关闭路径的另存为对话框挂起期间编辑文本 → 返回后写入最新内容；
+/// 因版本已变保留 dirty 且不关闭该 tab（安全中止，不把脏态/新编辑丢掉）。
+#[gpui::test]
+async fn unnamed_close_dialog_edit_writes_latest_keeps_dirty_and_open(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "vuick-batch4d1-unnamed-edit-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tab_id = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let ed = a.model.borrow().tabs[0].payload.editor.clone();
+        ed.update(cx, |ed, cx| ed.insert_text("未命名初稿", cx));
+        ed.entity_id()
+    });
+    let (_, target) = cx.update(|_, cx| {
+        app.update(cx, |app, cx| app.begin_save_unnamed_and_close(tab_id, cx))
+            .expect("未命名 tab 应可进入另存为快照")
+    });
+    let latest = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let ed = a.model.borrow().tabs[0].payload.editor.clone();
+        ed.update(cx, |ed, cx| ed.insert_text("追加", cx));
+        ed.read(cx).value().to_string()
+    });
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    assert_ne!(
+        cx.update(|_, cx| app.read(cx).tab_content_version(0, cx)),
+        target.version,
+        "挂起期间编辑应推进内容版本"
+    );
+    let out = dir.join("unnamed-out.txt");
+    let closed = cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.finish_save_unnamed_and_close(target, &out, window, cx)
+        })
+    });
+    assert!(!closed, "挂起期间编辑 → dirty 保留 → 不应关闭 tab");
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        latest,
+        "未命名关闭路径也应写最新有效文本（不得写旧快照）"
+    );
+    let (len, path, dirty, text, id_alive) = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let m = a.model.borrow();
+        let idx = m
+            .tabs
+            .iter()
+            .position(|t| t.payload.editor.entity_id() == tab_id);
+        let t = idx.map(|i| &m.tabs[i].payload);
+        (
+            m.tabs.len(),
+            t.and_then(|p| p.file_path.clone()),
+            t.map(|p| p.dirty).unwrap_or(false),
+            t.map(|p| p.editor.read(cx).value().to_string())
+                .unwrap_or_default(),
+            idx.is_some(),
+        )
+    });
+    assert!(id_alive, "tab 应保持打开");
+    assert_eq!(len, 1, "不应误关/误增 tab");
+    assert_eq!(path.as_deref(), Some(out.as_path()), "tab 路径应更新为另存路径");
+    assert!(dirty, "版本已变 → dirty 必须保留");
+    assert_eq!(text, latest, "tab 内容应保持最新文本");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// batch4D1：未命名关闭路径挂起期间 tab 重排 → 返回后按实体重定位、写盘并关闭**原**
+/// tab，不误关移位后的另一 tab。
+#[gpui::test]
+async fn unnamed_close_dialog_reorder_saves_and_closes_original_tab(
+    cx: &mut TestAppContext,
+) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "vuick-batch4d1-unnamed-reorder-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    // tabs [tab0, tab1]；给 tab0 特殊文本、给 tab1（关闭目标）文本。
+    let other_id = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let ed = a.model.borrow().tabs[0].payload.editor.clone();
+        ed.update(cx, |ed, cx| ed.insert_text("别动 tab0", cx));
+        ed.entity_id()
+    });
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.new_tab(window, cx));
+    });
+    let target_id = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let ed = a.model.borrow().tabs[1].payload.editor.clone();
+        ed.update(cx, |ed, cx| ed.insert_text("目标内容", cx));
+        ed.entity_id()
+    });
+    let (_, target) = cx.update(|_, cx| {
+        app.update(cx, |app, cx| app.begin_save_unnamed_and_close(target_id, cx))
+            .expect("未命名 tab 应可进入另存为快照")
+    });
+    // 挂起期间重排：目标 tab 1 → 0（[目标, tab0]）。
+    cx.update(|_, cx| {
+        app.update(cx, |app, cx| app.reorder_tab(1, 0, cx));
+    });
+    let out = dir.join("unnamed-reorder-out.txt");
+    let closed = cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.finish_save_unnamed_and_close(target, &out, window, cx)
+        })
+    });
+    assert!(closed, "版本未变应写盘并关闭原目标 tab");
+    assert_eq!(
+        std::fs::read_to_string(&out).unwrap(),
+        "目标内容",
+        "应写出原目标 tab 的最新内容"
+    );
+    let (len, target_alive, other_path, other_text, other_dirty) = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let m = a.model.borrow();
+        let target_alive = m
+            .tabs
+            .iter()
+            .any(|t| t.payload.editor.entity_id() == target_id);
+        let other = m
+            .tabs
+            .iter()
+            .find(|t| t.payload.editor.entity_id() == other_id)
+            .map(|t| &t.payload);
+        (
+            m.tabs.len(),
+            target_alive,
+            other.and_then(|p| p.file_path.clone()),
+            other.map(|p| p.editor.read(cx).value().to_string()),
+            other.map(|p| p.dirty).unwrap_or(false),
+        )
+    });
+    assert_eq!(len, 1, "只应关闭原目标 tab（余 1 tab）");
+    assert!(!target_alive, "原目标 tab 应被关闭");
+    assert_eq!(other_path, None, "另一 tab 路径不得被写");
+    assert_eq!(other_text.as_deref(), Some("别动 tab0"), "另一 tab 内容不得被改动");
+    assert!(other_dirty, "另一 tab dirty 不得被清");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// batch4D1：未命名关闭路径挂起期间目标 tab 被关闭+新 tab 顶替旧下标 → 返回后身份
+/// 已不在应安全中止：不写盘、不删新 tab、不改新 tab 状态。
+#[gpui::test]
+async fn unnamed_close_dialog_closed_target_aborts_without_writing(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "vuick-batch4d1-unnamed-closed-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let target_id = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let ed = a.model.borrow().tabs[0].payload.editor.clone();
+        ed.update(cx, |ed, cx| ed.insert_text("将被关闭", cx));
+        ed.entity_id()
+    });
+    let (_, target) = cx.update(|_, cx| {
+        app.update(cx, |app, cx| app.begin_save_unnamed_and_close(target_id, cx))
+            .expect("未命名 tab 应可进入另存为快照")
+    });
+    // 挂起期间关闭目标 tab → 新建未命名 tab 顶替旧下标。
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.remove_tab(0, window, cx));
+    });
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.new_tab(window, cx));
+    });
+    let new_id = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let ed = a.model.borrow().tabs[0].payload.editor.clone();
+        ed.update(cx, |ed, cx| ed.insert_text("新 tab 保留", cx));
+        ed.entity_id()
+    });
+    let out = dir.join("unnamed-closed-out.txt");
+    let closed = cx.update(|window, cx| {
+        app.update(cx, |app, cx| {
+            app.finish_save_unnamed_and_close(target, &out, window, cx)
+        })
+    });
+    assert!(!closed, "目标身份不在应安全中止返回 false");
+    assert!(!out.exists(), "身份不符不得写盘");
+    let (len, path, text, dirty, new_alive) = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let m = a.model.borrow();
+        let t = m.tabs.get(0).map(|t| &t.payload);
+        (
+            m.tabs.len(),
+            t.and_then(|p| p.file_path.clone()),
+            t.map(|p| p.editor.read(cx).value().to_string())
+                .unwrap_or_default(),
+            t.map(|p| p.dirty).unwrap_or(false),
+            m.tabs.iter().any(|t| t.payload.editor.entity_id() == new_id),
+        )
+    });
+    assert_eq!(len, 1, "新 tab 应保留");
+    assert!(new_alive, "新 tab 身份应保留");
+    assert_eq!(path, None, "新 tab 不得被写入旧目标路径");
+    assert_eq!(text, "新 tab 保留", "新 tab 内容不得被改动");
+    assert!(dirty, "新 tab dirty 应保持");
+    let _ = std::fs::remove_dir_all(&dir);
 }

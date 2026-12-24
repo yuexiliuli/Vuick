@@ -42,3 +42,8 @@ include!("tests/p1_7_8_shift_escape.rs");
 include!("tests/sticky.rs");
 include!("tests/code_parse_throttle.rs");
 include!("tests/code_parse_stale.rs");
+include!("tests/batch3a.rs");
+include!("tests/batch2a.rs");
+include!("tests/batch3b.rs");
+include!("tests/batch5.rs");
+include!("tests/pass1_multiwidth_cache.rs");

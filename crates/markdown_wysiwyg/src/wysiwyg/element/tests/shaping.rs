@@ -333,7 +333,7 @@ let c = 3;
         assert!(code.editable, "代码内容行应可编辑");
         assert_eq!(code.wrapped.len(), 3, "3 行代码应各一个 WrappedLine");
         // 每源码行起始渲染字节偏移（"let a/ b/ c = 3;" 各 10 字节 + 2 个 '\n' 分隔）。
-        assert_eq!(code.multi_offsets, vec![0, 11, 22], "每行渲染起始字节");
+        assert_eq!(code.multi_offsets.as_slice(), &[0, 11, 22], "每行渲染起始字节");
         assert_eq!(
             code.byte_map.len(),
             "let a = 1;\nlet b = 2;\nlet c = 3;".len() + 1,

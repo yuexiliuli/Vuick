@@ -468,3 +468,185 @@ fn unsafe_url_click_discards_not_fail_open_to_open_page(cx: &mut TestAppContext)
     );
 }
 
+/// 对齐折行链接 hover hitbox 与引擎 `link_hit_at` 同口径：
+/// 未拉伸 `WrappedLine` 的 `p.y` 必须走带内局部 helper 取逐视觉子行对齐移量，
+/// 且 y 叠 `text_y_off + text_row_shift`。反例：lh=20、band=50（shift=5），
+/// 第二子行链接 `p.y=20` 若按渲染坐标调 `text_align_offset_at` 会误取首子行对齐。
+#[gpui::test]
+fn aligned_wrapped_link_hover_hitboxes_use_band_local_align_and_row_offsets(
+    cx: &mut TestAppContext,
+) {
+    use super::{
+        BlockLayout, Frame, RowExtra, RowLink, ShapedImage, ShapedRow, link_hit_bounds,
+        text_align_offset_at, text_align_offset_for_band_local, text_row_shift, text_y_off,
+    };
+    use crate::markdown::parse::recognition::LinkHit;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let wts = gpui::WindowTextSystem::new(cx.text_system().clone());
+    let text = "AAAA BBBB";
+    let run = gpui::TextRun {
+        len: text.len(),
+        font: gpui::font("monospace"),
+        color: gpui::Hsla::default(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let wrapped = wts
+        .shape_text(
+            text.into(),
+            px(16.),
+            std::slice::from_ref(&run),
+            Some(px(50.)),
+            None,
+        )
+        .unwrap()
+        .into_vec();
+    assert_eq!(wrapped.len(), 1, "夹具应为单个 WrappedLine 折两视觉子行");
+    let w0 = &wrapped[0];
+    assert_eq!(w0.wrap_boundaries().len(), 1, "夹具 WrappedLine 应恰折出 2 个子行");
+    let lh = px(20.);
+    let p1 = w0.position_for_index(text.len(), lh).expect("链接终点位置");
+    assert_eq!(f32::from(p1.y), 20.0, "末子行 p.y 应为 lh=20（未拉伸坐标）");
+    let start_idx = (1..text.len())
+        .rev()
+        .filter(|&i| text.is_char_boundary(i))
+        .find(|&i| {
+            w0.position_for_index(i, lh)
+                .is_some_and(|p| p.y == px(0.) && p.x > px(0.))
+        })
+        .expect("首子行应存在非零 x 的链接起点");
+    let p0 = w0.position_for_index(start_idx, lh).expect("链接起点位置");
+    assert_eq!(f32::from(p0.y), 0.0);
+    assert!(f32::from(p1.x) > 0., "尾段宽应 > 0");
+
+    // 单 WrappedLine 两子行带被撑高到 50（lh=20 → orig=40，shift=(50-40)/2=5）。
+    let align = vec![px(40.), px(110.)];
+    let row = ShapedRow {
+        src_line: 0,
+        src_lines: 0..1,
+        wrapped: Rc::new(wrapped),
+        has_non_ascii: false,
+        sub_heights: vec![px(50.)],
+        byte_map: Rc::new(vec![0; text.len() + 1]),
+        editable: true,
+        multi_offsets: Rc::new(Vec::new()),
+        code_ranges: Rc::new(Vec::new()),
+        lh,
+        x_off: px(7.),
+        align_offsets: Rc::new(align),
+        height: px(50.),
+        top: px(30.),
+        kind: crate::markdown::ir::IrKind::Paragraph,
+        quoted: false,
+        table: None,
+        table_edit: None,
+        image: None,
+        mm: None,
+        extra: Rc::new(RowExtra {
+            links: vec![RowLink {
+                disp: start_idx..text.len(),
+                target: LinkHit::Url("https://example.com".into()),
+            }],
+            ..Default::default()
+        }),
+    };
+    let shift = text_row_shift(&row);
+    assert!((shift - 5.0).abs() < 1e-4, "band=50/lh=20×2 子行 → shift 应 5，实得 {shift}");
+    assert_eq!(text_y_off(&row), 0.0, "普通文本行 text_y_off=0");
+    // 判别式：按渲染坐标喂未拉伸 p.y 会误取首子行对齐；带内局部 helper 取第二子行。
+    assert_eq!(
+        text_align_offset_at(&row, f32::from(p1.y)),
+        40.0,
+        "按渲染坐标传未拉伸 p.y=20 应误取 align[0]=40（旧 bug 路径）"
+    );
+    assert_eq!(
+        text_align_offset_for_band_local(&row, 0, f32::from(p1.y)),
+        row.align_offsets[1],
+        "带内局部 helper 应对齐到第二子行 align[1]"
+    );
+
+    let padding = px(12.);
+    let origin = point(px(0.), px(0.));
+    let make_frame = |row: ShapedRow| {
+        Frame::from_deltas(
+            padding,
+            px(20.),
+            vec![row],
+            Rc::new(RefCell::new(BlockLayout::new(vec![20.], vec![0u32]))),
+            Rc::new([]),
+            px(20.),
+            (0., 1000.),
+            px(600.),
+            0,
+            0,
+            0,
+            0,
+        )
+    };
+    let approx = |a: gpui::Pixels, b: f32| (f32::from(a) - b).abs() < 0.05;
+    let ox_base = f32::from(padding) + f32::from(row.x_off);
+    let oy_base = f32::from(row.top) + text_y_off(&row) + shift;
+    let expected_head = (ox_base + 40.0 + f32::from(p0.x), oy_base + f32::from(p0.y));
+    let expected_tail = (
+        ox_base + f32::from(row.align_offsets[1]),
+        oy_base + f32::from(p1.y),
+    );
+
+    let f = make_frame(row.clone());
+    let hits = link_hit_bounds(&f, origin);
+    assert_eq!(hits.len(), 2, "跨子行链接应产出 head/tail 两个 hitbox");
+    let head = hits[0];
+    let tail = hits[1];
+    assert!(
+        approx(head.origin.x, expected_head.0) && approx(head.origin.y, expected_head.1),
+        "head hitbox 原点应为 ({:.1},{:.1})，实得 ({:.1},{:.1})",
+        expected_head.0,
+        expected_head.1,
+        f32::from(head.origin.x),
+        f32::from(head.origin.y)
+    );
+    assert!(
+        approx(tail.origin.x, expected_tail.0) && approx(tail.origin.y, expected_tail.1),
+        "tail hitbox 原点应为 ({:.1},{:.1})（第二子行对齐+shift），实得 ({:.1},{:.1})",
+        expected_tail.0,
+        expected_tail.1,
+        f32::from(tail.origin.x),
+        f32::from(tail.origin.y)
+    );
+    assert!(
+        !approx(tail.origin.x, ox_base + 40.0),
+        "tail x 不得误用首子行对齐移量 40"
+    );
+    assert!(
+        !approx(tail.origin.y, f32::from(row.top) + f32::from(p1.y)),
+        "tail y 必须叠 shift=5，不得停在未撑高位置"
+    );
+
+    // 图片题注行：y 还须叠 text_y_off(row)=image.h+IMAGE_CAPTION_GAP_PX。
+    let mut img_row = row;
+    img_row.kind = crate::markdown::ir::IrKind::Image;
+    img_row.image = Some(Rc::new(ShapedImage {
+        src: "x.png".into(),
+        w: 40.,
+        h: 80.,
+    }));
+    let img_y_off = text_y_off(&img_row);
+    let gap = config::markdown::IMAGE_CAPTION_GAP_PX;
+    assert!(
+        (img_y_off - (80.0 + gap)).abs() < 1e-4,
+        "图片行 text_y_off 应为 80+gap，实得 {img_y_off}"
+    );
+    let f_img = make_frame(img_row);
+    let hits_img = link_hit_bounds(&f_img, origin);
+    assert_eq!(hits_img.len(), 2);
+    assert!(
+        approx(hits_img[1].origin.y, expected_tail.1 + img_y_off),
+        "图片题注链接 hitbox y 应叠 text_y_off（期望 {:.1}，实得 {:.1}）",
+        expected_tail.1 + img_y_off,
+        f32::from(hits_img[1].origin.y)
+    );
+}
+

@@ -105,10 +105,8 @@ pub fn code_group_at(row: &ShapedRow, dy: f32) -> usize {
     row.sub_heights.len() - 1
 }
 
-/// 文本块内 dy（相对块首，**未叠** `text_y_off`/撑高下移）→ 可视行带序号：
-/// 逐 `sub_heights` 累积（每带 = 一个 `WrappedLine`）。`paint_text_row` 的逐带水平
-/// 对齐移量（`align_offsets[k]`）与命中/光标映射共用同一带索引，点击/光标才与绘制
-/// 同 x。空 `sub_heights`（带外块）返回 0。
+/// 文本块内 dy（相对块首，**未叠** `text_y_off`/撑高下移）→ `WrappedLine` 带序号：
+/// 逐 `sub_heights` 累积（每带 = 一个 `WrappedLine`）。空 `sub_heights` 返回 0。
 pub fn text_band_at(row: &ShapedRow, dy: f32) -> usize {
     if row.sub_heights.is_empty() {
         return 0;
@@ -121,6 +119,164 @@ pub fn text_band_at(row: &ShapedRow, dy: f32) -> usize {
         }
     }
     row.sub_heights.len() - 1
+}
+
+/// 一个 `WrappedLine` 软折行后的视觉子行数（`wrap_boundaries` 数 + 1）。
+pub fn wrapped_visual_count(wl: &gpui::WrappedLine) -> usize {
+    wl.wrap_boundaries().len() + 1
+}
+
+/// 一个 `WrappedLine` 逐视觉子行的实际排版宽（px）。与 gpui `line_paint_bounds`
+/// 同源：换行点 = 边界前 glyph 的 `position.x`（沿展开行累积），末行到 `layout.width`。
+pub fn wrapped_visual_widths(wl: &gpui::WrappedLine) -> Vec<f32> {
+    let layout = &wl.unwrapped_layout;
+    let mut out = Vec::with_capacity(wrapped_visual_count(wl));
+    let mut row_start = 0f32;
+    for b in wl.wrap_boundaries() {
+        let row_end = layout
+            .runs
+            .get(b.run_ix)
+            .and_then(|r| r.glyphs.get(b.glyph_ix))
+            .map(|g| f32::from(g.position.x))
+            .unwrap_or(row_start);
+        out.push((row_end - row_start).max(0.));
+        row_start = row_end;
+    }
+    out.push((f32::from(layout.width) - row_start).max(0.));
+    out
+}
+
+/// 一个 `WrappedLine` 第 `idx` 个视觉子行的实际宽（越界钳到首/末子行）。
+pub fn wrapped_visual_width_at(wl: &gpui::WrappedLine, idx: usize) -> f32 {
+    let widths = wrapped_visual_widths(wl);
+    let idx = idx.min(widths.len().saturating_sub(1));
+    widths.get(idx).copied().unwrap_or(0.)
+}
+
+/// 单个 `WrappedLine` 内 dy（相对该带文字顶）→ 视觉子行序号（0 基）。
+pub fn wrapped_visual_line_at_y(wl: &gpui::WrappedLine, line_h: Pixels, dy: f32) -> usize {
+    let count = wrapped_visual_count(wl);
+    if count <= 1 {
+        return 0;
+    }
+    let lh = f32::from(line_h).max(1e-3);
+    ((dy.max(0.) / lh).floor() as usize).min(count - 1)
+}
+
+/// 文本行视觉定位结果（`text_visual_location_at` 的返回值）。
+#[derive(Clone, Copy, Debug)]
+pub struct TextVisualLocation {
+    /// `WrappedLine` 带序号（`row.wrapped` 下标）。
+    pub band: usize,
+    /// 展平的视觉子行序号（跨全部 `WrappedLine` + `wrap_boundaries` 连续编号）。
+    pub visual: usize,
+    /// 带内 `WrappedLine` 坐标 y（**未加**带内 `shift`，可直接喂
+    /// `WrappedLine::closest_index_for_position`）。
+    pub local_y: f32,
+    /// 该视觉子行的水平对齐移量（px；无对齐/缺项 = 0）。
+    pub align: Pixels,
+}
+
+/// 文本行视觉定位。**坐标契约**：`dy` 是相对 `row.top + text_y_off(row)` 的
+/// **渲染**文本区 y（已含各带 `sub_heights` 撑高与带内居中下移 `shift`；即
+/// `paint_text_row` 的 `by` 坐标系）。返回所在 `WrappedLine` 带、展平视觉子行序号、
+/// 带内未拉伸 y 与对齐移量；hit/caret/selection/inline math 共用同一索引。
+pub fn text_visual_location_at(row: &ShapedRow, dy: f32) -> TextVisualLocation {
+    if row.wrapped.is_empty() {
+        return TextVisualLocation {
+            band: 0,
+            visual: 0,
+            local_y: 0.,
+            align: px(0.),
+        };
+    }
+    let lh = f32::from(row.lh).max(1e-3);
+    let has_bands = row.sub_heights.len() == row.wrapped.len();
+    let mut acc = 0f32;
+    let mut base = 0usize;
+    let last_k = row.wrapped.len() - 1;
+    for (k, wl) in row.wrapped.iter().enumerate() {
+        let count = wrapped_visual_count(wl);
+        let band_h = if has_bands {
+            f32::from(row.sub_heights[k])
+        } else {
+            lh * count as f32
+        };
+        let band_start = acc;
+        acc += band_h;
+        if dy < acc || k == last_k {
+            let orig = lh * count as f32;
+            let shift = if has_bands {
+                ((band_h - orig) / 2.).max(0.)
+            } else {
+                0.
+            };
+            let dy_in = (dy - band_start - shift).max(0.);
+            let local = if count <= 1 {
+                0
+            } else {
+                ((dy_in / lh).floor() as usize).min(count - 1)
+            };
+            let visual = base + local;
+            let align = row.align_offsets.get(visual).copied().unwrap_or(px(0.));
+            return TextVisualLocation {
+                band: k,
+                visual,
+                local_y: dy_in,
+                align,
+            };
+        }
+        base += count;
+    }
+    let visual = base.saturating_sub(1);
+    TextVisualLocation {
+        band: last_k,
+        visual,
+        local_y: 0.,
+        align: row.align_offsets.get(visual).copied().unwrap_or(px(0.)),
+    }
+}
+
+/// 文本行渲染文本区 dy（契约同 [`text_visual_location_at`]）→ 展平视觉子行序号。
+pub fn text_visual_line_at(row: &ShapedRow, dy: f32) -> usize {
+    text_visual_location_at(row, dy).visual
+}
+
+/// 文本行渲染文本区 dy（契约同 [`text_visual_location_at`]）所在视觉子行的水平
+/// 对齐移量（px；无对齐/缺项 = 0）。
+pub fn text_align_offset_at(row: &ShapedRow, dy: f32) -> f32 {
+    f32::from(text_visual_location_at(row, dy).align)
+}
+
+/// 已知带序号 + 带内**未拉伸** y（如 `WrappedLine::position_for_index` 的 `p.y`）→
+/// 该位置所在视觉子行的水平对齐移量（px）。供 caret/inline math/link 等手里只有
+/// 未拉伸 `p.y` 的调用方使用，避免与 `text_visual_line_at` 的渲染坐标契约混用。
+pub fn text_align_offset_for_band_local(
+    row: &ShapedRow,
+    band: usize,
+    local_y: f32,
+) -> Pixels {
+    if row.wrapped.is_empty() {
+        return px(0.);
+    }
+    let band = band.min(row.wrapped.len() - 1);
+    let base: usize = row
+        .wrapped
+        .iter()
+        .take(band)
+        .map(wrapped_visual_count)
+        .sum();
+    let count = wrapped_visual_count(&row.wrapped[band]);
+    let lh = f32::from(row.lh).max(1e-3);
+    let local = if count <= 1 {
+        0
+    } else {
+        ((local_y.max(0.) / lh).floor() as usize).min(count - 1)
+    };
+    row.align_offsets
+        .get(base + local)
+        .copied()
+        .unwrap_or(px(0.))
 }
 
 /// 块级渲染字节 → 所在源码行组序号（`multi_offsets` 起始偏移左界折半）。

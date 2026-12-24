@@ -17,6 +17,11 @@
 mod math;
 mod math_typeset;
 
+/// 数学输入字符数硬上限（Unicode 展平与光栅排版共用同一边界）：
+/// - `math_to_unicode` / `math_to_segments`：超限只展开前 `MAX_MATH_INPUT_CHARS` 个字符（截断降级，不 panic）；
+/// - `render_latex_with_pad` / `rasterize`：超限直接返回 `None`（调用方安全回退 Unicode 文本）。
+pub(crate) const MAX_MATH_INPUT_CHARS: usize = 4096;
+
 // 跨 crate 消费的入口（原 math 模块公有的全部 + 从 host 随迁项）：
 // `splice_math_text` 行内公式 splice、`math_to_unicode`/`math_to_segments` Unicode
 // 展平、`inline_math_fit*` 行内缩放、`inline_math_key` 行内槽键、`MathSlot` 槽状态、

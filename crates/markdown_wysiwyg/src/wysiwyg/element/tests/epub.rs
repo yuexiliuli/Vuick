@@ -5,15 +5,19 @@ use std::sync::Arc;
 use super::{note_marker_hit_at, NoteMarkerHit};
 use gpui::MouseUpEvent;
 
-/// 构造仅含「PNG 签名 + IHDR 头」的伪 PNG 字节（`image_dimensions_bytes` 只嗅头部，
-/// 故只需头 24 字节即可读出固有尺寸；不参与整图解码）。
+/// 构造仅含「PNG 签名 + 完整 33 字节 IHDR 块」的伪 PNG 字节（`image_dimensions_bytes`
+/// 只嗅头部并校验完整 IHDR 块；不参与整图解码）。
 fn fake_png(w: u32, h: u32) -> Vec<u8> {
-    let mut d = Vec::with_capacity(24);
+    // 8 sig + 4 len(=13) + 4 type("IHDR") + 13 data + 4 crc = 33 字节。
+    let mut d = Vec::with_capacity(33);
     d.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
     d.extend_from_slice(&[0, 0, 0, 13]);
     d.extend_from_slice(b"IHDR");
     d.extend_from_slice(&w.to_be_bytes());
     d.extend_from_slice(&h.to_be_bytes());
+    // 位深 8 / 色型 2 (RGB) / 压缩 0 / 滤波 0 / 隔行 0；CRC 槽位置零。
+    d.extend_from_slice(&[8, 2, 0, 0, 0]);
+    d.extend_from_slice(&[0, 0, 0, 0]);
     d
 }
 

@@ -18,6 +18,24 @@ pub fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
+/// 侧边栏「当前文件」搜索的实际内容面（缓存键一部分）：可见面切换即失效重扫。
+/// 枚举值即缓存身份，不依赖 `shell_core`（本 crate 为纯扫描叶子，无 gpui 依赖）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidebarSearchSurface {
+    /// 源码编辑区（普通源码 / 分屏源码面 / 媒体保持旧口径）。
+    #[default]
+    Source,
+    /// live2 可编辑 WYSIWYG 面。
+    WyLive,
+    /// 大文档 pending 期只读 `md_wy` 预览面。
+    WyPendingReadonly,
+    /// 右栏/全屏/EPUB 只读预览面（`md_wy`）。
+    WyPreviewReadonly,
+    /// 无可见正文面（pending/占位等 `ActiveTextSurface::None`）：独立缓存身份，不得与
+    /// 源码面共用键（占位期缓存的空结果在迁移回源码面时必须失效重扫）。
+    Placeholder,
+}
+
 /// 侧边栏搜索一次扫描产出的**命中索引**（渲染复用缓存，不重扫全文）。
 #[derive(Debug, Default)]
 pub struct SidebarSearchScan {
@@ -25,6 +43,10 @@ pub struct SidebarSearchScan {
     pub query: String,
     /// 扫描时的活动选项卡下标（缓存键的一部分：切文档自动失效重扫）。
     pub tab: usize,
+    /// 扫描时的可见内容面（缓存键一部分：live/只读预览/源码切换即失效重扫）。
+    pub surface: SidebarSearchSurface,
+    /// 扫描时的内容代号（缓存键一部分：Wy 用 `content_gen`，源码用编辑区版本号）。
+    pub content_gen: u64,
     /// 文件名命中的选项卡下标（按打开顺序）。
     pub file_tabs: Vec<usize>,
     /// 当前活动文档中内容命中的行。

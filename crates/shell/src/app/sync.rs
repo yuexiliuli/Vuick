@@ -146,9 +146,10 @@ impl EditorApp {
                 if wy.read(cx).is_loaded() {
                     // Step3：整篇在途（`md_wy_pending_full`：预览=prefix、编辑区逐块追加中）
                     // 或预览长度 ≠ 编辑区 → 增量桥坐标会错位，**禁止**把编辑区坐标增量打到
-                    // 当前预览；改以当前编辑区 Rope（O(1) COW 快照）**异步整篇重喂**（带装配
-                    // 代号守卫，作废在途整篇/prefix），装好后预览 == 编辑区，此后的编辑退化
-                    // 逐键增量——编辑过的整篇离散弃，不装旧。
+                    // 当前预览；改以当前编辑区 Rope（O(1) COW 快照）走单飞/合并整篇重喂
+                    //（`md_wy_feed_full_rope`：大 rope 已有一篇在途时只记录最新快照，任务结束
+                    // 后只启动一次 follow-up；小 rope 仍同步装），装好后预览 == 编辑区，此后
+                    // 的编辑退化逐键增量——编辑过的整篇离散弃，不装旧。
                     let stale = self.model.borrow().tabs[tab_ix].payload.md_wy_install.pending_full.is_some()
                         || wy.read(cx).len() != ed.read(cx).rope().len();
                     if stale {

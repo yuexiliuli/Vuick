@@ -28,14 +28,18 @@ pub const TOC_BAND_BUFFER: usize = 8;
 
 impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
     /// 当前激活选项卡的 Markdown TOC 数据源 + 跳转目标（A4，经模型直取，与宿主
-    /// `EditorApp::md_toc_source` 同口径）：MD / EPUB 统一预览都走 WyEditor 只读宿主
-    /// （条目 = 源码行，点击滚动统一组件）；无 WyEditor → `None`。
+    /// `EditorApp::md_toc_source` 同口径）：按可见 Wy 面（`visible_wy_editor`）取——
+    /// live2 可编辑 → live2；pending md_wy → md_wy；分屏/全屏/EPUB → md_wy；
+    /// 无可见 WyEditor → `None`（PDF 分支另走书签）。
     fn md_toc_source(&self, cx: &gpui::App) -> Option<(markdown_wysiwyg::TocEntries, MdTocScroll)> {
         let model = self.model.borrow();
         let active = model.active_tab;
         let tab = model.tabs.get(active)?;
-        let wy = tab.payload.md_wy.as_ref()?;
-        Some((wy.read(cx).toc_entries(), MdTocScroll::Unified(wy.clone())))
+        let visible = tab.visible_wy_editor(cx)?;
+        Some((
+            visible.entity.read(cx).toc_entries(),
+            MdTocScroll::Unified(visible.entity),
+        ))
     }
 
     /// 目录条目 `idx` 是否有下级（可折叠；P4-2：MD/EPUB 目录统一来自 WyEditor 只读宿主）。
@@ -176,15 +180,19 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
         }
 
         // 目录视图自适应宽：按当前文档最宽目录条目估算（未手动拖拽时）。
-        // 按 (选项卡, 编辑版本, WyEditor 内容代号) 缓存：内容没变只算一次，禁逐帧 O(N) 全量测宽。
+        // 按 (选项卡, 可见 Wy 实体身份, WyEditor 内容代号) 缓存：live2 编辑/实体切换
+        //（live2↔md_wy）都刷新，内容没变只算一次，禁逐帧 O(N) 全量测宽。
         if sb.width_auto {
             let model = self.model.borrow();
             let tab = model.tabs.get(active);
-            let ver = tab.map(|t| t.payload.edit_version).unwrap_or(0);
-            let cg = tab
-                .and_then(|t| t.payload.md_wy.as_ref())
-                .map(|wy| wy.read(cx).content_gen())
-                .unwrap_or(0);
+            let (ver, cg) = match tab.and_then(|t| t.visible_wy_editor(cx)) {
+                Some(v) => (
+                    v.entity.entity_id().as_u64(),
+                    v.entity.read(cx).content_gen(),
+                ),
+                // 无可见 Wy（PDF 分支）保持旧键：编辑版本 + 0。
+                None => (tab.map(|t| t.payload.edit_version).unwrap_or(0), 0),
+            };
             let cached = sb
                 .toc_width
                 .as_ref()
@@ -263,29 +271,35 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
                         }
                         div().flex().flex_col().children(blocks).into_any_element()
                     } else {
-                        // Markdown 标题（P4-2：MD / EPUB 目录都来自统一 WyEditor 宿主）。
+                        // Markdown 标题（P4-2：MD / EPUB 目录都来自可见 WyEditor 宿主）。
                         let model = self.model.borrow();
                         let tab = model.tabs.get(active);
                         let ver = tab.map(|t| t.payload.edit_version).unwrap_or(0);
-                        let wy = tab.and_then(|t| t.payload.md_wy.as_ref());
-                        let cg = wy.map(|wy| wy.read(cx).content_gen()).unwrap_or(0);
-                        // 条目 + 可见性 + 跳转目标按 (选项卡, 编辑版本, WyEditor 宿主 + 内容代号)
+                        let visible_wy = tab.and_then(|t| t.visible_wy_editor(cx));
+                        let cg = visible_wy
+                            .as_ref()
+                            .map(|v| v.entity.read(cx).content_gen())
+                            .unwrap_or(0);
+                        // 条目 + 可见性 + 跳转目标按 (选项卡, 编辑版本, 可见 Wy 内容代号)
                         // 缓存：内容/折叠没变逐帧 O(1) 复用，大文档不再每帧全量克隆条目/重扫。
-                        // 命中需宿主同一 + 内容代号同一：预览关/重装（md_wy 换实体）与整篇换源
-                        //（同实体 in-place 喂料，edit_version 不变）都作废重建，不渲染上一版条目。
+                        // 命中需可见 Wy 实体同一 + 内容代号同一：live2 编辑/预览关重装
+                        //（md_wy 换实体）/实体切换（live2↔md_wy）都作废重建，不渲染上一版条目。
                         let cache_ok = match &sb.toc_cache {
                             Some((ti, v, g, _, _, scroll))
                                 if *ti == active && *v == ver && *g == cg =>
                             {
-                                match scroll {
-                                    MdTocScroll::Unified(cached_wy) => wy == Some(cached_wy),
+                                match (scroll, &visible_wy) {
+                                    (MdTocScroll::Unified(cached_wy), Some(vis)) => {
+                                        cached_wy == &vis.entity
+                                    }
+                                    _ => false,
                                 }
                             }
                             _ => false,
                         };
                         if !cache_ok {
                             // 内容变更/切换文档 → 重建条目 + 可见性表（一次性，逐帧 O(1) 复用）；
-                            // 无 wy / 空目录 → 显式清缓存落空态分支，避免渲染到上一版条目。
+                            // 无可见 Wy / 空目录 → 显式清缓存落空态分支，避免渲染到上一版条目。
                             match self.md_toc_source(cx) {
                                 Some((entries, scroll)) if !entries.is_empty() => {
                                     let levels: Vec<usize> =

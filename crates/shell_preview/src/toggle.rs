@@ -49,11 +49,35 @@ pub fn toggle_preview_for_tab_state<H: 'static>(
         ed.set_soft_wrap(wrap);
     });
     if preview_on {
+        // OFF→ON 滚动恢复锚：先取出（`ensure_md_wy` 内部的异步失效会清安装态），
+        // 待 `md_wy` 确保/重建后经 `set_scroll_target` 钉回关闭前预览顶行，避免重开跳顶。
+        let restore_scroll = if !readonly {
+            model
+                .borrow_mut()
+                .tabs
+                .get_mut(idx)
+                .and_then(|t| t.payload.md_wy_install.scroll_restore.take())
+        } else {
+            None
+        };
         // 统一预览（M5-B5 P4-2）：所有非只读文本选项卡（MD / 纯文本）→ `ensure_md_wy`
         // 同步喂源；EPUB（只读）→ `ensure_epub_wy`（WyEditor 只读宿主 + 内存图/注记/
         // 引文/页码）。`MarkdownPreview` 后端已删除，无回退分支。
         if !readonly {
             crate::mdwy::ensure_md_wy(model, idx, window, cx, true);
+            if let Some(top) = restore_scroll
+                && let Some(wy) = model
+                    .borrow()
+                    .tabs
+                    .get(idx)
+                    .and_then(|t| t.payload.md_wy.clone())
+            {
+                wy.update(cx, |w, _| {
+                    if top > 0 {
+                        w.set_scroll_target(top);
+                    }
+                });
+            }
         } else if crate::classify::is_epub_tab(&model.borrow(), idx) {
             let images = model.borrow().tabs[idx].payload.epub_images.clone();
             let notes = model.borrow().tabs[idx].payload.epub_notes.clone();
@@ -69,12 +93,38 @@ pub fn toggle_preview_for_tab_state<H: 'static>(
             let fh = gpui::Focusable::focus_handle(w.read(app), app);
             window.focused(app).as_ref() == Some(&fh)
         });
+        // 关闭前保存预览当前顶源码行（帧未就绪回退待落地滚动目标）供 OFF→ON 恢复；
+        // 旧恢复锚作为兜底，避免关闭瞬间帧尚未建立时把已有锚丢掉。
+        let saved_scroll = {
+            let app: &gpui::App = cx;
+            old_md_wy
+                .as_ref()
+                .and_then(|w| {
+                    let wy = w.read(app);
+                    wy.top_source_line().or_else(|| wy.scroll_target_line())
+                })
+                .or_else(|| {
+                    model
+                        .borrow()
+                        .tabs
+                        .get(idx)
+                        .and_then(|t| t.payload.md_wy_install.scroll_restore)
+                })
+        };
         // 关闭预览：右栏 WyEditor 预览随预览开关释放（整篇解析/测量缓存随之释放，
         // 内存回到基线）。B3：在途后台整篇装配一并作废（实体被丢弃，完成回调按
         // tab 归属/代号不再安装）。
         crate::mdwy::md_wy_invalidate_async(model, idx, cx);
-        model.borrow_mut().tabs[idx].payload.md_wy = None;
-        model.borrow_mut().tabs[idx].payload.md_wy_vscroll = gpui::ScrollHandle::new();
+        {
+            let mut m = model.borrow_mut();
+            let tab = &mut m.tabs[idx];
+            tab.payload.md_wy = None;
+            tab.payload.md_wy_vscroll = gpui::ScrollHandle::new();
+            // 保存 OFF→ON 滚动恢复锚（失步/普通文本同样保留，重开不丢锚）。
+            tab.payload.md_wy_install.scroll_restore = saved_scroll;
+            // 预览宿主被清 → 以「预览→源码」收敛为目标的恢复守卫一并清位（无预览可收敛）。
+            tab.payload.md_restore_pending = None;
+        }
         // 大 md 异步打开 pending 期间关闭预览：同时取消 pending / 退出未装 live 空壳回
         // 源码态（推进代次让迟到安装结果作废）；EOF 仍会完成源码全文换装，但不得因
         // md_wy 被清而卡在 pending 占位/等待永不触发的安装源。

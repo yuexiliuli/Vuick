@@ -314,7 +314,11 @@ impl EditorApp {
             // （`tab.content` / `line_count` / `char_count`）已由 `AppModel::commit_live`
             // 更新；此处补「hunk 计算 + 源码编辑区应用 + 右栏 md_wy 对齐」——与旧实现
             // 同一 diff（同源基线，live 期间源码编辑区不被改写）逐 hunk 对齐。
-            CommitLiveAlign::Diff { base, content } => {
+            CommitLiveAlign::Diff {
+                base,
+                content,
+                restore,
+            } => {
                 schedule_retire_clear = true;
                 let replaces = text_open::line_diff(base.as_str(), content.as_ref());
                 if !replaces.is_empty() {
@@ -323,6 +327,18 @@ impl EditorApp {
                         .editor
                         .update(cx, |ed, _| ed.apply_replaces(&replaces));
                 }
+                // diff 写回会把选区收拢到 0 → 写回后恢复 live2 退出时捕获的源码视口/光标
+                // （不置脏、不产生撤销；与 `commit_live` 的 Ops/未改动臂同语义）。
+                self.model.borrow().tabs[idx]
+                    .payload
+                    .editor
+                    .update(cx, |ed, _| {
+                        ed.restore_view_and_selection(
+                            restore.top_line,
+                            restore.anchor,
+                            restore.head,
+                        )
+                    });
                 #[cfg(test)]
                 if !replaces.is_empty() {
                     LIVE_COMMIT_DIFF_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

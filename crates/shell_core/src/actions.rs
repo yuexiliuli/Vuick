@@ -23,7 +23,9 @@ use session_store::{
 use config::user::UserPrefs;
 
 use crate::host::AppHost;
-use crate::model::{AppModel, DetachedTab, EditorTab, MdWyInstall, MediaReader, TabPayload};
+use crate::model::{
+    ActiveTextSurface, AppModel, DetachedTab, EditorTab, MdWyInstall, MediaReader, TabPayload,
+};
 
 /// 主窗口尺寸记录的最小尺寸护栏 w（防记录值被极端 resize / 误操作污染到退化过小）。
 pub const MIN_MAIN_WIN_W: f32 = 640.0;
@@ -372,19 +374,31 @@ impl AppModel {
 
     // ---------- tabs 动作的模型直读 helper ----------
 
-    /// 选项卡的编辑焦点句柄：预览编辑模式返回 WYSIWYG 编辑器（否则键盘进
-    /// 不可见的源码编辑区）；缺省（越界/无 tab）返回应用根焦点。
+    /// 选项卡的编辑焦点句柄：按 `active_text_surface` 取当前可见文本面——
+    /// pending 聚焦只读 md_wy；live2 未 loaded（冻结源码）不聚焦空壳/隐藏源码；
+    /// 全屏预览聚焦 md_wy；媒体保持既有（源码编辑区句柄）；占位/越界回退应用根。
     pub fn tab_focus_handle(&self, idx: usize, host: &dyn AppHost, cx: &App) -> FocusHandle {
         let Some(tab) = self.tabs.get(idx) else {
             return host.root_focus_handle(cx);
         };
-        if tab.live_edit
-            && let Some(l2) = &tab.live2
-        {
-            let h = gpui::Focusable::focus_handle(l2.read(cx), cx);
-            return h;
+        match tab.active_text_surface(cx) {
+            ActiveTextSurface::WyEditor(v) => {
+                gpui::Focusable::focus_handle(v.entity.read(cx), cx)
+            }
+            ActiveTextSurface::SourceEditor {
+                entity, frozen, ..
+            } => {
+                if frozen {
+                    host.root_focus_handle(cx)
+                } else {
+                    entity.read(cx).focus_handle()
+                }
+            }
+            // 媒体阅读器保持旧行为：公开面返回源码编辑区句柄（activate_tab 对只读预览
+            // 仍先把焦点给根，见 `activate_tab` 的 readonly 早退）。
+            ActiveTextSurface::MediaReader => tab.payload.editor.read(cx).focus_handle(),
+            ActiveTextSurface::None => host.root_focus_handle(cx),
         }
-        tab.payload.editor.read(cx).focus_handle()
     }
 
     /// 选项卡是否仍处渐进读盘（首块前/prefix，EOF 尚未换装全文）的加载锁期。
@@ -395,29 +409,37 @@ impl AppModel {
             .is_some_and(|t| t.payload.loading_lock)
     }
 
-    /// 选项卡的「有效内容」：`live2`（WyEditor，实时）开启时读它，否则读源码编辑区。
-    /// 保存/关闭/写回统一走此口径——**live 期间源码编辑区不镜像**（去 O(n)），直接读
-    /// WyEditor 的 rope 才不丢内容（大文档 close→保存 若读旧编辑区会整段丢失）。
-    /// 大文档后台解析**未完成**（`is_loaded() == false`）时 live2 是空壳，回退源码编辑区。
-    /// 渐进读盘 `loading_lock` 期源码只有空/首块 prefix，不是有效正文 → 返回空串作
-    /// 防御兜底；所有写出口（保存/复制/会话）须先以 [`Self::tab_loading_locked`] 拒绝。
+    /// 选项卡的「有效内容」（保存/关闭/写回/会话统一口径，权威全文）：
+    /// - 渐进读盘 `loading_lock` 期源码只有空/首块 prefix，不是有效正文 → 返回空串作
+    ///   防御兜底；所有写出口（保存/复制/会话）须先以 [`Self::tab_loading_locked`] 拒绝。
+    /// - `readonly_preview`（EPUB）：正文只在只读预览 `md_wy`，已 loaded 时取它；
+    /// - `live_edit` 且 live2 已 loaded：取 live2 实时内容（live 期间源码编辑区不镜像，
+    ///   直接读 WyEditor 的 rope 才不丢内容）；
+    /// - 其余（pending 只读 md_wy 可能仅 prefix、live2 未 loaded、全屏/分屏预览滞后、
+    ///   占位 None / 冻结）一律回退权威源码编辑区全文——可见预览/占位不是最终正文，
+    ///   不得把 prefix/旧预览/空串写盘。
     pub fn tab_effective_text(&self, idx: usize, cx: &App) -> String {
         if self.tab_loading_locked(idx) {
             return String::new();
         }
-        match self.tabs.get(idx) {
-            Some(t) => match &t.live2 {
-                Some(l2) => {
-                    if l2.read(cx).is_loaded() {
-                        l2.read(cx).text().to_string()
-                    } else {
-                        t.payload.editor.read(cx).value().to_string()
-                    }
-                }
-                None => t.payload.editor.read(cx).value().to_string(),
-            },
-            None => String::new(),
+        let Some(t) = self.tabs.get(idx) else {
+            return String::new();
+        };
+        if t.payload.readonly_preview
+            && let Some(wy) = &t.payload.md_wy
+        {
+            let wy = wy.read(cx);
+            if wy.is_loaded() {
+                return wy.text().to_string();
+            }
         }
+        if t.live_edit
+            && let Some(l2) = &t.live2
+            && l2.read(cx).is_loaded()
+        {
+            return l2.read(cx).text().to_string();
+        }
+        t.payload.editor.read(cx).value().to_string()
     }
 
     // ---------- session 编排纯逻辑 ----------
@@ -471,25 +493,39 @@ impl AppModel {
             let line = tab.payload.md_wy.as_ref()?.read(cx).top_source_line()?;
             return Some(ReadingProgress::Epub { top_line: line });
         }
+        // md / txt：live_edit（WYSIWYG）期间用户实际在 live2 滚动阅读；live2 未 loaded
+        // （pending 空壳/装配在途）时不回落隐藏源码、也不读尚未恢复的只读 md_wy，
+        // 返回 None 跳过写盘，避免把存档进度覆写成 0。
+        if tab.live_edit {
+            if let Some(l2) = &tab.live2
+                && l2.read(cx).is_loaded()
+            {
+                return l2
+                    .read(cx)
+                    .top_source_line()
+                    .map(|top_line| ReadingProgress::Markdown { top_line });
+            }
+            return None;
+        }
         // 大 md 异步打开 pending 期（首块/占位/首次安装尚未完成），或 pending 已被
         // live/preview OFF 取消但渐进加载仍未到 EOF：当前可见面是只读 prefix/占位，
         // 不是用户最终阅读位置；一律返回 `None` 跳过写盘，避免把存档进度（可能大于
-        // prefix 行数）覆盖成 0 或 prefix 顶行。加载完成后再按 live2 或源码编辑区读数。
+        // prefix 行数）覆盖成 0 或 prefix 顶行。加载完成后再按 live2、全屏预览或源码
+        // 编辑区读数。
         if tab.live_open_pending.is_some() || tab.payload.loading_lock {
             return None;
         }
-        // md / txt：编辑区视口顶源码行（0 基）。live_edit（WYSIWYG）期间用户实际在
-        // live2 滚动阅读，源码编辑区被隐藏、顶行停在进入 live 时的陈旧值 → 改读 live2
-        // 视口顶源码行。
-        if tab.live_edit
-            && let Some(l2) = &tab.live2
+        // 全屏预览（非 live）：可见面是 md_wy，取只读预览视口顶源码行。
+        if tab.payload.preview_on
+            && tab.payload.preview_fullscreen
+            && let Some(wy) = &tab.payload.md_wy
         {
-            if let Some(line) = l2.read(cx).top_source_line() {
-                return Some(ReadingProgress::Markdown { top_line: line });
-            }
-            let top_line = tab.payload.editor.read(cx).viewport_top_line();
-            return Some(ReadingProgress::Markdown { top_line });
+            return wy
+                .read(cx)
+                .top_source_line()
+                .map(|top_line| ReadingProgress::Markdown { top_line });
         }
+        // 普通 md / txt（分屏/纯编辑）：编辑区视口顶源码行（0 基）。
         let top_line = tab.payload.editor.read(cx).viewport_top_line();
         Some(ReadingProgress::Markdown { top_line })
     }

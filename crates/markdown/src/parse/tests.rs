@@ -3,7 +3,8 @@
 
 use super::*;
 use super::rows::{
-    fence_len, inline_strip, is_rule, list_prefix, parse_image_line, try_parse_table,
+    fence_len, heading_hashes, inline_style, inline_strip, is_rule, list_prefix,
+    parse_image_line, strip_align_directive, try_parse_table,
 };
 use std::ops::Range;
 use gpui::{Image, SharedString};
@@ -174,9 +175,10 @@ pub fn scan_blocks_incremental(
 
         // —— 否则与 `scan_blocks` 完全相同的切块逻辑（逐块消费 `idx`）——
         let row_start = idx;
-        let line = new_lines[idx].trim_end_matches('\r');
+        let raw_line = new_lines[idx].trim_end_matches('\r');
+        let raw_len = raw_line.len() as u32;
+        let (_, line) = strip_align_directive(raw_line);
         let t = line.trim_start();
-        let raw_len = line.len() as u32;
         let blk_byte = cur_byte;
         if let Some((fc, _)) = fence_len(t) {
             let mut code_lines = 0u32;
@@ -215,8 +217,8 @@ pub fn scan_blocks_incremental(
             cur_byte = next_line_byte(&new_lines, cur_byte, idx - 1, new_len);
             continue;
         }
-        let hashes = t.chars().take_while(|&c| c == '#').count();
-        if (1..=6).contains(&hashes) && t.len() > hashes {
+        if let Some(hashes) = heading_hashes(t) {
+            let hashes = hashes as usize;
             let text = inline_strip(t[hashes..].trim_start());
             toc.push((row_start, hashes as u8, text));
             blocks.push(BlockMeta {
@@ -332,6 +334,90 @@ mod dt {
             "无序列表应带前缀"
         );
         assert_eq!(rows[4].kind, RowKind::Quote);
+    }
+
+    /// 回归：Rust 属性 / 内嵌属性 / Shebang 行不是 Markdown 标题（`#[...]`、
+    /// `#![...]`、`#!...`）；真实标题（含有意支持的无空格 `#中文标题`）与围栏/
+    /// 引述内标题不受影响；rows、块扫描全量/增量与 TOC 判定一致。
+    #[test]
+    fn code_attributes_and_shebang_are_not_headings() {
+        let src = "# 标题\n## 标题二\n#中文标题\n#[derive(Default, Clone)]\n#[cfg(test)]\n#![allow(dead_code)]\n#! /usr/bin/env rust\n```rust\n#[derive(Clone)]\n# 围栏内的标题\n```\n> # 引述标题\n> #[cfg(test)]\n";
+        let rows = parse_to_rows(src);
+        let headings: Vec<(usize, u8, &str)> = rows
+            .iter()
+            .filter_map(|r| match r.kind {
+                RowKind::Heading(h) => Some((r.src_line, h, r.text.as_ref())),
+                _ => None,
+            })
+            .collect();
+        let want_headings = vec![
+            (0usize, 1u8, "标题"),
+            (1, 2, "标题二"),
+            (2, 1, "中文标题"),
+            (11, 1, "引述标题"),
+        ];
+        assert_eq!(headings, want_headings, "rows 标题集合");
+
+        // 顶层代码属性 / Shebang 行按段落渲染；围栏内仍是代码；引述内属性是 Quote。
+        assert_eq!(rows[3].kind, RowKind::Paragraph);
+        assert_eq!(rows[4].kind, RowKind::Paragraph);
+        assert_eq!(rows[5].kind, RowKind::Paragraph);
+        assert_eq!(rows[6].kind, RowKind::Paragraph);
+        assert_eq!(rows[7].kind, RowKind::Code);
+        assert_eq!(rows[7].code_lines().len(), 2, "围栏内 `# 围栏内的标题` 不拆标题");
+        assert_eq!(rows[8].kind, RowKind::Heading(1), "引述内真实标题");
+        assert_eq!(rows[8].src_line, 11);
+        assert_eq!(rows[9].kind, RowKind::Quote, "引述内属性行不升级为标题");
+        assert_eq!(rows[9].src_line, 12);
+
+        // 全量块扫描与 rows 逐块一致，TOC 只含真实标题。
+        let idx = scan_blocks(src);
+        assert_eq!(idx.blocks.len(), rows.len(), "块数 == 渲染行数");
+        for (i, (m, r)) in idx.blocks.iter().zip(&rows).enumerate() {
+            assert_eq!(m.src_line as usize, r.src_line, "block {i} src_line");
+            assert_eq!(m.kind, r.kind, "block {i} kind");
+        }
+        let toc: Vec<(usize, u8, String)> = idx
+            .toc
+            .iter()
+            .map(|(r, lv, t)| (r, lv, t.to_string()))
+            .collect();
+        let want_toc: Vec<(usize, u8, String)> = want_headings
+            .iter()
+            .map(|(r, lv, t)| (*r, *lv, t.to_string()))
+            .collect();
+        assert_eq!(toc, want_toc, "TOC 只含真实标题");
+
+        // 插入新标题：str / rope 增量都必须与全量逐值一致，TOC 变为 5 条。
+        let at = src.find("```rust").unwrap();
+        let mut new_src = String::with_capacity(src.len() + 12);
+        new_src.push_str(&src[..at]);
+        new_src.push_str("# 新标题\n");
+        new_src.push_str(&src[at..]);
+        let inc_str = scan_blocks_incremental(src, &idx, &new_src, None);
+        let full = scan_blocks(&new_src);
+        assert_eq!(inc_str.blocks, full.blocks, "str 增量块 == 全量");
+        assert_eq!(inc_str.toc, full.toc, "str 增量 TOC == 全量");
+        let prev_rope = Rope::from(src);
+        let prev = scan_blocks_rope(&prev_rope);
+        let cp = common_prefix_bytes(src, &new_src);
+        let cs = common_suffix_bytes(src, &new_src);
+        let dirty = cp..(new_src.len() - cs);
+        assert!(dirty.len() < new_src.len() / 2, "应走增量路径而非全量兜底");
+        let new_rope = Rope::from(new_src.as_str());
+        let inc_rope = scan_blocks_incremental_rope(&prev_rope, &prev, &new_rope, Some(dirty));
+        let full_rope = scan_blocks_rope(&new_rope);
+        assert_eq!(inc_rope.blocks, full_rope.blocks, "rope 增量块 == 全量");
+        assert_eq!(inc_rope.toc, full_rope.toc, "rope 增量 TOC == 全量");
+        let toc_after: Vec<(usize, u8, String)> = full_rope
+            .toc
+            .iter()
+            .map(|(r, lv, t)| (r, lv, t.to_string()))
+            .collect();
+        assert_eq!(toc_after.len(), 5, "插入新标题后 TOC 应为 5 条");
+        assert!(toc_after.contains(&(7, 1, "新标题".to_string())));
+        assert!(toc_after.iter().all(|(_, _, t)| !t.starts_with('[') && !t.starts_with('!')),
+            "属性/Shebang 不得混入 TOC: {toc_after:?}");
     }
 
     #[test]
@@ -788,7 +874,7 @@ mod dt {
     /// 覆盖插入、删行、拆行、合并、围栏内改、围栏新开、表格改、标题改。
     #[test]
     fn incremental_equals_full_scan_across_edits() {
-        let base = "# 标题\n> 引用\n- 列表\n\n```rust\nfn f() {}\nlet s = \"x\";\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n末段 `code` 与[链接](https://x)\n";
+        let base = "# 标题\n> 引用\n- 列表\n\n```rust\nfn f() {}\nlet s = \"x\";\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n末段 `code` 与[链接](https://x)\n%%ALIGN:CENTER%%# 对齐标题\n%%ALIGN:RIGHT%%对齐正文\n";
         let mut src = base.to_string();
         let mut prev = scan_blocks(&src);
         let apply = |src: &mut String, prev: &mut BlockIndex, start: usize, end: usize, ins: &str| {
@@ -834,6 +920,9 @@ mod dt {
         apply(&mut src, &mut prev, at, at + 4, "| ah");
         // 编辑标题（toc 变化）："#" → "## "（0..2 全 ASCII）
         apply(&mut src, &mut prev, 0, 2, "## ");
+        // 编辑对齐指令行（增量重扫须与全量同样 strip_align_directive）
+        let at = src.find("%%ALIGN:RIGHT%%").unwrap();
+        apply(&mut src, &mut prev, at, at + "%%ALIGN:RIGHT%%".len(), "%%ALIGN:LEFT%%");
     }
 
     /// 未变文本 → 增量直接返回旧索引（零重扫）。
@@ -873,6 +962,12 @@ mod dt {
         cases.push(("表头改", { let mut v = String::from(base); let at = v.find("| a ").unwrap(); v.replace_range(at..at + 4, "| ah"); v }));
         cases.push(("围栏内改", { let mut v = String::from(base); v.replace_range(v.find("fn f").unwrap() + 4..v.find("fn f").unwrap() + 7, "g()"); v }));
         cases.push(("去围栏", { let mut v = String::from(base); let at = v.find("```rust").unwrap(); v.replace_range(at..at + 3, "kok"); v }));
+        cases.push(("对齐标题指令改", {
+            let mut v = String::from(base);
+            let at = v.find("%%ALIGN:CENTER%%#").unwrap();
+            v.replace_range(at..at + "%%ALIGN:CENTER%%".len(), "%%ALIGN:LEFT%%");
+            v
+        }));
         cases
     }
 
@@ -881,7 +976,7 @@ mod dt {
     /// 定位精确 dirty，以及模拟 tabs 侧 bounding box 的「膨胀」dirty。
     #[test]
     fn incremental_with_dirty_equals_full_scan() {
-        let base = String::from("# 标题\n> 引用\n- 列表\n\n```rust\nfn f() {}\nlet s = \"x\";\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n末段与[链接](https://x) 结尾\n");
+        let base = String::from("# 标题\n> 引用\n- 列表\n\n```rust\nfn f() {}\nlet s = \"x\";\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n末段与[链接](https://x) 结尾\n%%ALIGN:CENTER%%# 对齐标题\n%%ALIGN:RIGHT%%对齐正文\n");
         // 每个场景：构造 prev_src（前一帧）→ new_src（当前帧），dirty 用前后缀定位的
         // 精确变化区 + 一个「前后膨胀 6B」的 bounding box 版各验一遍。
         let run = |name: &str, prev_src: String, new_src: String| {
@@ -940,7 +1035,7 @@ mod dt {
     /// 全部编辑场景（含跨帧累积、同帧多处编辑、精确/膨胀 dirty）。
     #[test]
     fn incremental_rope_with_dirty_equals_full_scan() {
-        let base = String::from("# 标题\n> 引用\n- 列表\n\n```rust\nfn f() {}\nlet s = \"x\";\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n末段与[链接](https://x) 结尾\n");
+        let base = String::from("# 标题\n> 引用\n- 列表\n\n```rust\nfn f() {}\nlet s = \"x\";\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n末段与[链接](https://x) 结尾\n%%ALIGN:CENTER%%# 对齐标题\n%%ALIGN:RIGHT%%对齐正文\n");
         let run = |name: &str, prev_src: String, new_src: String| {
             let prev_rope = Rope::from(prev_src.as_str());
             let prev = scan_blocks_rope(&prev_rope);
@@ -1641,6 +1736,100 @@ mod dt {
         assert_eq!(idx.blocks.len(), 2);
     }
 
+    /// 回归：`%%ALIGN:X%%> q` / `%%ALIGN:X%%  > q` 顶层按剥离后的行判为引用，
+    /// 引号区收集/检测必须同样用剥离后的行（否则 region_len/consumed=0 → 原地死循环）。
+    /// 覆盖分类、TOC 与全量/增量 rope 逐值对拍。
+    #[test]
+    fn align_directive_before_quote_never_stalls_and_parity() {
+        let cases = [
+            ("%%ALIGN:LEFT%%> q", RowKind::Quote, "q"),
+            ("%%ALIGN:CENTER%%  > q", RowKind::Quote, "q"),
+            ("%%ALIGN:RIGHT%%> # 标题", RowKind::Heading(1), "标题"),
+        ];
+        for (src, want_kind, want_text) in cases {
+            let rows = parse_to_rows(src);
+            assert!(!rows.is_empty(), "{src:?} 不应空返回");
+            assert_eq!(rows[0].kind, want_kind, "{src:?} parse_to_rows 分类");
+            assert_eq!(rows[0].text.as_ref(), want_text, "{src:?} 文本");
+            assert!(!rows[0].text.contains("%%ALIGN"), "{src:?} 指令不得泄漏");
+            let full = scan_blocks_rope(&Rope::from(src));
+            let idx = scan_blocks(src);
+            assert_eq!(full.blocks, idx.blocks, "{src:?} rope/str 全量块一致");
+            assert_eq!(full.toc, idx.toc, "{src:?} rope/str 全量 TOC 一致");
+            assert_eq!(full.blocks.len(), 1, "{src:?} 应单块返回");
+            let got_toc: Vec<(usize, u8, String)> = full
+                .toc
+                .iter()
+                .map(|(r, lv, t)| (r, lv, t.to_string()))
+                .collect();
+            let want_toc: Vec<(usize, u8, String)> = match want_kind {
+                RowKind::Heading(h) => vec![(0, h, want_text.to_string())],
+                _ => Vec::new(),
+            };
+            assert_eq!(got_toc, want_toc, "{src:?} TOC 分类对拍");
+        }
+
+        // 增量 rope：多行引用区含上述反例，小编辑触发通用增量重扫（非全量阈值兜底）。
+        let base = "%%ALIGN:LEFT%%> q\n%%ALIGN:CENTER%%  > q2\n%%ALIGN:RIGHT%%> # 标题\n\n尾段保持足够长以避开全量兜底。";
+        let prev_rope = Rope::from(base);
+        let prev = scan_blocks_rope(&prev_rope);
+        let kinds: Vec<RowKind> = prev.blocks.iter().map(|b| b.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                RowKind::Quote,
+                RowKind::Quote,
+                RowKind::Heading(1),
+                RowKind::Blank,
+                RowKind::Paragraph,
+            ],
+            "基准文档块分类"
+        );
+        let prev_toc: Vec<_> = prev
+            .toc
+            .iter()
+            .map(|(r, lv, t)| (r, lv, t.to_string()))
+            .collect();
+        assert_eq!(prev_toc, vec![(2usize, 1u8, "标题".to_string())]);
+
+        let mut new_text = base.to_string();
+        let at = new_text.find("> q").unwrap() + 3;
+        new_text.insert(at, 'X');
+        let cp = common_prefix_bytes(base, &new_text);
+        let cs = common_suffix_bytes(base, &new_text);
+        let dirty = cp..(new_text.len() - cs);
+        assert!(dirty.len() < new_text.len() / 2, "应走增量路径而非全量阈值兜底");
+        let new_rope = Rope::from(new_text.as_str());
+        let inc = scan_blocks_incremental_rope(&prev_rope, &prev, &new_rope, Some(dirty.clone()));
+        let full = scan_blocks_rope(&new_rope);
+        assert_eq!(inc.blocks, full.blocks, "增量/全量块不一致 dirty={dirty:?}");
+        assert_eq!(inc.toc, full.toc, "增量/全量 TOC 不一致");
+    }
+
+    /// 回归：未闭合 `[` / `(` 成片时 `inline_style_mapped` 必须按摊还 O(L) 扫描；
+    /// 以 `Seek` 游标谓词调用数做结构性断言（不靠墙钟，旧 O(L²) 会爆探针上界）。
+    #[test]
+    fn inline_style_mapped_unclosed_brackets_and_parens_bounded_work() {
+        let cases = [
+            ("unclosed_brackets", "[".repeat(100_000)),
+            ("unclosed_parens", "[a](x".repeat(20_000)),
+        ];
+        for (name, src) in cases {
+            super::rows::INLINE_SCAN_PROBES.with(|c| c.set(0));
+            let (out, runs, map) = super::rows::inline_style_mapped(&src);
+            let probes = super::rows::INLINE_SCAN_PROBES.with(|c| c.get());
+            assert_eq!(out.as_ref(), src.as_str(), "{name} 无匹配应原样输出");
+            assert!(runs.is_empty(), "{name} 不应有样式段");
+            assert_eq!(map.len(), src.len() + 1, "{name} 映射长度");
+            let max_probes = 3 * src.len() as u64;
+            assert!(probes > 0, "{name} 游标扫描计数应被命中（防绕过 Seek 的假绿）");
+            assert!(
+                probes <= max_probes,
+                "{name} 扫描探针 {probes} 超出 O(L) 上界 {max_probes}（旧 O(L²) 病态）"
+            );
+        }
+    }
+
     #[test]
     fn epub_note_def_marker_parses() {
         // 注释定义标记 `[!n]` → Row.note_defs（逆跳用），显示成 `[n]`。
@@ -2081,6 +2270,131 @@ mod dt {
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].kind, RowKind::Table);
         assert_eq!(rows[0].quoted, None);
+    }
+
+    #[test]
+    fn extract_notes_shifts_style_ranges_and_skips_inline_code() {
+        // 回归：`**a[^1]**b` 的 Bold run 是 0..5（含 marker 与 '[1]' 显示），
+        // 删掉 `^` 后应只覆盖 "a[1]"（0..4），不能把尾随 b 也吞进 Bold。
+        let rows = parse_to_rows("**a[^1]**b");
+        assert_eq!(rows.len(), 1);
+        let r = &rows[0];
+        assert_eq!(r.text.as_ref(), "a[1]b");
+        assert_eq!(
+            r.notes,
+            vec![(1..4, 1usize)],
+            "注记显示区间应为渲染文本中的 [1]"
+        );
+        assert_eq!(&r.text[r.notes[0].0.clone()], "[1]");
+        // runs 拆分后：[0..1) Bold，[1..4) NoteMarker，b 不在任何 run。
+        assert!(r.runs.iter().all(|(rg, _)| rg.end <= 4), "b 不应落入旧 Bold run: {:?}", r.runs);
+        assert!(r
+            .runs
+            .iter()
+            .any(|(rg, k)| *k == RunKind::Bold && rg.start == 0 && rg.end == 1));
+        assert!(r
+            .runs
+            .iter()
+            .any(|(rg, k)| *k == RunKind::NoteMarker && *rg == (1..4)));
+
+        // 多个 marker 同时处于同一 Bold run：区间按删除字节数累计左移。
+        let rows = parse_to_rows("**a[^1]b[^2]c**");
+        let r = &rows[0];
+        assert_eq!(r.text.as_ref(), "a[1]b[2]c");
+        assert_eq!(r.notes.len(), 2);
+        assert_eq!(r.notes[0], (1..4, 1usize));
+        assert_eq!(r.notes[1], (5..8, 2usize));
+        assert_eq!(&r.text[r.notes[1].0.clone()], "[2]");
+        assert!(r.runs.iter().all(|(rg, _)| rg.end <= r.text.len()));
+
+        // InlineCode 内的 `[^1]` / `[!1]` 是字面代码：不删字符、不登记、不覆盖 code run。
+        let rows = parse_to_rows("`[^1]` 与 `[!2]`");
+        let r = &rows[0];
+        assert_eq!(r.text.as_ref(), "[^1] 与 [!2]");
+        assert!(r.notes.is_empty(), "code 内 [^1] 不得登记正文注记");
+        assert!(r.note_defs.is_empty(), "code 内 [!2] 不得登记定义");
+        let code_runs: Vec<_> = r
+            .runs
+            .iter()
+            .filter(|(_, k)| *k == RunKind::InlineCode)
+            .cloned()
+            .collect();
+        assert_eq!(
+            code_runs,
+            vec![(0..4, RunKind::InlineCode), (9..13, RunKind::InlineCode)],
+            "InlineCode run 应完整保留（不剥 ^/!，不被 NoteMarker 覆盖）"
+        );
+
+        // 代码 span 外的 marker 仍正常登记，且不会把代码 span 区间算歪。
+        let rows = parse_to_rows("`[^1]` x[^2]");
+        let r = &rows[0];
+        assert_eq!(r.text.as_ref(), "[^1] x[2]");
+        assert_eq!(r.notes.len(), 1);
+        assert_eq!(r.notes[0].1, 2);
+        assert_eq!(&r.text[r.notes[0].0.clone()], "[2]");
+        assert!(r
+            .runs
+            .iter()
+            .any(|(rg, k)| *k == RunKind::InlineCode && *rg == (0..4)));
+    }
+
+    #[test]
+    fn extract_notes_many_markers_and_runs_linear_time() {
+        // 性能规模：F≈R≈8000 的 markers + 样式 runs。旧实现每 marker 扫全 runs +
+        // merge 每段线性 find → O(R·M/R²)；线性化后应远低于 1s。
+        let n = 8000usize;
+        let mut src = String::with_capacity(n * 12);
+        for i in 0..n {
+            src.push_str("**x**");
+            src.push_str(&format!("[^{}]", i % 9 + 1));
+        }
+        let (raw, runs) = inline_style(&src);
+        let t = std::time::Instant::now();
+        let (out, out_runs, notes, defs) = super::rows::extract_notes(raw, runs);
+        let ms = t.elapsed().as_millis();
+        assert_eq!(notes.len(), n);
+        assert!(defs.is_empty());
+        // 每块 `**x**[^i]` → 渲染 `x[i]` = 1 + 3 = 4 字节。
+        assert_eq!(out.len(), 4 * n);
+        assert!(out_runs.iter().all(|(rg, _)| rg.end <= out.len()));
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(1),
+            "extract_notes {n} markers/runs 耗时 {ms}ms（旧 O(R·M) 病态，红测）"
+        );
+    }
+
+    #[test]
+    fn inline_style_skips_escaped_delimiters() {
+        // 奇数反斜杠转义的 delimiter 不构成记法，原文（含反斜杠）保留。
+        for s in [
+            r"\*a\*",
+            r"\`code\`",
+            r"\[a](b)",
+            r"\[a\](b)",
+            r"![a]\(b)",
+            r"\~~del~~",
+            r"\*\*bold\*\*",
+        ] {
+            let (t, runs) = inline_style(s);
+            assert_eq!(t.as_ref(), s, "转义写法应原样保留: {s:?}");
+            assert!(runs.is_empty(), "转义写法不应产生样式段: {s:?} -> {runs:?}");
+        }
+        // 偶数反斜杠：反斜杠本身被转义，后续 delimiter 恢复有效。
+        let (t, runs) = inline_style(r"\\*a*");
+        assert_eq!(t.as_ref(), r"\\a");
+        assert_eq!(runs, vec![(2..3, RunKind::Italic)]);
+
+        // 链接/图片 src 内转义 `)`：跳到后续未转义 `)` 闭合。
+        let (t, runs) = inline_style(r"[a](b\)c)");
+        assert_eq!(t.as_ref(), "a");
+        assert_eq!(runs, vec![(0..1, RunKind::Link)]);
+        let (t, runs) = inline_style(r"![alt](a\)b)");
+        assert_eq!(t.as_ref(), "alt");
+        assert_eq!(runs, vec![(0..3, RunKind::Image)]);
+        // alt/text 内转义 `]`：不提前截断。
+        let (t, runs) = inline_style(r"[a\]b](u)");
+        assert_eq!(t.as_ref(), r"a\]b");
+        assert_eq!(runs, vec![(0..4, RunKind::Link)]);
     }
 
     /// 引用内多行块（引号表格）的窗口物化一致：任一 `[lo,hi]` 窗口重解析

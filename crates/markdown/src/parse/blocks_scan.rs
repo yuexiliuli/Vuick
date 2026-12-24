@@ -18,7 +18,8 @@ use super::blocks::{
     Blocks, BlocksSeg, Toc, TocSeg,
 };
 use super::rows::{
-    fence_len, inline_strip, parse_to_rows, Row, RowKind, RunKind, TableAlign, TableData,
+    fence_len, inline_strip, parse_to_rows, strip_align_directive, Row, RowKind, RunKind,
+    TableAlign, TableData,
 };
 
 /// 全量扫描一个 **ropey Rope** 文本（打开/首同步/大变化兜底用）。
@@ -392,9 +393,12 @@ fn scan_blocks_incremental_rope_impl(
 
         // —— 否则与 `scan_blocks` 相同的切块逻辑（逐块消费 `idx`）——
         let row_start = anchor + idx; // 文档绝对行号
-        let line = new_lines[idx].trim_end_matches('\r');
+        let raw_line = new_lines[idx].trim_end_matches('\r');
+        let raw_len = raw_line.len() as u32;
+        // 与全量 `scan_blocks_with_line_starts` 对齐：先剥 EPUB 对齐指令再分类/TOC，
+        // 否则增量重扫含 `%%ALIGN:X%%` 的行会把它当段落（分类与 TOC 均与全量分叉）。
+        let (_, line) = strip_align_directive(raw_line);
         let t = line.trim_start();
-        let raw_len = line.len() as u32;
         let blk_byte = (anchor_byte as u32).wrapping_add(cur_byte); // 文档绝对字节
         if t.starts_with('>') {
             // 引号区：一次收集、逐子块发射（O(L) 而非 O(L²)，2026-11-13 性能评审

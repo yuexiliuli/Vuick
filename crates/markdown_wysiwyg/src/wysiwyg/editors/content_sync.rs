@@ -44,11 +44,34 @@ pub(crate) struct CodeParseReg {
 impl WyEditor {
     /* ---------- 数学排版（LaTeX → RenderImage；参考 zorite 的 MathStore） ---------- */
 
+    /// 在途排版任务的唯一落槽入口（可测）：先核 `claim_epoch`（换源/主题色变化后旧任务
+    /// 必须弃置），再核槽仍为 `Loading`（未被 LRU 淘汰/清空）；写入 `slot` 并返回
+    /// 「是否 Loading→Ready/Failed 完成」。任一校验不过 → `Err(slot)` 由调用方登记
+    /// `queue_math_drop` 释放位图纹理（不复活旧槽）。
+    pub(crate) fn apply_math_slot_result(
+        &self,
+        key: &str,
+        slot: MathSlot,
+        claim_epoch: u64,
+    ) -> Result<bool, MathSlot> {
+        if self.math_epoch.get() != claim_epoch {
+            return Err(slot);
+        }
+        let mut slots = self.math_slots.borrow_mut();
+        if !matches!(slots.get(key), Some(MathSlot::Loading)) {
+            return Err(slot);
+        }
+        Ok(slots
+            .insert(key.to_string().into(), slot)
+            .old
+            .is_some_and(|old| matches!(old, MathSlot::Loading)))
+    }
+
     /// 把一张「应丢弃」的 Ready 位图登记进 `pending_math_drop`（下一帧 `sync_math`
     /// 统一 `drop_image` 释放）。三点共用（换源守卫不新鲜 / 占位槽被淘汰 / 主题色换变）
     /// ——收敛「散点直 push」为单一入口（K10 副作用集中注入；K14 的 `cx.defer`/
     /// 帧末统一释放姿势不变）。
-    fn queue_math_drop(&self, img: Arc<RenderImage>) {
+    pub(crate) fn queue_math_drop(&self, img: Arc<RenderImage>) {
         self.pending_math_drop.borrow_mut().push(img);
     }
 
@@ -119,11 +142,11 @@ impl WyEditor {
     /// 设置某围栏块缩放并自增缩放代（纳入帧缓存/基础布局代 → 整帧+块高按新比例重建）。
     pub(crate) fn set_mermaid_zoom(&self, src_line: usize, z: f32) {
         self.rd.borrow_mut().mermaid_zoom.borrow_mut().insert(src_line, z);
-        let rd = self.rd.borrow_mut();
-        rd.mermaid_zoom_gen.set(rd.mermaid_zoom_gen.get().wrapping_add(1));
+        self.rd.borrow().invalidate_mermaid_zoom();
     }
 
-    /// mermaid 缩放代数（进帧缓存键 + 基础布局代）。
+    /// mermaid 缩放代数（进帧缓存键 + 基础布局代）；保留旧读口供测试/诊断。
+    #[allow(dead_code)]
     pub(crate) fn mermaid_zoom_gen(&self) -> u64 {
         self.rd.borrow().mermaid_zoom_gen.get()
     }
@@ -131,6 +154,12 @@ impl WyEditor {
     /// 当前获得焦点的 mermaid 卡（`src_line`）；`None` = 无（滚轮在 mermaid 上将继续滚动）。
     pub(crate) fn focused_mermaid(&self) -> Option<usize> {
         self.focused_mermaid
+    }
+
+    /// 测试用：直接设置 mermaid 焦点行（真实入口为点击卡片 `on_mouse_down`）。
+    #[cfg(test)]
+    pub(crate) fn set_focused_mermaid_for_test(&mut self, line: Option<usize>) {
+        self.focused_mermaid = line;
     }
 
     /* ---------- 代码块高亮：后台 syntect 整块解析（把 debug 下 ~300ms/块移出主线程） ---------- */
@@ -519,24 +548,28 @@ impl WyEditor {
             }
             // 主题色变化：旧位图颜色失效 → 钉一并清空（否则 Loading 期会画旧色）。
             self.clear_math_pins();
+            // 主题色变化同时推进换代：与换源同语义，旧色在途任务的 claim_epoch 已过期
+            // → 完成时被 `apply_math_slot_result` 拒写，不会晚到覆盖新色的 Loading/Ready 槽。
+            self.math_epoch.set(self.math_epoch.get().wrapping_add(1));
         }
-        // 收集带内块 + 行内公式源（键 = 去定界符后的源码，同 zorite 的 MathStore）。
-        // (槽键, 是否行内, 排版边距, 要排版的 LaTeX)：块用 `MATH_PAD`；行内用
-        // `INLINE_MATH_PAD` 且键带 `inline:` 前缀 + `\textstyle` 包层（大算子转行内式，
-        // 只压算子不缩正文——否则 `\int_0^1` 整图缩放会把 `x^2 dx` 也变小）。
-        let mut sources: Vec<(SharedString, bool, f32, String, usize)> = Vec::new();
+        // 遍历带内块 + 行内公式源（键 = 去定界符后的源码，同 zorite 的 MathStore）。
+        // 不构造 sources Vec、不预克隆 LaTeX：已占用槽在稳态只做 touch/get（零堆分配），
+        // 仅真正 claim Loading 时才复制键/源码并登记后台排版。
         for row in &frame.rows {
             let src_line = row.src_line;
             if let Some(element::BlockCard::Math { latex, .. }) = &row.extra.card {
                 let s = latex.trim();
                 if !s.is_empty() && s != "$$" {
-                    sources.push((
-                        s.to_string().into(),
+                    let key = markdown_wysiwyg_engine::shape::block_math_key_ref(s);
+                    self.sync_math_source(
+                        cx,
+                        key.as_ref(),
                         false,
                         config::math::MATH_PAD,
-                        s.to_string(),
+                        s,
                         src_line,
-                    ));
+                        color,
+                    );
                 }
             }
             for m in &row.extra.inline_maths {
@@ -546,140 +579,148 @@ impl WyEditor {
                     .strip_prefix("inline:")
                     .unwrap_or(m.key.as_ref());
                 if !lx.is_empty() {
-                    sources.push((
-                        m.key.clone(),
+                    self.sync_math_source(
+                        cx,
+                        m.key.as_ref(),
                         true,
                         config::math::INLINE_MATH_PAD,
-                        lx.to_string(),
+                        lx,
                         src_line,
-                    ));
+                        color,
+                    );
                 }
             }
         }
-        for (key, is_inline, pad, latex, src_line) in sources {
-            // 行内公式登记「所在行 + 块内容指纹」→ 完成时按指纹定向作废该行整形缓存
-            // （见 `inline_math_rows` 注释）。指纹在注册时刻捕获、随行平移稳定——
-            // `on_math_ready` 不再用当刻 `src_line → block` 反查（P1-7）。
-            if is_inline {
-                let mut rows = self.inline_math_rows.borrow_mut();
-                let v = rows.entry(key.clone()).or_default();
-                if !v.iter().any(|(s, _)| *s == src_line) {
-                    let cid =
-                        frame::block_content_id(&self.doc, self.doc.block_index_for_line(src_line));
-                    v.push((src_line, cid));
-                }
-                drop(rows);
+        // 行内注册表只保留仍在排版槽 LRU 中的键（含 Loading/Ready/Failed）：槽被淘汰或
+        // 换源/换主题清空后的旧键不再出现在带内也永不会收到完成回调 → 裁掉，避免按编辑
+        // 次数无限增长；仍保留 Ready 项直到 LRU 淘汰，保证完成回调/手动重放仍能按注册
+        // 时捕获的块指纹精确作废（P1-7 行平移语义不变）。注册表规模因此受槽容量上界约束。
+        {
+            let slots = self.math_slots.borrow();
+            self.inline_math_rows
+                .borrow_mut()
+                .retain(|k, _| slots.get(k.as_ref()).is_some());
+        }
+    }
+
+    /// `sync_math` 的单公式处理：已占用槽（Ready/Loading/Failed，稳态绝大多数）只
+    /// touch/get、不克隆键/LaTeX / 不入 Vec；仅 miss 才复制键与源码并 spawn 排版。
+    #[allow(clippy::too_many_arguments)]
+    fn sync_math_source(
+        &mut self,
+        cx: &mut Context<Self>,
+        key: &str,
+        is_inline: bool,
+        pad: f32,
+        latex: &str,
+        src_line: usize,
+        color: Hsla,
+    ) {
+        let mut slots = self.math_slots.borrow_mut();
+        // 带内公式统一 touch：带内 = 最近使用，LRU 不赶在途/正在显示的公式
+        // （Ready/Loading/Failed 一致；滚出带外久未回来的公式不再被 touch）。
+        slots.touch(key);
+        match slots.get(key) {
+            Some(MathSlot::Ready(img, w, h)) => {
+                // 已就绪（滚动回带/刷新帧）：同步录制该块「最近就绪位图」钉，
+                // 使后续逐键 Loading 期有旧图可钉（防 Unicode 回退闪跳）。
+                let pin = (img.clone(), *w, *h);
+                drop(slots);
+                self.set_math_pin(src_line, pin.0, pin.1, pin.2);
+                return;
             }
-            let mut slots = self.math_slots.borrow_mut();
-            // 带内公式统一 touch：带内 = 最近使用，LRU 不赶在途/正在显示的公式
-            // （Ready/Loading/Failed 一致；滚出带外久未回来的公式不再被 touch）。
-            slots.touch(key.as_ref());
-            match slots.get(key.as_ref()) {
-                Some(MathSlot::Ready(img, w, h)) => {
-                    // 已就绪（滚动回带/刷新帧）：同步录制该块「最近就绪位图」钉，
-                    // 使后续逐键 Loading 期有旧图可钉（防 Unicode 回退闪跳）。
-                    let pin = (img.clone(), *w, *h);
-                    drop(slots);
-                    self.set_math_pin(src_line, pin.0, pin.1, pin.2);
-                    continue;
-                }
-                // Loading/Failed 已占用：幂等不重复发起。
-                Some(_) => continue,
-                None => {}
+            // Loading/Failed 已占用：幂等不重复发起。
+            Some(_) => return,
+            None => {}
+        }
+        let key_ss: SharedString = key.to_owned().into();
+        // claim Loading：容量满且键不在场 → LRU 淘汰最久未用条目，其 Ready 位图
+        // 纹理 defer 帧末 `drop_image` 释放（防纹理只涨不降；paint 期窗口感知见
+        // `defer_math_atlas_drop`）。
+        let write = slots.insert(key_ss.clone(), MathSlot::Loading);
+        if let Some(MathSlot::Ready(img, _, _)) = write.evicted {
+            // K14：同上——LRU 淘汰位图同为 paint 期释放，帧末统一 drop。
+            self.defer_math_atlas_drop(cx, img);
+        }
+        drop(slots);
+        // 行内公式仅在**真正 claim Loading** 时登记「所在行 + 块内容指纹」→ 完成时
+        // 按指纹定向作废该行整形缓存（见 `inline_math_rows` 注释）。指纹在注册时刻
+        // 捕获、随行平移稳定——`on_math_ready` 不再用当刻 `src_line → block` 反查
+        // （P1-7）。已就绪/已在途的重复入带不重复登记。
+        if is_inline {
+            let mut rows = self.inline_math_rows.borrow_mut();
+            let v = rows.entry(key_ss.clone()).or_default();
+            if !v.iter().any(|(s, _)| *s == src_line) {
+                let cid = frame::block_content_id(&self.doc, self.doc.block_index_for_line(src_line));
+                v.push((src_line, cid));
             }
-            // claim Loading：容量满且键不在场 → LRU 淘汰最久未用条目，其 Ready 位图
-            // 纹理 defer 帧末 `drop_image` 释放（防纹理只涨不降；paint 期窗口感知见
-            // `defer_math_atlas_drop`）。
-            let write = slots.insert(key.clone(), MathSlot::Loading);
-            if let Some(MathSlot::Ready(img, _, _)) = write.evicted {
-                // K14：同上——LRU 淘汰位图同为 paint 期释放，帧末统一 drop。
-                self.defer_math_atlas_drop(cx, img);
-            }
-            drop(slots);
-            // 离屏排版（纯 CPU；与 zorite `ensure_math_loaded` 同构）。
-            let slots = self.math_slots.clone();
-            let color2 = color;
-            // 换源守卫代号：claim 后若 `install_open` 换过源，本次光栅结果即属旧文档。
-            let claim_epoch = self.math_epoch.get();
-            cx.spawn(async move |this, cx| {
-                let result = cx
-                    .background_executor()
-                    .spawn(async move {
-                        // 行内先试 `\textstyle …`（大算子转上下标、只压算子）；包层解析
-                        // 失败（如某些环境命令）则回退原样排版，避免把好公式降级成 Unicode。
-                        if is_inline {
-                            let ts = format!("\\textstyle {latex}");
+        }
+        // 离屏排版（纯 CPU；与 zorite `ensure_math_loaded` 同构）。
+        let latex_owned = latex.to_owned();
+        let color2 = color;
+        // 换源守卫代号：claim 后若 `install_open` 换过源，本次光栅结果即属旧文档。
+        let claim_epoch = self.math_epoch.get();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    // 行内先试 `\textstyle …`（大算子转上下标、只压算子）；包层解析
+                    // 失败（如某些环境命令）则回退原样排版，避免把好公式降级成 Unicode。
+                    if is_inline {
+                        let ts = format!("\\textstyle {latex_owned}");
+                        markdown_wysiwyg_math::render_latex_with_pad(
+                            &ts,
+                            config::math::MATH_FONT_SIZE,
+                            config::math::MATH_DPR,
+                            color2,
+                            pad,
+                        )
+                        .or_else(|| {
                             markdown_wysiwyg_math::render_latex_with_pad(
-                                &ts,
+                                &latex_owned,
                                 config::math::MATH_FONT_SIZE,
                                 config::math::MATH_DPR,
                                 color2,
                                 pad,
                             )
-                            .or_else(|| {
-                                markdown_wysiwyg_math::render_latex_with_pad(
-                                    &latex,
-                                    config::math::MATH_FONT_SIZE,
-                                    config::math::MATH_DPR,
-                                    color2,
-                                    pad,
-                                )
-                            })
-                        } else {
-                            markdown_wysiwyg_math::render_latex_with_pad(
-                                &latex,
-                                config::math::MATH_FONT_SIZE,
-                                config::math::MATH_DPR,
-                                color2,
-                                pad,
-                            )
-                        }
-                        .map(|r| (r.image, r.width, r.height))
-                    })
-                    .await;
-                let slot = match result {
-                    Some((img, w, h)) => MathSlot::Ready(img, w, h),
-                    None => MathSlot::Failed,
-                };
-                // 换源守卫：跨了 `install_open`（epoch 变）的旧任务不写新文档槽、不触发
-                // 就绪——新文档会自行 claim/重排；其 Ready 位图纹理登记待释放。
-                let fresh = this
-                    .update(cx, |e, _| e.math_epoch.get() == claim_epoch)
-                    .unwrap_or(false);
-                if !fresh {
-                    if let MathSlot::Ready(img, _, _) = &slot {
-                        let _ = this.update(cx, |e, _| e.queue_math_drop(img.clone()));
+                        })
+                    } else {
+                        markdown_wysiwyg_math::render_latex_with_pad(
+                            &latex_owned,
+                            config::math::MATH_FONT_SIZE,
+                            config::math::MATH_DPR,
+                            color2,
+                            pad,
+                        )
                     }
-                    return;
+                    .map(|r| (r.image, r.width, r.height))
+                })
+                .await;
+            let slot = match result {
+                Some((img, w, h)) => MathSlot::Ready(img, w, h),
+                None => MathSlot::Failed,
+            };
+            // 换源/主题色换代守卫：旧任务不写新文档槽、不触发就绪——新文档/新色会
+            // 自行 claim/重排；其 Ready 位图纹理登记待释放。槽仍须为 Loading（未被
+            // LRU 淘汰 / 清空），否则同样弃置结果。完成时 `math_gen` 由 `on_math_ready`
+            // 自增，使帧/折叠计划按**真实位图高**重建（旧 `.is_none()` 恒假使卡片永远
+            // 停在回退高 42px）。
+            let applied = this
+                .update(cx, |e, _| e.apply_math_slot_result(key_ss.as_ref(), slot, claim_epoch))
+                .unwrap_or(Ok(false));
+            let became_ready = match applied {
+                Ok(ready) => ready,
+                Err(MathSlot::Ready(img, _, _)) => {
+                    let _ = this.update(cx, |e, _| e.queue_math_drop(img));
+                    false
                 }
-                let slots2 = slots.clone();
-                let key2 = key.clone();
-                let became_ready = {
-                    let mut slots2 = slots2.borrow_mut();
-                    // 占位 `Loading` 已被 LRU 淘汰 / 换源清空（键不在场）→ 不复活已淘汰
-                    // 槽：结果弃置（旧任务不写入已淘汰槽），其 Ready 位图纹理登记待释放。
-                    if !matches!(slots2.get(key2.as_ref()), Some(MathSlot::Loading)) {
-                        if let MathSlot::Ready(img, _, _) = &slot {
-                            let _ = this.update(cx, |e, _| e.queue_math_drop(img.clone()));
-                        }
-                        return;
-                    }
-                    // 完成时自增 `math_gen`（on_math_ready）使帧/折叠计划按**真实位图高**
-                    // 重建：这里 key 必已以 `Loading` 占位 → `old = Some(Loading)` 即判定
-                    // “排版完成”（旧的 `.is_none()` 恒假——占位符永远在场，mgen 从不自增
-                    // → 卡片永远停在回退高 42px，68px 位图越出灰底——本 bug 自 RaTeX 接入
-                    // 起即存在）。
-                    slots2
-                        .insert(key2.clone(), slot)
-                        .old
-                        .is_some_and(|old| matches!(old, MathSlot::Loading))
-                };
-                if became_ready {
-                    let _ = this.update(cx, |e, ecx| e.on_math_ready(&key2, ecx));
-                }
-            })
-            .detach();
-        }
+                Err(_) => false,
+            };
+            if became_ready {
+                let _ = this.update(cx, |e, ecx| e.on_math_ready(&key_ss, ecx));
+            }
+        })
+        .detach();
     }
 
     /// 一个公式排版完成：自增代数 → 帧缓存失效（下次 measure 以真实高度重建）。
@@ -699,6 +740,8 @@ impl WyEditor {
             // 找到当前帧中仍含该公式的块补钉（行平移后注册时 src_line 已旧，但帧内行
             // 按内容匹配帧行块指纹仍精确覆盖）。
             let mut pinned: Vec<(usize, u64)> = Vec::new();
+            // 按注册时的块指纹作废；注册表清理由 `sync_math` 末尾按槽态统一裁剪
+            // （此处不删：P1-7 场景下带外手动回调/重复回调仍需按注册指纹作废）。
             if let Some(v) = self.inline_math_rows.borrow().get(key) {
                 pinned.extend(v.iter().copied());
             }
@@ -727,14 +770,14 @@ impl WyEditor {
         let in_band = self.rd.borrow().frame.borrow().as_ref().is_some_and(|f| {
             f.rows.iter().any(|r| {
                 if let Some(element::BlockCard::Math { latex, .. }) = &r.extra.card
-                    && latex.trim() == key
+                    && markdown_wysiwyg_engine::shape::block_math_key_ref(latex).as_ref() == key
                 {
                     return true;
                 }
                 r.extra.inline_maths.iter().any(|m| m.key.as_ref() == key)
             })
         });
-        self.rd.borrow().math_gen.set(self.rd.borrow().math_gen.get().wrapping_add(1));
+        self.rd.borrow().invalidate_math_ready();
         if in_band {
             *self.rd.borrow_mut().frame.borrow_mut() = None;
             cx.notify();

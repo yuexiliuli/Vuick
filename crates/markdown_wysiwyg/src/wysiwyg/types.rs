@@ -70,8 +70,11 @@ pub(crate) enum EditKind {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum BlockRegion {
     /// 代码围栏：内容行 `lo..=hi` 连续；围栏行 = `lo-1`（开）、`hi+1`（闭）。
+    /// 空代码块无内容行：`lo = src_line+1, hi = src_line`（`lo > hi`），围栏仍为
+    /// `lo-1`（开）与 `hi+1`（闭）。
     Code { lo: usize, hi: usize },
     /// GFM 表格：表头行 + 数据行 `dlo..=dhi`；分隔行（围栏）= `dlo-1`。
+    /// 无数据行时 `dhi = dlo-1`（`dlo > dhi`，区间判定自然为空）。
     Table {
         header: usize,
         dlo: usize,

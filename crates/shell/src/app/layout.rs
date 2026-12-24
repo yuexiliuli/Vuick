@@ -97,13 +97,23 @@ impl EditorApp {
     fn advance_md_restore_window(&mut self, cx: &mut Context<Self>) {
         let app: &gpui::App = cx;
         let active = self.model.borrow().active_tab;
-        let Some((target, n)) = self
-            .model
-            .borrow()
-            .tabs
-            .get(active)
-            .and_then(|t| t.payload.md_restore_pending)
-        else {
+        let (pending, live_edit, pending_open) = match self.model.borrow().tabs.get(active) {
+            Some(t) => (
+                t.payload.md_restore_pending,
+                t.live_edit,
+                t.live_open_pending.is_some(),
+            ),
+            None => return,
+        };
+        // 隐藏预览不收敛：live / pending 态可见面不是右栏 md_wy，恢复由 live2 负责；
+        // 清位归还（防旧 md_restore_pending 残留跨模式锁死同步/误判）。
+        if live_edit || pending_open {
+            if pending.is_some() {
+                self.model.borrow_mut().tabs[active].payload.md_restore_pending = None;
+            }
+            return;
+        }
+        let Some((target, n)) = pending else {
             return; // 无恢复窗口在途（绝大多数帧）
         };
         // NITS-③：文件 key（诊断行跨文件归因；仅恢复窗口期取，平时不触发）。
@@ -166,21 +176,34 @@ impl EditorApp {
     fn advance_live2_restore(&mut self, cx: &mut Context<Self>) {
         let app: &gpui::App = cx;
         let active = self.model.borrow().active_tab;
-        let live2 = {
+        let (live_edit, pending, live2, has_restore) = {
             let m = self.model.borrow();
             let Some(tab) = m.tabs.get(active) else {
                 return;
             };
-            if !tab.live_edit
-                || tab.live_open_pending.is_some()
-                || tab.payload.live2_restore.is_none()
-            {
-                return;
+            (
+                tab.live_edit,
+                tab.live_open_pending.is_some(),
+                tab.live2.clone(),
+                tab.payload.live2_restore.is_some(),
+            )
+        };
+        // 非 live 或 live 已退出（无 live2 且无 pending）：live2 恢复目标不再适用，
+        // 清位防悬挂（避免退出 live 后残留目标被后续误用）。
+        if !live_edit || (live2.is_none() && !pending) {
+            if has_restore {
+                self.model.borrow_mut().tabs[active].payload.live2_restore = None;
             }
-            match tab.live2.clone() {
-                Some(l2) => l2,
-                None => return,
-            }
+            return;
+        }
+        if !has_restore {
+            return;
+        }
+        if pending {
+            return; // pending 期间等最终安装消费 live2_restore，不提前 take
+        }
+        let Some(live2) = live2 else {
+            return;
         };
         if !live2.read(app).is_loaded() {
             return; // 大文档两段式空壳装配在途：等 install_open 完成再钉

@@ -16,7 +16,10 @@ use std::sync::Arc;
 use gpui::{App, Bounds, Corners, Edges, Hsla, Point, Pixels, RenderImage, SharedString, TextAlign, TextRun, Window, fill, point, px, size};
 
 use crate::element::*;
-use crate::element::geom::{first_band_center_y, text_row_shift, text_y_off};
+use crate::element::geom::{
+    first_band_center_y, text_align_offset_for_band_local, text_row_shift, text_y_off,
+    wrapped_visual_count, wrapped_visual_width_at,
+};
 use crate::frame::{set_image_size, set_math_natural_w, set_math_pin};
 use crate::hit::{
     code_hscroll_clamped, code_hscroll_geom_inner, image_box_local, image_edit_button_local,
@@ -24,12 +27,14 @@ use crate::hit::{
     math_hscroll_clamped, math_hscroll_geom_inner, math_natural_w, note_marker_src_range,
     table_hscroll_clamped, table_hscroll_geom_inner, HScrollGeom,
 };
-use crate::model::WyRenderModel;
+use crate::model::{
+    MathFallbackKey, MathFallbackLayout, MathFallbackSegment, WyRenderModel, hsla_bits,
+};
 use crate::shape::{math_display_lines, table_block_height};
 use crate::{WyRenderHost, docutil, theme::WyTheme, theme::math_color};
 use markdown::parse::inline_style::MathAlign;
 use markdown::parse::recognition::AlertKind;
-use markdown_wysiwyg_math::{MathPos, inline_math_key, math_to_segments};
+use markdown_wysiwyg_math::{MathPos, math_to_segments};
 use markdown_wysiwyg_mermaid::{MmTheme, paint_mermaid_layout};
 
 // Mermaid 绘制已迁至独立 crate `markdown_wysiwyg_mermaid` 的 `paint`。
@@ -51,14 +56,17 @@ fn draw_table_row_cached(
     let mut acc = 0f32;
     for (ci, cell) in cells.iter().enumerate() {
         let col_w = widths.get(ci).copied().unwrap_or(0.);
-        let _ = cell.line.paint(
-            point(px(x0 + acc + cell.text_x), px(ty)),
-            px(text_lh),
-            gpui::TextAlign::Left,
-            None,
-            window,
-            cx,
-        );
+        let cell_rect = Bounds::new(point(px(x0 + acc), px(row_top_y)), size(px(col_w), px(row_h)));
+        window.with_content_mask(Some(gpui::ContentMask { bounds: cell_rect }), |window| {
+            let _ = cell.line.paint(
+                point(px(x0 + acc + cell.text_x), px(ty)),
+                px(text_lh),
+                gpui::TextAlign::Left,
+                None,
+                window,
+                cx,
+            );
+        });
         acc += col_w;
     }
 }
@@ -485,7 +493,7 @@ pub fn paint_inline_code_pills(
     let shift = text_row_shift(row);
     let text_origin_x = origin.x.as_f32() + f.padding.as_f32() + f32::from(row.x_off);
     let text_origin_y = origin.y.as_f32() + row.top.as_f32() + shift;
-    for range in &row.code_ranges {
+    for range in row.code_ranges.iter() {
         let Some(p0) = wl.position_for_index(range.start, row.lh) else {
             continue;
         };
@@ -494,10 +502,16 @@ pub fn paint_inline_code_pills(
         };
         let y0 = (p0.y.as_f32() / line_h).floor() as usize;
         let y1 = (p1.y.as_f32() / line_h).floor() as usize;
+        let aln = |vis: usize| -> f32 {
+            row.align_offsets
+                .get(vis)
+                .map(|p| p.as_f32())
+                .unwrap_or(0.0)
+        };
         if y0 == y1 {
             let b = Bounds::new(
                 point(
-                    px(text_origin_x + p0.x.as_f32()),
+                    px(text_origin_x + aln(y0) + p0.x.as_f32()),
                     px(text_origin_y + p0.y.as_f32()),
                 ),
                 size(px((p1.x.as_f32() - p0.x.as_f32()).max(0.0)), px(line_h)),
@@ -507,16 +521,17 @@ pub fn paint_inline_code_pills(
             );
         } else {
             for real_ri in y0..=y1 {
+                let sub_w = wrapped_visual_width_at(wl, real_ri) as f32;
                 let (rx0, rx1) = if real_ri == y0 {
-                    (p0.x.as_f32(), wl.width().as_f32())
+                    (p0.x.as_f32(), sub_w)
                 } else if real_ri == y1 {
                     (0.0, p1.x.as_f32())
                 } else {
-                    (0.0, wl.width().as_f32())
+                    (0.0, sub_w)
                 };
                 let b = Bounds::new(
                     point(
-                        px(text_origin_x + rx0),
+                        px(text_origin_x + aln(real_ri) + rx0),
                         px(text_origin_y + real_ri as f32 * line_h),
                     ),
                     size(px((rx1 - rx0).max(0.0)), px(line_h)),
@@ -527,6 +542,20 @@ pub fn paint_inline_code_pills(
             }
         }
     }
+}
+
+/// 对齐软折行第 j 视觉子行的 content mask：横向严格限定帧内容盒
+/// `[origin.x+padding, origin.x+width−padding]`，纵向仅该子行带 `lh`（相邻子行不重叠）。
+pub fn aligned_subline_mask_bounds(
+    origin: Point<Pixels>,
+    f: &Frame,
+    sub_y: Pixels,
+    lh: Pixels,
+) -> Bounds<Pixels> {
+    Bounds::new(
+        point(origin.x + f.padding, sub_y),
+        size(px(quote_band_w(f)), lh),
+    )
 }
 
 /// 文本块（段落/标题/引述等可编辑行）逐可视行绘制。
@@ -540,16 +569,63 @@ pub fn paint_text_row(
 ) {
     paint_inline_code_pills(origin, theme, f, row, window);
     let mut band_top = row.top + px(text_y_off(row));
+    let aligned = !row.align_offsets.is_empty();
+    let mut visual_base = 0usize;
     for (k, wl) in row.wrapped.iter().enumerate() {
         let band_h = row.sub_heights.get(k).copied().unwrap_or(row.lh);
         let orig = row.lh * (wl.wrap_boundaries().len() + 1) as f32;
         let shift = ((f32::from(band_h) - f32::from(orig)) / 2.).max(0.);
-        let aln = row.align_offsets.get(k).copied().unwrap_or(px(0.));
-        let o = point(
-            origin.x + f.padding + row.x_off + aln,
-            origin.y + band_top + px(shift),
-        );
-        let _ = wl.paint(o, row.lh, gpui::TextAlign::Left, None, window, cx);
+        let bx = origin.x + f.padding + row.x_off;
+        let by = origin.y + band_top + px(shift);
+        let count = wrapped_visual_count(wl);
+        if !aligned {
+            let _ = wl.paint(point(bx, by), row.lh, gpui::TextAlign::Left, None, window, cx);
+        } else if count <= 1 {
+            let aln = row.align_offsets.get(visual_base).copied().unwrap_or(px(0.));
+            let _ = wl.paint(point(bx + aln, by), row.lh, gpui::TextAlign::Left, None, window, cx);
+        } else {
+            let aln_at = |j: usize| {
+                row.align_offsets
+                    .get(visual_base + j)
+                    .copied()
+                    .unwrap_or(px(0.))
+            };
+            let first_aln = aln_at(0);
+            // 逐子行 offset 相同的退化情形（等宽子行）无需 mask 重画整条。
+            if (1..count).all(|j| aln_at(j) == first_aln) {
+                let _ = wl.paint(
+                    point(bx + first_aln, by),
+                    row.lh,
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            } else {
+                // 软折行后逐视觉子行水平对齐。gpui 公开 API 限制：`WrappedLine::paint`
+                // 只接受单一 origin，且 `decoration_runs`/子行 glyph 切片不对外暴露，
+                // 无法按子行 glyph 范围重着色绘制；只能整条重画 + 逐子行纵向 content
+                // mask（每个子行只在自己的 y 带可见，无错位/重复可见绘制）。mask 横向
+                // 限定在帧内容盒 `[padding, width−padding]`，子行偏移经 align_offsets
+                // 保证不越内容盒右缘。
+                for j in 0..count {
+                    let aln = aln_at(j);
+                    let sub_y = by + row.lh * j as f32;
+                    let mask = aligned_subline_mask_bounds(origin, f, sub_y, row.lh);
+                    window.with_content_mask(Some(gpui::ContentMask { bounds: mask }), |window| {
+                        let _ = wl.paint(
+                            point(bx + aln, by),
+                            row.lh,
+                            gpui::TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
+                    });
+                }
+            }
+        }
+        visual_base += count;
         band_top += band_h;
     }
 }
@@ -773,6 +849,117 @@ pub fn paint_heading_chevron(
     }
 }
 
+/// 数学卡片 Unicode 回退排版（有界缓存，键含字形代次）。含 `.notdef` 的段落不整份
+/// 缓存：字体晚加载后下一帧会重新 shape 并拿到新字形/新测量，而不是永久命中坏布局。
+pub fn ensure_math_fallback_layout(
+    rd: &RefCell<WyRenderModel>,
+    latex: &str,
+    mfont: &gpui::Font,
+    fs: f32,
+    mcolor: gpui::Hsla,
+    ts: &gpui::WindowTextSystem,
+) -> std::rc::Rc<MathFallbackLayout> {
+    let ss_fs = (fs * 0.78).max(10.);
+    let fs_bits = (fs as f32).to_bits();
+    let cbits = hsla_bits(mcolor);
+    let generation = rd.borrow().glyph_gen.get();
+    let cached = {
+        let rdg = rd.borrow();
+        let cache = rdg.math_fallback_cache.borrow();
+        cache.get_by(latex, mfont, fs_bits, cbits, generation)
+    };
+    if let Some(layout) = cached {
+        return layout;
+    }
+    let lines = math_display_lines(latex);
+    let mut plans: Vec<Vec<MathFallbackSegment>> = Vec::with_capacity(lines.len());
+    let mut max_line_w = 0.0f32;
+    let mut has_notdef = false;
+    for shown in &lines {
+        let segs = math_to_segments(shown);
+        let mut plan: Vec<MathFallbackSegment> = Vec::with_capacity(segs.len());
+        let mut total = 0.0_f32;
+        for s in &segs {
+            let sfs = if s.pos == MathPos::Normal { fs } else { ss_fs };
+            let run = [TextRun {
+                len: s.text.len(),
+                font: mfont.clone(),
+                color: mcolor,
+                ..Default::default()
+            }];
+            let sh = ts.shape_line(s.text.clone().into(), px(sfs), &run, None);
+            has_notdef |= crate::element::layout_has_notdef(&sh);
+            let w = f32::from(sh.width());
+            total += w;
+            plan.push(MathFallbackSegment {
+                w,
+                pos: s.pos,
+                line: sh,
+            });
+        }
+        max_line_w = max_line_w.max(total);
+        plans.push(plan);
+    }
+    let layout = std::rc::Rc::new(MathFallbackLayout {
+        n: lines.len().max(1),
+        lines: plans,
+        max_line_w,
+    });
+    let rdg = rd.borrow();
+    rdg.math_fallback_builds
+        .set(rdg.math_fallback_builds.get() + 1);
+    if !has_notdef {
+        rdg.math_fallback_cache.borrow_mut().put(
+            MathFallbackKey {
+                latex: latex.into(),
+                font: mfont.clone(),
+                font_size_bits: fs_bits,
+                color_bits: cbits,
+                generation,
+            },
+            layout.clone(),
+        );
+    }
+    layout
+}
+
+/// 行内公式 paint 期取图：槽查询必须用 `im.key`（`inline:` + 原始 LaTeX）；`im.latex`
+/// 是 Unicode 展示文本，不可当键（`\alpha`→`α` 会 miss）。槽未命中时回退 shape 期
+/// 捕获的 `im.ready`。
+fn inline_math_active_image(
+    im: &markdown_wysiwyg_math::InlineMathText,
+    slot_lookup: impl FnOnce(&str) -> Option<markdown_wysiwyg_math::MathSlot>,
+) -> Option<Arc<RenderImage>> {
+    match slot_lookup(im.key.as_ref()) {
+        Some(markdown_wysiwyg_math::MathSlot::Ready(img, _, _)) => Some(img),
+        _ => im.ready.as_ref().map(|(img, _, _)| img.clone()),
+    }
+}
+
+/// 行内公式绘制原点（相对帧内容原点，px）：`(文本 x, 基线行 y)`。
+/// 与 `paint_text_row` 同源契约：`p.y` 是未拉伸视觉子行坐标 → 用
+/// `text_align_offset_for_band_local` 取该子行对齐移量；y 叠加该带撑高 `shift`。
+/// 纯几何函数：paint 与测试共用，防止对齐/撑高两处公式漂移。
+pub fn inline_math_paint_origin(
+    f: &Frame,
+    row: &ShapedRow,
+    im: &markdown_wysiwyg_math::InlineMathText,
+) -> Option<(Pixels, Pixels)> {
+    let w0 = row.wrapped.first()?;
+    let p = w0.position_for_index(im.display_off, row.lh)?;
+    let tx_base = f.padding + row.x_off;
+    let tx = tx_base + text_align_offset_for_band_local(row, 0, f32::from(p.y));
+    let li = im.line.min(row.sub_heights.len().saturating_sub(1));
+    let band_top = row.sub_heights[..li]
+        .iter()
+        .map(|b| f32::from(*b))
+        .sum::<f32>();
+    let band_h = row.sub_heights.get(li).copied().unwrap_or(row.lh);
+    let orig = row.lh * (w0.wrap_boundaries().len() + 1) as f32;
+    let shift = ((f32::from(band_h) - f32::from(orig)) / 2.).max(0.);
+    Some((tx + p.x, row.top + px(band_top + shift) + p.y))
+}
+
 /// 行内 `$…$` 数学：在 splice 出的 spacer 位置画排版位图 / 斜体 LaTeX。
 pub fn paint_inline_maths(
     _rd: &RefCell<WyRenderModel>,
@@ -787,37 +974,24 @@ pub fn paint_inline_maths(
     if row.extra.inline_maths.is_empty() || row.wrapped.is_empty() {
         return;
     }
-    let w0 = &row.wrapped[0];
-    let tx = origin.x + f.padding + row.x_off
-        + row.align_offsets.first().copied().unwrap_or(px(0.));
-    let ty = origin.y + row.top;
-    let fs = w0.unwrapped_layout.font_size;
-    let lh = row.lh;
+    let fs = row.wrapped[0].unwrapped_layout.font_size;
     let mut mfont = theme.font.clone();
     mfont.style = gpui::FontStyle::Italic;
     let mcolor = math_color(theme);
     for im in &row.extra.inline_maths {
-        let Some(p) = w0.position_for_index(im.display_off, row.lh) else {
+        // 槽键必须用原始 `im.key`（`inline:` + 原始 LaTeX）；`im.latex` 是 Unicode
+        // 展示文本（`\alpha`→`α`），拿它查槽会 miss 后回退纯文本。
+        let active = inline_math_active_image(im, |k| host.math_slot(k));
+        let Some((x, line_y)) = inline_math_paint_origin(f, row, im) else {
             continue;
         };
-        let active = match host.math_slot(inline_math_key(im.latex.trim()).as_ref()) {
-            Some(markdown_wysiwyg_math::MathSlot::Ready(img, _, _)) => Some(img),
-            _ => im.ready.as_ref().map(|(img, _, _)| img.clone()),
-        };
-        let li = im.line.min(row.sub_heights.len().saturating_sub(1));
-        let band_top = row.sub_heights[..li]
-            .iter()
-            .map(|b| f32::from(*b))
-            .sum::<f32>();
-        let band_h = row.sub_heights.get(li).copied().unwrap_or(row.lh);
-        let orig = lh * (w0.wrap_boundaries().len() + 1) as f32;
-        let shift = ((f32::from(band_h) - f32::from(orig)) / 2.).max(0.);
-        let line_y = ty + px(band_top + shift) + p.y;
+        let tx = origin.x + x;
+        let line_y = origin.y + line_y;
         if let Some(img) = active {
             let pw = im.disp_w.max(1.);
             let ph = im.disp_h.max(1.);
             let by = line_y + px((f32::from(row.lh) - ph) / 2.);
-            let b = Bounds::new(point(tx + p.x, by), size(px(pw), px(ph)));
+            let b = Bounds::new(point(tx, by), size(px(pw), px(ph)));
             let _ = window.paint_image(b, b, gpui::Corners::all(px(2.)), img, 0, false);
             continue;
         }
@@ -832,7 +1006,7 @@ pub fn paint_inline_maths(
             .text_system()
             .shape_line(im.latex.clone(), px(sfs), &run, None);
         let _ = line.paint(
-            point(tx + p.x, line_y),
+            point(tx, line_y),
             row.lh,
             TextAlign::Left,
             None,
@@ -958,7 +1132,8 @@ pub fn math_card_display(
     key: &str,
 ) -> MathCardDisplay {
     use markdown_wysiwyg_math::MathSlot as S;
-    match host.math_slot(key) {
+    let slot_key = crate::shape::block_math_key_ref(key);
+    match host.math_slot(slot_key.as_ref()) {
         Some(S::Ready(img, w, h)) => MathCardDisplay::Ready(img, w, h),
         Some(S::Failed) => MathCardDisplay::Fallback,
         _ => match rd.borrow().math_pins.borrow().get(&src_line).cloned() {
@@ -1050,64 +1225,39 @@ pub fn paint_card(
                     mfont.style = gpui::FontStyle::Italic;
                     let lh = px(22.);
                     let fs = (f32::from(theme.font_size) * 1.15).max(14.);
-                    let ss_fs = (fs * 0.78).max(10.);
                     let sup_dy = (fs * 0.34).max(2.);
                     let sub_dy = (fs * 0.18).max(2.);
                     let mcolor = math_color(theme);
-                    let lines = math_display_lines(latex);
-                    let n = lines.len().max(1);
-                    let mut plans: Vec<Vec<(SharedString, f32, f32, MathPos)>> =
-                        Vec::with_capacity(lines.len());
-                    let mut max_line_w = 0.0f32;
-                    for shown in &lines {
-                        let segs = math_to_segments(shown);
-                        let mut plan: Vec<(SharedString, f32, f32, MathPos)> =
-                            Vec::with_capacity(segs.len());
-                        let mut total = 0.0_f32;
-                        for s in &segs {
-                            let sfs = if s.pos == MathPos::Normal { fs } else { ss_fs };
-                            let run = [TextRun {
-                                len: s.text.len(),
-                                font: mfont.clone(),
-                                color: mcolor,
-                                ..Default::default()
-                            }];
-                            let sh = window.text_system().shape_line(
-                                s.text.clone().into(),
-                                px(sfs),
-                                &run,
-                                None,
-                            );
-                            let w = f32::from(sh.width());
-                            total += w;
-                            plan.push((s.text.clone().into(), sfs, w, s.pos));
-                        }
-                        max_line_w = max_line_w.max(total);
-                        plans.push(plan);
-                    }
-                    set_math_natural_w(rd, row.src_line, max_line_w);
+                    let layout = ensure_math_fallback_layout(
+                        rd,
+                        latex,
+                        &mfont,
+                        fs,
+                        mcolor,
+                        window.text_system().as_ref(),
+                    );
+                    set_math_natural_w(rd, row.src_line, layout.max_line_w);
                     let block_h = f32::from(row.height);
-                    let mut y = top0 + 10. + ((block_h - 20. - n as f32 * 22.) / 2.).max(0.);
-                    for plan in plans {
-                        let total: f32 = plan.iter().map(|(_, _, w, _)| w).sum();
-                        let start_x =
-                            math_card_x(x0, viewport, max_line_w, total, total <= viewport, *align)
-                                - scroll;
+                    let mut y = top0 + 10.
+                        + ((block_h - 20. - layout.n as f32 * 22.) / 2.).max(0.);
+                    for plan in &layout.lines {
+                        let total: f32 = plan.iter().map(|s| s.w).sum();
+                        let start_x = math_card_x(
+                            x0,
+                            viewport,
+                            layout.max_line_w,
+                            total,
+                            total <= viewport,
+                            *align,
+                        ) - scroll;
                         let mut cursor = start_x;
-                        for (text, sfs, w, pos) in plan {
-                            let run = [TextRun {
-                                len: text.len(),
-                                font: mfont.clone(),
-                                color: mcolor,
-                                ..Default::default()
-                            }];
-                            let sh = window.text_system().shape_line(text, px(sfs), &run, None);
-                            let paint_y = match pos {
+                        for seg in plan {
+                            let paint_y = match seg.pos {
                                 MathPos::Normal => y,
                                 MathPos::Sup => y - sup_dy,
                                 MathPos::Sub => y + sub_dy,
                             };
-                            let _ = sh.paint(
+                            let _ = seg.line.paint(
                                 point(px(cursor), px(paint_y)),
                                 lh,
                                 TextAlign::Left,
@@ -1115,7 +1265,7 @@ pub fn paint_card(
                                 window,
                                 cx,
                             );
-                            cursor += w;
+                            cursor += seg.w;
                         }
                         y += 22.;
                     }
@@ -1136,29 +1286,50 @@ pub fn paint_card(
                     border_style: gpui::BorderStyle::Solid,
                 });
             }
-            let tag: SharedString = "mermaid".into();
-            let mut muted = theme.muted;
-            muted.a = 0.7;
-            let trun = [TextRun {
-                len: tag.len(),
-                font: theme.font.clone(),
-                color: muted,
-                ..Default::default()
-            }];
-            let tline = window.text_system().shape_line(tag, px(11.), &trun, None);
-            let _ = tline.paint(
-                point(px(x0 + 12.), px(top0 + 6.)),
-                px(14.),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
+            let content_rect = Bounds::new(
+                point(px(x0), px(top0)),
+                size(px(content_w), row.height),
             );
-            debug_assert!(row.mm.is_some(), "mermaid 卡片恒有缓存的已排布局");
-            let Some(mm) = row.mm.as_ref() else {
-                return;
-            };
-            paint_mermaid_layout(window, &MmTheme::from(theme), mm, x0, top0, content_w, cx);
+            // Mermaid 内容按卡片内容盒裁剪（与数学卡同款 `with_content_mask`）：
+            // 图/标签超出内容盒时不得盖到相邻块。
+            window.with_content_mask(
+                Some(gpui::ContentMask {
+                    bounds: content_rect,
+                }),
+                |window| {
+                    let tag: SharedString = "mermaid".into();
+                    let mut muted = theme.muted;
+                    muted.a = 0.7;
+                    let trun = [TextRun {
+                        len: tag.len(),
+                        font: theme.font.clone(),
+                        color: muted,
+                        ..Default::default()
+                    }];
+                    let tline = window.text_system().shape_line(tag, px(11.), &trun, None);
+                    let _ = tline.paint(
+                        point(px(x0 + 12.), px(top0 + 6.)),
+                        px(14.),
+                        TextAlign::Left,
+                        None,
+                        window,
+                        cx,
+                    );
+                    debug_assert!(row.mm.is_some(), "mermaid 卡片恒有缓存的已排布局");
+                    let Some(mm) = row.mm.as_ref() else {
+                        return;
+                    };
+                    paint_mermaid_layout(
+                        window,
+                        &MmTheme::from(theme),
+                        mm,
+                        x0,
+                        top0,
+                        content_w,
+                        cx,
+                    );
+                },
+            );
         }
     }
 }
@@ -1361,8 +1532,13 @@ fn paint_text_selection_hl(
     hl: Hsla,
     window: &mut Window,
 ) {
-    let aln0 = f32::from(r.align_offsets.first().copied().unwrap_or(px(0.)));
-    let rects = text_selection_hl_rects(host, r, range, f32::from(f.padding), aln0);
+    let rects = text_selection_hl_rects_with_offsets(
+        host,
+        r,
+        range,
+        f32::from(f.padding),
+        &r.align_offsets,
+    );
     for (x, y, w) in rects {
         window.paint_quad(gpui::PaintQuad {
             bounds: Bounds::new(
@@ -1378,13 +1554,25 @@ fn paint_text_selection_hl(
     }
 }
 
-/// 普通文本行选区高亮的逐可视行背景矩形（几何纯函数，paint 与回归测试共用）。
+/// 普通文本行选区高亮的逐可视行背景矩形（兼容旧签名：所有可视行用同一 `aln0`）。
 pub fn text_selection_hl_rects(
     host: &dyn WyRenderHost,
     r: &ShapedRow,
     range: &Range<usize>,
     pad: f32,
     aln0: f32,
+) -> Vec<(f32, f32, f32)> {
+    let offs = [px(aln0)];
+    text_selection_hl_rects_with_offsets(host, r, range, pad, &offs)
+}
+
+/// 逐视觉子行水平对齐的选区高亮矩形：第 `i` 个可视行取 `offsets[i]`（缺项 0）。
+pub fn text_selection_hl_rects_with_offsets(
+    host: &dyn WyRenderHost,
+    r: &ShapedRow,
+    range: &Range<usize>,
+    pad: f32,
+    offsets: &[Pixels],
 ) -> Vec<(f32, f32, f32)> {
     use crate::element::geom::source_to_display;
     let ls = docutil::line_start(host.doc(), r.src_line);
@@ -1438,14 +1626,26 @@ pub fn text_selection_hl_rects(
             continue;
         }
         let p1 = w0.position_for_index(c1, r.lh).unwrap_or(point(px(0.), px(0.)));
+        let vis_idx = if offsets.len() == 1 {
+            0
+        } else {
+            let lh = f32::from(r.lh).max(1e-3);
+            ((f32::from(p1.y).max(0.)) / lh).round() as usize
+        };
         let x_left = if c0 == a {
             0.
         } else {
             w0.position_for_index(c0, r.lh).map_or(0., |p| f32::from(p.x))
         };
         let w = f32::from(p1.x - px(x_left)).max(2.);
+        let aln_val = if offsets.len() == 1 {
+            offsets[0]
+        } else {
+            offsets.get(vis_idx).copied().unwrap_or(px(0.))
+        };
+        let aln = f32::from(aln_val);
         out.push((
-            pad + f32::from(r.x_off) + aln0 + x_left,
+            pad + f32::from(r.x_off) + aln + x_left,
             y_base + f32::from(p1.y),
             w,
         ));
@@ -1536,6 +1736,35 @@ mod tests {
         assert_eq!(ph.left(), origin.x + b.left());
         assert_eq!(ph.top(), origin.y + b.top());
         assert_eq!(ph.size, b.size);
+    }
+
+    /// 行内公式 paint 期槽查询必须用原始 `im.key`（`inline:` + 原始 LaTeX），不能拿
+    /// Unicode 展示文本 `im.latex` 当键（`\alpha`→`α` 会 miss 后回退纯文本）。
+    #[test]
+    fn inline_math_paint_looks_up_slot_by_raw_key_not_display_latex() {
+        let im = markdown_wysiwyg_math::InlineMathText {
+            display_off: 0,
+            len: 1,
+            source: 0..3,
+            latex: "α".into(),
+            key: "inline:\\alpha".into(),
+            ready: None,
+            line: 0,
+            disp_w: 10.,
+            disp_h: 10.,
+            fit: 1.,
+        };
+        let mut seen: Option<String> = None;
+        let active = inline_math_active_image(&im, |k| {
+            seen = Some(k.to_string());
+            None
+        });
+        assert!(active.is_none());
+        assert_eq!(
+            seen.as_deref(),
+            Some("inline:\\alpha"),
+            "paint 应按 im.key 查槽，不得用展示态 latex `α`"
+        );
     }
 
     /// P1-11 几何：表格选区高亮矩形 x 必须纳入行 `x_off`（引号内表格缩进）——期望由

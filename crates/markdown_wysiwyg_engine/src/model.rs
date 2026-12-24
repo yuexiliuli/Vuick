@@ -19,7 +19,8 @@ use std::sync::Arc;
 
 use gpui::{RenderImage, SharedString};
 
-use crate::cache::{NotdefRetry, RowShapeCache};
+use crate::cache::{NotdefRetry, RenderEpoch, RowShapeCache};
+use crate::mermaid_cache::MermaidCache;
 use crate::prewarm::Prewarm;
 use crate::theme::WyTheme;
 
@@ -102,6 +103,175 @@ pub struct BlockMathPin {
 /// 下次失效调用整表重建——一处构建、全更新点经 `content_gen` 增量自动同步（对齐
 /// `TocCacheEntry` 的派生缓存纪律，避免散落多点手动同步漂移）。
 pub type ImageSrcBlocks = (u64, HashMap<SharedString, Vec<usize>>);
+
+/// 数学卡片 Unicode 回退排版的缓存键：LaTeX + 字体（含斜体）+ 基准字号位型 + 颜色位型
+/// + 字形代次（主题/字号/notdef 重试推进，防坏字形/旧字体布局长期缓存）。
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct MathFallbackKey {
+    pub latex: SharedString,
+    pub font: gpui::Font,
+    pub font_size_bits: u32,
+    pub color_bits: [u32; 4],
+    pub generation: u64,
+}
+
+/// Unicode 回退的一段已排版文本（`line` 在测宽/绘制间复用，不再二次 shape）。
+pub struct MathFallbackSegment {
+    pub w: f32,
+    pub pos: markdown_wysiwyg_math::MathPos,
+    pub line: gpui::ShapedLine,
+}
+
+/// 一块数学卡 Unicode 回退的完整排版（多显示行 × 多段）。
+pub struct MathFallbackLayout {
+    pub lines: Vec<Vec<MathFallbackSegment>>,
+    pub n: usize,
+    pub max_line_w: f32,
+}
+
+/// 数学回退排版有界缓存（FIFO 淘汰）。
+pub struct MathFallbackCache {
+    entries: HashMap<MathFallbackKey, Rc<MathFallbackLayout>>,
+    order: std::collections::VecDeque<MathFallbackKey>,
+    cap: usize,
+}
+
+impl MathFallbackCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn get(&self, key: &MathFallbackKey) -> Option<Rc<MathFallbackLayout>> {
+        self.entries.get(key).cloned()
+    }
+
+    /// 借用键查询（`&str` LaTeX + 字体/字号/颜色位型 + 字形代次）：命中路径零字符串分配。
+    pub fn get_by(
+        &self,
+        latex: &str,
+        font: &gpui::Font,
+        font_size_bits: u32,
+        color_bits: [u32; 4],
+        generation: u64,
+    ) -> Option<Rc<MathFallbackLayout>> {
+        self.entries.iter().find_map(|(k, v)| {
+            (k.latex.as_ref() == latex
+                && &k.font == font
+                && k.font_size_bits == font_size_bits
+                && k.color_bits == color_bits
+                && k.generation == generation)
+                .then(|| v.clone())
+        })
+    }
+
+    pub fn put(&mut self, key: MathFallbackKey, layout: Rc<MathFallbackLayout>) {
+        if let Some(slot) = self.entries.get_mut(&key) {
+            *slot = layout;
+            return;
+        }
+        while self.entries.len() >= self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, layout);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// 数学回退排版缓存上界（长会话防无界增长）。
+pub const MATH_FALLBACK_CACHE_CAP: usize = 64;
+
+/// 表格单元格排版缓存的键：文本 + 实际字体（含加粗）+ 字号位型 + 颜色位型
+/// + 字形代次（主题/字号/notdef 重试推进，防坏字形长期缓存）。
+/// 文本/字体/色/代次任一变化即换键，缓存命中时复用 `ShapedLine`（跨内容代有效，
+/// 改一格不重排整表）。
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct TableCellShapeKey {
+    pub text: gpui::SharedString,
+    pub font: gpui::Font,
+    pub font_size_bits: u32,
+    pub color_bits: [u32; 4],
+    pub generation: u64,
+}
+
+/// `Hsla` 无 Eq/Hash → 取四通道位型作缓存键段（颜色仅参与键，不参与排版几何）。
+pub fn hsla_bits(c: gpui::Hsla) -> [u32; 4] {
+    [
+        c.h.to_bits(),
+        c.s.to_bits(),
+        c.l.to_bits(),
+        c.a.to_bits(),
+    ]
+}
+
+/// 表格单元格 `ShapedLine` 有界缓存（FIFO 淘汰；跨帧/跨内容代复用未变单元格）。
+pub struct TableCellShapeCache {
+    entries: HashMap<TableCellShapeKey, gpui::ShapedLine>,
+    order: std::collections::VecDeque<TableCellShapeKey>,
+    cap: usize,
+}
+
+impl TableCellShapeCache {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: std::collections::VecDeque::new(),
+            cap: cap.max(1),
+        }
+    }
+
+    pub fn get(&self, key: &TableCellShapeKey) -> Option<gpui::ShapedLine> {
+        self.entries.get(key).cloned()
+    }
+
+    pub fn put(&mut self, key: TableCellShapeKey, line: gpui::ShapedLine) {
+        if let Some(slot) = self.entries.get_mut(&key) {
+            *slot = line;
+            return;
+        }
+        while self.entries.len() >= self.cap {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.entries.remove(&oldest);
+        }
+        self.order.push_back(key.clone());
+        self.entries.insert(key, line);
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// 表格单元格排版缓存上界（长会话防无界增长；超限 FIFO 淘汰最旧）。
+pub const TABLE_CELL_SHAPE_CACHE_CAP: usize = 4096;
+
+/// 块内容指纹缓存：`(content_gen, block -> block_content_id)`。内容代变化时整表惰性
+/// 失效（下一查询先清再建）；内容代内跨帧/跨带复用，避免每帧对整带块重复逐 chunk hash。
+pub type BlockContentIdCache = (u64, rustc_hash::FxHashMap<usize, u64>);
 
 /// 行内 `![alt](src)` 的稳定标识（悬浮/选中态用）。`display_off` 是同帧内行内唯一键
 /// （paint/命中比较用）；`start` = 该图 `![…](…)` 起始 `!` 的**源字节**（源码系身份，
@@ -213,15 +383,51 @@ impl HScrollState {
         *self.bucket(k).drag.borrow()
     }
 
+    /// 按源行映射重排三段横向滚动偏移与拖拽槽（`None` = 丢弃该旧键）。
+    /// 宿主同一映射也用于 `math_natural_w` / `mermaid_zoom` 等同为 `src_line` 键的视图态。
+    pub fn remap_src_lines(&self, map_line: &dyn Fn(usize) -> Option<usize>) {
+        for k in HScrollKind::ALL {
+            let b = self.bucket(k);
+            let old_scroll = std::mem::take(&mut *b.scroll.borrow_mut());
+            {
+                let mut m = b.scroll.borrow_mut();
+                for (l, v) in old_scroll {
+                    if let Some(nl) = map_line(l) {
+                        m.insert(nl, v);
+                    }
+                }
+            }
+            let old_drag = *b.drag.borrow();
+            if let Some((l, off)) = old_drag {
+                let next = map_line(l).map(|nl| (nl, off));
+                *b.drag.borrow_mut() = next;
+            }
+        }
+    }
+
+    /// 清空三段横向滚动的全部偏移表与拖拽槽（换源 `install_open` 用：旧文档 src_line
+    /// 键全部作废，同 line 新块不得继承旧滚动/拖拽状态）。
+    pub fn clear_all(&self) {
+        for k in HScrollKind::ALL {
+            let b = self.bucket(k);
+            b.scroll.borrow_mut().clear();
+            *b.drag.borrow_mut() = None;
+        }
+    }
+
     /// 结构编辑后清除「`edit_line..=edit_line+max_nl` 行窗」内以 src 为键的三段横向滚动
-    /// 偏移（窗口 retain 语义与次序同拆分前 `clear_src_line_view_state`；`math_natural_w` /
-    /// `mermaid_zoom` 的 retain 仍在宿主侧同函数保留）。
+    /// **偏移表与拖拽槽**（窗口为闭区间，两端都清；窗口 retain 语义与次序同拆分前
+    /// `clear_src_line_view_state`；`math_natural_w` / `mermaid_zoom` 的 retain 仍在
+    /// 宿主侧同函数保留）。不平移行号（`line_delta = 0`）。
     pub fn retain_src_line_window(&self, edit_line: usize, max_nl: usize) {
         let end = edit_line.saturating_add(max_nl);
-        for k in HScrollKind::ALL {
-            let mut m = self.bucket(k).scroll.borrow_mut();
-            m.retain(|&l, _| l < edit_line || l > end);
-        }
+        self.remap_src_lines(&|l| {
+            if l < edit_line || l > end {
+                Some(l)
+            } else {
+                None
+            }
+        });
     }
 }
 
@@ -236,6 +442,16 @@ pub struct WyRenderModel {
     /// 主题快照（`WyTheme` 纯类型；`set_theme`/`set_font_size`/`rebuild_theme_from_global`
     /// 经 `host.rd.borrow_mut().theme` 覆写，并同步失效帧/布局/整形缓存）。
     pub theme: WyTheme,
+    /// 主题/字号代：`set_theme`/`set_font_size`/`prepare_font_zoom` 递增；进
+    /// `height_epoch` 与 `fold_plan` 缓存键（字号变化后折叠体/数学卡高度须重算）。
+    pub theme_gen: Cell<u64>,
+    /// 字形排版代次：主题/字号变化、notdef 重试与回退校验冷却时递增（并清空表格
+    /// 单元格/数学回退缓存）；进这两类缓存的键，确保字体晚加载或冷启动回退后下一轮
+    /// 重新 shape 新字形而非命中旧坏行。
+    pub glyph_gen: Cell<u64>,
+    /// 数学块 `source` 内容代：非结构编辑就地修补 `math_regions[idx].source` 时递增，
+    /// 只进 `fold_plan` 的 key/marker_key（卡片高随 source 变、marker 集合不变）。
+    pub math_source_ver: Cell<u64>,
     /// 本帧行网格（measure→prepaint→paint 复用；**窗口化**：仅带内块被真正 shape，
     /// 带外块用 `BlockMeta` 估算高度占位，避免大文档整篇每帧 shape 卡死）。
     pub frame: RefCell<Option<Rc<crate::element::Frame>>>,
@@ -260,6 +476,16 @@ pub struct WyRenderModel {
     /// （换行/围栏/表格等改了块数或块序）才整篇重建。`set_theme`/`set_font_size` 把代置
     /// 失效位强制重算。
     pub block_layout: RefCell<Option<(u64, Rc<RefCell<crate::element::BlockLayout>>)>>,
+    /// 按「宽度族」保留的近期基础布局（`(family_key, struct_ver, content_gen, layout)`）：
+    /// 同一布局趟会以多档真实宽度交替建帧（阅读栏 800 与面板 806.4），单槽旧布局
+    /// 在结构编辑后会被先建宽度覆写成「已含本次编辑」的版本，后建宽度再拿它配上
+    /// 同一次编辑元数据时三段式尾部对齐失效 → 退化为全篇重估（64 万块 debug ~数秒）。
+    /// 按宽度族保留编辑前布局，使各宽度都能走 O(编辑邻域) 增量 Pass1；容量有界 4。
+    pub block_layout_cache:
+        RefCell<Vec<(u64, u64, u64, Rc<RefCell<crate::element::BlockLayout>>)>>,
+    /// （仅测试/探针）`pass1_base_layout` 调用次数与回退分支重估块数累计。
+    pub pass1_calls: Cell<u64>,
+    pub pass1_fallback_blocks: Cell<u64>,
     /// 首帧基础布局**预建输入槽**（Step4-①）：`install_open` 存 `WyOpenResult.prebuild`，
     /// 首个 `build_frame`（`rebuilt` 分支）经 `frame::pass1_from_prebuild` **一次性**
     /// 用真实主题/宽度物化成 `BlockLayout` 后清空——首帧不再全量 doc 估高。任何编辑
@@ -407,19 +633,156 @@ pub struct WyRenderModel {
     /// 撞过 `config::limits::MATH_LINE_MAP_CAP` 的**一次性告警节流**（换源 clear 时复位，
     /// 避免超限后每个新源都刷一条 stderr；只提示一次让超限可见）。
     pub math_line_map_warned: Cell<bool>,
+    /// 块内容指纹缓存（内容代键；见 [`BlockContentIdCache`]）。
+    pub block_content_ids: RefCell<BlockContentIdCache>,
+    /// 表格单元格 `ShapedLine` 缓存（见 [`TableCellShapeCache`]）。
+    pub table_cell_cache: RefCell<TableCellShapeCache>,
+    /// （仅测试用宿主计数器）表格单元格实际 `shape_line` 调用次数。
+    pub table_cell_shapes: Cell<u64>,
+    /// （仅测试用宿主计数器）表格单元格排版缓存命中次数。
+    pub table_cell_cache_hits: Cell<u64>,
+    /// （仅测试用宿主计数器）块内容指纹缓存命中次数。
+    pub content_id_cache_hits: Cell<u64>,
+    /// （仅测试用宿主计数器）块内容指纹缓存未命中（含内容代失效）次数。
+    pub content_id_cache_misses: Cell<u64>,
+    /// 数学卡片 Unicode 回退排版缓存（跨帧复用，避免每帧重排/二次 shape）。
+    pub math_fallback_cache: RefCell<MathFallbackCache>,
+    /// （仅测试用宿主计数器）数学回退排版实际重建次数。
+    pub math_fallback_builds: Cell<u64>,
+    /// mermaid 解析/布局/卡高缓存（同一 source 一次 parse，布局按 epoch/宽度/zoom 缓存）。
+    pub mermaid_cache: RefCell<MermaidCache>,
+    /// （仅测试/诊断计数器）mermaid 解析缓存命中/未命中。
+    pub mermaid_parsed_hits: Cell<u64>,
+    pub mermaid_parsed_misses: Cell<u64>,
+    /// （仅测试/诊断计数器）mermaid 布局缓存命中/未命中。
+    pub mermaid_layout_hits: Cell<u64>,
+    pub mermaid_layout_misses: Cell<u64>,
 }
 
 impl WyRenderModel {
+    /// 当前渲染/布局缓存视觉输入代次的显式快照（所有键生成器的唯一来源）。
+    pub fn render_epoch(&self) -> RenderEpoch {
+        RenderEpoch {
+            content_gen: self.content_gen.get(),
+            struct_ver: self.struct_ver.get(),
+            regions_ver: self.regions_ver.get(),
+            regions_shift_ver: self.regions_shift_ver.get(),
+            fold_ver: self.fold_ver.get(),
+            math_gen: self.math_gen.get(),
+            theme_gen: self.theme_gen.get(),
+            math_source_ver: self.math_source_ver.get(),
+            mermaid_zoom_gen: self.mermaid_zoom_gen.get(),
+            images_gen: self.images_gen.get(),
+            glyph_gen: self.glyph_gen.get(),
+        }
+    }
+
+    /// 推进字形代次并清空表格单元格/数学回退排版缓存（字形可能失效入口统一调用：
+    /// 主题/字号变化、notdef 重试、回退校验冷却、换源/换基准目录等）。
+    /// 只失效字形相关缓存（Table/MathFallback），不清行整形/布局计划（未受影响不误清）。
+    pub fn invalidate_glyph_caches(&self) {
+        self.glyph_gen
+            .set(self.glyph_gen.get().wrapping_add(1));
+        self.table_cell_cache.borrow_mut().clear();
+        self.math_fallback_cache.borrow_mut().clear();
+    }
+
+    /// 全量失效行整形/notdef 重试与字形缓存（主题/字号/换源/内存图片/基准目录变更）。
+    pub fn invalidate_shaping_caches(&self) {
+        self.shape_rows.borrow_mut().clear();
+        self.notdef_retry.borrow_mut().clear();
+        self.mermaid_cache.borrow_mut().clear();
+        self.invalidate_glyph_caches();
+    }
+
+    /// 主题/字号变化事务：推进 `theme_gen`、清 `fold_plan`。
+    /// （基础布局/帧/行整形/字形缓存的清理由调用方随后 `invalidate_shaping_caches`
+    /// 统一执行一次；此处不再重复清字形缓存，避免 `glyph_gen` 双增。）
+    pub fn invalidate_theme(&self) {
+        self.theme_gen
+            .set(self.theme_gen.get().wrapping_add(1));
+        *self.fold_plan.borrow_mut() = None;
+    }
+
+    /// 内容编辑事务：推进 `content_gen`（块内容指纹缓存按代惰性失效）。
+    pub fn invalidate_content(&self) -> u64 {
+        let g = self.content_gen.get().wrapping_add(1);
+        self.content_gen.set(g);
+        g
+    }
+
+    /// 结构编辑事务：推进 `struct_ver`（基础布局代换）。
+    pub fn invalidate_struct(&self) -> u64 {
+        let g = self.struct_ver.get().wrapping_add(1);
+        self.struct_ver.set(g);
+        g
+    }
+
+    /// 区域结构变更事务：推进 `regions_ver`（derived/fold_plan/fp_sets 失效）。
+    pub fn invalidate_regions(&self) -> u64 {
+        let g = self.regions_ver.get().wrapping_add(1);
+        self.regions_ver.set(g);
+        g
+    }
+
+    /// 区域行号平移事务：推进 `regions_shift_ver`（只失效 `fp_sets`）。
+    pub fn invalidate_regions_shift(&self) -> u64 {
+        let g = self.regions_shift_ver.get().wrapping_add(1);
+        self.regions_shift_ver.set(g);
+        g
+    }
+
+    /// 折叠态变更事务：推进 `fold_ver`（`fold_plan`/`fp_sets` 失效）。
+    pub fn invalidate_fold(&self) -> u64 {
+        let g = self.fold_ver.get().wrapping_add(1);
+        self.fold_ver.set(g);
+        g
+    }
+
+    /// 数学排版就绪事务：推进 `math_gen`（帧缓存 + fold_plan 键；不进基础布局代）。
+    pub fn invalidate_math_ready(&self) -> u64 {
+        let g = self.math_gen.get().wrapping_add(1);
+        self.math_gen.set(g);
+        g
+    }
+
+    /// 数学块 source 变更事务：推进 `math_source_ver`（只失效 fold_plan 键/marker_key）。
+    pub fn invalidate_math_source(&self) -> u64 {
+        let g = self.math_source_ver.get().wrapping_add(1);
+        self.math_source_ver.set(g);
+        g
+    }
+
+    /// mermaid 逐块缩放事务：推进 `mermaid_zoom_gen`（帧 + 基础布局代 + 整形键 + mermaid 布局）。
+    pub fn invalidate_mermaid_zoom(&self) -> u64 {
+        let g = self.mermaid_zoom_gen.get().wrapping_add(1);
+        self.mermaid_zoom_gen.set(g);
+        g
+    }
+
+    /// 图片尺寸/宽度变更事务：推进 `images_gen`（帧缓存；不进基础布局代，高由稀疏覆写）。
+    pub fn invalidate_images(&self) -> u64 {
+        let g = self.images_gen.get().wrapping_add(1);
+        self.images_gen.set(g);
+        g
+    }
+
     /// 全新建一份渲染模型（宿主 `WyEditor::new` 调用；字段初值与迁移前逐字一致）。
     pub fn new(theme: WyTheme) -> Self {
         Self {
             theme,
+            theme_gen: Cell::new(0),
+            glyph_gen: Cell::new(0),
+            math_source_ver: Cell::new(0),
             frame: RefCell::new(None),
             frame_cache: RefCell::new(Vec::new()),
             content_gen: Cell::new(0),
             shape_band: Cell::new(None),
             prewarm: RefCell::new(Prewarm::default()),
             block_layout: RefCell::new(None),
+            block_layout_cache: RefCell::new(Vec::new()),
+            pass1_calls: Cell::new(0),
+            pass1_fallback_blocks: Cell::new(0),
             prebuild_slot: RefCell::new(None),
             struct_ver: Cell::new(0),
             struct_dirty_line: Cell::new(0),
@@ -461,6 +824,96 @@ impl WyRenderModel {
             marker_hl_seq: Cell::new(0),
             math_line_map: RefCell::new(HashMap::new()),
             math_line_map_warned: Cell::new(false),
+            block_content_ids: RefCell::new((u64::MAX, rustc_hash::FxHashMap::default())),
+            table_cell_cache: RefCell::new(TableCellShapeCache::new(
+                TABLE_CELL_SHAPE_CACHE_CAP,
+            )),
+            table_cell_shapes: Cell::new(0),
+            table_cell_cache_hits: Cell::new(0),
+            content_id_cache_hits: Cell::new(0),
+            content_id_cache_misses: Cell::new(0),
+            math_fallback_cache: RefCell::new(MathFallbackCache::new(
+                MATH_FALLBACK_CACHE_CAP,
+            )),
+            math_fallback_builds: Cell::new(0),
+            mermaid_cache: RefCell::new(MermaidCache::default()),
+            mermaid_parsed_hits: Cell::new(0),
+            mermaid_parsed_misses: Cell::new(0),
+            mermaid_layout_hits: Cell::new(0),
+            mermaid_layout_misses: Cell::new(0),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fb_key(latex: &str, color_bits: [u32; 4], generation: u64) -> MathFallbackKey {
+        MathFallbackKey {
+            latex: latex.to_string().into(),
+            font: gpui::Font::default(),
+            font_size_bits: 16.0f32.to_bits(),
+            color_bits,
+            generation,
+        }
+    }
+
+    fn fb_layout(max_line_w: f32) -> Rc<MathFallbackLayout> {
+        Rc::new(MathFallbackLayout {
+            lines: Vec::new(),
+            n: 0,
+            max_line_w,
+        })
+    }
+
+    #[test]
+    fn math_fallback_cache_get_by_matches_without_alloc_and_evicts_fifo() {
+        let mut cache = MathFallbackCache::new(2);
+        let c1 = [1u32, 2, 3, 4];
+        cache.put(fb_key("x^2", c1, 0), fb_layout(42.0));
+        cache.put(fb_key("y", c1, 0), fb_layout(7.0));
+        let got = cache
+            .get_by("x^2", &gpui::Font::default(), 16.0f32.to_bits(), c1, 0)
+            .expect("借用键命中");
+        assert_eq!(got.max_line_w, 42.0);
+        assert!(
+            cache
+                .get_by("x^2", &gpui::Font::default(), 16.0f32.to_bits(), [9; 4], 0)
+                .is_none(),
+            "颜色位型不同不得误命中"
+        );
+        assert!(
+            cache
+                .get_by("x^2", &gpui::Font::default(), 16.0f32.to_bits(), c1, 1)
+                .is_none(),
+            "字形代次不同不得误命中"
+        );
+        // 更新既有键不触发淘汰。
+        cache.put(fb_key("x^2", c1, 0), fb_layout(43.0));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(
+            cache
+                .get_by("y", &gpui::Font::default(), 16.0f32.to_bits(), c1, 0)
+                .unwrap()
+                .max_line_w,
+            7.0
+        );
+        // 超容量 FIFO：最旧的 `x^2` 被淘汰。
+        cache.put(fb_key("z", c1, 0), fb_layout(1.0));
+        assert_eq!(cache.len(), 2);
+        assert!(
+            cache
+                .get_by("x^2", &gpui::Font::default(), 16.0f32.to_bits(), c1, 0)
+                .is_none(),
+            "FIFO 应淘汰最旧项"
+        );
+        assert_eq!(
+            cache
+                .get_by("z", &gpui::Font::default(), 16.0f32.to_bits(), c1, 0)
+                .unwrap()
+                .max_line_w,
+            1.0
+        );
     }
 }

@@ -780,7 +780,9 @@ impl Doc {
     /// 第 `ix` 源行的 `(字符数, 是否全 ASCII)`——窗口化 shaping 的块高估算用：
     /// 只读字节切片数 chars，不物化 `Row`、不 shape，O(行长)。
     pub fn line_chars_ascii(&self, ix: usize) -> (usize, bool) {
-        let s = self.line_starts.get(ix).unwrap_or(0);
+        let Some(s) = self.line_starts.get(ix) else {
+            return (0, false);
+        };
         let e = self
             .line_starts
             .get(ix + 1)
@@ -808,21 +810,21 @@ impl Doc {
                 (n, ascii)
             }
             DocSrc::Rope(r) => {
-                // rope 单切出 `RopeSlice`（不复制）+ 逐字符数——与 Str 分支同语义。
-                // 避免每块 `slice().to_string()` 的堆分配：Pass1 逐块 `line_chars_ascii`
-                // 时 Rope 每次切串分配（debug 6 万块 ~190ms）vs `RopeSlice::chars`
-                // 零分配遍历（chunk 迭代）；`\r/\n` 处理同 Str 分支。
+                // rope 单切出 `RopeSlice`（不复制）+ 逐字符数——与 Str 分支同语义：
+                // 只剥行尾 `\n`/`\r`，行内 `\r` 按普通字符计数（旧实现跳过全部 `\r`
+                // 导致含行内 `\r` 的行与 Str 分支口径不一致）。
                 let mut ascii = true;
                 let mut n = 0usize;
                 let e = e.min(r.len());
-                if e > s {
-                    for c in r.slice(s..e).chars() {
-                        if c == '\n' {
-                            break;
-                        }
-                        if c == '\r' {
-                            continue;
-                        }
+                let mut e2 = e;
+                if e2 > s && r.get_byte(e2 - 1) == Some(b'\n') {
+                    e2 -= 1;
+                }
+                if e2 > s && r.get_byte(e2 - 1) == Some(b'\r') {
+                    e2 -= 1;
+                }
+                if e2 > s {
+                    for c in r.slice(s..e2).chars() {
                         if c.len_utf8() > 1 {
                             ascii = false;
                         }
@@ -864,7 +866,9 @@ impl Doc {
 
     /// 第 `ix` 行的源码文本（仅该行切片，O(行长)）。
     pub fn line_str(&self, ix: usize) -> String {
-        let s = self.line_starts.get(ix).unwrap_or(0);
+        let Some(s) = self.line_starts.get(ix) else {
+            return String::new();
+        };
         let e = self
             .line_starts
             .get(ix + 1)
@@ -1048,8 +1052,10 @@ pub(crate) fn assemble_docrow<V: DocLineView>(
     let byte_map = match r.kind {
         RowKind::Paragraph | RowKind::Heading(_) | RowKind::Bullet | RowKind::Quote => {
             let line = view.line_str(r.src_line);
-            // 引号区内结构行（Bullet/Heading 等）：正文从 `quoted` 前缀偏移开始，
-            // `text_segment` 无法直接识别 `> `，先剥前缀再按段偏移 + 回加前缀。
+            // 引号区内结构行（Bullet/Heading 等）：正文从 `quoted` 前缀偏移开始；
+            // 纯 Quote 行（含嵌套 `> >`）的 quoted 为 None，由 `text_segment` 自身
+            // 镜像引述前缀剥离。`text_segment` 同时负责 EPUB 对齐指令剥离，保证与
+            // `parse_to_rows` 同一段派生。
             let prefix = r
                 .quoted
                 .as_ref()
@@ -1058,9 +1064,19 @@ pub(crate) fn assemble_docrow<V: DocLineView>(
                 .unwrap_or(0);
             parse::text_segment(&line[prefix.min(line.len())..], r.kind)
                 .map(|(off, seg)| {
-                    parse::inline_style_mapped(seg)
-                        .2
-                        .into_iter()
+                    let (raw, runs, map) = parse::inline_style_mapped(seg);
+                    // 与 parse_to_rows 同一套脚注删字符语义：映射表也按 note marker
+                    // 裁剪，保证 byte_map.len() == r.text.len()+1 且回源正确。
+                    let (text, _runs, map, _notes, _defs) =
+                        parse::extract_notes_mapped(raw, runs, &map);
+                    debug_assert_eq!(
+                        text.as_ref(),
+                        r.text.as_ref(),
+                        "DocRow 文本与 parse_to_rows 派生不一致: {:?} vs {:?}",
+                        text,
+                        r.text
+                    );
+                    map.into_iter()
                         .map(|b| prefix + off + b)
                         .collect()
                 })
@@ -1069,20 +1085,28 @@ pub(crate) fn assemble_docrow<V: DocLineView>(
         RowKind::Code => code_byte_map(view, r.src_line, &code_lines, r.quoted.as_deref()),
         RowKind::Image => {
             // 独立图片行 `![alt](src)`：alt 文本与源字节 1:1 连续（`!`/`[`
-            // 各占 1 字节，alt 自字节 2 起；末项哨兵 = 闭合 `]` 前 = 2+alt.len()）。
+            // 各占 1 字节，alt 自其正文起点 +2 起；末项哨兵 = 闭合 `]` 前）。
             // 引号内图片行：另加 `quoted` 前缀偏移（评审 NIT-D，2026-11-13）。
             // H2（2026-11-17）：顶层行无 `offs` 记录，行首前导空白会漏进字节区间 →
-            // byte_map 从 `prefix+lead+2` 起步（`lead` = 源行前导空白字节数），与 WYSIWYG
-            // 编辑侧 `edit.rs:image_alt_segment` 的 `lead+2` 口径对齐；否则光标/命中经
-            // byte_map 错位、输入/删除落进 `![` 标记。引号行首字符 `>` 非空白，
-            // `trim_start` 不剥它 → `lead=0`，其内容起点偏移已含在 `prefix`（quoted
-            // 前缀）内，不重复计入。
-            let prefix = r.quoted.as_ref().and_then(|q| q.first()).copied().unwrap_or(0);
-            let lead = {
-                let line = view.line_str(r.src_line);
-                line.len() - line.trim_start().len()
-            };
-            (0..=r.text.len()).map(|i| prefix + lead + 2 + i).collect()
+            // byte_map 从 `prefix+dir+lead+2` 起步（`lead` = 源行前导空白字节数），与
+            // WYSIWYG 编辑侧 `edit.rs:image_alt_segment` 的 `lead+2` 口径对齐；否则
+            // 光标/命中经 byte_map 错位、输入/删除落进 `![` 标记。EPUB 对齐指令
+            // `%%ALIGN:X%%` 也会被剥掉（顶层及引号内），必须同样计入偏移（`dir`），
+            // 否则 `byte_map[0]` 落在指令/标记上而非 alt 起点。
+            let raw_line = view.line_str(r.src_line);
+            let prefix = r
+                .quoted
+                .as_ref()
+                .and_then(|q| q.first())
+                .copied()
+                .unwrap_or(0)
+                .min(raw_line.len());
+            let tail = &raw_line[prefix..];
+            let (_, after_dir) = parse::strip_align_directive(tail);
+            let dir = tail.len() - after_dir.len();
+            let lead = after_dir.len() - after_dir.trim_start().len();
+            let base = prefix + dir + lead + 2;
+            (0..=r.text.len()).map(|i| base + i).collect()
         }
         _ => Vec::new(),
     };
@@ -1163,6 +1187,7 @@ fn code_byte_map<V: DocLineView>(
     quoted: Option<&[usize]>,
 ) -> Vec<usize> {
     let block_start = view.line_start(src_line);
+    let line_count = view.line_count();
     let mut map = Vec::new();
     for (k, _line) in code_lines.iter().enumerate() {
         // 行与行之间的渲染 `\n`（首行前无分隔符）。
@@ -1172,14 +1197,20 @@ fn code_byte_map<V: DocLineView>(
         }
         let line_prefix = quoted.map(|q| q.get(k).copied().unwrap_or(0)).unwrap_or(0);
         let line_start = view.line_start(src_line + 1 + k);
-        for (i, _) in view.line_str(src_line + 1 + k).as_bytes().iter().enumerate() {
-            map.push(line_start.saturating_sub(block_start) + line_prefix + i);
+        let raw_line = view.line_str(src_line + 1 + k);
+        let content_start = line_prefix.min(raw_line.len());
+        // 只遍历剥掉 `>` 前缀后的内容切片（旧实现遍历整行又加 prefix，既多出
+        // 前缀字节又重复偏移）；内容字节 → 源字节。
+        for i in 0..raw_line.len().saturating_sub(content_start) {
+            map.push(line_start.saturating_sub(block_start) + content_start + i);
         }
     }
-    let close_ix = src_line + 1 + code_lines.len();
+    // 未闭合围栏：close_ix 可能越过最后一行（甚至等于/超过 line_count），
+    // 钳位后再取行首；仅当闭合行确实存在时才追加其 `>` 前缀偏移。
+    let close_ix = (src_line + 1 + code_lines.len()).min(line_count);
     let mut sentinel = view.line_start(close_ix).saturating_sub(block_start);
     // 引号代码块：闭合围栏行也带 `>` 前缀，哨兵指向其正文起点之后。
-    if quoted.is_some() {
+    if quoted.is_some() && close_ix < line_count {
         let close_line = view.line_str(close_ix);
         sentinel += parse::inline_style::blockquote_prefix(&close_line).unwrap_or(0);
     }
@@ -1617,5 +1648,237 @@ mod tests {
         // ③ 对合法边界入参，floor 为 no-op（既有语义不变）：与旧实现逐位一致。
         assert_eq!(doc.slice_str(4..7), "文");
         assert_eq!(doc.slice_str(7..9), " e");
+    }
+
+    /// assemble_docrow 的 byte_map 必须与 parse_to_rows 同管线：
+    /// 1) EPUB 对齐指令剥离；2) 脚注删除 `^`/`!`；3) 嵌套引用 `> >` 前缀。
+    /// 三者都要求 `byte_map.len() == text.len()+1` 且映射回源正确。
+    #[test]
+    fn docrow_byte_map_matches_align_notes_nested_quote_pipeline() {
+        // ① 对齐指令
+        let src = "%%ALIGN:RIGHT%%落款 **粗体**";
+        let doc = Doc::open(SharedString::from(src));
+        let rows = doc.rows_in_line_window(0, 1);
+        let r = &rows[0];
+        assert_eq!(r.kind, IrKind::Paragraph);
+        assert_eq!(r.text.as_ref(), "落款 粗体");
+        assert_eq!(r.align, Some(RowAlign::Right));
+        assert_eq!(r.byte_map.len(), r.text.len() + 1);
+        let rb = r.text.as_ref().find('粗').unwrap();
+        let sb = r.byte_map[rb];
+        assert_eq!(&src[sb..sb + 3], "粗", "对齐指令剥离后映射应跳过指令前缀");
+        assert_eq!(
+            *r.byte_map.last().unwrap(),
+            src.len(),
+            "哨兵应回源到行尾（本夹具无行尾符）"
+        );
+
+        // 引述内对齐指令（`> %%ALIGN:...%%# 标题`）
+        let src_q = "> %%ALIGN:CENTER%%# 引内标题";
+        let doc_q = Doc::open(SharedString::from(src_q));
+        let rows_q = doc_q.rows_in_line_window(0, 1);
+        let rq = &rows_q[0];
+        assert_eq!(rq.kind, IrKind::Heading(1));
+        assert_eq!(rq.text.as_ref(), "引内标题");
+        assert_eq!(rq.align, Some(RowAlign::Center));
+        assert_eq!(rq.byte_map.len(), rq.text.len() + 1);
+        let qb = rq.text.as_ref().find('引').unwrap();
+        let qs = rq.byte_map[qb];
+        assert_eq!(&src_q[qs..qs + 3], "引", "引述内对齐指令也应跳过");
+
+        // ①b 对齐图片 byte_map（顶层 + 引号内）：`%%ALIGN:X%%` 被剥掉后
+        // alt 起点仍须精确回源（byte_map[0] 指向 alt 首字节，而非指令/`![`）。
+        let src_img = "%%ALIGN:CENTER%%![alt](img.png)";
+        let doc_img = Doc::open(SharedString::from(src_img));
+        let rows_img = doc_img.rows_in_line_window(0, 1);
+        let ri = &rows_img[0];
+        assert_eq!(ri.kind, IrKind::Image);
+        assert_eq!(ri.text.as_ref(), "alt");
+        assert_eq!(ri.byte_map.len(), ri.text.len() + 1);
+        let alt_src = src_img.find("alt").unwrap();
+        assert_eq!(ri.byte_map[0], alt_src, "顶层对齐图片 byte_map[0] 应指向 alt 起点");
+        for (i, _) in ri.text.bytes().enumerate() {
+            assert_eq!(ri.byte_map[i], alt_src + i, "顶层对齐图片 alt 字节 {i} 回源");
+        }
+
+        let src_qimg = "> %%ALIGN:CENTER%%![alt](img.png)";
+        let doc_qimg = Doc::open(SharedString::from(src_qimg));
+        let rows_qimg = doc_qimg.rows_in_line_window(0, 1);
+        let rqi = &rows_qimg[0];
+        assert_eq!(rqi.kind, IrKind::Image);
+        assert_eq!(rqi.text.as_ref(), "alt");
+        assert_eq!(rqi.byte_map.len(), rqi.text.len() + 1);
+        let qalt_src = src_qimg.find("alt").unwrap();
+        assert_eq!(rqi.byte_map[0], qalt_src, "引号内对齐图片 byte_map[0] 应指向 alt 起点");
+        for (i, _) in rqi.text.bytes().enumerate() {
+            assert_eq!(rqi.byte_map[i], qalt_src + i, "引号内对齐图片 alt 字节 {i} 回源");
+        }
+
+        // ② 脚注删除 `^` / `!`
+        let src_n = "正文[^1]带注[!2]尾";
+        let doc_n = Doc::open(SharedString::from(src_n));
+        let rows_n = doc_n.rows_in_line_window(0, 1);
+        let rn = &rows_n[0];
+        assert_eq!(rn.text.as_ref(), "正文[1]带注[2]尾");
+        assert_eq!(rn.notes.len(), 1);
+        assert_eq!(rn.note_defs.len(), 1);
+        assert_eq!(rn.byte_map.len(), rn.text.len() + 1);
+        let rb = rn.text.as_ref().find('带').unwrap();
+        let sb = rn.byte_map[rb];
+        assert_eq!(&src_n[sb..sb + 3], "带", "marker 之后的文本回源应跳过删除的 ^/!");
+        let rb2 = rn.text.as_ref().find('尾').unwrap();
+        let sb2 = rn.byte_map[rb2];
+        assert_eq!(&src_n[sb2..sb2 + 3], "尾", "第二个 marker 之后同理跳过 !");
+        // 删除的 `^`/`!` 不应出现在任何渲染字节的映射中。
+        let line = src_n.as_bytes();
+        assert!(
+            rn.byte_map[..rn.text.len()]
+                .iter()
+                .all(|&b| line[b] != b'^' && line[b] != b'!'),
+            "被删除的 marker 字符不应再被映射到: {:?}",
+            rn.byte_map
+        );
+        assert_eq!(*rn.byte_map.last().unwrap(), src_n.len());
+
+        // ③ 嵌套引用 `> >` 与双空格残留 `>  >`
+        for (src_q, off) in [("> > 深层 **粗**", 4usize), (">  > 深层 **粗**", 5usize)] {
+            assert_eq!(&src_q[off..off + 3], "深");
+            let doc_q = Doc::open(SharedString::from(src_q));
+            let rows_q = doc_q.rows_in_line_window(0, 1);
+            let rq = &rows_q[0];
+            assert_eq!(rq.kind, IrKind::Quote);
+            assert_eq!(rq.text.as_ref(), "深层 粗");
+            assert_eq!(rq.byte_map.len(), rq.text.len() + 1);
+            let qb = rq.text.as_ref().find('深').unwrap();
+            assert_eq!(rq.byte_map[qb], off, "嵌套引用内容应映射到源行 {off} 字节");
+            let cb = rq.text.as_ref().find('粗').unwrap();
+            let cs = rq.byte_map[cb];
+            assert_eq!(&src_q[cs..cs + 3], "粗");
+            assert_eq!(*rq.byte_map.last().unwrap(), src_q.len());
+        }
+
+        // Str / Rope 两源 byte_map 逐值一致。
+        let src_r = "%%ALIGN:RIGHT%%落款[^1]**粗**\n> > 深层";
+        let sd = Doc::open(SharedString::from(src_r));
+        let rd = Doc::open_rope(Rope::from(src_r));
+        let sr = sd.rows_in_line_window(0, src_r.split('\n').count());
+        let rr = rd.rows_in_line_window(0, src_r.split('\n').count());
+        assert_eq!(sr.len(), rr.len());
+        for (a, b) in sr.iter().zip(rr.iter()) {
+            assert_eq!(a.byte_map, b.byte_map, "Str/Rope byte_map 应一致");
+            assert_eq!(a.text, b.text);
+        }
+    }
+
+    /// 引用内代码块：内容缩进保留、byte_map 只遍历剥 `>` 前缀后的内容切片、
+    /// 闭合围栏哨兵正确；未闭合围栏 close_ix 越界时钳位不 panic。
+    #[test]
+    fn quoted_code_byte_map_preserves_indent_and_clamps_unclosed() {
+        // 闭合围栏 + 引用内缩进代码
+        let src = "> ```rs\n>     let x = 1;\n> ```\n";
+        let doc = Doc::open(SharedString::from(src));
+        let rows = doc.rows_in_line_window(0, src.split('\n').count());
+        let code = rows
+            .iter()
+            .find(|r| r.kind == IrKind::Code)
+            .expect("应为引用内代码块");
+        let lines = match &code.payload {
+            DocPayload::Code { code_lines, .. } => code_lines,
+            _ => panic!("应为 Code payload"),
+        };
+        assert_eq!(lines.len(), 1);
+        assert_eq!(
+            lines[0].as_ref(),
+            "    let x = 1;",
+            "引用内代码行缩进必须保留（不得被 trim_start 剥掉）"
+        );
+        let content = "    let x = 1;";
+        let content_src_start = src.find(content).expect("源中应有缩进代码内容");
+        assert_eq!(
+            code.byte_map.len(),
+            content.len() + 1,
+            "byte_map 只应覆盖内容切片 + 哨兵（不含 `> ` 前缀字节）"
+        );
+        for (i, _) in content.bytes().enumerate() {
+            assert_eq!(
+                code.byte_map[i],
+                content_src_start + i,
+                "内容字节 {i} 应映射回源 {content_src_start}+{i}（无重复前缀偏移）"
+            );
+        }
+        // 闭合围栏行 `> ``` `：哨兵指向其正文起点（`>` 前缀之后）。
+        let close_line_start = src.rfind("> ```").unwrap();
+        let close_prefix = 2;
+        assert_eq!(
+            *code.byte_map.last().unwrap(),
+            close_line_start + close_prefix,
+            "闭合哨兵应指向闭合围栏正文起点"
+        );
+
+        // 未闭合围栏（引用内、无换行结尾）：close_ix 越界走钳位，哨兵到文末，不 panic。
+        let src_open = "> ```rs\n>   code";
+        let doc_open = Doc::open(SharedString::from(src_open));
+        let rows_open = doc_open.rows_in_line_window(0, src_open.split('\n').count());
+        let code_open = rows_open
+            .iter()
+            .find(|r| r.kind == IrKind::Code)
+            .expect("未闭合围栏仍应为 Code 块");
+        let lines_open = match &code_open.payload {
+            DocPayload::Code { code_lines, .. } => code_lines,
+            _ => panic!("应为 Code payload"),
+        };
+        assert_eq!(lines_open[0].as_ref(), "  code", "未闭合引用代码也保留缩进");
+        assert_eq!(code_open.byte_map.len(), "  code".len() + 1);
+        let start = src_open.find("  code").unwrap();
+        for i in 0.."  code".len() {
+            assert_eq!(code_open.byte_map[i], start + i);
+        }
+        assert_eq!(
+            *code_open.byte_map.last().unwrap(),
+            src_open.len(),
+            "未闭合围栏哨兵应钳到文末"
+        );
+
+        // 未闭合围栏（顶层、文末无换行）同样安全。
+        let src_plain = "```\n  open";
+        let doc_plain = Doc::open(SharedString::from(src_plain));
+        let rows_plain = doc_plain.rows_in_line_window(0, src_plain.split('\n').count());
+        let code_plain = rows_plain.iter().find(|r| r.kind == IrKind::Code).unwrap();
+        assert_eq!(code_plain.byte_map.len(), "  open".len() + 1);
+        assert_eq!(*code_plain.byte_map.last().unwrap(), src_plain.len());
+    }
+
+    /// Str/Rope 行内 `\r` 口径统一（只剥行尾 `\r\n`/`\n`，行内 `\r` 计为字符），
+    /// 且越界行号返回空串 / `(0,false)`（旧实现返回整篇）。
+    #[test]
+    fn line_str_and_chars_ascii_unify_inline_cr_and_oob() {
+        let src = "a\rb\n";
+        let docs = [
+            Doc::open(SharedString::from(src)),
+            Doc::open_rope(Rope::from(src)),
+        ];
+        for d in &docs {
+            assert_eq!(d.line_str(0), "a\rb", "行内 \\r 应保留");
+            assert_eq!(d.line_chars_ascii(0), (3, true), "行内 \\r 应按字符计数");
+            // 合法幻影尾行（行起始表内）仍为空行。
+            assert_eq!(d.line_str(1), "");
+            assert_eq!(d.line_chars_ascii(1), (0, true));
+            // 越界索引：空串 / (0,false)，不得返回整篇。
+            assert_eq!(d.line_str(2), "");
+            assert_eq!(d.line_str(usize::MAX), "");
+            assert_eq!(d.line_chars_ascii(2), (0, false));
+            assert_eq!(d.line_chars_ascii(usize::MAX), (0, false));
+        }
+        // 常规 CRLF 行尾仍完整剥掉（口径不回归）。
+        let src2 = "a\r\n b";
+        for d in [
+            Doc::open(SharedString::from(src2)),
+            Doc::open_rope(Rope::from(src2)),
+        ] {
+            assert_eq!(d.line_str(0), "a");
+            assert_eq!(d.line_chars_ascii(0), (1, true));
+            assert_eq!(d.line_str(1), " b");
+            assert_eq!(d.line_chars_ascii(1), (2, true));
+        }
     }
 }

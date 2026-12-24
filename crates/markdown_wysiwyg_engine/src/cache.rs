@@ -19,12 +19,139 @@ use crate::element;
 /// ⟹ 把 `mgen`/`images_gen` 放这里会让每个公式光栅完成/每 tick 图片拖拽都触发全 139k 块
 /// Pass1 重建（M3 A4 前 `images_gen` 曾在代里：拖拽每 tick 2-5ms/10 万块近全量估算）。
 /// 纯算术混淆（不做 SipHash：15.9 万块逐块键构造会吃掉 ~200ms）。
-pub fn height_epoch(struct_ver: u64, width_bits: u32, zgen: u64) -> u64 {
-    let a = struct_ver ^ (width_bits as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let b = (width_bits as u64).wrapping_mul(0x517C_C1B7_2722_0A95)
-        ^ zgen.wrapping_mul(0x243F_6A88_85A3_08D3);
-    let x = a ^ b.rotate_left(32);
-    x ^ x >> 33
+/// `theme_gen`（主题/字号代）：字号变化会改变所有行高/折行，必须进布局代；
+/// 主题切换（含字号/字体/色板）一并换代，避免旧字号的基础布局高度被复用。
+pub fn height_epoch(struct_ver: u64, width_bits: u32, zgen: u64, theme_gen: u64) -> u64 {
+    RenderEpoch {
+        struct_ver,
+        mermaid_zoom_gen: zgen,
+        theme_gen,
+        ..Default::default()
+    }
+    .height_epoch(width_bits)
+}
+
+/// 渲染/布局缓存的**视觉输入代次快照**（显式清单）：一切影响缓存的视觉输入代次都在
+/// 这里列出，各缓存键由本结构的方法统一生成，新增视觉输入时只改这里，避免漏拼进
+/// 某个键（`height_epoch`/`fold_plan`/`shape_key`/`fp_sets`/giant pin/mermaid 布局）。
+///
+/// **各键的显式失效矩阵**（保留既有稀疏增量能力——不是所有代次都进每个键）：
+/// - 基础布局代 `height_epoch/layout_key`：`struct_ver`、宽度、`mermaid_zoom_gen`、`theme_gen`；
+///   不含 `images_gen`/`math_gen`（图片/公式走稀疏覆写与 fold_plan delta）。
+/// - 折叠计划 `fold_plan_keys`：`layout_epoch` + `regions_ver`/`math_gen`/`fold_ver`/
+///   `math_source_ver`/`theme_gen`；`marker_key` 不含 `layout_epoch`（marker 身份与宽度无关）。
+/// - marker 集合 `fp_sets_key`：`regions_ver`、`regions_shift_ver`、`fold_ver`。
+/// - 行整形 `shape_key`：宽度、`mermaid_zoom_gen`（主题变化由 `invalidate_shaping_caches` 清表）。
+/// - 帧代数 `frame_gens`：`content_gen`、`images_gen`、`math_gen`、`mermaid_zoom_gen`。
+/// - 字形缓存代 `glyph_gen`：TableCellShapeKey / MathFallbackKey（`glyph_gen()`）。
+/// - mermaid 解析只依赖 source（缓存键 = source）；布局键含 `theme_gen`/`mermaid_zoom_gen`/
+///   宽度/实际 zoom/源内容 hash。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RenderEpoch {
+    pub content_gen: u64,
+    pub struct_ver: u64,
+    pub regions_ver: u64,
+    pub regions_shift_ver: u64,
+    pub fold_ver: u64,
+    pub math_gen: u64,
+    pub theme_gen: u64,
+    pub math_source_ver: u64,
+    pub mermaid_zoom_gen: u64,
+    pub images_gen: u64,
+    pub glyph_gen: u64,
+}
+
+impl RenderEpoch {
+    /// 显式清单（与字段一一对应；矩阵测试核对清单无遗漏）。
+    pub const FIELD_NAMES: &'static [&'static str] = &[
+        "content_gen",
+        "struct_ver",
+        "regions_ver",
+        "regions_shift_ver",
+        "fold_ver",
+        "math_gen",
+        "theme_gen",
+        "math_source_ver",
+        "mermaid_zoom_gen",
+        "images_gen",
+        "glyph_gen",
+    ];
+
+    /// 基础布局代（与前 `height_epoch` 公式逐位一致）。
+    pub fn height_epoch(&self, width_bits: u32) -> u64 {
+        let a = self.struct_ver ^ (width_bits as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let b = (width_bits as u64).wrapping_mul(0x517C_C1B7_2722_0A95)
+            ^ self.mermaid_zoom_gen.wrapping_mul(0x243F_6A88_85A3_08D3)
+            ^ self.theme_gen.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        let x = a ^ b.rotate_left(32);
+        x ^ x >> 33
+    }
+
+    /// 布局代别名（`height_epoch` 的统一命名入口）。
+    pub fn layout_key(&self, width_bits: u32) -> u64 {
+        self.height_epoch(width_bits)
+    }
+
+    /// 基础布局的**宽度族键**：与 [`Self::layout_key`] 同源但**不含 `struct_ver`**——
+    /// 结构编辑换代后仍能按同一宽度/主题/缩放族找到编辑前布局，供增量 Pass1 复用。
+    pub fn layout_family_key(&self, width_bits: u32) -> u64 {
+        let mut e = *self;
+        e.struct_ver = 0;
+        e.height_epoch(width_bits)
+    }
+
+    /// 行整形缓存键：宽度 + mermaid 缩放。
+    pub fn shape_key(&self, width_bits: u32) -> u64 {
+        (width_bits as u64) ^ self.mermaid_zoom_gen
+    }
+
+    /// `fold_plan` 缓存键 `(key, marker_key)`（公式与迁移前逐位一致）。
+    pub fn fold_plan_keys(&self, layout_epoch: u64) -> (u64, u64) {
+        let key = layout_epoch
+            ^ self.regions_ver.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.math_gen.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ self.fold_ver.wrapping_mul(0x517C_C1B7_2722_0A95)
+            ^ self.math_source_ver.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            ^ self.theme_gen.wrapping_mul(0xD6E8_FEB8_6659_FD93);
+        let marker_key = self.regions_ver.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.math_gen.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+            ^ self.fold_ver.wrapping_mul(0x517C_C1B7_2722_0A95)
+            ^ self.math_source_ver.wrapping_mul(0x2545_F491_4F6C_DD1D)
+            ^ self.theme_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        (key, marker_key)
+    }
+
+    /// `FoldPlanSets`（marker 集合）缓存键。
+    pub fn fp_sets_key(&self) -> u64 {
+        self.regions_ver.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ self.regions_shift_ver.wrapping_mul(0x296C_4EA9_6BE3_A5F1)
+            ^ self.fold_ver.wrapping_mul(0x517C_C1B7_2722_0A95)
+    }
+
+    /// 帧缓存代四元组（`Frame.rgen/igen/mgen/zgen`）。
+    pub fn frame_gens(&self) -> (u64, u64, u64, u64) {
+        (
+            self.content_gen,
+            self.images_gen,
+            self.math_gen,
+            self.mermaid_zoom_gen,
+        )
+    }
+
+    /// 字形排版缓存代（TableCell / MathFallback 键的 `generation`）。
+    pub fn glyph_generation(&self) -> u64 {
+        self.glyph_gen
+    }
+
+    /// mermaid 布局缓存键：源内容 hash + 主题代 + 宽度 + 实际缩放 + mermaid 缩放代。
+    pub fn mermaid_layout_key(&self, source_hash: u64, width_bits: u32, zoom_bits: u32) -> u64 {
+        let a = source_hash ^ (width_bits as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let b = (zoom_bits as u64).wrapping_mul(0x517C_C1B7_2722_0A95)
+            ^ self.theme_gen.wrapping_mul(0xD6E8_FEB8_6659_FD93)
+            ^ self.mermaid_zoom_gen.wrapping_mul(0x243F_6A88_85A3_08D3);
+        let x = a ^ b.rotate_left(32);
+        x ^ x >> 33
+    }
 }
 
 /// 与 element prepaint 同式的可视带量程（q=512）：缩放锚定偏移写回后据此推导新带，
@@ -440,5 +567,307 @@ impl NotdefRetry {
 pub fn notdef_debug(args: std::fmt::Arguments<'_>) {
     if std::env::var_os("WY_NOTDEF_DEBUG").is_some() {
         eprintln!("[WY-NOTDEF] {args}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::WyRenderModel;
+    use crate::theme::WyTheme;
+
+    fn test_theme() -> WyTheme {
+        use markdown::view::style::StyleParams;
+        let sp = StyleParams {
+            mono: "monospace".into(),
+            fg: gpui::Hsla::default(),
+            muted_fg: gpui::Hsla::default(),
+            code_bg: gpui::Hsla::default(),
+            code_inline_fg: gpui::Hsla::default(),
+            code_inline_bg: gpui::Hsla::default(),
+            divider: gpui::Hsla::default(),
+            accent: gpui::Hsla::default(),
+            link: gpui::Hsla::default(),
+            quote_bg: gpui::Hsla::default(),
+            table_head_bg: gpui::Hsla::default(),
+            mermaid_accents: [gpui::Hsla::default(); 6],
+            mermaid_border: gpui::Hsla::default(),
+            para_size: gpui::px(16.),
+            para_line: gpui::px(23.2),
+            code_size: gpui::px(14.),
+            code_line: gpui::px(20.8),
+            is_dark: false,
+        };
+        WyTheme::from_style(
+            &sp,
+            gpui::font(gpui::SharedString::from("monospace")),
+            gpui::px(16.),
+        )
+    }
+
+    fn dummy_row(src_line: usize) -> element::ShapedRow {
+        use std::rc::Rc;
+        element::ShapedRow {
+            src_line,
+            src_lines: src_line..src_line + 1,
+            wrapped: Rc::new(Vec::new()),
+            has_non_ascii: false,
+            sub_heights: vec![gpui::px(20.)],
+            byte_map: Rc::new(Vec::new()),
+            editable: false,
+            multi_offsets: Rc::new(Vec::new()),
+            code_ranges: Rc::new(Vec::new()),
+            lh: gpui::px(20.),
+            x_off: gpui::px(0.),
+            align_offsets: Rc::new(Vec::new()),
+            height: gpui::px(20.),
+            top: gpui::px(0.),
+            kind: markdown::ir::IrKind::Paragraph,
+            quoted: false,
+            table: None,
+            table_edit: None,
+            image: None,
+            mm: None,
+            extra: Rc::new(element::RowExtra::default()),
+        }
+    }
+
+    fn fb_layout(max_line_w: f32) -> std::rc::Rc<crate::model::MathFallbackLayout> {
+        std::rc::Rc::new(crate::model::MathFallbackLayout {
+            lines: Vec::new(),
+            n: 0,
+            max_line_w,
+        })
+    }
+
+    /// 统一键生成器的**显式失效矩阵**（纯键层面）：每个代次只进它应当影响的键，
+    /// 未受影响键保持不变（防新增视觉输入漏拼 / 误清）。
+    #[test]
+    fn render_epoch_key_matrix_matches_expected_invalidation() {
+        let base = RenderEpoch::default();
+        let width = 600.0f32.to_bits();
+        let e0_layout = base.height_epoch(width);
+        let e0_shape = base.shape_key(width);
+        let e0_fold = base.fold_plan_keys(e0_layout);
+        let e0_fp = base.fp_sets_key();
+        let e0_frame = base.frame_gens();
+        let e0_mer = base.mermaid_layout_key(1234, width, 1.0f32.to_bits());
+
+        // 逐字段单点变化，断言「受影响键变 / 未受影响键不变」。
+        let cases: [(&str, RenderEpoch); 11] = [
+            ("content_gen", RenderEpoch { content_gen: 1, ..base }),
+            ("struct_ver", RenderEpoch { struct_ver: 1, ..base }),
+            ("regions_ver", RenderEpoch { regions_ver: 1, ..base }),
+            ("regions_shift_ver", RenderEpoch { regions_shift_ver: 1, ..base }),
+            ("fold_ver", RenderEpoch { fold_ver: 1, ..base }),
+            ("math_gen", RenderEpoch { math_gen: 1, ..base }),
+            ("theme_gen", RenderEpoch { theme_gen: 1, ..base }),
+            ("math_source_ver", RenderEpoch { math_source_ver: 1, ..base }),
+            ("mermaid_zoom_gen", RenderEpoch { mermaid_zoom_gen: 1, ..base }),
+            ("images_gen", RenderEpoch { images_gen: 1, ..base }),
+            ("glyph_gen", RenderEpoch { glyph_gen: 1, ..base }),
+        ];
+        assert_eq!(RenderEpoch::FIELD_NAMES.len(), cases.len(), "清单与矩阵同步");
+        for (name, e) in cases {
+            assert_eq!(
+                name,
+                // 与 FIELD_NAMES 顺序一致核对（仅防清单漂移）
+                RenderEpoch::FIELD_NAMES[cases.iter().position(|(n, _)| *n == name).unwrap()],
+            );
+            let layout = e.height_epoch(width);
+            let shape = e.shape_key(width);
+            let fold = e.fold_plan_keys(layout);
+            let fp = e.fp_sets_key();
+            let frame = e.frame_gens();
+            let mer = e.mermaid_layout_key(1234, width, 1.0f32.to_bits());
+
+            let exp_layout = matches!(name, "struct_ver" | "theme_gen" | "mermaid_zoom_gen");
+            let exp_shape = matches!(name, "mermaid_zoom_gen");
+            let exp_fp = matches!(name, "regions_ver" | "regions_shift_ver" | "fold_ver");
+            let exp_fold_key = matches!(
+                name,
+                "regions_ver" | "fold_ver" | "math_gen" | "math_source_ver" | "theme_gen"
+                    | "struct_ver" | "mermaid_zoom_gen"
+            );
+            let exp_marker = matches!(
+                name,
+                "regions_ver" | "fold_ver" | "math_gen" | "math_source_ver" | "theme_gen"
+            );
+            let exp_frame = matches!(name, "content_gen" | "images_gen" | "math_gen" | "mermaid_zoom_gen");
+            let exp_mer = matches!(name, "theme_gen" | "mermaid_zoom_gen");
+
+            assert_eq!(layout != e0_layout, exp_layout, "{name}: layout_epoch 失效矩阵");
+            assert_eq!(shape != e0_shape, exp_shape, "{name}: shape_key 失效矩阵");
+            assert_eq!(fp != e0_fp, exp_fp, "{name}: fp_sets_key 失效矩阵");
+            assert_eq!(fold.0 != e0_fold.0, exp_fold_key, "{name}: fold_plan key 失效矩阵");
+            assert_eq!(fold.1 != e0_fold.1, exp_marker, "{name}: fold marker_key 失效矩阵");
+            assert_eq!(frame != e0_frame, exp_frame, "{name}: frame_gens 失效矩阵");
+            assert_eq!(mer != e0_mer, exp_mer, "{name}: mermaid_layout_key 失效矩阵");
+            assert_eq!(e.glyph_generation() != base.glyph_generation(), name == "glyph_gen");
+        }
+        // 宽度与源内容显式入各自键；不同宽度不误改 mermaid 解析（解析键仅源）。
+        assert_ne!(base.height_epoch(700.0f32.to_bits()), e0_layout);
+        assert_ne!(base.shape_key(700.0f32.to_bits()), e0_shape);
+        assert_ne!(
+            base.mermaid_layout_key(5678, width, 1.0f32.to_bits()),
+            e0_mer
+        );
+        assert_ne!(
+            base.mermaid_layout_key(1234, width, 2.0f32.to_bits()),
+            e0_mer
+        );
+    }
+
+    /// 模型事务入口矩阵：各 `invalidate_*` 只清应清缓存、只推进应推进代次；
+    /// glyph/notdef 重试不清行整形/布局；主题变化清 FoldPlan/TableCell/MathFallback；
+    /// 换源/全量失效清 RowShape/Mermaid 缓存。
+    #[test]
+    fn model_invalidation_transactions_matrix_preserves_unrelated_caches() {
+        use crate::cache::RowShapeCache;
+        let _ = std::any::type_name::<RowShapeCache>();
+        let rd = std::cell::RefCell::new(WyRenderModel::new(test_theme()));
+        let width = 600.0f32.to_bits();
+
+        // 填充代表缓存：RowShapeCache 一条、MathFallbackCache 一条、mermaid 解析/卡高一条。
+        {
+            let rdg = rd.borrow();
+            rdg.shape_rows.borrow_mut().put(42, 0, dummy_row(0));
+            rdg.math_fallback_cache.borrow_mut().put(
+                crate::model::MathFallbackKey {
+                    latex: "x".into(),
+                    font: gpui::Font::default(),
+                    font_size_bits: 16.0f32.to_bits(),
+                    color_bits: [0; 4],
+                    generation: 0,
+                },
+                fb_layout(10.),
+            );
+        }
+        let _ = crate::mermaid_cache::card_height(&rd, "graph TD\nA-->B");
+        assert_eq!(rd.borrow().shape_rows.borrow().len(), 1);
+        assert_eq!(rd.borrow().math_fallback_cache.borrow().len(), 1);
+        assert_eq!(rd.borrow().mermaid_cache.borrow().parsed_len(), 1);
+
+        // 1) glyph / notdef 重试：推进 glyph_gen + 清 TableCell/MathFallback；不清 RowShape/FoldPlan/Mermaid。
+        let g0 = rd.borrow().render_epoch();
+        rd.borrow().invalidate_glyph_caches();
+        let g1 = rd.borrow().render_epoch();
+        assert_eq!(g1.glyph_gen, g0.glyph_gen + 1);
+        assert_eq!(rd.borrow().math_fallback_cache.borrow().len(), 0, "glyph 换代清数学回退");
+        assert_eq!(rd.borrow().table_cell_cache.borrow().len(), 0, "glyph 换代清表格单元");
+        assert_eq!(rd.borrow().shape_rows.borrow().len(), 1, "glyph 换代不误清行整形");
+        assert_eq!(g1.height_epoch(width), g0.height_epoch(width), "glyph 换代不改布局代");
+        assert_eq!(g1.fold_plan_keys(g0.height_epoch(width)), g0.fold_plan_keys(g0.height_epoch(width)));
+        assert_eq!(rd.borrow().mermaid_cache.borrow().parsed_len(), 1, "glyph 换代不误清 mermaid");
+
+        // 2) 图片尺寸：只改帧代，不进基础布局代 / fold 键 / 整型键。
+        let i0 = rd.borrow().render_epoch();
+        rd.borrow().invalidate_images();
+        let i1 = rd.borrow().render_epoch();
+        assert_ne!(i1.frame_gens(), i0.frame_gens());
+        assert_eq!(i1.height_epoch(width), i0.height_epoch(width), "图片高走稀疏覆写不进布局代");
+        assert_eq!(i1.fold_plan_keys(i1.height_epoch(width)), i0.fold_plan_keys(i0.height_epoch(width)));
+        assert_eq!(i1.shape_key(width), i0.shape_key(width));
+        assert_eq!(rd.borrow().shape_rows.borrow().len(), 1);
+
+        // 3) 数学就绪 / source：只影响 fold_plan 键（与 source 同），不进布局代/fp_sets。
+        let m0 = rd.borrow().render_epoch();
+        rd.borrow().invalidate_math_ready();
+        let m1 = rd.borrow().render_epoch();
+        assert_ne!(m1.frame_gens(), m0.frame_gens());
+        assert_ne!(
+            m1.fold_plan_keys(m0.height_epoch(width)).0,
+            m0.fold_plan_keys(m0.height_epoch(width)).0
+        );
+        assert_eq!(m1.fp_sets_key(), m0.fp_sets_key(), "数学就绪不改 marker 集合");
+        assert_eq!(m1.height_epoch(width), m0.height_epoch(width));
+        let s0 = rd.borrow().render_epoch();
+        rd.borrow().invalidate_math_source();
+        let s1 = rd.borrow().render_epoch();
+        assert_ne!(
+            s1.fold_plan_keys(s0.height_epoch(width)).1,
+            s0.fold_plan_keys(s0.height_epoch(width)).1
+        );
+        assert_eq!(s1.fp_sets_key(), s0.fp_sets_key());
+        assert_eq!(s1.frame_gens(), s0.frame_gens(), "math_source 不进帧代");
+
+        // 4) 结构编辑 / 区域 / 折叠：各进各自键，不误清 RowShape。
+        let p0 = rd.borrow().render_epoch();
+        rd.borrow().invalidate_struct();
+        let p1 = rd.borrow().render_epoch();
+        assert_ne!(p1.height_epoch(width), p0.height_epoch(width), "结构编辑换布局代");
+        assert_eq!(p1.fp_sets_key(), p0.fp_sets_key());
+        assert_eq!(p1.fold_plan_keys(p1.height_epoch(width)).1, p0.fold_plan_keys(p0.height_epoch(width)).1, "结构编辑 marker_key 不变");
+        let r0 = rd.borrow().render_epoch();
+        rd.borrow().invalidate_regions();
+        let r1 = rd.borrow().render_epoch();
+        assert_ne!(r1.fp_sets_key(), r0.fp_sets_key());
+        assert_ne!(r1.fold_plan_keys(r0.height_epoch(width)).1, r0.fold_plan_keys(r0.height_epoch(width)).1);
+        assert_eq!(r1.height_epoch(width), r0.height_epoch(width));
+        let sh0 = rd.borrow().render_epoch();
+        rd.borrow().invalidate_regions_shift();
+        let sh1 = rd.borrow().render_epoch();
+        assert_ne!(sh1.fp_sets_key(), sh0.fp_sets_key());
+        assert_eq!(sh1.fold_plan_keys(sh0.height_epoch(width)), sh0.fold_plan_keys(sh0.height_epoch(width)));
+        let f0 = rd.borrow().render_epoch();
+        rd.borrow().invalidate_fold();
+        let f1 = rd.borrow().render_epoch();
+        assert_ne!(f1.fp_sets_key(), f0.fp_sets_key());
+        assert_ne!(f1.fold_plan_keys(f0.height_epoch(width)).1, f0.fold_plan_keys(f0.height_epoch(width)).1);
+        assert_eq!(rd.borrow().shape_rows.borrow().len(), 1, "区域/折叠/结构事务自身不清行整形");
+
+        // 5) mermaid zoom：布局代/整形键/fold 键/布局键变化；marker_key 不变；解析缓存保留。
+        let z0 = rd.borrow().render_epoch();
+        rd.borrow().invalidate_mermaid_zoom();
+        let z1 = rd.borrow().render_epoch();
+        assert_ne!(z1.height_epoch(width), z0.height_epoch(width));
+        assert_ne!(z1.shape_key(width), z0.shape_key(width));
+        assert_ne!(
+            z1.mermaid_layout_key(9, width, 1.0f32.to_bits()),
+            z0.mermaid_layout_key(9, width, 1.0f32.to_bits())
+        );
+        assert_ne!(z1.fold_plan_keys(z1.height_epoch(width)).0, z0.fold_plan_keys(z0.height_epoch(width)).0);
+        assert_eq!(z1.fold_plan_keys(z1.height_epoch(width)).1, z0.fold_plan_keys(z0.height_epoch(width)).1);
+        assert_eq!(rd.borrow().mermaid_cache.borrow().parsed_len(), 1, "缩放不重解析源");
+
+        // 6) 主题变化事务：theme_gen 推进、FoldPlan 清空、布局代与 fold 键变化（字形缓存
+        //    留给随后全量 invalidate_shaping_caches 统一清一次）；全量失效清 RowShape +
+        //    Mermaid + MathFallback 且 glyph_gen 只推进一次（不得双增）。
+        *rd.borrow().fp_sets.borrow_mut() = None;
+        rd.borrow().math_fallback_cache.borrow_mut().put(
+            crate::model::MathFallbackKey {
+                latex: "theme-probe".into(),
+                font: gpui::Font::default(),
+                font_size_bits: 16.0f32.to_bits(),
+                color_bits: [0; 4],
+                generation: 0,
+            },
+            fb_layout(10.),
+        );
+        let t0 = rd.borrow().render_epoch();
+        rd.borrow().invalidate_theme();
+        let t1 = rd.borrow().render_epoch();
+        assert_eq!(t1.theme_gen, t0.theme_gen + 1);
+        assert_eq!(t1.glyph_gen, t0.glyph_gen, "主题事务自身不推进字形代（由全量塑形失效统一推进）");
+        assert_ne!(t1.height_epoch(width), t0.height_epoch(width));
+        assert_ne!(t1.fold_plan_keys(t1.height_epoch(width)).0, t0.fold_plan_keys(t0.height_epoch(width)).0);
+        assert_ne!(t1.fold_plan_keys(t1.height_epoch(width)).1, t0.fold_plan_keys(t0.height_epoch(width)).1);
+        assert_eq!(rd.borrow().math_fallback_cache.borrow().len(), 1, "主题事务自身不清字形缓存");
+        rd.borrow().invalidate_shaping_caches();
+        let t2 = rd.borrow().render_epoch();
+        assert_eq!(t2.glyph_gen, t0.glyph_gen + 1, "主题 + 全量塑形失效整对只推进字形代一次");
+        assert_eq!(rd.borrow().math_fallback_cache.borrow().len(), 0, "全量失效清数学回退缓存");
+        assert_eq!(rd.borrow().shape_rows.borrow().len(), 0, "主题/换源全量清行整形");
+        assert_eq!(rd.borrow().mermaid_cache.borrow().parsed_len(), 0, "全量失效清 mermaid 缓存");
+
+        // 7) 内容编辑：只推进 content_gen / 帧代，不清布局/行整形缓存（内容寻址自然 miss）。
+        rd.borrow().shape_rows.borrow_mut().put(43, 0, dummy_row(1));
+        let c0 = rd.borrow().render_epoch();
+        rd.borrow().invalidate_content();
+        let c1 = rd.borrow().render_epoch();
+        assert_eq!(c1.content_gen, c0.content_gen + 1);
+        assert_ne!(c1.frame_gens(), c0.frame_gens());
+        assert_eq!(c1.height_epoch(width), c0.height_epoch(width));
+        assert_eq!(rd.borrow().shape_rows.borrow().len(), 1);
     }
 }

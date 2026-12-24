@@ -46,6 +46,11 @@ pub const MD_WY_ASYNC_INSTALL_MIN_BYTES: usize = 512 * 1024;
 pub static LIVE_COMMIT_MD_WY_ASYNC: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
+/// 测试探针：`md_wy_feed_full_rope` 后台异步整篇装配的发起次数（单飞/合并回归用）。
+#[doc(hidden)]
+pub static MD_WY_FULL_ROPE_ASYNC_SPAWNS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// 选项卡默认文件名（用于保存对话框，shell `app/tabs.rs` 与 `app/file_ops.rs` 读）。
 pub fn tab_file_name(m: &AppModel, idx: usize) -> String {
     m.tabs
@@ -80,16 +85,19 @@ pub fn md_wy_preview(m: &AppModel) -> Option<Entity<WyEditor>> {
 }
 
 /// A4：当前激活选项卡的 Markdown TOC 数据源 + 跳转目标（侧边栏目录共用）：
-/// MD / EPUB 统一预览都走 WyEditor 只读宿主（条目 = 源码行，点击滚动统一组件）；
-/// 无 WyEditor（未开启预览 / 非预览文档）→ `None`。
+/// 按可见 Wy 面（`visible_wy_editor`）取——live2 可编辑 → live2；pending md_wy →
+/// md_wy；分屏/全屏/EPUB → md_wy；无可见 WyEditor（未开启预览 / 非预览文档）→ `None`。
 pub fn md_toc_source(
     m: &AppModel,
     cx: &App,
 ) -> Option<(markdown_wysiwyg::TocEntries, MdTocScroll)> {
     let active = m.active_tab;
     let tab = m.tabs.get(active)?;
-    let wy = tab.payload.md_wy.as_ref()?;
-    Some((wy.read(cx).toc_entries(), MdTocScroll::Unified(wy.clone())))
+    let visible = tab.visible_wy_editor(cx)?;
+    Some((
+        visible.entity.read(cx).toc_entries(),
+        MdTocScroll::Unified(visible.entity),
+    ))
 }
 
 /// EPUB 轻量视口分页读数 `(当前页, 总页数)`（1 基；状态栏页码，P4-1/P4-2）：
@@ -194,11 +202,19 @@ pub fn ensure_md_wy<H: 'static>(
     if idx >= model.borrow().tabs.len() {
         return;
     }
+    // 渐进读盘未到 EOF（loading_lock）：源码编辑区只是空/首块 prefix，禁止把 prefix
+    // 同步喂给右栏并标记 loaded（否则 EOF 对 txt 预览无补装路径会永久停在 prefix）。
+    // 仍作废陈旧在途并懒建空壳（UI 走既有「正在排版」占位），EOF 后由 reconcile 补全文。
+    let loading_locked = model
+        .borrow()
+        .tabs
+        .get(idx)
+        .is_some_and(|t| t.payload.loading_lock);
     // B3：喂源/就地换源前作废在途后台装配（防旧切回的装配把新喂内容覆盖回去）。
     md_wy_invalidate_async(model, idx, cx);
     // 懒创建引导块共用；MD 创建期无专属设置 → 空配置闭包。
     ensure_wy(model, idx, window, cx, |_ed, _cx| {});
-    if feed {
+    if feed && !loading_locked {
         // 同步喂源：源 = 编辑区规范文本（与预览宿主同口径）。
         let fs = model.borrow().font_size;
         let base_dir = model.borrow().tabs[idx]
@@ -212,12 +228,15 @@ pub fn ensure_md_wy<H: 'static>(
             let tab = &mut m.tabs[idx];
             tab.payload.editor.read(cx).value().to_string()
         };
-        if let Some(ed) = model.borrow().tabs[idx].payload.md_wy.clone() {
+        let md_wy = model.borrow().tabs[idx].payload.md_wy.clone();
+        if let Some(ed) = md_wy {
             ed.update(cx, |ed, _| {
                 ed.set_font_size(gpui::px(fs));
                 ed.set_base_dir(base_dir);
                 ed.set_source_text(&text);
             });
+            // md_wy 内容换源 → 侧边栏当前文件扫描缓存失效（下帧按可见面重扫）。
+            model.borrow_mut().search_scan = None;
         }
     }
     // 同步喂源可能直接把 md_wy 装成全文（无异步完成回调）：若该 tab 正处大 md
@@ -252,7 +271,8 @@ pub fn ensure_epub_wy<H: 'static>(
         .as_ref()
         .and_then(|p| p.parent())
         .map(|d| d.to_path_buf());
-    if let Some(ed) = model.borrow().tabs[idx].payload.md_wy.clone() {
+    let md_wy = model.borrow().tabs[idx].payload.md_wy.clone();
+    if let Some(ed) = md_wy {
         ed.update(cx, |ed, _| {
             ed.set_font_size(gpui::px(fs));
             ed.set_base_dir(base_dir);
@@ -261,6 +281,8 @@ pub fn ensure_epub_wy<H: 'static>(
             ed.set_notes(notes.clone());
             ed.set_source_text(text);
         });
+        // EPUB/只读预览换源 → 侧边栏当前文件扫描缓存失效。
+        model.borrow_mut().search_scan = None;
     }
 }
 
@@ -284,6 +306,50 @@ pub fn md_wy_invalidate_async<H: 'static>(
         // 收尾据此误判「提前整篇仍有效」而跳过全文安装 → 新预览永久停在首块 prefix。
         t.payload.md_wy_install.early = None;
         t.payload.md_wy_install.pending_full = None;
+        t.payload.md_wy_install.pending_full_rope = None;
+        // 同步改写/释放 md_wy（换源/预览关闭）：旧的 OFF→ON 滚动恢复锚一并作废（调用方
+        // 若需保留有意锚——如 toggle OFF 先 invalidate 再写回 `scroll_restore`——自行重设）。
+        t.payload.md_wy_install.scroll_restore = None;
+    }
+}
+
+/// 单飞合并收尾：在途整篇解析结束后，若仍有编辑期间合并下的最新快照，且当前没有
+/// 其它整篇装配在途（`pending_full` / `early Pending` / `wy.is_loading()`），只启动
+/// 一次该最新快照的 follow-up。按 `md_wy` 实体重新定位 tab（后台期间可能重排）。
+fn md_wy_launch_pending_followup<H: 'static>(
+    model: &Rc<RefCell<AppModel>>,
+    wy: &Entity<WyEditor>,
+    cx: &mut Context<H>,
+) {
+    if wy.read(cx).is_loading() {
+        return;
+    }
+    let target = {
+        let mut m = model.borrow_mut();
+        let Some(tab_idx) = m
+            .tabs
+            .iter()
+            .position(|t| t.payload.md_wy.as_ref() == Some(wy))
+        else {
+            return;
+        };
+        let tab = &mut m.tabs[tab_idx];
+        if tab.payload.md_wy_install.pending_full.is_some()
+            || matches!(
+                tab.payload.md_wy_install.early,
+                Some(MdWyEarly::Pending { .. })
+            )
+        {
+            return;
+        }
+        tab.payload
+            .md_wy_install
+            .pending_full_rope
+            .take()
+            .map(|rope| (tab_idx, rope))
+    };
+    if let Some((tab_idx, rope)) = target {
+        md_wy_feed_full_rope(model, tab_idx, rope, cx);
     }
 }
 
@@ -322,18 +388,27 @@ pub fn md_wy_feed_full<H: 'static>(
             w.install_open(markdown_wysiwyg::WyEditor::open_from_str(content));
             w.finish_install(seq);
         });
-        if let Some(t) = model.borrow_mut().tabs.get_mut(idx) {
-            t.payload.md_wy_install.pending_full = None; // Step3：同步装好即 == 编辑区 → 解除在途标记
+        {
+            let mut m = model.borrow_mut();
+            if let Some(t) = m.tabs.get_mut(idx) {
+                t.payload.md_wy_install.pending_full = None; // Step3：同步装好即 == 编辑区 → 解除在途标记
+                t.payload.md_wy_install.pending_full_rope = None;
+            }
+            m.search_scan = None; // md_wy 整篇换源 → 搜索缓存失效
         }
         crate::live::try_install_pending_live_from_md_wy(model, idx, cx);
         return;
     }
     // Step3：异步整篇在途、预览仍为旧内容（<新整篇）→ 置在途标记，增量桥打旧内容会
     // 错位，转为「作废 + 重喂」（见 shell `sync::on_editor_edited`）。
-    model.borrow_mut().tabs[idx]
-        .payload
-        .md_wy_install
-        .pending_full = Some((seq, 0));
+    {
+        let mut m = model.borrow_mut();
+        if let Some(tab) = m.tabs.get_mut(idx) {
+            tab.payload.md_wy_install.pending_full = Some((seq, 0));
+            // 新整篇（commit_live 对齐）取代旧待重喂快照，清掉旧 follow-up。
+            tab.payload.md_wy_install.pending_full_rope = None;
+        }
+    }
     LIVE_COMMIT_MD_WY_ASYNC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     md_wy_spawn_async_install(model, idx, wy, content, seq, cx);
 }
@@ -369,6 +444,7 @@ pub fn md_wy_align_after_ops<H: 'static>(
         for (r, t) in ops {
             wy.update(cx, |w, cx| w.preview_apply_edit(r.clone(), t.as_ref(), cx));
         }
+        model.borrow_mut().search_scan = None; // md_wy 增量重放 → 搜索缓存失效
         // 重放后 md_wy 长度必然 == content（同起点 + 确定性 op）；若因未知原因不等 →
         // 整篇喂源兜底（仅长度 O(1) 比对）。
         if wy.read(cx).len() != content.len() {
@@ -407,6 +483,7 @@ pub fn md_wy_align_after_diff<H: 'static>(
         for (r, t) in replaces.iter().rev() {
             wy.update(cx, |w, cx| w.preview_apply_edit(r.clone(), t, cx));
         }
+        model.borrow_mut().search_scan = None; // md_wy 增量 diff 重放 → 搜索缓存失效
     } else if !replaces.is_empty() || wy.read(cx).text().as_ref() != base {
         md_wy_feed_full(model, idx, content, cx);
     }
@@ -494,6 +571,8 @@ pub fn md_wy_spawn_early_install<H: 'static>(
             if !current {
                 // 代号已换代 / 实体已易主（换源、重喂、切走重建）→ 本结果作废；清掉
                 // 本代号的在途标记（不误标 Failed——新装配会接管）。
+                // 关键：只清属于本代号的 `pending_full`；若新整篇装配已挂新代号标记，
+                // 旧 early 晚到不得把它清掉（否则新任务悬空/增量桥错位）。
                 if let Some(t) = model2.borrow_mut().tabs.get_mut(idx)
                     && t.payload.md_wy_install.early.as_ref()
                         == Some(&MdWyEarly::Pending {
@@ -502,7 +581,9 @@ pub fn md_wy_spawn_early_install<H: 'static>(
                         })
                 {
                     t.payload.md_wy_install.early = None;
-                    t.payload.md_wy_install.pending_full = None;
+                    if t.payload.md_wy_install.pending_full.is_some_and(|(s, _)| s == seq) {
+                        t.payload.md_wy_install.pending_full = None;
+                    }
                 }
                 return;
             }
@@ -517,12 +598,17 @@ pub fn md_wy_spawn_early_install<H: 'static>(
                     let mut m = model2.borrow_mut();
                     let t = &mut m.tabs[idx];
                     t.payload.md_wy_install.early = None;
-                    t.payload.md_wy_install.pending_full = None;
+                    if t.payload.md_wy_install.pending_full.is_some_and(|(s, _)| s == seq) {
+                        t.payload.md_wy_install.pending_full = None;
+                    }
                     drop(m);
                     // 已编辑分支：`finish_install(seq)` 顺带置 `loaded=true` 属良性放宽——
                     // 早装 prefix 已把内容挂上（loaded 本已 true），此处只清「在途」；即
                     // 便无 prefix，后续 `feed_full_rope` 即时重喂会真正装上，不再重复置位。
                     wy.update(cx, |w, _| w.finish_install(seq));
+                    // 在途期间被合并的编辑快照：本任务因已编辑而作废，立即只启动一次最新快照
+                    // 的 follow-up（单飞：不并发第二个整篇解析）。
+                    md_wy_launch_pending_followup(&model2, &wy, cx);
                 }
                 Err(_) => {
                     // 读盘/解析失败：置 Failed，EOF 收尾回退走既有整篇装配兜底——*前提是
@@ -537,7 +623,9 @@ pub fn md_wy_spawn_early_install<H: 'static>(
                         let t = &mut m.tabs[idx];
                         // 仅当依旧命中本代号（期间无换代）才接管，否则交新装配。
                         t.payload.md_wy_install.early = Some(MdWyEarly::Failed);
-                        t.payload.md_wy_install.pending_full = None;
+                        if t.payload.md_wy_install.pending_full.is_some_and(|(s, _)| s == seq) {
+                            t.payload.md_wy_install.pending_full = None;
+                        }
                     }
                     // 失败信息收进 WyEditor（error 轴；随后重喂换代+清在途接管）。
                     wy.update(cx, |w, _| {
@@ -584,21 +672,29 @@ pub fn md_wy_install_full_swap<H: 'static>(
         let mut m = model.borrow_mut();
         if let Some(tab) = m.tabs.get_mut(idx) {
             tab.payload.md_wy_install.early = Some(MdWyEarly::Done);
-            tab.payload.md_wy_install.pending_full = None;
+            if tab.payload.md_wy_install.pending_full.is_some_and(|(s, _)| s == seq) {
+                tab.payload.md_wy_install.pending_full = None;
+            }
         }
+        m.search_scan = None; // md_wy 全文换装 → 搜索缓存失效
     }
     // 全文已装：若大 md 默认 live2 pending 且 EOF 已就绪 + 长度相等 → 触发最终安装。
     crate::live::try_install_pending_live_from_md_wy(model, idx, cx);
     // 无 pending / 非 live 场景（如 pending 已取消后 early 全文晚到）：若源码已不 loading
     // 且 md_wy 长度与当前源码失配（打开期间磁盘变化等）→ 以最新源码全文受守卫重喂。
     md_wy_reconcile_non_pending(model, idx, cx);
+    // 若全文换装期间仍有合并下的更新快照（且 reconcile 未直接重喂），补一次 follow-up。
+    md_wy_launch_pending_followup(model, wy, cx);
     cx.notify();
 }
 
-/// 无 pending / 非 live 场景的右栏长度对账兜底（EOF 收尾与 early 全文换入后调用）：
-/// 当源码已不在 loading、无 pending 且 `!live_edit`、md_wy 已 loaded 但与编辑区 rope
-/// 长度不一致时，清 early/pending_full 并以当前编辑区全文 Rope 重喂；pending 存在或
-/// live 激活时直接让路给现有安装/重喂链路，避免重复/循环。
+/// 无 pending / 非 live 场景的右栏长度/就绪对账兜底（EOF 收尾与 early 全文换入后调用）：
+/// 当源码已不在 loading、无 pending 且 `!live_edit`、`preview_on` 且存在 `md_wy` 时：
+/// - 任意文本 tab（Markdown / 纯文本）：`md_wy` 未 loaded（如 loading_lock 期间建的空壳）
+///   或已 loaded 但与编辑区 rope 长度不一致 → 清 early/pending_full 并以当前编辑区全文
+///   Rope 重喂（大内容走后台异步装配）；
+/// - `md_wy` 装配中 / pending 在途 / live 激活 / 只读阅读器 → 让路给现有安装/重喂链路，
+///   避免重复解析/循环。
 pub fn md_wy_reconcile_non_pending<H: 'static>(
     model: &Rc<RefCell<AppModel>>,
     idx: usize,
@@ -613,6 +709,8 @@ pub fn md_wy_reconcile_non_pending<H: 'static>(
             || tab.live_open_pending.is_some()
             || tab.live_edit
             || !tab.payload.preview_on
+            || tab.payload.reader.is_reader()
+            || tab.payload.readonly_preview
         {
             return;
         }
@@ -623,15 +721,22 @@ pub fn md_wy_reconcile_non_pending<H: 'static>(
             let w = wy.read(cx);
             (w.is_loaded(), w.is_loading(), w.len())
         };
-        if !loaded || loading {
+        if loading
+            || matches!(
+                tab.payload.md_wy_install.early,
+                Some(MdWyEarly::Pending { .. })
+            )
+            || tab.payload.md_wy_install.pending_full.is_some()
+        {
             return;
         }
         let source_len = tab.payload.editor.read(cx).rope().len();
-        if wy_len == source_len {
+        if loaded && wy_len == source_len {
             return;
         }
         tab.payload.md_wy_install.early = None;
         tab.payload.md_wy_install.pending_full = None;
+        tab.payload.md_wy_install.pending_full_rope = None;
         (true, tab.payload.editor.read(cx).rope().clone())
     };
     if need_feed {
@@ -720,6 +825,7 @@ pub fn md_wy_spawn_prefix_install<H: 'static>(
                 tab.payload.md_wy_install.pending_full = Some((full_seq, prefix_len));
                 cx.notify();
             }
+            m.search_scan = None; // md_wy prefix 首装 → 搜索缓存失效
         });
     })
     .detach();
@@ -745,27 +851,60 @@ pub fn md_wy_feed_full_rope<H: 'static>(
     else {
         return;
     };
+    // 单飞/合并（大 rope）：已有整篇解析在途（异步整篇装配 loading，或 early/prefix
+    // 整篇仍在途）时**不**再递增 seq / spawn 新任务，只记录最新待重喂快照；在途任务
+    // 结束回调再启动一次最新快照的 follow-up。小 rope 保留同步语义（即时装好）。
+    if rope.len() >= MD_WY_ASYNC_INSTALL_MIN_BYTES {
+        let in_flight = {
+            let m = model.borrow();
+            let Some(tab) = m.tabs.get(idx) else {
+                return;
+            };
+            tab.payload.md_wy_install.pending_full.is_some()
+                && (wy.read(cx).is_loading()
+                    || matches!(
+                        tab.payload.md_wy_install.early,
+                        Some(MdWyEarly::Pending { .. })
+                    ))
+        };
+        if in_flight {
+            if let Some(t) = model.borrow_mut().tabs.get_mut(idx) {
+                t.payload.md_wy_install.pending_full_rope = Some(rope);
+            }
+            return;
+        }
+    }
     let seq = wy.update(cx, |w, _| {
         let s = w.next_install_seq();
         w.begin_install(s);
         s
     });
     if rope.len() < MD_WY_ASYNC_INSTALL_MIN_BYTES {
-        // 同步小整篇：装好后预览 == 编辑区 → 解除在途标记。
+        // 同步小整篇：装好后预览 == 编辑区 → 解除在途标记（并清任何合并快照）。
         wy.update(cx, |w, _| {
             w.install_open(markdown_wysiwyg::WyEditor::open_from_rope(rope));
             w.finish_install(seq);
         });
-        if let Some(t) = model.borrow_mut().tabs.get_mut(idx) {
-            t.payload.md_wy_install.pending_full = None;
+        {
+            let mut m = model.borrow_mut();
+            if let Some(t) = m.tabs.get_mut(idx) {
+                t.payload.md_wy_install.pending_full = None;
+                t.payload.md_wy_install.pending_full_rope = None;
+            }
+            m.search_scan = None; // md_wy 整篇 Rope 换源 → 搜索缓存失效
         }
         crate::live::try_install_pending_live_from_md_wy(model, idx, cx);
         return;
     }
-    model.borrow_mut().tabs[idx]
-        .payload
-        .md_wy_install
-        .pending_full = Some((seq, 0));
+    {
+        let mut m = model.borrow_mut();
+        if let Some(t) = m.tabs.get_mut(idx) {
+            t.payload.md_wy_install.pending_full = Some((seq, 0));
+            // 新整篇任务取代旧待重喂快照（避免旧快照在完成后再触发一次多余 follow-up）。
+            t.payload.md_wy_install.pending_full_rope = None;
+        }
+    }
+    MD_WY_FULL_ROPE_ASYNC_SPAWNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     md_wy_spawn_async_install_rope(model, idx, wy, rope, seq, cx);
 }
 
@@ -816,22 +955,37 @@ fn md_wy_spawn_async_install<H: 'static>(
                     let mut m = model2.borrow_mut();
                     if let Some(tab) = m.tabs.get_mut(tab_idx) {
                         // Step3：异步整篇落地 → 预览已 == 目标，解除在途标记（增量桥恢复）。
-                        tab.payload.md_wy_install.pending_full = None;
+                        if tab.payload.md_wy_install.pending_full.is_some_and(|(s, _)| s == seq) {
+                            tab.payload.md_wy_install.pending_full = None;
+                        }
                     }
+                    m.search_scan = None; // md_wy 异步整篇（Str）装好 → 搜索缓存失效
                 }
                 crate::live::try_install_pending_live_from_md_wy(&model2, tab_idx, cx);
                 cx.notify();
-            } else if let Some(tab) = model2.borrow_mut().tabs.get_mut(tab_idx)
-                && tab
-                    .payload
-                    .md_wy_install
-                    .pending_full
-                    .as_ref()
-                    .is_some_and(|(s, _)| *s == seq)
-            {
+                md_wy_launch_pending_followup(&model2, &wy_install, cx);
+            } else {
                 // 守卫不通过（换代后结果被丢弃）：若 pending_full 仍挂本代号则清掉悬空
                 // 标记；已换新代号则保留新标记。
-                tab.payload.md_wy_install.pending_full = None;
+                let cleared = {
+                    let mut m = model2.borrow_mut();
+                    match m.tabs.get_mut(tab_idx) {
+                        Some(tab)
+                            if tab
+                                .payload
+                                .md_wy_install
+                                .pending_full
+                                .is_some_and(|(s, _)| s == seq) =>
+                        {
+                            tab.payload.md_wy_install.pending_full = None;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if cleared {
+                    md_wy_launch_pending_followup(&model2, &wy_install, cx);
+                }
             }
         });
     })
@@ -876,21 +1030,37 @@ fn md_wy_spawn_async_install_rope<H: 'static>(
                 {
                     let mut m = model2.borrow_mut();
                     if let Some(tab) = m.tabs.get_mut(tab_idx) {
-                        tab.payload.md_wy_install.pending_full = None;
+                        if tab.payload.md_wy_install.pending_full.is_some_and(|(s, _)| s == seq) {
+                            tab.payload.md_wy_install.pending_full = None;
+                        }
                     }
+                    m.search_scan = None; // md_wy 异步整篇（Rope）装好 → 搜索缓存失效
                 }
                 crate::live::try_install_pending_live_from_md_wy(&model2, tab_idx, cx);
                 cx.notify();
-            } else if let Some(tab) = model2.borrow_mut().tabs.get_mut(tab_idx)
-                && tab
-                    .payload
-                    .md_wy_install
-                    .pending_full
-                    .as_ref()
-                    .is_some_and(|(s, _)| *s == seq)
-            {
+                // 在途期间被合并的编辑快照：只启动一次最新快照的 follow-up。
+                md_wy_launch_pending_followup(&model2, &wy_install, cx);
+            } else {
                 // 守卫不通过（切走/关闭/换代）→ 若仍挂本代号则清空悬空标记；已换新代号保留。
-                tab.payload.md_wy_install.pending_full = None;
+                let cleared = {
+                    let mut m = model2.borrow_mut();
+                    match m.tabs.get_mut(tab_idx) {
+                        Some(tab)
+                            if tab
+                                .payload
+                                .md_wy_install
+                                .pending_full
+                                .is_some_and(|(s, _)| s == seq) =>
+                        {
+                            tab.payload.md_wy_install.pending_full = None;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if cleared {
+                    md_wy_launch_pending_followup(&model2, &wy_install, cx);
+                }
             }
         });
     })

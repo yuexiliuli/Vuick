@@ -22,3 +22,7 @@ include!("tests/panes.rs");
 include!("tests/about.rs");
 include!("tests/theme_hot.rs");
 include!("tests/theme_settings_ui.rs");
+include!("tests/batch2a.rs");
+include!("tests/batch2a2.rs");
+include!("tests/batch4d2.rs");
+include!("tests/batch4s.rs");

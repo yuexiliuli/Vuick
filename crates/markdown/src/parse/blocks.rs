@@ -8,8 +8,8 @@ use gpui::SharedString;
 
 use super::inline_style::blockquote_prefix;
 use super::rows::{
-    fence_len, inline_strip, is_rule, list_prefix, parse_image_line, strip_align_directive,
-    try_parse_table, RowKind,
+    fence_len, heading_hashes, inline_strip, is_rule, list_prefix, parse_image_line,
+    strip_align_directive, try_parse_table, RowKind,
 };
 
 /// 一个渲染行的**轻量元数据**（只存行号/类型/几个长度，不复制文本）。
@@ -582,8 +582,7 @@ pub(crate) fn classify_block(lines: &[&str], idx: usize, t: &str) -> BlockClass 
             hashes: 0,
         };
     }
-    let hashes = t.chars().take_while(|&c| c == '#').count() as u8;
-    if (1..=6).contains(&hashes) && t.len() > hashes as usize {
+    if let Some(hashes) = heading_hashes(t) {
         return BlockClass {
             kind: RowKind::Heading(hashes),
             consumed: 1,
@@ -623,21 +622,27 @@ pub(crate) fn quote_region_body<'a>(
     idx: usize,
 ) -> (Vec<&'a str>, usize) {
     let mut j = idx;
-    while j < lines.len()
-        && lines[j].trim_end_matches('\r').trim_start().starts_with('>')
-    {
+    while j < lines.len() {
+        let raw = lines[j].trim_end_matches('\r');
+        // 与全量/增量调用方一致：先剥对齐指令再判 `>`（否则 `%%ALIGN:LEFT%%> q`
+        // 顶层按剥离后的行进入引用分支，此处却收不到区域 → region_len=0 死循环）。
+        let (_, line) = strip_align_directive(raw);
+        if !line.trim_start().starts_with('>') {
+            break;
+        }
         j += 1;
     }
     let mut body: Vec<&str> = Vec::with_capacity(j - idx);
     for raw in &lines[idx..j] {
         let raw = raw.trim_end_matches('\r');
-        match blockquote_prefix(raw) {
+        let (_, line) = strip_align_directive(raw);
+        match blockquote_prefix(line) {
             Some(p) => {
-                let b = raw[p..].trim_start();
+                let b = line[p..].trim_start();
                 let (_, b) = strip_align_directive(b);
                 body.push(b);
             }
-            None => body.push(raw),
+            None => body.push(line),
         }
     }
     (body, j - idx)
