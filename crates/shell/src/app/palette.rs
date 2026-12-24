@@ -69,7 +69,7 @@ impl EditorApp {
         };
         // 守卫对齐 find 的判定：音乐整窗 / MediaReader / EPUB 只读预览。
         if self.model.borrow().music_mode {
-            self.goto_line_toast("当前选项卡不支持跳转行");
+            self.goto_line_toast("当前选项卡不支持跳转行", cx);
             cx.notify();
             return;
         }
@@ -83,11 +83,11 @@ impl EditorApp {
                 cx.notify();
             }
             shell_core::model::ActiveTextSurface::WyEditor(_) => {
-                self.goto_line_toast("当前 WYSIWYG 模式暂不支持跳转行");
+                self.goto_line_toast("当前 WYSIWYG 模式暂不支持跳转行", cx);
                 cx.notify();
             }
             shell_core::model::ActiveTextSurface::MediaReader => {
-                self.goto_line_toast("当前选项卡不支持跳转行");
+                self.goto_line_toast("当前选项卡不支持跳转行", cx);
                 cx.notify();
             }
             // 只读源码面：EPUB 初装（md_wy 未就绪）等只读预览保持旧提示；冻结/占位 no-op。
@@ -96,7 +96,7 @@ impl EditorApp {
                 frozen: false,
                 ..
             } if readonly_preview => {
-                self.goto_line_toast("当前选项卡不支持跳转行");
+                self.goto_line_toast("当前选项卡不支持跳转行", cx);
                 cx.notify();
             }
             _ => {}
@@ -104,7 +104,7 @@ impl EditorApp {
     }
 
     /// 非文本选项卡 Ctrl+G「不支持跳转行」提示（进入 toast，替换上一条同款提示，不堆积）。
-    fn goto_line_toast(&mut self, msg: &str) {
+    fn goto_line_toast(&mut self, msg: &str, cx: &mut Context<Self>) {
         // 先移除上一条（自持 key，只在跳转行路径使用）。
         let key = self.model.borrow_mut().goto_line_toast_key.take();
         if let Some(key) = key {
@@ -124,6 +124,7 @@ impl EditorApp {
                 .title("跳转到行")
                 .message(msg)
                 .with_type(NotificationKind::Error),
+            cx,
         );
     }
 
@@ -142,7 +143,7 @@ impl EditorApp {
         };
         // 守卫对齐 goto_line 的判定：音乐整窗 / MediaReader / EPUB 只读预览。
         if self.model.borrow().music_mode {
-            self.find_toast("当前选项卡不支持查找");
+            self.find_toast("当前选项卡不支持查找", cx);
             cx.notify();
             return;
         }
@@ -156,11 +157,11 @@ impl EditorApp {
                 cx.notify();
             }
             shell_core::model::ActiveTextSurface::WyEditor(_) => {
-                self.find_toast("当前 WYSIWYG 模式暂不支持查找");
+                self.find_toast("当前 WYSIWYG 模式暂不支持查找", cx);
                 cx.notify();
             }
             shell_core::model::ActiveTextSurface::MediaReader => {
-                self.find_toast("当前选项卡不支持查找");
+                self.find_toast("当前选项卡不支持查找", cx);
                 cx.notify();
             }
             // 只读源码面：EPUB 初装（md_wy 未就绪）等只读预览保持旧提示；冻结/占位 no-op。
@@ -169,7 +170,7 @@ impl EditorApp {
                 frozen: false,
                 ..
             } if readonly_preview => {
-                self.find_toast("当前选项卡不支持查找");
+                self.find_toast("当前选项卡不支持查找", cx);
                 cx.notify();
             }
             _ => {}
@@ -214,7 +215,7 @@ impl EditorApp {
     }
 
     /// Find「不支持查找」提示（进入 toast，替换上一条同款提示，不堆积）。
-    fn find_toast(&mut self, msg: &str) {
+    fn find_toast(&mut self, msg: &str, cx: &mut Context<Self>) {
         let key = self.model.borrow_mut().find_toast_key.take();
         if let Some(key) = key {
             self.remove_notification1::<FindToast>(key);
@@ -233,6 +234,7 @@ impl EditorApp {
                 .title("查找")
                 .message(msg)
                 .with_type(NotificationKind::Error),
+            cx,
         );
     }
 

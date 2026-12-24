@@ -71,7 +71,7 @@ impl EditorApp {
             shell_pdf::menu::add_bookmark_action(&mut m, pdf, cx)
         };
         if let Some((title, msg)) = toast {
-            self.pdf_toast(&title, msg);
+            self.pdf_toast(&title, msg, cx);
         }
     }
 
@@ -162,17 +162,18 @@ impl EditorApp {
     // 菜单：toast 宿主通知容器 + 右键菜单视图/挂载 + 动作薄适配
     // -----------------------------------------------------------------
 
-    /// 一条 PDF 操作结果提示（自托管 key：下次先移除上一条，不堆积）。
+    /// 一条 PDF 操作结果提示（固定 key：`push_notification` 按同 key 替换上一条，不堆积；
+    /// 自动消失由统一调度保证，替换竞态下旧 timer 不误删新 toast）。
     /// 通知标识类型 [`shell_pdf::PdfToast`]（域契约），容器/去重在宿主通知容器上落地。
-    pub(crate) fn pdf_toast(&mut self, title: &str, msg: String) {
+    pub(crate) fn pdf_toast(&mut self, title: &str, msg: String, cx: &mut Context<Self>) {
         let key = gpui::ElementId::from("pdf-toast");
-        self.remove_notification1::<shell_pdf::PdfToast>(key.clone());
         self.push_notification(
             ui::notification::Notification::new()
                 .id1::<shell_pdf::PdfToast>(key)
                 .title(title)
                 .message(msg)
                 .autohide(true),
+            cx,
         );
     }
 
@@ -456,7 +457,7 @@ impl EditorApp {
             shell_pdf::menu::notify_last_error(&mut m, pdf, cx)
         };
         if let Some(msg) = toast {
-            self.pdf_toast("PDF 操作失败", msg);
+            self.pdf_toast("PDF 操作失败", msg, cx);
         }
     }
 
@@ -470,7 +471,7 @@ impl EditorApp {
             // 打印成功复用本通道（消息以「已打印」开头）→ 标题按前缀区分，避免
             // 「已提取页面 / 已打印 N 页」矛盾文案。
             let title = if msg.starts_with("已打印") { "打印完成" } else { "已提取页面" };
-            self.pdf_toast(title, msg);
+            self.pdf_toast(title, msg, cx);
         }
     }
 
@@ -510,7 +511,7 @@ impl EditorApp {
                     })
                     .await;
                 // 剪贴板 Win32 调用回到 UI 线程（tray 契约：单 UI 线程 OpenClipboard/Write）。
-                let _ = cx.update_window_entity(&entity, |this, _window, _cx| {
+                let _ = cx.update_window_entity(&entity, |this, _window, cx| {
                     match pix {
                         Some(pix) => {
                             match tray::set_clipboard_image_bgra(&pix.bgra, pix.width, pix.height) {
@@ -518,15 +519,16 @@ impl EditorApp {
                                     this.pdf_toast(
                                         "已复制图片",
                                         format!("{} × {} 像素", pix.width, pix.height),
+                                        cx,
                                     );
                                 }
                                 Err(e) => {
-                                    this.pdf_toast("复制图片失败", e.to_string());
+                                    this.pdf_toast("复制图片失败", e.to_string(), cx);
                                 }
                             }
                         }
                         None => {
-                            this.pdf_toast("复制图片失败", "取图失败或文档已关闭".into());
+                            this.pdf_toast("复制图片失败", "取图失败或文档已关闭".into(), cx);
                         }
                     }
                 });

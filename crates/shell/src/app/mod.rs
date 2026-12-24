@@ -74,7 +74,7 @@ mod tab_drag;
 #[cfg(test)]
 mod tests;
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -203,6 +203,14 @@ pub fn main_window_initial_size(recorded: Option<(f32, f32)>) -> gpui::Size<gpui
     }
 }
 
+/// 一条自动消失通知的计时代次条目：`token` 在每次 `push_notification` 自增，
+/// 到期只移除 token 仍匹配的那条（替换/手动关闭后的旧 timer 不误删新通知）。
+pub(super) struct NotificationTimerEntry {
+    pub(super) id_type: TypeId,
+    pub(super) key: gpui::ElementId,
+    pub(super) token: u64,
+}
+
 pub struct EditorApp {
     /// 模型半状态统一容器：`tabs` / `active_tab` 等文件/会话/搜索/偏好模型态在
     /// `shell_core::AppModel`；UI 半状态（窗口 / 布局 / 聚焦 / 主题 glue / registry）
@@ -228,6 +236,11 @@ pub struct EditorApp {
     /// （`app.notifications.last().message_str()`，§8.6 外提清单）。
     #[doc(hidden)]
     pub notifications: Vec<ui::notification::Notification>,
+    /// 通知自动消失计时的单调代次（每次推入自增，作 timer 令牌）。
+    notification_autohide_seq: u64,
+    /// 在途自动消失通知的令牌表（与 `notifications` 同步维护；旧 timer 到点按
+    /// token 比对，替换竞态下不误删同 key 新通知）。
+    notification_timers: Vec<NotificationTimerEntry>,
     /// 「编辑区 ⇄ 预览分割条」面板状态（[`PanesState`]，纯值类型，在 shell_core）：
     /// `split_ratio` / `split_drag` / `pending_split_ratio` / `splitter_hovered` 四字段
     /// 收敛于此。以**普通字段**持有（非 `Rc<RefCell>`）：render / 拖拽事件路径多处直读。

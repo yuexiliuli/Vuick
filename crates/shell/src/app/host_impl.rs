@@ -272,8 +272,8 @@ impl shell_sidebar::FileTreePromptHost for EditorApp {
 // `tab_bar_menu` / `media_lock_menu` / `pdf_menu` 槽位）。域逻辑在 shell_pdf，
 // 宿主实现零业务逻辑。
 impl shell_pdf::PdfHost for EditorApp {
-    fn pdf_host_toast(&mut self, title: &str, msg: String) {
-        self.pdf_toast(title, msg);
+    fn pdf_host_toast(&mut self, title: &str, msg: String, cx: &mut Context<Self>) {
+        self.pdf_toast(title, msg, cx);
     }
 
     fn pdf_host_close_all_popups(&mut self) {

@@ -4,7 +4,8 @@
 //! # 存储与生命周期
 //! 通知**容器与计时由调用方（App）自持**：`EditorApp::notifications` 保存 `Notification` 数据，
 //! 渲染时经 [`Notification::render_card`] 产出卡片；点击关闭 / 定时移除走 App 自己的
-//! `remove_notification1::<T>(key)`（自托管 `spawn` 计时，不依赖通知层窗口激活倒计时）。
+//! `remove_notification1::<T>(key)` / `dismiss_notification_by_id`（自动消失由 App 按
+//! [`Notification::should_autohide`] 统一 `spawn` 计时，不依赖通知层窗口激活倒计时）。
 //! 这样组件与 gpui-component 的 `Root`/`WindowExt` 完全解耦（#9/#11 落地即彻底断开；
 //! `WindowExt` 现已确认全仓零引用，随 #9 一并关闭）。
 
@@ -41,6 +42,9 @@ pub struct Notification {
     title: SharedString,
     message: SharedString,
     kind: NotificationKind,
+    /// 是否自动消失（默认 true：5s 后由 App 统一调度移除；false = 粘性，直到
+    /// 点击关闭 / 同 key 替换 / 程序移除）。
+    autohide: bool,
 }
 
 impl Default for Notification {
@@ -57,6 +61,7 @@ impl Notification {
             title: SharedString::default(),
             message: SharedString::default(),
             kind: NotificationKind::Error,
+            autohide: true,
         }
     }
 
@@ -82,9 +87,15 @@ impl Notification {
         self
     }
 
-    /// App 自托管计时移除，故接受该项但忽略（保证必然消失）。
-    pub fn autohide(self, _: bool) -> Self {
+    /// 设置是否自动消失（默认 true；false = 粘性直到点击/替换/程序移除）。
+    pub fn autohide(mut self, autohide: bool) -> Self {
+        self.autohide = autohide;
         self
+    }
+
+    /// 是否应由 App 自动计时移除（getter 与构建器 [`Self::autohide`] 区分命名）。
+    pub fn should_autohide(&self) -> bool {
+        self.autohide
     }
 
     pub fn id_type(&self) -> TypeId {
@@ -185,6 +196,23 @@ mod tests {
         assert_eq!(n.kind, NotificationKind::Error);
         assert_eq!(n.title.as_ref(), "打开失败");
         assert_eq!(n.message.as_ref(), "无法读取文件");
+        assert!(!n.should_autohide(), ".autohide(false) 应为粘性");
+    }
+
+    #[test]
+    fn autohide_defaults_true_and_builder_sets_value() {
+        assert!(
+            Notification::new().should_autohide(),
+            "默认应自动消失（与 docs/architecture.md 的 5s 自动消失一致）"
+        );
+        assert!(
+            Notification::new().autohide(true).should_autohide(),
+            ".autohide(true) 应显式开启自动消失"
+        );
+        assert!(
+            !Notification::new().autohide(false).should_autohide(),
+            ".autohide(false) 应关闭自动消失"
+        );
     }
 
     #[test]

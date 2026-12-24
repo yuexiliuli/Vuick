@@ -313,6 +313,7 @@ impl EditorApp {
                 .title("设置导出/导入")
                 .message(msg)
                 .with_type(NotificationKind::Error),
+            cx,
         );
         cx.notify();
     }

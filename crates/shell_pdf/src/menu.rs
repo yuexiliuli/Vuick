@@ -25,8 +25,9 @@ pub struct PdfToast;
 /// 的交互收敛为最小接口，使本 crate 不依赖 shell 的具体宿主类型。shell 侧以
 /// `impl PdfHost for EditorApp` 提供实现（method 转发既有通知/菜单字段清理）。
 pub trait PdfHost: 'static {
-    /// PDF 操作 toast（自托管 key：先移除上一条再推送，不堆积；宿主实现）。
-    fn pdf_host_toast(&mut self, title: &str, msg: String)
+    /// PDF 操作 toast（同 key 替换上一条，不堆积；自动消失由宿主统一调度）。
+    /// `cx` 用于宿主通知调度（timer 挂载/重绘），保持本 crate 不反向依赖 shell 具体类型。
+    fn pdf_host_toast(&mut self, title: &str, msg: String, cx: &mut Context<Self>)
     where
         Self: Sized;
 
@@ -155,7 +156,7 @@ fn confirm_page_op<H: PdfHost, F>(
                 // （gpui 固定第二个实参），op 直接以该 Context 调用 viewer 方法。
                 pdf2.update(cx, |v, cx| op(v, cx));
                 if let Some(err) = pdf2.read(cx).last_modify_error() {
-                    this.pdf_host_toast(fail_title, pdf_modify_error_msg(err));
+                    this.pdf_host_toast(fail_title, pdf_modify_error_msg(err), cx);
                 }
             });
         })
@@ -310,7 +311,7 @@ pub fn extract_page_action<H: PdfHost>(
                     // 成功经 `last_extract_success` 信号 → `_pdf_sub` observe 弹成功 toast；
                     // 失败经 `last_modify_error` → 既有 `_pdf_sub` 补发失败提示。
                     if let Some(err) = pdf2.read(cx).last_modify_error() {
-                        this.pdf_host_toast("提取页面失败", pdf_modify_error_msg(err));
+                        this.pdf_host_toast("提取页面失败", pdf_modify_error_msg(err), cx);
                     }
                 });
             })

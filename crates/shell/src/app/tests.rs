@@ -17,6 +17,7 @@ include!("tests/preview.rs");
 include!("tests/scroll_sync.rs");
 include!("tests/tab_bar.rs");
 include!("tests/file_open.rs");
+include!("tests/notifications.rs");
 include!("tests/file_tree.rs");
 include!("tests/panes.rs");
 include!("tests/about.rs");

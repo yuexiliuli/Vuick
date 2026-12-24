@@ -9,7 +9,9 @@ pub const HIGHLIGHT_MS: u64 = 2200;
 /// 300ms 体感延迟明显（不如未迁移前立即跳转），2026-10-12 缩至 120ms：只拦截快双击，
 /// 触摸板/慢动作双击（>120ms）会先跳再撤——明确以速度优先换取保护范围。
 pub const NOTE_NAV_CONFIRM_MS: u64 = 120;
-/// 打开文件失败通知自动消失秒数。
-pub const OPEN_FAILURE_AUTOHIDE_SECS: u64 = 5;
+/// 通知（`Notification::autohide(true)`）自动消失秒数（通用默认时长）。
+pub const NOTIFICATION_AUTOHIDE_SECS: u64 = 5;
+/// 打开文件失败通知自动消失秒数（保留旧名兼容既有引用；与通用常量同值）。
+pub const OPEN_FAILURE_AUTOHIDE_SECS: u64 = NOTIFICATION_AUTOHIDE_SECS;
 /// 选项卡栏横向滚动条自动隐藏（ms，停止滚动后该时长隐藏）。
 pub const TAB_HSCROLL_HIDE_MS: u64 = 900;

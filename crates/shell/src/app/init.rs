@@ -147,6 +147,8 @@ impl EditorApp {
             tab_bar_hscroll: TableScrollState::new(),
             tab_hscroll_delay: SeqAfter::default(),
             notifications: Vec::new(),
+            notification_autohide_seq: 0,
+            notification_timers: Vec::new(),
             // 分割条面板状态（PanesState 在 shell_core）：split_ratio=0.5 / split_drag / 
             // pending_split_ratio / splitter_hovered 四态收敛为一字段，默认值同旧逐字段。
             panes: PanesState::default(),

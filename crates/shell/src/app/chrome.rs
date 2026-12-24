@@ -702,9 +702,7 @@ impl EditorApp {
             layer = layer.child(
                 n.render_card(window, cx)
                     .on_click(cx.listener(move |this, _, _window, cx| {
-                        this.notifications
-                            .retain(|it| it.id_type() == id_type && it.key() == &key);
-                        cx.notify();
+                        this.dismiss_notification_by_id(id_type, &key, cx);
                     }))
                     .absolute()
                     .top(px(TOP + i as f32 * STEP))

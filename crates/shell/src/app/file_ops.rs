@@ -4,7 +4,6 @@ use super::*;
 use ui::notification::{Notification, NotificationKind};
 
 use config::limits::EDITOR_WRAP_MAX_LINES;
-use config::timing::OPEN_FAILURE_AUTOHIDE_SECS;
 use editor::DocumentShape;
 // file_ops 纯逻辑（prepare_text / prepare_chunk_text / is_large_path / PreparedText /
 // set_tab_text）在 shell_core::file_ops，此处收敛为 `use` 引用（见下方 glue 转发）。
@@ -293,18 +292,17 @@ impl EditorApp {
         self.show_open_failure_notice(p, e, window, cx);
     }
 
-    /// 显示打开失败状态 + 可关闭通知（自托管 5 秒计时移除）。调用方已完成目标 tab
-    /// 的锁/pending 清理；本函数只管全局提示，不按路径匹配任何 tab。
+    /// 显示打开失败状态 + 可关闭通知（自动消失由 `push_notification` 统一调度，5s）。
+    /// 调用方已完成目标 tab 的锁/pending 清理；本函数只管全局提示，不按路径匹配任何 tab。
     fn show_open_failure_notice(
         &mut self,
         p: &std::path::Path,
         e: &std::io::Error,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.model.borrow_mut().status = SharedString::from(format!("打开失败：{e}"));
         self.model.borrow_mut().status_ok = false;
-        // 自托管计时移除（而非依赖通知层按窗口激活状态倒计时），保证必然消失。
         let key = gpui::ElementId::from(SharedString::from(format!(
             "open-fail-{}",
             std::time::SystemTime::now()
@@ -314,24 +312,13 @@ impl EditorApp {
         )));
         self.push_notification(
             Notification::new()
-                .id1::<OpenFailureNotification>(key.clone())
+                .id1::<OpenFailureNotification>(key)
                 .title("打开失败")
                 .message(format!("无法读取文件内容：{}\n{e}", p.display()))
                 .with_type(NotificationKind::Error)
-                .autohide(false),
+                .autohide(true),
+            cx,
         );
-        let entity = cx.entity();
-        window
-            .spawn(cx, async move |cx| {
-                use gpui::VisualContext as _;
-                cx.background_executor()
-                    .timer(std::time::Duration::from_secs(OPEN_FAILURE_AUTOHIDE_SECS))
-                    .await;
-                let _ = cx.update_window_entity(&entity, |app, _window, _cx| {
-                    app.remove_notification1::<OpenFailureNotification>(key)
-                });
-            })
-            .detach();
         cx.notify();
     }
 
@@ -379,16 +366,93 @@ impl EditorApp {
         self.show_open_failure_notice(p, e, window, cx);
     }
 
-    /// 推送一条通知（App 自持容器；调用方自行 `cx.notify()`）。
-    pub(crate) fn push_notification(&mut self, note: Notification) {
+    /// 推送一条通知并统一接管自动消失调度（推入后 `cx.notify()`）。
+    ///
+    /// - 同 `(TypeId, key)` 替换：先移除旧条目及其定时令牌，避免重复卡片与旧 timer
+    ///   误删新通知。
+    /// - `should_autohide()` 为真 → 挂 5s 定时（[`config::timing::NOTIFICATION_AUTOHIDE_SECS`]），
+    ///   到点按 token 比对后仅移除仍是该次推入的条目；为假 → 粘性直到点击/替换/程序移除。
+    pub(crate) fn push_notification(&mut self, note: Notification, cx: &mut Context<Self>) {
+        let id_type = note.id_type();
+        let key = note.key().clone();
+        let autohide = note.should_autohide();
+        self.remove_notification_raw(id_type, &key);
         self.notifications.push(note);
+        if autohide {
+            self.notification_autohide_seq = self.notification_autohide_seq.wrapping_add(1);
+            let token = self.notification_autohide_seq;
+            self.notification_timers.push(NotificationTimerEntry {
+                id_type,
+                key: key.clone(),
+                token,
+            });
+            let delay = std::time::Duration::from_secs(config::timing::NOTIFICATION_AUTOHIDE_SECS);
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor().timer(delay).await;
+                let _ = cx.update(|app| {
+                    let _ = weak.update(app, |this, ctx| {
+                        this.expire_notification(id_type, &key, token, ctx);
+                    });
+                });
+            })
+            .detach();
+        }
+        cx.notify();
     }
 
-    /// 按「类型 + key」精确移除一条通知（供卡片关闭与自托管计时共用）。
+    /// 按「类型 + key」移除通知条目及对应定时令牌（不 notify；调用方按需 notify）。
+    /// 返回是否确有通知被移除。
+    pub(super) fn remove_notification_raw(
+        &mut self,
+        id_type: std::any::TypeId,
+        key: &gpui::ElementId,
+    ) -> bool {
+        let before = self.notifications.len();
+        self.notifications
+            .retain(|n| !(n.id_type() == id_type && n.key() == key));
+        self.notification_timers
+            .retain(|t| !(t.id_type == id_type && &t.key == key));
+        self.notifications.len() != before
+    }
+
+    /// 点击卡片关闭：只移除被点击的那一条（同 `TypeId + key`），其余并存通知保留；
+    /// 移除后 `cx.notify()`。卡片点击与测试共用同一入口。
+    pub(super) fn dismiss_notification_by_id(
+        &mut self,
+        id_type: std::any::TypeId,
+        key: &gpui::ElementId,
+        cx: &mut Context<Self>,
+    ) {
+        if self.remove_notification_raw(id_type, key) {
+            cx.notify();
+        }
+    }
+
+    /// 自动消失到点：仅当令牌仍对应当前条目时移除（替换/手动关闭后的旧 timer 为空操作）。
+    fn expire_notification(
+        &mut self,
+        id_type: std::any::TypeId,
+        key: &gpui::ElementId,
+        token: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.notification_timers.iter().position(|t| t.token == token) else {
+            return;
+        };
+        let entry = &self.notification_timers[idx];
+        if entry.id_type != id_type || &entry.key != key {
+            return;
+        }
+        self.notification_timers.remove(idx);
+        if self.remove_notification_raw(id_type, key) {
+            cx.notify();
+        }
+    }
+
+    /// 按「类型 + key」精确移除一条通知（供程序移除复用；不 notify）。
     pub(crate) fn remove_notification1<T: 'static>(&mut self, key: gpui::ElementId) {
         let id_type = std::any::TypeId::of::<T>();
-        self.notifications
-            .retain(|n| !(n.id_type() == id_type && n.key() == &key));
+        self.remove_notification_raw(id_type, &key);
     }
 
     /// 记录最近打开的文件：去重置顶 + 截 [`RECENT_MAX`] + 立即持久化。
@@ -2243,6 +2307,7 @@ impl EditorApp {
                                 this.pdf_toast(
                                     "另存为失败",
                                     shell_pdf::menu::pdf_modify_error_msg(&err),
+                                    cx,
                                 );
                             }
                         });
