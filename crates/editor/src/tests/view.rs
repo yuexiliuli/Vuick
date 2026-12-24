@@ -4486,6 +4486,9 @@ fn row_cache_reuses_scrolled_rows_and_invalidates_on_edit(cx: &mut TestAppContex
         .join("\n");
     let (host, cx) = open(cx, &text);
     let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    // 让编辑走真实 syntect 编辑增量路径（无语法时无行修订概念，RowCache 缓存复用判别失真）。
+    cx.update(|_, cx| ed.update(cx, |ed, _| ed.set_language(Some("rust"))));
+    settle(cx);
 
     // 帧 1：窗口 A = 逻辑行 0..50（真实 build_rows 路径，与 render 一帧同源）。
     let a = cx.update(|window, cx| {
@@ -4512,7 +4515,9 @@ fn row_cache_reuses_scrolled_rows_and_invalidates_on_edit(cx: &mut TestAppContex
     );
 
     // 帧 3：编辑窗口内的行 20 → 仅行 20 的 LineKey 变化 → 行 20 重物化反映新文本，
-    // 未受影响行（prefix 10..19 / suffix 21..60）键不变继续命中缓存。
+    // 未受影响行（prefix 10..19 / suffix 21..60）键不变继续命中缓存。保留生产规模
+    // 51 行窗口 [10,60]：编辑增量用独立编辑预算走 Quick（若退回 16 行滚动预算则转 fill，
+    // 下方可见行被重置/丢色，命中数断言红）。
     let off = cx.update(|_, cx| ed.read(cx).offset_for_line_col(20, 4));
     cx.update(|_, cx| {
         ed.update(cx, |ed, cp| {
@@ -4525,12 +4530,12 @@ fn row_cache_reuses_scrolled_rows_and_invalidates_on_edit(cx: &mut TestAppContex
         ed.update(cx, |ed, _| ed.test_build_rows_snapshot(window, 10, 60))
     });
     let hits_after_edit = cx.update(|_, cx| ed.read(cx).test_row_cache().0);
+    assert_eq!(c.len(), 51);
     assert!(
         c[10].0.contains('X'),
-        "编辑后窗口行 20 应反映新文本（缓存未吞编辑）: {:?}",
-        c[10].0
+        "编辑后窗口行 20 应反映新文本（缓存未吞编辑）: {:?}", c[10].0
     );
-    // 51 行窗口中只有行 20 重物化，其余 50 行应命中缓存（不是整窗失效）。
+    // 51 行窗口中只有行 20 重物化，其余 50 行应命中缓存（不是整窗失效/逐帧 fill 重置）。
     assert!(
         hits_after_edit - hits_before_edit >= 50,
         "编辑行 20 后未受影响行应继续命中 RowCache（hits {hits_before_edit} → {hits_after_edit}）"
@@ -4672,7 +4677,8 @@ fn style_line_store_deferred_fill_updates_and_matches_reference(cx: &mut TestApp
         newly_colored
     );
     let mut done = done2;
-    for _ in 0..8 {
+    // P1-C：8 行/帧 → 81 行窗口需 ~11 步（旧 32 行/帧 ~4 步），上限放宽到 16 步。
+    for _ in 0..16 {
         if done {
             break;
         }
@@ -5253,11 +5259,12 @@ fn quick_scroll_progressive_fill_reaches_full_color(cx: &mut TestAppContext) {
     //     顶部已有非空颜色、窗口底未补（不是全窗重锚）。
     let (range1, done1) = fill_step(&ed, cx, 71_900, 72_060, 71_960);
     assert_eq!(range1.0, 71_960, "补色起点=可见区顶部 vis_top（非窗口 lo）");
-    assert_eq!(range1.1, 71_960 + 31, "首步恰好补 BUDGET 行前缀");
+    // P1-C：HL_FILL_BUDGET_ROWS=8 → 首步补 8 行前缀（旧 32 行/帧已收紧）。
+    assert_eq!(range1.1, 71_960 + 7, "首步恰好补 8 行 BUDGET 前缀");
     assert!(!done1, "首步未整窗覆盖（分片推进中）");
     assert!(
         (0..8).all(|k| row_runs(&ed, cx, 71_960 + k) > 0),
-        "首步后可见区顶部前几行应已有非空颜色（不是全空）"
+        "首步后可见区顶部 8 行应已有非空颜色（不是全空）"
     );
     assert!(
         row_runs(&ed, cx, 72_052) == 0,
@@ -5268,15 +5275,21 @@ fn quick_scroll_progressive_fill_reaches_full_color(cx: &mut TestAppContext) {
     let (range2, done2) = fill_step(&ed, cx, 71_900, 72_060, 71_960);
     assert!(range2.1 > range1.1, "同窗口下一帧有色前缀应变长（{}→{}）", range1.1, range2.1);
     assert!(
-        (0..33).all(|k| row_runs(&ed, cx, 71_960 + k) > 0),
-        "第二次步进后此前缀内全部有色（含上一帧的部分）"
+        (0..16).all(|k| row_runs(&ed, cx, 71_960 + k) > 0),
+        "第二次步进后 16 行前缀内全部有色（含上一帧的部分）"
     );
     assert!(!done2, "两步后仍未整窗覆盖");
 
     // A3) 继续步进到补满：整窗有色（done=true，缓存覆盖整个请求窗 → 下帧命中快路径）。
-    let (_range3, done3) = fill_step(&ed, cx, 71_900, 72_060, 71_960);
-    let (_range4, done4) = fill_step(&ed, cx, 71_900, 72_060, 71_960);
-    assert!(done3 || done4, "多步后应整窗覆盖（done）");
+    let mut done_fill = done2;
+    for _ in 0..20 {
+        if done_fill {
+            break;
+        }
+        let (_, d) = fill_step(&ed, cx, 71_900, 72_060, 71_960);
+        done_fill = d;
+    }
+    assert!(done_fill, "多步后应整窗覆盖（done）");
     assert!(
         (72_000..72_060).all(|k| row_runs(&ed, cx, k) > 0),
         "多步补满后窗口深部也应有色（非只顶部前缀）"
@@ -5309,7 +5322,8 @@ fn quick_scroll_progressive_fill_reaches_full_color(cx: &mut TestAppContext) {
         let ed2 = host.read(cx).ed.clone();
         ed2.update(cx, |ed, _| ed.test_scroll_to_px(73_960.0 * lh));
     });
-    for _ in 0..6 {
+    // P1-C：8 行/帧 → 80 行深部需 ≥11 帧；给 24 帧上限（仍远快于单帧整窗重锚）。
+    for _ in 0..24 {
         let _ = cx.refresh();
         cx.update(|_, _| {});
     }
@@ -5321,7 +5335,7 @@ fn quick_scroll_progressive_fill_reaches_full_color(cx: &mut TestAppContext) {
         let ed2 = host.read(cx).ed.clone();
         ed2.update(cx, |ed, _| ed.test_scroll_to_px(74_000.0 * lh));
     });
-    for _ in 0..6 {
+    for _ in 0..24 {
         let _ = cx.refresh();
         cx.update(|_, _| {});
     }
@@ -8591,9 +8605,11 @@ fn sticky_chain_styles_cached_no_churn_syntax(cx: &mut TestAppContext) {
     });
     settle(cx);
     // 预热行 500 附近窗口：避免主高亮器分片补色在测量窗口内推进（隔离 Sticky 变量）。
+    // P1-C：8 行/帧分片补色较慢 → 预热窗口扩到 [430,660] 覆盖滚动后整窗 [~446,~608]，
+    // 保证测量帧走缓存命中而非仍在逐帧 fill 推进。
     cx.update(|window, cx| {
         ed.update(cx, |e, _| {
-            let _ = e.test_build_rows_snapshot(window, 450, 580);
+            let _ = e.test_build_rows_snapshot(window, 430, 660);
         });
     });
     let lh = cx.update(|_, cx| ed.read(cx).test_metrics().1).max(1.);
@@ -8602,7 +8618,24 @@ fn sticky_chain_styles_cached_no_churn_syntax(cx: &mut TestAppContext) {
     });
     settle(cx);
     // 一帧真实绘制：滚动后渲染（Sticky 缓存可能已由 settle 填充/命中）。
-    draw_frame(cx);
+    // P1-C：分片补色 8 行/帧，若滚动后高亮缓存仍跨出预热窗且分片推进中，先泵到
+    // 解析计数稳定（补色收口/静止）再立稳定帧基线——否则「稳定帧」会恰好是下一片
+    // fill（+8 行 parse）造成假 churn。
+    let mut last_parse = cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count());
+    let mut stable_draws = 0usize;
+    for _ in 0..80 {
+        draw_frame(cx);
+        let now = cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count());
+        if now == last_parse {
+            stable_draws += 1;
+            if stable_draws >= 2 {
+                break;
+            }
+        } else {
+            stable_draws = 0;
+            last_parse = now;
+        }
+    }
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_sticky_chain()),
         vec![0],
@@ -8839,16 +8872,16 @@ fn syntect_fill_deferred_budgets_lookback_and_reanchor(cx: &mut TestAppContext) 
         ed_a.update(cx, |e, _| e.test_fill_step(0, 60, 16))
     });
     assert_eq!(range_a.0, 16, "补色从可见顶 16 开始");
-    // 有界回看 7 行 = 29400B；行预算 64KiB → 可容 30 行（29400 + 30×1200 = 65400 ≤ 65536，
-    // 第 31 行超预算）。旧实现不计回看字节 → 按行数 32 行到 47。
+    // P1-C：回看字节预算 = 16KiB/2 = 8192B → 16 行 Long(4200B) 只容 1 行回看(4200B)；
+    // 填 8 行/帧（行预算 8，字节 4200+8×1200=13800 ≤16KiB）→ 到行 23（16+7）。
     assert_eq!(
-        range_a.1, 45,
-        "回看字节应计入预算（30 行而非 32 行）；old 不计回看 → 47"
+        range_a.1, 23,
+        "回看字节应计入预算（1 行回看 + 8 行预算 → 23）；old 不计回看/32 行帧 → 47"
     );
     assert!(!done_a, "首步未覆盖整窗");
 
     // B) 整窗重锚预算：25 行全 Long（4200B）；window [0,20]，vis_top=15。
-    //    窗口解析字节 > 单帧预算（21×4200=88200 > 65536）→ after-bottom 过扫重锚必须延后。
+    //    窗口总行 21 > 8 且字节 88200 > 16KiB → after-bottom 过扫重锚必须延后。
     let text_b = (0..25)
         .map(|_| "w".repeat(4_200))
         .collect::<Vec<_>>()
@@ -8866,19 +8899,34 @@ fn syntect_fill_deferred_budgets_lookback_and_reanchor(cx: &mut TestAppContext) 
     // 清空主高亮器缓存（在初始渲染之后），确保首步走 full_reparse（base=lo_l-lookback > 0）。
     cx.update(|cx| ed_b.update(cx, |e, _| e.test_invalidate_highlighter()));
     let r0 = cx.update(|cx| ed_b.read(cx).test_highlighter_reparse_count());
-    let (r1, d1) = cx.update(|cx| {
-        ed_b.update(cx, |e, _| e.test_fill_step(0, 20, 15))
-    });
+    let mut last_end = 14usize;
+    let mut done_b = false;
+    let mut steps = 0usize;
+    while !done_b && steps < 10 {
+        let (rb, db) = cx.update(|cx| {
+            ed_b.update(cx, |e, _| e.test_fill_step(0, 20, 15))
+        });
+        assert_eq!(rb.0, 15, "补色起点从可见顶 15 开始");
+        assert!(rb.1 >= 15 && rb.1 <= 20, "本帧着色上限应在 [15,20]");
+        assert!(
+            rb.1 > last_end || db,
+            "每步应推进（或当步收口）：range={:?} done={db}",
+            rb
+        );
+        last_end = last_end.max(rb.1);
+        done_b = db;
+        steps += 1;
+    }
+    assert!(steps <= 10, "8 行/16KiB 预算下应在有限步内补完");
+    assert_eq!(last_end, 20, "最终应覆盖可见区 15..=20");
     let r1c = cx.update(|cx| ed_b.read(cx).test_highlighter_reparse_count());
-    assert_eq!(r1.0, 15, "首步从可见顶 15 开始");
-    assert_eq!(r1.1, 20, "可见区 15..=20 一帧内按预算完成着色");
     assert_eq!(
         r1c - r0,
         1,
         "after-bottom 整窗重锚超预算应延后（旧路径会再整窗 full_reparse → 2 次）"
     );
     assert!(
-        d1,
+        done_b,
         "可见区补完 + 过扫超预算延后 → 会话收口 done=true（不空转 RAF）"
     );
     // 再步进同窗口：不得再触发 full_reparse、done 保持 true。
@@ -9764,5 +9812,1447 @@ fn restore_view_and_selection_snaps_multibyte_offsets(cx: &mut TestAppContext) {
         (sel2.anchor(), sel2.head()),
         (text.len(), text.len()),
         "越界偏移仍应夹到缓冲末尾"
+    );
+}
+
+#[gpui::test]
+fn active_guide_info_matches_single_point_getters(cx: &mut TestAppContext) {
+    // 每帧只算一次的 `active_guide_info` 必须与旧单点 getter（`active_pair` /
+    // `active_guide_group`）逐项一致；含体空配对（open 行紧邻 close 行 → group None
+    // 但 pair/col 仍存在，钩线照常）。
+    let text = "fn a() {\n    if x {\n        y();\n    }\n    z();\n}\n{\n}\n";
+    let (host, cx) = open(cx, text);
+    for line in 0..8usize {
+        let off = cx.update(|_, cx| host.read(cx).ed.read(cx).offset_for_line_col(line, 0));
+        cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |ed, cx| ed.set_selection_range(off..off, cx));
+        });
+        settle(cx);
+        let (info_pair, info_group, info_col, info_color, old_pair, old_group, old_color, fallback) =
+            cx.update(|_, cx| {
+                let ed = host.read(cx).ed.read(cx);
+                let (p, g, c, hl) = ed.test_active_guide_info();
+                (
+                    p,
+                    g,
+                    c,
+                    hl,
+                    ed.test_active_pair(),
+                    ed.test_active_guide_group(),
+                    ed.test_active_guide_highlight_color(),
+                    ed.test_guide_colors().1,
+                )
+            });
+        assert_eq!(info_pair, old_pair, "line {line}: active_pair 应一致");
+        assert_eq!(info_group, old_group, "line {line}: active_guide_group 应一致");
+        assert_eq!(
+            info_color.unwrap_or(fallback),
+            old_color,
+            "line {line}: ActiveGuideInfo 高亮色应与旧 getter 同源（K153）"
+        );
+        match info_group {
+            Some((col, _, _)) => assert_eq!(info_col, Some(col), "line {line}: 列应与 group 首项一致"),
+            None => {
+                if info_pair.is_some() {
+                    assert!(info_col.is_some(), "line {line}: 体空配对仍应有引导列");
+                } else {
+                    assert!(info_col.is_none(), "line {line}: 无配对时列应为 None");
+                }
+            }
+        }
+    }
+    // 体空配对断言：`{` 与 `}` 相邻两行 → pair Some、group None、col Some。
+    let off_brace = cx.update(|_, cx| host.read(cx).ed.read(cx).offset_for_line_col(7, 0));
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| ed.set_selection_range(off_brace..off_brace, cx));
+    });
+    settle(cx);
+    let (p, g, c, hl) =
+        cx.update(|_, cx| host.read(cx).ed.read(cx).test_active_guide_info());
+    assert!(p.is_some(), "相邻开闭行应有关联括对");
+    assert!(g.is_none(), "体空配对不应产 active 高亮组");
+    assert!(c.is_some(), "体空配对仍应有引导列（钩线用）");
+    assert!(hl.is_some(), "体空配对仍应有括对高亮色（钩线用）");
+}
+
+#[gpui::test]
+fn build_rows_legacy_matches_oracle_across_folds_and_selection(cx: &mut TestAppContext) {
+    let text: String = (0..60)
+        .map(|i| format!("fn f{i}() {{\n    let v = {i};\n}}\n"))
+        .collect();
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+
+    let check = |host: &Entity<Host>, cx: &mut VisualTestContext, show_caret: bool, focused: bool| -> Result<(), String> {
+        cx.update(|window, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |ed, cx| {
+                ed.test_build_rows_legacy_matches_oracle(
+                    window, 0, 30, 0, show_caret, focused, cx,
+                )
+            })
+        })
+    };
+
+    // 1) 折叠激活 + 坍缩光标：folded/active/caret/高亮均与旧 oracle 逐项一致。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, _| ed.test_toggle_fold_at(0));
+    });
+    settle(cx);
+    let off = cx.update(|_, cx| host.read(cx).ed.read(cx).offset_for_line_col(6, 3));
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| ed.set_selection_range(off..off, cx));
+    });
+    settle(cx);
+    check(&host, cx, true, true).unwrap_or_else(|e| panic!("折叠+坍缩光标: {e}"));
+    check(&host, cx, false, false).unwrap_or_else(|e| panic!("未聚焦/不画光标: {e}"));
+
+    // 2) 非坍缩选区：选中部分行 → 命中行合并、未命中行跳过 merge 仍与旧输出逐字节一致。
+    let a = cx.update(|_, cx| host.read(cx).ed.read(cx).offset_for_line_col(4, 1));
+    let b = cx.update(|_, cx| host.read(cx).ed.read(cx).offset_for_line_col(9, 2));
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| ed.set_selection_range(a..b, cx));
+    });
+    settle(cx);
+    check(&host, cx, true, true).unwrap_or_else(|e| panic!("非坍缩选区: {e}"));
+}
+
+#[gpui::test]
+fn row_bg_layer_present_without_active_or_fold_rows(cx: &mut TestAppContext) {
+    // 无活动/折叠行时直接空返回（不构造透明占位行），外层容器仍在；
+    // 聚焦后活动行底色几何与旧逐行流式 div 一致：y = rel × 渲染行网格吸附行距
+    // （`pitch_for_line_height(lh·sf)/sf`，非整数行高下不是 rel×lh），且与 gutter
+    // 活动行底色 y 对齐。
+    let text: String = (0..30).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+    let (host, cx) = open(cx, &text);
+    assert!(
+        cx.debug_bounds("ce-row-bg-layer").is_some(),
+        "行底色叠层容器应始终保留"
+    );
+    assert!(cx.debug_bounds("ce-active-line-bg").is_none());
+    assert!(cx.debug_bounds("ce-fold-row-bg").is_none());
+    focus(&host, cx);
+    // 默认字体下先验证第 3 行（既有覆盖）。
+    {
+        let sf = cx.update(|window, _| window.scale_factor());
+        let (pitch, lh) = cx.update(|_, cx| {
+            let ed = host.read(cx).ed.read(cx);
+            (ed.test_row_pitch(sf), ed.test_metrics().1.max(1.))
+        });
+        let off2 = cx.update(|_, cx| host.read(cx).ed.read(cx).offset_for_line_col(2, 0));
+        cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |ed, cx| ed.set_selection_range(off2..off2, cx));
+        });
+        settle(cx);
+        let bg = cx
+            .debug_bounds("ce-active-line-bg")
+            .expect("聚焦光标行应渲染底色");
+        assert!(
+            (bg.origin.y.as_f32() - 2.0 * pitch).abs() < 0.6,
+            "活动行底色 y 应按行网格 pitch 定位（{} vs {}）",
+            bg.origin.y.as_f32(),
+            2.0 * pitch
+        );
+        assert!(
+            (bg.size.height.as_f32() - lh).abs() < 1.0,
+            "活动行底色高应≈行高"
+        );
+    }
+    // 默认字号 14.0 → lh=21.53846（非整数）→ 设备像素吸附行距 pitch
+    // （headless sf=2 时 pitch=21.5，rel=10/20 与 rel×lh 差 0.38/0.77px；sf=1 时
+    // pitch=22 差 4.6/9.2px）：第 10/20 行 y 必须精确落在 rel×pitch 行网格上。
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| {
+            ed.set_font_override(Some(14.0));
+            cx.notify();
+        });
+    });
+    settle(cx);
+    let sf = cx.update(|window, _| window.scale_factor());
+    let (lh, pitch) = cx.update(|_, cx| {
+        let ed = host.read(cx).ed.read(cx);
+        (ed.test_metrics().1, ed.test_row_pitch(sf))
+    });
+    assert!(
+        (lh - 21.53846).abs() < 0.02,
+        "默认 14px 字号行高应≈21.53846（实得 {lh}）"
+    );
+    assert!(
+        (pitch - lh).abs() > 0.02,
+        "本夹具应触发非整数行高设备像素吸附：lh={lh} pitch={pitch} sf={sf}"
+    );
+    for &row in &[10usize, 20usize] {
+        let off = cx.update(|_, cx| host.read(cx).ed.read(cx).offset_for_line_col(row, 0));
+        cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |ed, cx| ed.set_selection_range(off..off, cx));
+        });
+        settle(cx);
+        let bg = cx
+            .debug_bounds("ce-active-line-bg")
+            .expect("聚焦光标行应渲染底色");
+        let want_y = row as f32 * pitch;
+        assert!(
+            (bg.origin.y.as_f32() - want_y).abs() < 0.11,
+            "row {row}: 活动行底色 y 应 == rel×pitch={want_y}（实得 {}；rel×lh={}）",
+            bg.origin.y.as_f32(),
+            row as f32 * lh
+        );
+        let gbg = cx
+            .debug_bounds("ce-gutter-active-bg")
+            .expect("活动行行号格应渲染底色");
+        assert!(
+            (gbg.origin.y.as_f32() - bg.origin.y.as_f32()).abs() < 0.75,
+            "row {row}: gutter 活动行底色 y={} 应与文本行底色 y={} 对齐",
+            gbg.origin.y.as_f32(),
+            bg.origin.y.as_f32()
+        );
+    }
+}
+
+/// legacy 行构建 oracle 边界回归：空文档 / 行首行尾 / 换行字节 / 幻影末行 /
+/// 多字节边界 / word_hl / find active 分支全部与旧算法逐项一致。
+#[gpui::test]
+fn build_rows_legacy_oracle_covers_boundaries_word_hl_and_find(cx: &mut TestAppContext) {
+    let check = |host: &Entity<Host>,
+                 cx: &mut VisualTestContext,
+                 show_caret: bool,
+                 focused: bool|
+     -> Result<(), String> {
+        cx.update(|window, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |ed, cx| {
+                ed.test_build_rows_legacy_matches_oracle(
+                    window, 0, 40, 0, show_caret, focused, cx,
+                )
+            })
+        })
+    };
+    let set_caret = |host: &Entity<Host>, cx: &mut VisualTestContext, off: usize| {
+        cx.update(|_, cx| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |ed, cx| ed.set_selection_range(off..off, cx));
+        });
+        settle(cx);
+    };
+
+    // 1) 空文档（0/1 行边界）。
+    let (host, cx) = open(cx, "");
+    focus(&host, cx);
+    check(&host, cx, true, true).unwrap_or_else(|e| panic!("空文档: {e}"));
+    check(&host, cx, false, false).unwrap_or_else(|e| panic!("空文档未聚焦: {e}"));
+
+    // 2) 行首/行尾/换行字节/幻影末行：文本 "abc\ndef\n"（len=8；行0=0..3、行1=4..7、
+    //    幻影末行=8..8；偏移 3/7 是行尾换行字节位置，偏移 8 是幻影末行）。
+    let (host, cx) = open(cx, "abc\ndef\n");
+    focus(&host, cx);
+    for off in [0usize, 3, 4, 7, 8] {
+        set_caret(&host, cx, off);
+        check(&host, cx, true, true).unwrap_or_else(|e| panic!("尾换行偏移 {off}: {e}"));
+        check(&host, cx, true, false).unwrap_or_else(|e| panic!("尾换行偏移 {off} 未聚焦: {e}"));
+    }
+
+    // 3) 多字节字符边界 + 非坍缩选区：文本 "a中b\n😀x"（字符边界 0/1/4/5/6/10/11）。
+    let (host, cx) = open(cx, "a中b\n😀x");
+    focus(&host, cx);
+    for off in [0usize, 1, 4, 5, 6, 10, 11] {
+        set_caret(&host, cx, off);
+        check(&host, cx, true, true).unwrap_or_else(|e| panic!("多字节偏移 {off}: {e}"));
+    }
+    cx.update(|_, cx| {
+        let ed = host.read(cx).ed.clone();
+        ed.update(cx, |ed, cx| ed.set_selection_range(1..6, cx));
+    });
+    settle(cx);
+    check(&host, cx, true, true).unwrap_or_else(|e| panic!("多字节非坍缩选区: {e}"));
+
+    // 4) word_hl 分支：单击行 0 第二个 foo 中部 → pin 激活、坍缩 → row_word_layers
+    //    非空路径（合并层与旧输出逐字节一致）。
+    let (host, cx) = open(cx, "foo bar foo\nbaz foo qux");
+    focus(&host, cx);
+    let (_, lh, gutter) = cx.update(|_, cx| host.read(cx).ed.read(cx).test_metrics());
+    let x = cx.update(|window, cx| {
+        px(gutter + host.read(cx).ed.read(cx).test_char_boundary_x(window, 0, 9))
+    });
+    let y = px(lh * 0.5);
+    simulate_multi_click(&mut *cx, point(x, y), 1);
+    settle(cx);
+    check(&host, cx, true, true).unwrap_or_else(|e| panic!("word_hl 分支: {e}"));
+
+    // 5) find active 分支：打开查找并扫 "foo" → find_row_overlays 叠层覆盖路径。
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "foo", &input);
+    let (open, _, n, _, _) = cx.update(|_, cx| host.read(cx).ed.read(cx).test_find_state());
+    assert!(open && n > 0, "find 应激活并有命中（open={open} n={n}）");
+    check(&host, cx, true, true).unwrap_or_else(|e| panic!("find active 分支: {e}"));
+}
+
+/// WY_TRACE 测试 RAII 守卫：无论正常返回还是 panic 都关闭本线程追踪、清空覆盖并删除
+/// 临时输出文件（不触碰环境变量/其他线程）。
+struct WyTraceGuard {
+    out: std::path::PathBuf,
+}
+
+impl WyTraceGuard {
+    fn new(out: std::path::PathBuf) -> Self {
+        let _ = std::fs::remove_file(&out);
+        crate::prof::set_trace_output_override(Some(out.clone()));
+        Self { out }
+    }
+}
+
+impl Drop for WyTraceGuard {
+    fn drop(&mut self) {
+        crate::prof::disable();
+        let _ = std::fs::remove_file(&self.out);
+    }
+}
+
+#[gpui::test]
+fn wy_trace_emits_render_subsegments(cx: &mut TestAppContext) {
+    // 只在本线程用输出覆盖（set_trace_output_override 同步开本线程 P.on），
+    // 不改进程级 WY_TRACE 环境变量（避免并行测试互相污染）。
+    let out = std::env::temp_dir().join(format!(
+        "wy_trace_subseg_{}_{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    let guard = WyTraceGuard::new(out.clone());
+
+    let text = "fn main() {\n    let x = 1;\n    if x > 0 {\n        println!(\"{x}\");\n    }\n}\n";
+    let (host, cx) = open(cx, text);
+    focus(&host, cx);
+    let lh = cx
+        .update(|_, cx| host.read(cx).ed.read(cx).test_metrics().1)
+        .max(1.);
+    let p = point(px(80.), px(lh * 1.5));
+    cx.simulate_mouse_move(p, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_down(p, MouseButton::Left, Modifiers::default());
+    cx.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+    let _ = cx.refresh();
+    cx.run_until_parked();
+
+    let body = std::fs::read_to_string(&out).unwrap_or_default();
+    drop(guard);
+    let op_line = body
+        .lines()
+        .find(|l| l.contains("kind=ed_click") && l.contains("status=done"))
+        .unwrap_or_else(|| panic!("WY_TRACE 应产出 ed_click done OP 行:\n{body}"));
+    let breakdown = op_line
+        .split_once(" | ")
+        .map(|(_, b)| b)
+        .unwrap_or_else(|| panic!("OP 行应包含 breakdown: {op_line}"));
+    for label in [
+        "ed.render",
+        "ed.sync",
+        "ed.build_rows",
+        "ed.row_bg",
+        "ed.indent",
+        "ed.brackets",
+        "ed.gutter",
+        "ed.sticky",
+        "ed.layout",
+        "ed.prepaint",
+        "ed.paint",
+    ] {
+        let prefix = format!("{label}=");
+        let hits = breakdown
+            .split_whitespace()
+            .filter(|tok| tok.starts_with(&prefix))
+            .count();
+        assert_eq!(hits, 1, "breakdown 应恰含一次 {label}: {op_line}");
+    }
+}
+
+/// headless 分账探针（ignored）：大档滚轮滚动一帧的 WY_TRACE OP breakdown（debug），
+/// 用于验证新增 `ed.render`/`ed.sync`/`ed.indent`/`ed.brackets`/`ed.gutter`/`ed.row_bg`/
+/// `ed.sticky`/`ed.layout` 子段能拆出残差归属（数字仅 headless debug 方向，真机以
+/// 真 WY_TRACE 为准）。运行：
+/// `cargo test -p editor bench_scroll_stage_breakdown_headless -- --ignored --nocapture`
+#[gpui::test]
+#[ignore]
+fn bench_scroll_stage_breakdown_headless(cx: &mut TestAppContext) {
+    let out = std::env::temp_dir().join(format!("wy_scroll_breakdown_{}.txt", std::process::id()));
+    let guard = WyTraceGuard::new(out.clone());
+    let text: String = (0..1200)
+        .map(|i| {
+            format!(
+                "fn f{i}() {{\n    let x = {i};\n    if x > 0 {{\n        println!(\"{{x}}\");\n    }}\n}}\n"
+            )
+        })
+        .collect();
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed_b = cx.debug_bounds("code-editor").expect("编辑区应渲染");
+    let pos = point(
+        px(ed_b.origin.x.as_f32() + 120.),
+        px(ed_b.origin.y.as_f32() + 80.),
+    );
+    let mut lines = Vec::new();
+    for _ in 0..6 {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: pos,
+            delta: gpui::ScrollDelta::Pixels(point(px(0.), px(-90.))),
+            modifiers: Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        cx.run_until_parked();
+    }
+    let body = std::fs::read_to_string(&out).unwrap_or_default();
+    drop(guard);
+    for l in body.lines().filter(|l| l.contains("kind=ed_scroll")) {
+        lines.push(l.to_string());
+    }
+    for l in lines.iter().rev().take(3) {
+        println!("[BREAKDOWN] {l}");
+    }
+    assert!(!lines.is_empty(), "应产出 ed_scroll OP 行");
+    let last = lines.last().cloned().unwrap_or_default();
+    for label in [
+        "ed.render=",
+        "ed.sync=",
+        "ed.build_rows=",
+        "ed.row_bg=",
+        "ed.indent=",
+        "ed.brackets=",
+        "ed.gutter=",
+        "ed.sticky=",
+        "ed.layout=",
+        "ed.prepaint=",
+        "ed.paint=",
+    ] {
+        assert!(last.contains(label), "OP 行应含 {label}: {last}");
+    }
+}
+
+/// 探针（ignored）：高亮单帧同步解析预算 before/after —— 真实 `build_rows` 路径下
+/// 逐帧记录 syntect parse 行数、重锚次数与墙钟（debug，headless）。覆盖滚动下移 /
+/// 远跳 / 上滚 / 上滚停稳四类场景；用于校准并验证单帧同步解析上界。运行：
+/// `cargo test -p editor bench_hl_sync_budget_frames -- --ignored --nocapture --test-threads=1`
+#[gpui::test]
+#[ignore]
+fn bench_hl_sync_budget_frames(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    let text: String = (0..4_000)
+        .map(|i| format!("let v{i}: u32 = {i}; // comment c{i}\n"))
+        .collect();
+    // 校准：纯 syntect 逐行 parse 成本（与视口无关，只测 200 行）。
+    {
+        let st = crate::editor::highlight::syntax_set_ref();
+        let syn = st.find_syntax_by_token("rust").unwrap();
+        let b = Buffer::new(&text);
+        let mut pp = syntect::parsing::ParseState::new(syn);
+        // 预热：语法集/regex 引擎首次编译与语法懒加载不计入逐行成本。
+        for r in 0..40 {
+            let _ = pp.parse_line(b.line_text(r).as_ref(), st);
+        }
+        let mut pp = syntect::parsing::ParseState::new(syn);
+        let t = Instant::now();
+        for r in 40..240 {
+            let _ = pp.parse_line(b.line_text(r).as_ref(), st);
+        }
+        let us = t.elapsed().as_micros();
+        println!(
+            "[HL-PROBE] calibration pure syntect 200 lines = {us}us ({:.0}us/line)",
+            us as f64 / 200.0
+        );
+    }
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+    // 确定性起点：清缓存后预热顶部 [0,120]（锚点 0，覆盖 0..=120）。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_invalidate_highlighter()));
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_warm_highlight_rows(0, 120)));
+    let nrows = 40usize;
+    let frame = |label: &str, vis_top: usize, cx: &mut VisualTestContext| {
+        let lo = vis_top.saturating_sub(nrows);
+        let hi = vis_top + nrows * 2;
+        let (parse0, rep0) = cx.update(|_, cx| {
+            let e = ed.read(cx);
+            (
+                e.test_highlighter_parse_count(),
+                e.test_highlighter_reparse_count(),
+            )
+        });
+        let t = Instant::now();
+        let rows = cx.update(|window, cx| {
+            ed.update(cx, |e, _| {
+                e.test_build_rows_window_unwarmed(window, lo, hi, vis_top)
+            })
+        });
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let (parse1, rep1, base, fill) = cx.update(|_, cx| {
+            let e = ed.read(cx);
+            (
+                e.test_highlighter_parse_count(),
+                e.test_highlighter_reparse_count(),
+                e.test_highlighter_base(),
+                e.test_hl_fill(),
+            )
+        });
+        println!(
+            "[HL-PROBE] {label} vis={vis_top} win=[{lo},{hi}] rows={} parse+{} reparse+{} {ms:.2}ms base={base} fill={fill:?}",
+            rows.len(),
+            parse1 - parse0,
+            rep1 - rep0
+        );
+    };
+    // 滚动下移：8 行/帧 ×10（起点 vis=40 → 窗口从已覆盖 [0,120] 开始）。
+    for k in 0..10 {
+        frame("down8", 40 + k * 8, cx);
+    }
+    // 远跳：vis=2000 同窗口连续 4 帧（首帧 + 分片推进 + 收尾）。
+    for _ in 0..4 {
+        frame("far", 2_000, cx);
+    }
+    // 上滚：8 行/帧 ×6。
+    for k in 1..=6 {
+        frame("up8", 2_000 - k * 8, cx);
+    }
+    // 上滚停稳：同窗口连续 4 帧。
+    for _ in 0..4 {
+        frame("up-stable", 2_000 - 6 * 8, cx);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// P1-B S1：上滚顶部过扫缺口不触发整窗重锚（Partial 渲染 + 下一帧有界补齐）
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+fn upscroll_top_overscan_gap_partial_render_fills_next_frame(cx: &mut TestAppContext) {
+    // P1-C：顶部过扫总预算 16 行 → 用文档顶部小窗口 [2,12]（new_base=0，总范围
+    // [0,12]=13 行 ≤16），保留 Partial→有界补齐→缓存命中全链路覆盖。
+    let text: String = (0..60)
+        .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
+        .collect();
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+    // 确定性重置主高亮器，再预热窗口 [20,30]（缓存 base=4、覆盖 4..=30）。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_invalidate_highlighter()));
+    let _ = cx.update(|window, cx| {
+        ed.update(cx, |e, _| e.test_build_rows_snapshot(window, 20, 30))
+    });
+    // 清 RowCache 基线，使「缺口行不入 RowCache」计数不受初始首屏渲染影响。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_clear_row_cache()));
+    let (rep0, parse0, base0) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+        )
+    });
+    assert_eq!(base0, 4, "预热窗口 [20,30] 锚点应为 20−16");
+    let (_, rc_entries0) = cx.update(|_, cx| ed.read(cx).test_row_cache());
+    assert_eq!(rc_entries0, 0, "清 RowCache 后基线为 0");
+    let truth = long_hl_reference_styles(&text, 2, 12, Some("rust"), false);
+
+    // 第一帧：上滚 lo=2 < base=4，可见 [6,12] 已覆盖 → Partial 渲染；顶部过扫
+    // [2,4) 为 None（空样式占位、不写 RowCache），不得整窗重锚。
+    let rows1 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, 2, 12, 6)
+        })
+    });
+    assert_eq!(rows1.len(), 11);
+    let (rep1, parse1, base1) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+        )
+    });
+    assert_eq!(
+        rep1, rep0,
+        "Partial 帧不得触发整窗重锚（旧实现 pending→settle full_reparse +1）"
+    );
+    assert_eq!(parse1, parse0, "Partial 帧只取已覆盖子区间，零 syntect parse");
+    assert_eq!(base1, base0, "Partial 帧不改主缓存锚点");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_highlighter_pending()),
+        None,
+        "Partial 不得登记 pending"
+    );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending())
+            .is_some_and(|(lo, hi, _)| lo == 2 && hi == 12),
+        "应登记下一帧顶部过扫补齐"
+    );
+    for i in 0..2 {
+        assert!(
+            rows1[i].1.is_empty(),
+            "顶部过扫缺口行 {} 应以空样式占位（不写错误颜色）",
+            2 + i
+        );
+    }
+    for (i, (_, styles)) in rows1.iter().enumerate().skip(2) {
+        assert_eq!(
+            styles, &truth[i],
+            "已覆盖行 {} 应与 fresh oracle 逐行逐样式一致",
+            2 + i
+        );
+    }
+    let (_, rc_entries1) = cx.update(|_, cx| ed.read(cx).test_row_cache());
+    assert_eq!(
+        rc_entries1, 9,
+        "仅新增已覆盖且未缓存的 9 行（4..=12）；缺失过扫 2 行不得写入 RowCache"
+    );
+
+    // 第二帧（同窗口）：有界补齐顶部过扫（总范围 13 行 ≤16）→ 整窗覆盖、全部行与 oracle 一致。
+    let rows2 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, 2, 12, 6)
+        })
+    });
+    let (rep2, parse2, base2) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+        )
+    });
+    assert_eq!(rep2, rep0, "有界补齐不得触发整窗重锚（旧实现 settle +1）");
+    assert_eq!(base2, 0, "补齐后 base 前移到 lo−16 饱和为 0");
+    let fill_parses = parse2 - parse1;
+    assert!(
+        fill_parses > 0 && fill_parses <= 16,
+        "补齐只解析缺口+回看（≤16 行预算），实际 {fill_parses}"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()),
+        None,
+        "补齐后清登记"
+    );
+    for (i, (_, styles)) in rows2.iter().enumerate() {
+        assert_eq!(
+            styles, &truth[i],
+            "补齐收敛后行 {} 应与 fresh oracle 逐行逐样式一致",
+            2 + i
+        );
+    }
+    let (_, rc_entries2) = cx.update(|_, cx| ed.read(cx).test_row_cache());
+    assert_eq!(
+        rc_entries2, 11,
+        "补齐后过扫 2..=3 才入 RowCache（+2）"
+    );
+
+    // 第三帧：整窗命中缓存，零解析零新增。
+    let rows3 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, 2, 12, 6)
+        })
+    });
+    assert_eq!(rows3, rows2, "收敛后同窗口渲染逐位稳定");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count()),
+        parse2,
+        "收敛后同窗口应完全命中缓存（零解析）"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P1-B Sticky 只读复用主缓存/快照（零临时 Highlighter、零 parse、零主状态改动）
+// ---------------------------------------------------------------------------
+
+#[gpui::test]
+fn sticky_reuses_main_cache_shared_style_scope_comment_string_opaque(cx: &mut TestAppContext) {
+    let mut lines: Vec<String> = vec![
+        "fn outer() {".to_string(),
+        "    /* block comment start".to_string(),
+        "    let hidden_alpha: u32 = 11;".to_string(),
+        "    end block comment */".to_string(),
+        "    let s = \"multi-line".to_string(),
+        "    string body let not_keyword\";".to_string(),
+        "    let normal_code: u32 = 42; // trailing comment".to_string(),
+        format!("    let extreme = \"{}\";", "x".repeat(17_000)),
+        "}".to_string(),
+    ];
+    for i in 9..46 {
+        lines.push(format!("    let fill_{i}: u32 = {i};"));
+    }
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_invalidate_highlighter()));
+    // 主缓存覆盖 0..=40（含多行块注释/多行字符串/普通代码/Extreme opaque 行）。
+    let body = cx.update(|window, cx| {
+        ed.update(cx, |e, _| e.test_build_rows_snapshot(window, 0, 40))
+    });
+    // 行 1=块注释起始、行 2=块注释续行、行 4=多行字符串起始、行 5=字符串续行、
+    // 行 6=普通代码（含尾注释）；续行在当前高亮器 parse_line 口径下可为空样式，
+    // 但 Sticky 仍必须与正文逐位一致。
+    let rows = [1usize, 2, 4, 5, 6];
+    for &r in &[1usize, 4, 6] {
+        assert!(!body[r].1.is_empty(), "行 {r} 正文应有非空样式（夹具前提）");
+    }
+    assert!(
+        body[7].1.is_empty(),
+        "Extreme opaque 行正文应为空样式（夹具前提）"
+    );
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_clear_sticky_hl_cache()));
+    let (rep0, parse0, base0, pending0) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+            e.test_highlighter_pending(),
+        )
+    });
+    let (_, conv0, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    let reuse0 = cx.update(|_, cx| ed.read(cx).test_sticky_reuse_stats());
+
+    for &r in &rows {
+        let sticky = cx.update(|_, cx| ed.update(cx, |e, _| e.test_sticky_row_styles(r)));
+        assert_eq!(
+            sticky, body[r].1,
+            "行 {r} Sticky 样式应与正文同行逐位一致（多行作用域/注释/字符串）"
+        );
+    }
+    let (rep1, parse1, base1, pending1) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+            e.test_highlighter_pending(),
+        )
+    });
+    assert_eq!(parse1, parse0, "Sticky 主缓存复用不得新增主高亮器 syntect parse");
+    assert_eq!(rep1, rep0, "Sticky 不得触发整窗重解析");
+    assert_eq!(base1, base0, "Sticky 不得改主高亮器 base");
+    assert_eq!(pending1, pending0, "Sticky 不得改主高亮器 pending");
+    let (_, conv1, _) = cx.update(|_, cx| ed.read(cx).test_style_store_stats());
+    assert_eq!(
+        conv1, conv0,
+        "主缓存命中应经 StyleLineStore 同键共享（正文已建条目 → 零新转换）"
+    );
+    let reuse1 = cx.update(|_, cx| ed.read(cx).test_sticky_reuse_stats());
+    assert_eq!(
+        reuse1.0 - reuse0.0,
+        rows.len() as u64,
+        "主缓存复用命中应逐行计数（{reuse0:?}→{reuse1:?}）"
+    );
+    assert_eq!(reuse1.1, reuse0.1, "此用例不应走快照复用");
+    assert_eq!(reuse1.2, reuse0.2, "主缓存命中不应走临时解析兜底");
+
+    // Extreme opaque：仍为空样式且不调 syntect / 不增复用统计。
+    let sticky_extreme = cx.update(|_, cx| ed.update(cx, |e, _| e.test_sticky_row_styles(7)));
+    assert_eq!(sticky_extreme, body[7].1, "Extreme Sticky 应与正文一致（空）");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count()),
+        parse1,
+        "Extreme Sticky 不得触发 syntect parse"
+    );
+    let reuse2 = cx.update(|_, cx| ed.read(cx).test_sticky_reuse_stats());
+    assert_eq!(reuse2, reuse1, "Extreme 分支不增复用/兜底统计");
+}
+
+#[gpui::test]
+fn sticky_reuses_snapshot_after_main_cache_rewind_no_parse(cx: &mut TestAppContext) {
+    let text: String = (0..1_500)
+        .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
+        .collect();
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_invalidate_highlighter()));
+    // 顶部窗口 [0,60] 建主缓存；取行 0 正文样式作为预期。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_warm_highlight_rows(0, 60)));
+    let expected_row0 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| e.test_line_styles(window, 0))
+    });
+    assert!(!expected_row0.is_empty(), "行 0 应有语法样式（夹具前提）");
+    // 远跳下滚：顶窗沉降为快照，主缓存重锚到 984..=1050（不再覆盖行 0）。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_warm_highlight_rows(1_000, 1_050)));
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_highlighter_base()),
+        984,
+        "远跳后主缓存锚点应在 1000−16"
+    );
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_clear_sticky_hl_cache()));
+    let (rep0, parse0, base0, pending0) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+            e.test_highlighter_pending(),
+        )
+    });
+    let reuse0 = cx.update(|_, cx| ed.read(cx).test_sticky_reuse_stats());
+    let sticky = cx.update(|_, cx| ed.update(cx, |e, _| e.test_sticky_row_styles(0)));
+    assert_eq!(
+        sticky, expected_row0,
+        "快照回跳复用输出应与正文行 0 样式逐位一致"
+    );
+    let (rep1, parse1, base1, pending1) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+            e.test_highlighter_pending(),
+        )
+    });
+    assert_eq!(parse1, parse0, "快照复用不得新增 syntect parse");
+    assert_eq!(rep1, rep0, "快照复用不得触发整窗重解析");
+    assert_eq!(base1, base0, "快照只读查询不得改主缓存 base");
+    assert_eq!(pending1, pending0, "快照只读查询不得改 pending");
+    let reuse1 = cx.update(|_, cx| ed.read(cx).test_sticky_reuse_stats());
+    assert_eq!(reuse1.1 - reuse0.1, 1, "应命中一次快照（{reuse0:?}→{reuse1:?}）");
+    assert_eq!(reuse1.0, reuse0.0, "主缓存不覆盖该行 → 主命中不增");
+    assert_eq!(reuse1.2, reuse0.2, "快照命中不应走临时兜底解析");
+}
+
+#[gpui::test]
+fn sticky_empty_cache_and_version_change_fall_back_without_stale_reuse(cx: &mut TestAppContext) {
+    let mut lines: Vec<String> = (0..30)
+        .map(|i| format!("let v{i}: u32 = {i}; // c{i}"))
+        .collect();
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+
+    // ① 空缓存（整篇替换/换语言后 force_full）：不能复用旧色，走临时兜底且主状态不变。
+    // 失效 + 查询 + 兜底同一 update 内完成，避免测试帧刷新在中间重建缓存。
+    let truth_empty = long_hl_reference_styles(&text, 0, 0, Some("rust"), false);
+    let (stats0, sticky_empty, stats1, state0, state1) = cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.test_invalidate_highlighter();
+            e.test_clear_sticky_hl_cache();
+            let row_runs_before = e.test_hl_row_runs(0);
+            assert_eq!(row_runs_before, 0, "失效后主缓存应为空（夹具前提）");
+            let s0 = (
+                e.test_highlighter_reparse_count(),
+                e.test_highlighter_parse_count(),
+                e.test_highlighter_base(),
+                e.test_highlighter_pending(),
+                e.test_sticky_reuse_stats(),
+            );
+            let sticky = e.test_sticky_row_styles(0);
+            let s1 = (
+                e.test_highlighter_reparse_count(),
+                e.test_highlighter_parse_count(),
+                e.test_highlighter_base(),
+                e.test_highlighter_pending(),
+                e.test_sticky_reuse_stats(),
+            );
+            (s0.4, sticky, s1.4, s0, s1)
+        })
+    });
+    assert_eq!(
+        sticky_empty, truth_empty[0],
+        "空缓存 Sticky 临时兜底输出应与 fresh 解析一致"
+    );
+    assert_eq!(stats1.0, stats0.0, "空缓存不得主缓存命中");
+    assert_eq!(stats1.1, stats0.1, "空缓存不得快照命中");
+    assert_eq!(stats1.2 - stats0.2, 1, "空缓存应走临时兜底解析计数");
+    assert_eq!(state1.1, state0.1, "临时兜底不得计入主高亮器 parse");
+    assert_eq!(
+        (state1.0, state1.2, state1.3),
+        (state0.0, state0.2, state0.3),
+        "主高亮器状态不变"
+    );
+
+    // ② 版本变（编辑）后主缓存/快照均过期：不得复用旧色，临时兜底输出新文本颜色。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_warm_highlight_rows(0, 20)));
+    let old_row0 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| e.test_line_styles(window, 0))
+    });
+    let old_line = lines[0].clone();
+    let new_line = "// changed comment line";
+    lines[0] = new_line.to_string();
+    let new_text = lines.join("\n");
+    let truth_new = long_hl_reference_styles(&new_text, 0, 0, Some("rust"), false);
+    let (state0, sticky_new, reuse0, state1, reuse1) = cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.apply_replaces(&[(0..old_line.len(), new_line.to_string())]);
+            e.test_clear_sticky_hl_cache();
+            let s0 = (
+                e.test_highlighter_reparse_count(),
+                e.test_highlighter_parse_count(),
+                e.test_highlighter_base(),
+                e.test_highlighter_pending(),
+                e.test_sticky_reuse_stats(),
+            );
+            let sticky = e.test_sticky_row_styles(0);
+            let s1 = (
+                e.test_highlighter_reparse_count(),
+                e.test_highlighter_parse_count(),
+                e.test_highlighter_base(),
+                e.test_highlighter_pending(),
+                e.test_sticky_reuse_stats(),
+            );
+            (s0, sticky, s0.4, s1, s1.4)
+        })
+    });
+    assert_ne!(
+        sticky_new, old_row0,
+        "版本变后不得复用旧版本行颜色（旧色残留即红）"
+    );
+    assert_eq!(
+        sticky_new, truth_new[0],
+        "版本变后临时兜底应解析新文本并与 fresh 一致"
+    );
+    assert_eq!(reuse1.0, reuse0.0, "版本变后主缓存不得命中");
+    assert_eq!(reuse1.1, reuse0.1, "版本变后快照不得命中");
+    assert_eq!(reuse1.2 - reuse0.2, 1, "版本变后应走临时兜底解析");
+    assert_eq!(state1.1, state0.1, "版本变临时兜底不得计入主 parse");
+    assert_eq!(
+        (state1.0, state1.2, state1.3),
+        (state0.0, state0.2, state0.3),
+        "版本变失败复用不得改主高亮器状态"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// P1-B 评审修复回归（MINOR2 / MINOR3 / NIT）
+// ---------------------------------------------------------------------------
+
+/// 评审 MINOR2：Partial 帧先由 Sticky 缓存了同版本旧色（旧锚点把注释续行当代码），
+/// 下一帧顶部补齐修正主缓存后必须清 Sticky 缓存；再取钉头样式应走主缓存新修订并与
+/// 正文同行一致（旧实现 StickyHlCache 同键同修订命中旧色 → 与正文分叉）。
+#[gpui::test]
+fn sticky_clears_cached_style_after_partial_top_fill_correction(cx: &mut TestAppContext) {
+    // P1-C：顶部过扫总预算收紧为 16 行 → 用近顶部窗口 [2,12]（总范围 [0,12]=13 行）；
+    // 注释起点放新回看区行 2（旧锚点 base=4 看不到，行 4 被当代码）。
+    let mut lines: Vec<String> = Vec::new();
+    for i in 0..60 {
+        if i == 2 {
+            lines.push("/* comment start".to_string());
+        } else if i == 11 {
+            lines.push("*/".to_string());
+        } else if (3..=10).contains(&i) {
+            lines.push(format!("let hidden_{i}: u32 = {i};"));
+        } else {
+            lines.push(format!("let top_{i}: u32 = {i}; // c{i}"));
+        }
+    }
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_invalidate_highlighter()));
+    // 旧锚点 base=20−16=4：行 4 在旧缓存中被当作代码着色（非空）。
+    let _ = cx.update(|window, cx| {
+        ed.update(cx, |e, _| e.test_build_rows_snapshot(window, 20, 30))
+    });
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_clear_sticky_hl_cache()));
+
+    // ① 钉头先走主缓存（零匹配/快照复用，主命中 +1）并拿到「旧色」。
+    let (stats0, old_sticky) = cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            let s0 = e.test_sticky_reuse_stats();
+            let st = e.test_sticky_row_styles(4);
+            (s0, st)
+        })
+    });
+    let stats1 = cx.update(|_, cx| ed.read(cx).test_sticky_reuse_stats());
+    assert!(!old_sticky.is_empty(), "旧锚点把注释体内行当代码：旧钉头样式非空");
+    assert_eq!(stats1.0, stats0.0 + 1, "首次钉头应为主缓存命中");
+    assert_eq!(stats1.1, stats0.1, "首次钉头不应走快照");
+    assert_eq!(stats1.2, stats0.2, "首次钉头不应走临时兜底");
+
+    // ② 第一帧 Partial（lo=2 < base=4，可见 [6,12] 已覆盖）：缺口 [2,4) 只留 None，
+    //    并登记下一帧补齐；钉头仍返回 Sticky 缓存旧色（不触发重算）。
+    let rows1 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, 2, 12, 6)
+        })
+    });
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending())
+            .is_some_and(|(lo, hi, _)| lo == 2 && hi == 12),
+        "Partial 帧应登记顶部补齐"
+    );
+    for i in 0..2 {
+        assert!(rows1[i].1.is_empty(), "缺口行 {} 应为空样式占位", 2 + i);
+    }
+    let (sticky_before_fill, stats2) = cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            let st = e.test_sticky_row_styles(4);
+            (st, e.test_sticky_reuse_stats())
+        })
+    });
+    assert_eq!(sticky_before_fill, old_sticky, "补齐前钉头仍是旧色");
+    assert_eq!(stats2, stats1, "Sticky 缓存命中不得再走主/快照/兜底");
+
+    // ③ 第二帧同窗口：有界补齐（总范围 13 行 ≤16）发现上下文失配 → 重锚修正主缓存
+    //    （同版本旧修订/旧色被新修订替换）→ 清 Sticky 缓存。正文行 4 变为新样式。
+    let rows2 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, 2, 12, 6)
+        })
+    });
+    let body_row = rows2[4 - 2].1.clone();
+    assert_eq!(2 + 2, 4);
+    assert_ne!(body_row, old_sticky, "补齐修正后正文 4 行不应仍是旧色");
+    let (new_sticky, stats3) = cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            let st = e.test_sticky_row_styles(4);
+            (st, e.test_sticky_reuse_stats())
+        })
+    });
+    assert_eq!(
+        new_sticky, body_row,
+        "补齐修正后钉头必须与正文同行一致（Sticky 缓存未清会残留同版本旧色）"
+    );
+    assert_eq!(
+        stats3.0,
+        stats2.0 + 1,
+        "补齐后钉头应重新走主缓存（旧实现命中 Sticky 缓存不重算）"
+    );
+    assert_eq!(stats3.1, stats2.1, "补齐后不应走快照");
+    assert_eq!(stats3.2, stats2.2, "补齐后不应走临时兜底");
+}
+
+/// P1-C 回归（真机窗口形态）：普通大窗口（~3 屏 105 行）上滚小缺口且上下文一致时，
+/// top-fill 只按实际前缀 `[new_base, base]`（回看16+缺口8+边界1=25 行）走小预算，
+/// 第二帧应前插 `Filled`；旧实现按总范围 `[new_base, hi]`=121 行 >16 恒拒 BudgetDenied，
+/// 导致上滚过扫补齐失效 → 断言红。
+#[gpui::test]
+fn upscroll_top_overscan_large_window_small_gap_prepends_filled(cx: &mut TestAppContext) {
+    let text: String = (0..260)
+        .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
+        .collect();
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_invalidate_highlighter()));
+    // 预热 [60,180] → base=44，覆盖 44..=180。
+    let warm = cx.update(|window, cx| {
+        ed.update(cx, |e, _| e.test_build_rows_snapshot(window, 60, 180))
+    });
+    assert_eq!(warm.len(), 121);
+    let version = cx.update(|_, cx| ed.read(cx).test_buffer_version());
+    let (rep0, parse0, base0) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+        )
+    });
+    assert_eq!(base0, 44, "预热窗口 [60,180] 锚点应为 60−16=44");
+
+    // 第一帧上滚小缺口：lo=36 < base=44，可见 [60,140] 覆盖 → Partial（缺口 36..44 留空）。
+    let rows1 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, 36, 140, 60)
+        })
+    });
+    assert_eq!(rows1.len(), 105);
+    for i in 0..8 {
+        assert!(rows1[i].1.is_empty(), "顶部缺口行 {} 首帧应为占位空样式", 36 + i);
+    }
+    assert!(!rows1[60 - 36].1.is_empty(), "可见行 60 应有旧缓存真色");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()),
+        Some((36, 140, version)),
+        "Partial 帧应登记顶部补齐"
+    );
+    let (rep1, parse1) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+        )
+    });
+    assert_eq!((rep1, parse1), (rep0, parse0), "Partial 首帧零解析");
+
+    // 第二帧同窗口：上下文一致，只解析前缀+边界 25 行 → 前插 Filled（旧总范围120行误拒）。
+    let rows2 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, 36, 140, 60)
+        })
+    });
+    let (rep2, parse2, base2) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+        )
+    });
+    assert_eq!(base2, 20, "前插后 base 应前移到 lo−16=20");
+    assert_eq!(rep2, rep0, "一致前缀前插不得 full_reparse（旧总范围拒绝/误重锚均红）");
+    assert_eq!(
+        parse2 - parse1,
+        44 - 20 + 1,
+        "只解析前缀+边界行（25 行，含回看16+缺口8+边界），不得解析总窗 105+ 行"
+    );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()).is_none(),
+        "补齐后清 pending"
+    );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_denied()).is_none(),
+        "前插成功不得记录 denied"
+    );
+    assert!(
+        rows2.iter().all(|(_, styles)| !styles.is_empty()),
+        "补齐后整窗（含原缺口与可见区）均应有真语法色"
+    );
+}
+
+/// 评审 MINOR3：顶部过扫前缀临时判定失配且总范围超预算时显式 `BudgetDenied`
+/// （前缀解析有界、不 full_reparse、主状态不变）并记录 no-retry，同窗同版本后续帧
+/// 不得再尝试；窗口变化后清除登记并可重试成功（总预算内失配允许有界重锚）；可见行
+/// 进入缺口时可见性计划落回 `Deferred`（不被永久 Partial 占位）。
+#[gpui::test]
+fn upscroll_top_overscan_budget_denied_no_retry_and_window_change_retries(
+    cx: &mut TestAppContext,
+) {
+    // 短行夹具：行 2 块注释起点位于新回看区，使前缀边界 `(style,save)` 与旧缓存失配；
+    // 窗口 [2,20] 总范围 0..=20=21 行 >16 → 失配重锚超总预算，触发 BudgetDenied。
+    let mut lines: Vec<String> = (0..60)
+        .map(|i| format!("let v{i}: u32 = {i}; // c{i}"))
+        .collect();
+    lines[2] = "/* comment start".to_string();
+    lines[15] = "*/".to_string();
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_invalidate_highlighter()));
+    // 预热 [20,30] → base=4，缓存覆盖 4..=30。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_warm_highlight_rows(20, 30)));
+    let version = cx.update(|_, cx| ed.read(cx).test_buffer_version());
+    let (rep0, parse0, base0) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+        )
+    });
+    assert_eq!(base0, 4, "预热窗口 [20,30] 锚点应为 20−16");
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()).is_none(),
+        "预热后无 pending"
+    );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_denied()).is_none(),
+        "预热后无 denied"
+    );
+
+    // ① 第一帧 Partial：lo=2 < base=4，可见 [6,20] 已覆盖 → 顶部缺口 [2,4) 留 None，
+    //    登记下一帧补齐（零解析）。
+    let rows1 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, 2, 20, 6)
+        })
+    });
+    let (rep1, parse1, base1) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+        )
+    });
+    assert_eq!((rep1, parse1, base1), (rep0, parse0, base0), "Partial 帧零解析/不改锚点");
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending())
+            == Some((2, 20, version)),
+        "Partial 帧应登记 (2,20,version) 补齐"
+    );
+    assert!(cx.update(|_, cx| ed.read(cx).test_hl_top_fill_denied()).is_none());
+    assert_eq!(rows1.len(), 19);
+    for i in 0..2 {
+        assert!(rows1[i].1.is_empty(), "缺口行 {} 应为空样式占位", 2 + i);
+    }
+    assert!(!rows1[4].1.is_empty(), "可见行 6 应有已覆盖样式");
+    let rows1_visible = rows1[4].1.clone();
+
+    // ② 第二帧同窗口：前缀 [new_base=0, base=4]（5 行含边界）在小预算内临时解析并
+    //    发现失配，但总范围 [0,20] = 21 行 > 16 → 必须 BudgetDenied：仅前缀临时解析
+    //    （≤小预算、丢弃）、零 full_reparse、base 不变、不写 pending、denied 登记。
+    let rows2 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, 2, 20, 6)
+        })
+    });
+    let (rep2, parse2, base2) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+        )
+    });
+    let prefix_rows = 4 - 0 + 1;
+    assert_eq!(rep2, rep1, "BudgetDenied 不得 full_reparse");
+    assert_eq!(base2, base1, "BudgetDenied 不得改 base");
+    assert_eq!(
+        parse2 - parse1,
+        prefix_rows,
+        "BudgetDenied 只允许临时解析前缀边界行（{prefix_rows} 行，受小预算；不得解析总窗 21 行）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_denied()),
+        Some((2, 20, version)),
+        "应记录 no-retry 登记"
+    );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()).is_none(),
+        "BudgetDenied 不得再写 pending（否则每帧预约 RAF 空转）"
+    );
+    assert!(rows2[0].1.is_empty(), "缺口仍为空样式占位");
+    assert_eq!(rows2[4].1, rows1_visible, "已覆盖可见行样式稳定");
+
+    // ③ 第三帧同窗口同版本：denied 命中 → 不再尝试解析、不再预约；状态/样式稳定。
+    let rows3 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, 2, 20, 6)
+        })
+    });
+    let (rep3, parse3, base3) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+        )
+    });
+    assert_eq!((rep3, parse3, base3), (rep2, parse2, base2), "no-retry 帧不得再解析");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_denied()),
+        Some((2, 20, version)),
+        "同窗同版本 denied 保持"
+    );
+    assert!(cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()).is_none());
+    assert!(rows3[0].1.is_empty());
+    assert_eq!(rows3[4].1, rows1_visible);
+
+    // ④ 可见性计划：可见行进入顶部缺口（visible_lo=0 < base=4）→ Deferred。
+    let acc = cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_hl_accept_visible(0, 2, 0))
+    });
+    assert_eq!(
+        acc,
+        crate::editor::highlight::VisibleAccept::Deferred,
+        "可见行进入顶部缺口必须落回 Deferred，不得永久 Partial 占位可见行"
+    );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_highlighter_pending())
+            .is_some_and(|(lo, hi, lb)| lo == 0 && hi == 2 && lb == 16),
+        "Deferred 应登记高亮器回退待对齐窗口（lo=0, hi=2, lookback=16）"
+    );
+
+    // ⑤ 窗口变化 [0,10]（总范围 [0,10] = 11 行 ≤16，总预算内）：
+    //    denied 自动清除并可重试；第一帧 Partial，第二帧前缀失配但总窗在预算内 →
+    //    允许一次有界重锚并补齐成功。
+    let rows4 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, 0, 10, 4)
+        })
+    });
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_denied()).is_none(),
+        "窗口变化应清除旧窗口 denied 登记"
+    );
+    assert_eq!(rows4.len(), 11);
+    for i in 0..4 {
+        assert!(rows4[i].1.is_empty(), "新窗口第一帧缺口行 {} 仍为空", i);
+    }
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending())
+            == Some((0, 10, version)),
+        "新窗口 Partial 应重新登记补齐"
+    );
+    let (rep4, parse4, base4) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+        )
+    });
+    assert_eq!((rep4, parse4, base4), (rep3, parse3, base3), "新窗口第一帧零解析");
+
+    let rows5 = cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, 0, 10, 4)
+        })
+    });
+    let (rep5, parse5, base5) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_reparse_count(),
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_base(),
+        )
+    });
+    assert_eq!(base5, 0, "新窗口补齐后 base 前移到 lo−16 饱和为 0");
+    assert_eq!(
+        rep5,
+        rep4 + 1,
+        "失配且总范围 11≤16：允许一次有界 full_reparse（超总预算才拒绝）"
+    );
+    assert!(
+        parse5 > parse4 && parse5 - parse4 <= 16,
+        "前缀临时解析 + 总预算内重锚（11 行）单帧解析量有界，实际 +{}",
+        parse5 - parse4
+    );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()).is_none(),
+        "补齐后清 pending"
+    );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_denied()).is_none(),
+        "补齐后无 denied"
+    );
+    // 行 0..=2 在块注释外/起始行，应有真色；注释内部续行在 syntect 下可为空样式
+    // （与 fresh oracle 同口径，核心 `upscroll_top_fill_detects_context_mismatch` 已锁对拍）。
+    assert!(
+        !rows5[0].1.is_empty() && !rows5[1].1.is_empty() && !rows5[2].1.is_empty(),
+        "补齐后非注释行/注释起始行应有真语法色"
+    );
+}
+
+/// 评审 NIT：顶部过扫补齐预约必须随编辑（版本变化）与语言切换失效，防止旧版本/旧语法
+/// 登记跨状态残留。
+#[gpui::test]
+fn top_fill_pending_cleared_on_edit_and_language_switch(cx: &mut TestAppContext) {
+    let text: String = (0..1_000)
+        .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
+        .collect();
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_invalidate_highlighter()));
+    let _ = cx.update(|window, cx| {
+        ed.update(cx, |e, _| e.test_build_rows_snapshot(window, 400, 500))
+    });
+    let _ = cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, 380, 480, 410)
+        })
+    });
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()).is_some(),
+        "Partial 后应存在顶部补齐登记"
+    );
+
+    // 单点编辑 → 版本推进，pending/denied 必须作废。
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.apply_replaces(&[(0..0, "// edited head\n".to_string())]);
+        })
+    });
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()).is_none(),
+        "编辑推进版本后顶部补齐 pending 必须清除"
+    );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_denied()).is_none(),
+        "编辑推进版本后 denied 必须清除"
+    );
+
+    // 重新制造 pending，再切换语言（模式/语法切换）→ 必须清除。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_warm_highlight_rows(400, 500)));
+    let _ = cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, 380, 480, 410)
+        })
+    });
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()).is_some(),
+        "再次 Partial 后应有补齐登记"
+    );
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("json")));
+    });
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()).is_none(),
+        "语言/模式切换后 pending 必须清除"
+    );
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_denied()).is_none(),
+        "语言/模式切换后 denied 必须清除"
+    );
+}
+
+/// 评审 NIT：Long 行未就绪时 Sticky 走空样式/背景路径兜底，不得同步解析主高亮器，
+/// 也不得记入主缓存/快照/临时高亮器复用统计。
+#[gpui::test]
+fn sticky_long_row_falls_back_without_sync_parse(cx: &mut TestAppContext) {
+    let text = long_hl_js_fixture(8192);
+    let (host, cx) = open_long_hl_fixture(cx, &text, Some("javascript"));
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (state0, sticky, reuse0, state1, reuse1) = cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            let s0 = (
+                e.test_highlighter_reparse_count(),
+                e.test_highlighter_parse_count(),
+                e.test_highlighter_base(),
+                e.test_highlighter_pending(),
+                e.test_sticky_reuse_stats(),
+            );
+            let st = e.test_sticky_row_styles(1);
+            let s1 = (
+                e.test_highlighter_reparse_count(),
+                e.test_highlighter_parse_count(),
+                e.test_highlighter_base(),
+                e.test_highlighter_pending(),
+                e.test_sticky_reuse_stats(),
+            );
+            (s0, st, s0.4, s1, s1.4)
+        })
+    });
+    assert!(sticky.is_empty(), "Long 行未就绪应空样式占位（后台路径）");
+    assert_eq!(reuse1, reuse0, "Long 兜底不得走主/快照/临时高亮器统计");
+    assert_eq!(
+        (state1.0, state1.1, state1.2, state1.3),
+        (state0.0, state0.1, state0.2, state0.3),
+        "Long 兜底不得同步解析/改动主高亮器状态"
     );
 }

@@ -53,6 +53,9 @@ impl CodeEditor {
             long_hl: super::long_hl::LongHlState::default(),
             hl_dirty: None,
             hl_fill: HlFill::default(),
+            hl_top_fill_pending: None,
+            hl_top_fill_denied: None,
+            sticky_reuse_stats: (0, 0, 0),
             style_store: StyleLineStore::default(),
             sticky_hl_cache: super::StickyHlCache::default(),
             global_style_rev: 1,
@@ -229,6 +232,8 @@ impl CodeEditor {
         self.invalidate_long_hl();
         // 语言切换：高亮缓存将整段重解析，滞留的增量登记一并清除（防跨语言误用）。
         self.hl_dirty = None;
+        self.hl_top_fill_pending = None;
+        self.hl_top_fill_denied = None;
         // 语言切换改变语法/滤镜样式（不涉及缓冲版本）→ 全局/括号样式修订推进 + 清样式存储。
         self.global_style_rev = self.global_style_rev.wrapping_add(1);
         self.bracket_style_rev = self.bracket_style_rev.wrapping_add(1);
@@ -506,6 +511,8 @@ impl CodeEditor {
         // 整篇替换：高亮增量登记 + 高亮缓存一并作废（下一帧整段重解析；
         // 防「新旧文档同 version=0」命中上一份文档的颜色）。
         self.hl_dirty = None;
+        self.hl_top_fill_pending = None;
+        self.hl_top_fill_denied = None;
         self.invalidate_long_hl();
         if !keep_highlight {
             self.highlighter.invalidate();
@@ -587,6 +594,8 @@ impl CodeEditor {
             let tail = min_line_a.saturating_add(total_rows_delta.max(0) as usize);
             self.hl_dirty = Some((min_line_a, tail, total_rows_delta));
         }
+        self.hl_top_fill_pending = None;
+        self.hl_top_fill_denied = None;
         // 与 `set_text` 一致：整篇写回后光标行首、无待重放的单笔编辑轨迹。
         self.selection = Selection::collapsed(0);
         self.last_edit = None;
@@ -977,6 +986,9 @@ impl CodeEditor {
             line_a.saturating_add(insert_rows),
             insert_rows as i64 - removed_rows as i64,
         ));
+        // 编辑推进版本：顶部过扫待补/no-retry 登记属于旧版本，立即作废。
+        self.hl_top_fill_pending = None;
+        self.hl_top_fill_denied = None;
         // 折叠同步：编辑进折叠体 → 自动展开；折叠后整体平移；锚被删 → 丢弃。
         let visual_before = self.folds.visual_line_count();
         self.folds.sync_edit(line_a, line_b, text, self.row_count);
@@ -1047,6 +1059,8 @@ impl CodeEditor {
         let removed_rows = line_b.saturating_sub(line_a) + 1;
         let delta = insert_rows as i64 - removed_rows as i64;
         self.hl_dirty = Some((line_a, line_a.saturating_add(insert_rows), delta));
+        self.hl_top_fill_pending = None;
+        self.hl_top_fill_denied = None;
         // 折叠同步（换行数已后台预知，走 `sync_edit_lines`：免 `sync_edit` 内部再扫新文）。
         let visual_before = self.folds.visual_line_count();
         self.folds.sync_edit_lines(line_a, line_b, insert_rows.saturating_sub(1), self.row_count);

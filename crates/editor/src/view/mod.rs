@@ -86,20 +86,17 @@ use config::layout::BracketGuidesMode;
 /// 代码行高亮回看行数（多行注释/字符串上下文不错位）。
 const HL_LOOKBACK_LINES: usize = 16;
 /// 语法高亮「分片补色」每帧行数预算（`build_rows` 延后帧：从可见区顶部起本帧只解析
-/// 这么些行的真颜色，窗口其余行仍空样式）。
-///
-/// 基准实测（debug，本仓库大 .rs 样本 12 万行，见 `bench_first_frame_coloring` 校准）：
-/// syntect 逐行 parse ≈ **1.3-1.7ms/行**。若把「每补色帧 ≤5ms」的目标硬换算成行数只有
-/// ~3 行/帧——那种摊法首批颜色要跨几十帧、满窗总成本反而更高（每帧固定开销 + 帧调度
-/// 损耗）。按实测取 **32 行/帧 ≈45-55ms**：首批颜色 <60ms（观感目标）、整窗 ~5 帧；
-/// 滚动停住后由 `settle_pending` 一次有界重锚补齐整窗（含上方过扫）、清 pending，
-/// 全窗总耗落回 ~200-300ms 级（不再 1s 级死白）。
-const HL_FILL_BUDGET_ROWS: usize = 32;
-/// 语法高亮「分片补色」每帧**解析字节预算**（64 KiB；与行数预算同时生效，二者任一超限
+/// 这么些行的真颜色，窗口其余行仍空样式）。P1-C：**8 行/帧**（debug `bench_hl_sync_budget_frames`
+/// 校准 ~2.0ms/行 → 约 16–22ms/帧；含首片回看 16 行时约 24 行 ~40–60ms）。
+/// 旧 32 行/帧的 40–80ms 级单帧尖峰（Long/密集行时 100–180ms）由本预算 + 下行字节门
+/// 与其同源 `reanchor_within_budget`（8 行/16KiB）共同压住；颜色逐帧从可见顶往下补，
+/// 滚动停稳后由 `settle_pending` 在预算内补齐（超预算则延后/分片，不一次整屏同步）。
+const HL_FILL_BUDGET_ROWS: usize = 8;
+/// 语法高亮「分片补色」每帧**解析字节预算**（16 KiB；与行数预算同时生效，二者任一超限
 /// 即停止本帧推进）。只统计可进入 syntect 的 Long/Normal 行字节：Extreme opaque 行不解析、
 /// 计 0 字节（可廉价成批推进，不挤占普通行预算）。防「少行 + 巨型 Long 行」按行数放行
 /// 把整行/多行同步解析压到一帧。每步至少推进一行（即使单行超预算）避免游标不前进。
-const HL_FILL_BUDGET_BYTES: usize = 64 * 1024;
+const HL_FILL_BUDGET_BYTES: usize = 16 * 1024;
 /// 光标条宽（px）。
 const CARET_WIDTH_PX: f32 = 2.;
 /// 可见行数下限（首帧视口未知时也至少预取这么多）。
@@ -833,6 +830,17 @@ pub struct CodeEditor {
     /// 语法高亮「分片补色」进度（延后帧逐帧下刷，见 [`HlFill`]；滚动停稳 settle 后
     /// 复位为默认）。
     hl_fill: HlFill,
+    /// 顶部过扫缺口待补登记 `(lo_l, hi_l, buffer_version)`：上滚小步时可见行已覆盖、
+    /// 仅顶部过扫未入缓存（`VisibleAccept::Partial`）→ 本帧部分渲染（缺口 None 占位），
+    /// 下一帧同窗口/同版本由 `fill_top_overscan_bounded` 在有界预算内补齐。窗口/版本
+    /// 变化即作废（避免对旧窗口补写）。
+    hl_top_fill_pending: Option<(usize, usize, u64)>,
+    /// 顶部过扫补齐「预算拒绝 no-retry」登记 `(lo_l, hi_l, buffer_version)`：同窗口/
+    /// 同版本不再尝试解析也不再预约 RAF（防空转）；窗口/版本变化自动清除并允许重试。
+    hl_top_fill_denied: Option<(usize, usize, u64)>,
+    /// Sticky 钉头 miss 时的只读复用统计 `(主缓存命中, 快照命中, 临时解析兜底)`：
+    /// 仅 miss 路径自增（热路径零开销）；`WY_TRACE` 开启时同步输出一行诊断。
+    sticky_reuse_stats: (u64, u64, u64),
     /// 行级不可变样式存储：按 `LineKey` + 样式修订复用每行最终样式段（含括号覆色），
     /// 稳定帧零转换/零括号合并/零克隆；有界 FIFO。见 [`StyleLineStore`]。
     style_store: StyleLineStore,
@@ -1671,10 +1679,77 @@ impl CodeEditor {
         self.highlighter.test_syntect_parse_count()
     }
 
+    /// 测试用：主高亮器当前缓存锚点行 `base()`（Sticky 只读复用不得改动）。
+    #[cfg(test)]
+    pub(crate) fn test_highlighter_base(&self) -> usize {
+        self.highlighter.base()
+    }
+
+    /// 测试用：主高亮器当前 pending 窗口（Sticky 只读复用不得改动）。
+    #[cfg(test)]
+    pub(crate) fn test_highlighter_pending(&self) -> Option<(usize, usize, usize)> {
+        self.highlighter.pending()
+    }
+
     /// 测试用：清空主高亮器缓存（模拟整篇替换/换语言后的 `force_full` 空缓存态）。
     #[cfg(test)]
     pub(crate) fn test_invalidate_highlighter(&mut self) {
         self.highlighter.invalidate();
+        self.hl_top_fill_pending = None;
+        self.hl_top_fill_denied = None;
+    }
+
+    /// 测试用：清空 Sticky 钉头样式缓存（强制下一次 `sticky_row_styles` 走 miss/reuse）。
+    #[cfg(test)]
+    pub(crate) fn test_clear_sticky_hl_cache(&mut self) {
+        self.sticky_hl_cache.clear();
+    }
+
+    /// 测试用：清空 RowCache（验证缺口行不写缓存/`显式计数基线`，不影响高亮器/样式存储）。
+    #[cfg(test)]
+    pub(crate) fn test_clear_row_cache(&mut self) {
+        self.row_cache = RowCache::default();
+    }
+
+    /// 测试用：Sticky 复用统计 `(主缓存命中, 快照命中, 临时解析兜底)`。
+    #[cfg(test)]
+    pub(crate) fn test_sticky_reuse_stats(&self) -> (u64, u64, u64) {
+        self.sticky_reuse_stats
+    }
+
+    /// 测试用：当前缓冲版本号（顶部过扫登记键校验）。
+    #[cfg(test)]
+    pub(crate) fn test_buffer_version(&self) -> u64 {
+        self.buffer.version()
+    }
+
+    /// 测试用：当前顶部过扫待补登记（见 [`Self::hl_top_fill_pending`]）。
+    #[cfg(test)]
+    pub(crate) fn test_hl_top_fill_pending(&self) -> Option<(usize, usize, u64)> {
+        self.hl_top_fill_pending
+    }
+
+    /// 测试用：当前顶部过扫预算拒绝 no-retry 登记（见 [`Self::hl_top_fill_denied`]）。
+    #[cfg(test)]
+    pub(crate) fn test_hl_top_fill_denied(&self) -> Option<(usize, usize, u64)> {
+        self.hl_top_fill_denied
+    }
+
+    /// 测试用：只读判定可见行窗口延后计划（验证「可见行进入顶部缺口 → Deferred」）。
+    #[cfg(test)]
+    pub(crate) fn test_hl_accept_visible(
+        &mut self,
+        lo: usize,
+        hi: usize,
+        visible_lo: usize,
+    ) -> crate::editor::highlight::VisibleAccept {
+        self.highlighter.accept_deferred_with_visible(
+            &self.buffer,
+            lo,
+            hi,
+            HL_LOOKBACK_LINES,
+            visible_lo,
+        )
     }
 
     /// 测试用：主 Markdown 滤镜样式修订号（Sticky/滚动不得使其 churn）。

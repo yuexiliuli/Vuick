@@ -571,12 +571,13 @@ fn small_gap_scroll_stays_sync_path() {
     // 缓存仅止于请求窗 [0,108]（不再是旧 160 行预热后的 [0,~268]）。
     assert!(!hl.accept_deferred(&b, 0, 108, 16), "大首窗应延后分片补色");
     let _ = hl.highlight_window(&b, 0, 108, 16).to_vec();
-    // 把缓存前缀扩到 268（gap 160 ≤ 预算 → 同步扩展，等价于补色自尊完成后的一次滚动）。
-    assert!(hl.accept_deferred(&b, 160, 268, 16), "≤预算缺口应同步扩展");
-    let _ = hl.highlight_window(&b, 160, 268, 16).to_vec();
+    // P1-C：`EXTEND_SYNC_BUDGET_ROWS` 收紧为 16 → 把缓存前缀扩到 124（gap 16 ≤16，
+    // 同步扩展；旧窗口 160 行缺口已属超预算延后）。
+    assert!(hl.accept_deferred(&b, 96, 124, 16), "≤预算缺口应同步扩展");
+    let _ = hl.highlight_window(&b, 96, 124, 16).to_vec();
 
-    // 小缺口下滚：窗口 [260,380] 越出缓存上界 112 行（≤ 预算）→ 同步扩展、颜色即时。
-    let (lo, hi) = (260usize, 380usize);
+    // 小缺口下滚：窗口 [110,139] 越出缓存上界 125 共 15 行（≤16 预算）→ 同步扩展、颜色即时。
+    let (lo, hi) = (110usize, 139usize);
     assert!(hl.accept_deferred(&b, lo, hi, 16), "小缺口应走同步快路径（不延后）");
     assert_eq!(hl.pending(), None, "同步路径不登记 pending");
     assert_eq!(hl.base(), 0, "同步扩展保持 base 不动（作用域栈连续）");
@@ -697,11 +698,13 @@ fn edit_clears_snapshots_next_reanchor_full_reparse() {
     b.apply_edit(off..off, "X\n");
     hl.set_dirty(Some((50, 51, 1)));
 
-    // 编辑增量路径就地改色（不整段重解析；改后颜色 = 全新解析）。
-    let after: Vec<_> = hl.highlight_window(&b, 0, 108, 16).to_vec();
+    // P1-C：编辑增量守卫受 `EXTEND_SYNC_BUDGET_ROWS`(16) 限制 → 编辑请求窗收窄到
+    // 编辑行附近 16 行（[40,55]：lo 距编辑行 50 为 10、扫描 50..=55 =6 行 ≤16），
+    // 验证编辑增量路径仍就地改色且不整段重解析。
+    let after: Vec<_> = hl.highlight_window(&b, 40, 55, 16).to_vec();
     let mut truth = Highlighter::new();
     truth.set_language(Some("rust"));
-    let truth_rows: Vec<_> = truth.highlight_window(&b, 0, 108, 16).to_vec();
+    let truth_rows: Vec<_> = truth.highlight_window(&b, 40, 55, 16).to_vec();
     assert_eq!(hl.test_reparse_count(), 2, "编辑增量不应触发整段重解析");
     assert_eq!(after, truth_rows, "编辑后窗口颜色应与全新解析一致");
 
@@ -1264,6 +1267,18 @@ fn incremental_undo_redo_local_edits_bounded_and_match_full(cx: &mut TestAppCont
             })
             .collect();
         assert_eq!(actual, expected, "渲染高亮应与 fresh Highlighter 一致（{ctx}）");
+        let actual_colored = actual.iter().filter(|runs| !runs.is_empty()).count();
+        let expected_colored = expected.iter().filter(|runs| !runs.is_empty()).count();
+        // Enter 把注释行切成两段后，无 `//!` 标记的残片合法地无样式；其余整窗行都必须有真色。
+        assert!(
+            expected_colored >= rows.len() - 1,
+            "真实视口 [0,30] 夹具应覆盖整窗真语法色（{ctx}：{expected_colored}/{}）",
+            rows.len()
+        );
+        assert_eq!(
+            actual_colored, expected_colored,
+            "真实视口 [0,30] 不得出现真色行被 fill 重置为空白（{ctx}）"
+        );
     };
 
     let (rep0, parse0) = counts(cx, &ed);

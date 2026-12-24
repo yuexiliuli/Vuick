@@ -65,6 +65,9 @@ thread_local! {
     static OP_SEQ: RefCell<u64> = const { RefCell::new(0) };
     /// WyEditorElement::paint 的全局次数（跨 op 累计，供 paint 计数诊断）。
     static G_PAINT_N: RefCell<u64> = const { RefCell::new(0) };
+    /// 本线程 WY_TRACE 输出路径覆盖（测试/嵌入用；不读写进程级环境变量，避免并行
+    /// 测试互相污染）。`None` = 走 `WY_TRACE` 环境变量。
+    static TRACE_OUT_OVERRIDE: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
 }
 
 /// WyEditorElement::paint 每次调用时递增（诊断一次操作跨几帧）。
@@ -79,21 +82,39 @@ fn paint_count() -> u64 {
     G_PAINT_N.with(|n| *n.borrow())
 }
 
+/// 测试/嵌入用：覆盖本线程操作级追踪输出路径（`None` 清除覆盖）。不影响其他线程，
+/// 也不触碰进程级 `WY_TRACE` 环境变量。给路径时同步打开本线程 `P.on`——无 env 时
+/// OP 行与 begin_gated/end 的 breakdown 都能正常产出；仅影响当前线程。
+#[allow(dead_code)]
+pub fn set_trace_output_override(path: Option<std::path::PathBuf>) {
+    let on = path.is_some();
+    TRACE_OUT_OVERRIDE.with(|p| *p.borrow_mut() = path);
+    // 路径切换后让下一次写入重新打开文件。
+    TRACE_FILE.with(|t| *t.borrow_mut() = None);
+    if on {
+        P.with(|p| p.borrow_mut().on = true);
+    }
+}
+
 fn trace_gate() -> bool {
+    if TRACE_OUT_OVERRIDE.with(|p| p.borrow().is_some()) {
+        return true;
+    }
     std::env::var_os("WY_TRACE").is_some()
 }
 
 /// WY_TRACE 是否开启（供调用点避免为诊断字符串做无谓分配）。
 pub fn trace_active() -> bool {
-    std::env::var_os("WY_TRACE").is_some()
+    trace_gate()
 }
 
 fn init_trace_file() {
     if TRACE_FILE.with(|f| f.borrow().is_some()) {
         return;
     }
-    if let Some(path) = std::env::var_os("WY_TRACE") {
-        let p = std::path::PathBuf::from(&path);
+    let override_path = TRACE_OUT_OVERRIDE.with(|p| p.borrow().clone());
+    let path = override_path.or_else(|| std::env::var_os("WY_TRACE").map(std::path::PathBuf::from));
+    if let Some(p) = path {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
@@ -272,6 +293,31 @@ pub fn enable() {
 /// 返回记录开始时刻；配合 [`end`] 使用。
 pub fn begin() -> Instant {
     Instant::now()
+}
+
+/// 仅在剖析开启时取时刻（未开启零 `Instant::now` 开销）；配合 [`end_gated`]。
+pub fn begin_gated() -> Option<Instant> {
+    P.with(|p| if p.borrow().on { Some(Instant::now()) } else { None })
+}
+
+/// 结算 [`begin_gated`] 返回的标签；`None`（未开启）直接返回。
+pub fn end_gated(label: &'static str, t: Option<Instant>) {
+    if let Some(t) = t {
+        end(label, t);
+    }
+}
+
+/// 关闭本线程累计并清空覆盖/文件句柄（测试收尾恢复用；不触碰环境变量与其他线程）。
+#[allow(dead_code)]
+pub fn disable() {
+    P.with(|p| {
+        let mut p = p.borrow_mut();
+        p.on = false;
+        p.acc.clear();
+    });
+    OP.with(|o| *o.borrow_mut() = None);
+    TRACE_OUT_OVERRIDE.with(|o| *o.borrow_mut() = None);
+    TRACE_FILE.with(|t| *t.borrow_mut() = None);
 }
 
 /// 结算一个标签的耗时（仅开启时累计）。

@@ -19,7 +19,7 @@ use crate::actions::{
     SelectToEnd, SelectToEndOfLine, SelectToNextWordEnd, SelectToPreviousWordStart, SelectToStart,
     SelectToStartOfLine, Undo,
 };
-use crate::editor::fold::BracketChar;
+use crate::editor::fold::{BracketChar, BracketPairLite};
 use gpui::{
     AnimationExt, AnyElement, App, Bounds, Context, DispatchPhase, Element, ElementId,
     ElementInputHandler, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId,
@@ -30,7 +30,7 @@ use gpui::{
 };
 use ui::scrollbar::{Scrollbar, ScrollbarHandle, ScrollbarMarker, ScrollbarMode};
 
-use super::editing::bracket_guide_color;
+use super::editing::{ActiveGuideInfo, bracket_guide_color};
 use super::{
     CARET_WIDTH_PX, CodeEditor, EditorEvent, FOLD_ARROW_SLOT_PX, FindBtn, FindToggle,
     GUTTER_LEFT_PAD_PX, GUTTER_RIGHT_PAD_PX, MIN_VISIBLE_ROWS, RowData, RowView,
@@ -54,7 +54,10 @@ impl EventEmitter<EditorEvent> for CodeEditor {}
 
 impl Render for CodeEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // WY_TRACE breakdown：编辑器 render 整段（含 sync/行构建/各叠层构造/元素树）。
+        let _t_render = crate::prof::begin_gated();
         let entity = cx.entity();
+        let _t_sync = crate::prof::begin_gated();
         let avail_w = self.sync_render_state(window, cx);
         // A1 WordWrap：渲染期断行宽 = 文本区可视宽（harea），变化 → 段表/断行缓存
         // 失效（下一帧按新宽逐行重算可见段，D8a）。
@@ -70,6 +73,7 @@ impl Render for CodeEditor {
         // 一次选区/滚动（在行窗口构建**之前** → 当帧即渲染新选区）。详见
         // `flush_pending_drag` 注释。
         self.flush_pending_drag(window, cx);
+        crate::prof::end_gated("ed.sync", _t_sync);
 
         // 行级数据窗口（可见 + 过扫）——vis_top 用**绝对视觉行号 / 段号**（窗口基址 +
         // 相对滚动；wrap=false 视觉行 = 逻辑行 − 其前隐藏行数；wrap=true = 段下标）。
@@ -121,7 +125,16 @@ impl Render for CodeEditor {
         let fg = self.fg;
 
         // 折叠/光标行整行底色叠层：标尺之上、括号竖线之下（层级见 `row_bg_overlay`）。
-        let row_bg = self.row_bg_overlay(&rv, vis_top, vis_off, lh, view_h);
+        let _t_row_bg = crate::prof::begin_gated();
+        let row_bg = self.row_bg_overlay(
+            &rv,
+            vis_top,
+            vis_off,
+            lh,
+            view_h,
+            window.scale_factor(),
+        );
+        crate::prof::end_gated("ed.row_bg", _t_row_bg);
 
         // 文本区（List 文本 + 横向滚动容器）、行号列、标尺/括号竖线叠层 → 各自 &self 助手
         // （`vscrollbar_overlay` 之后仍需 `list_state`，故此处给 text_area_layer 传克隆）。
@@ -136,13 +149,18 @@ impl Render for CodeEditor {
             fg: self.gutter_fg,
             active_fg: self.fg,
         });
+        let _t_gutter = crate::prof::begin_gated();
         let gutter = self.gutter_overlay(&rv, view_h, lh, bg, gv);
+        crate::prof::end_gated("ed.gutter", _t_gutter);
 
         // 垂直标尺（margin guide）：纯视觉覆盖层（见 `ruler_overlay`）。
         let ruler = self.ruler_overlay(avail_w);
 
         // 缩进引导线（indentation guides，§8 视觉主源）：逐可视行缩进级竖线叠层
         // （见 `indentation_guide_overlay`；默认开，VS Code 同款）。
+        // 本帧 active 括对派生一次，供缩进高亮/钩线/竖线层复用（旧路径重复 2-4 次）。
+        let _t_indent = crate::prof::begin_gated();
+        let active_info = self.active_guide_info();
         let guides = self.indentation_guide_overlay(
             vis_top,
             vis_off,
@@ -150,13 +168,22 @@ impl Render for CodeEditor {
             harea_w,
             view_h,
             window.scale_factor(),
+            active_info.as_ref(),
         );
+        crate::prof::end_gated("ed.indent", _t_indent);
 
         // 括号竖线（bracket guides）：竖线层按模式挂载（Off = 不画括对彩线，只留钩线；
         // Active/All 见 config/layout.rs:94 `BRACKET_GUIDES_MODE`（默认 Off，翻转常量即
         // 还原））。钩线层独立恒挂（`bracket_guide_hooks_layer`，Off 模式也保留，
         // bracketPairsHorizontal='active' 口径）。
-        let hooks = self.bracket_guide_hooks_layer(vis_top, vis_off, lh, window.scale_factor());
+        let _t_brackets = crate::prof::begin_gated();
+        let hooks = self.bracket_guide_hooks_layer(
+            vis_top,
+            vis_off,
+            lh,
+            window.scale_factor(),
+            active_info.as_ref(),
+        );
         let bracket_guides = (BRACKET_GUIDES_MODE != BracketGuidesMode::Off).then(|| {
             self.bracket_guide_overlay(
                 vis_top,
@@ -166,19 +193,24 @@ impl Render for CodeEditor {
                 view_h,
                 window.scale_factor(),
                 BRACKET_GUIDES_MODE,
+                active_info.as_ref().map(|i| i.pair),
+                active_info.as_ref().map(|i| i.highlight_color),
             )
         });
+        crate::prof::end_gated("ed.brackets", _t_brackets);
 
         // —— 长文档阅读导航（Sticky Scroll + 概览标尺，2026-12-04；config 布尔开关）——
         // Sticky：由当前滚动顶所在块求「括号/缩进推断的块头行**祖先链**」
         // （外层→内层，Monaco 直移植；源 = 折叠候选 ∪ 括号配对，见 `sticky_headers`）。
         // 本帧快照写进 `self.sticky_chain`（命中换算 / 点击跳转 / DIAG 探针共用同一值）。
+        let _t_sticky = crate::prof::begin_gated();
         let sticky_chain = self.compute_sticky_chain(view_h);
         self.sticky_chain = sticky_chain.clone();
         let sticky_px = self.sticky_px();
         let sticky_el = (!sticky_chain.is_empty()).then(|| {
             self.sticky_chain_element(&sticky_chain, view_h, harea_w, entity.clone(), window, cx)
         });
+        crate::prof::end_gated("ed.sticky", _t_sticky);
 
         // 概览标尺已并入竖向滚动条轨道内（VSCode 同款：`vscrollbar_overlay` 在
         // `OVERVIEW_RULER` 开启时把 find 命中标记喂给 `Scrollbar::track_markers`）。
@@ -276,7 +308,9 @@ impl Render for CodeEditor {
                 this.child(self.render_goto_card(window, cx))
             });
 
-        EditorElement::new(entity, core.into_any_element())
+        let el = EditorElement::new(entity, core.into_any_element());
+        crate::prof::end_gated("ed.render", _t_render);
+        el
     }
 }
 
@@ -451,8 +485,9 @@ impl CodeEditor {
         view_h: f32,
         sf: f32,
         mode: BracketGuidesMode,
+        active_pair: Option<BracketPairLite>,
+        active_highlight: Option<Hsla>,
     ) -> gpui::Stateful<gpui::Div> {
-        let active_pair = self.active_pair();
         // Off → 不产竖线（只留钩线层；Active = 仅活动括对、All = 全部产段，见
         // `bracket_guide_segments_flagged`）。Off 由调用方守卫一般不到达，防御兜底。
         let guide_segments = if mode == BracketGuidesMode::Off {
@@ -484,9 +519,13 @@ impl CodeEditor {
                 // 同式）——恰贴「下一行顶」、绝不越过渲染行界（见 `snap_guide_extent`）。
                 // x 不动（横向 1px 竖线，无需 snap）。
                 let (gy, gh) = Self::snap_guide_extent(y, h, lh, sf);
-                // 括对色取色单源：`bracket_guide_color(palette, depth, active)`（E3 封口，
-                // palette[depth%3] + active → alpha 1.0 / 否则 0.3，见 editing.rs）。
-                let col = bracket_guide_color(&palette, depth, active);
+                // 括对色取色单源：active 段与 getter/钩线/缩进共用 `active_highlight`
+                // （`ActiveGuideInfo.highlight_color`）；inactive 段走同一 `bracket_guide_color`。
+                let col = if active {
+                    active_highlight.unwrap_or_else(|| bracket_guide_color(&palette, depth, active))
+                } else {
+                    bracket_guide_color(&palette, depth, active)
+                };
                 div()
                     .absolute()
                     .debug_selector(|| "ce-bracket-guide".into())
@@ -515,9 +554,11 @@ impl CodeEditor {
         vis_off: f32,
         lh: f32,
         sf: f32,
+        active_info: Option<&ActiveGuideInfo>,
     ) -> gpui::Stateful<gpui::Div> {
         let mut hooks: Vec<(f32, f32, f32, f32, &'static str, Hsla)> = Vec::new();
-        if let Some(ap) = self.active_pair() {
+        if let Some(info) = active_info {
+            let ap = info.pair;
             let pitch = super::layout::pitch_for_line_height(lh * sf) / sf;
             let snap = |v: f32| (v * sf).round() / sf;
             let row_edge = |r: usize, top: bool| {
@@ -527,13 +568,13 @@ impl CodeEditor {
                 if top { y } else { y + pitch }
             };
             // col→px 走 `col_to_px`（d2 单源；下方再叠设备像素 snap，保留现状口径）。
-            let guide_x = self.col_to_px(self.guide_pair_column_lite(&ap));
+            let guide_x = self.col_to_px(info.col);
             let open_x = self.col_to_px(self.guide_col_prefix_units(ap.open_line, ap.open_col));
             let close_x = self.col_to_px(self.guide_col_prefix_units(ap.close_line, ap.close_col));
             let vo = self.folds.visual_row(ap.open_line);
             let vc = self.folds.visual_row(ap.close_line);
             let hairline = 1.0 / sf;
-            let active_col = bracket_guide_color(&self.bracket_guide_palette, ap.depth, true);
+            let active_col = info.highlight_color;
             // 开行：开列 > 引导列 → 底边横段（y = 开行下沿）。
             if open_x > guide_x {
                 let y_top = row_edge(vo, false) - hairline;
@@ -597,6 +638,7 @@ impl CodeEditor {
         harea_w: f32,
         view_h: f32,
         sf: f32,
+        active_info: Option<&ActiveGuideInfo>,
     ) -> gpui::Stateful<gpui::Div> {
         // active 高亮 = `active_guide_group()` 块体模型（2026-11-14 用户实测唯一真值，统一
         // headless getter 与渲染路径）：(active_col, 体首可视, 体末可视+1) → `active` =
@@ -604,8 +646,8 @@ impl CodeEditor {
         // `indentation_guide_segments_flagged` 的段化规则对齐（块体内全部连续段点亮，不只
         // 光标行）；方向键/点击/折叠均跟随（终稿块体口径见 editing.rs
         // active_pair / active_guide_group doc，2026-11-14 用户实测）。
-        let active = self
-            .active_guide_group()
+        let active = active_info
+            .and_then(|i| i.group)
             .map(|(col, first_vis, last_vis_excl)| {
                 let caret = self.selection.head().min(self.buffer.len());
                 let logical = self.buffer.line_of_offset(caret);
@@ -633,7 +675,9 @@ impl CodeEditor {
         // active 高亮色：光标行关联括对（`active_pair`，块体模型）→ 该括对色
         // （`bracket_guide_palette[depth % 3]`）；否则 VSCode 默认灰 `active_guide_color`
         // （2026-11-14 用户实测口径「active 高亮随关联括对」）。
-        let active_color = self.active_guide_highlight_color();
+        let active_color = active_info
+            .map(|i| i.highlight_color)
+            .unwrap_or(self.active_guide_color);
         div()
             .id("ce-indent-guides")
             .debug_selector(|| "ce-indent-guides".into())
@@ -726,6 +770,8 @@ impl CodeEditor {
             self.global_style_rev = self.global_style_rev.wrapping_add(1);
             self.bracket_style_rev = self.bracket_style_rev.wrapping_add(1);
             self.style_store.clear();
+            self.hl_top_fill_pending = None;
+            self.hl_top_fill_denied = None;
             self.invalidate_long_hl();
         }
         self.highlighter.set_dark(dark);
@@ -969,6 +1015,7 @@ impl CodeEditor {
         vis_off: f32,
         lh: f32,
         view_h: f32,
+        sf: f32,
     ) -> gpui::Stateful<gpui::Div> {
         let last_v = if self.wrap {
             rv.lo.saturating_add(rv.rows.len()).saturating_sub(1)
@@ -976,41 +1023,57 @@ impl CodeEditor {
             self.folds.visual_line_count().saturating_sub(1)
         };
         let count = ((view_h / lh).ceil() as usize).clamp(1, 4096) + 1;
+        // 行网格吸附行距（与 taffy 逐行取整 / 括号竖线 snap_guide_extent 同源）：
+        // 旧逐行流式 div 每行被设备像素取整 → 第 rel 行 y = rel × pitch（非 rel × lh）；
+        // 非整数行高（如 font_override=14 → lh=21.53846）下直接 rel×lh 会累计漂移。
+        let pitch = super::layout::pitch_for_line_height(lh * sf) / sf;
         let fold_bg = rv.fold_bg;
         let active_line_bg = rv.active_line_bg;
-        let rv = rv.clone();
+        // 先扫可见带：收集真正需要铺底的行 `(相对行下标, 是否折叠)`。
+        // ① 无任何活动/折叠行 → 不构造占位行元素（旧路径构造 count 个透明占位 div，
+        //    视觉零差异且省每帧 ~一屏 div/AnyElement 分配）；
+        // ② 有底行 → 只构造底色行并绝对定位（y = 相对下标×行高，与旧列内逐行占位
+        //    布局逐位等价），不再为中间空行构造透明占位。
+        let mut bg_rows: Vec<(usize, bool)> = Vec::new();
+        for vix in vis_top..vis_top + count {
+            let rd = if vix <= last_v && vix >= rv.lo && vix - rv.lo < rv.rows.len() {
+                &rv.rows[vix - rv.lo]
+            } else {
+                &RowData::empty()
+            };
+            // A1 WordWrap：active 底覆盖该逻辑行**全部段**（逐段判 `rd.active`）；
+            // 折叠底仅段 0（`rd.folded` 只在段 0 有值）。
+            if rd.folded.is_some() {
+                bg_rows.push((vix - vis_top, true));
+            } else if rd.active {
+                bg_rows.push((vix - vis_top, false));
+            }
+        }
         let row_bg_col = div()
             .absolute()
             .left(px(0.))
             .top(px(-vis_off))
-            .w_full()
-            .children((vis_top..vis_top + count).map(move |vix| {
-                // 越窗/越过文档末尾（底部预留区）取空行兜底（透明占位，保列内行序对齐）。
-                let rd = if vix <= last_v && vix >= rv.lo && vix - rv.lo < rv.rows.len() {
-                    &rv.rows[vix - rv.lo]
+            .w_full();
+        let row_bg_col = if bg_rows.is_empty() {
+            row_bg_col
+        } else {
+            row_bg_col.children(bg_rows.into_iter().map(move |(rel, folded)| {
+                let (sel, color) = if folded {
+                    ("ce-fold-row-bg", fold_bg)
                 } else {
-                    &RowData::empty()
+                    ("ce-active-line-bg", active_line_bg)
                 };
-                // A1 WordWrap：active 底覆盖该逻辑行**全部段**（逐段判 `rd.active`）；
-                // 折叠底仅段 0（`rd.folded` 只在段 0 有值）。
-                if rd.folded.is_some() {
-                    div()
-                        .debug_selector(|| "ce-fold-row-bg".into())
-                        .h(px(lh))
-                        .w_full()
-                        .bg(fold_bg)
-                        .into_any_element()
-                } else if rd.active {
-                    div()
-                        .debug_selector(|| "ce-active-line-bg".into())
-                        .h(px(lh))
-                        .w_full()
-                        .bg(active_line_bg)
-                        .into_any_element()
-                } else {
-                    div().h(px(lh)).into_any_element()
-                }
-            }));
+                div()
+                    .absolute()
+                    .left(px(0.))
+                    .top(px(rel as f32 * pitch))
+                    .debug_selector(move || sel.into())
+                    .h(px(lh))
+                    .w_full()
+                    .bg(color)
+                    .into_any_element()
+            }))
+        };
         div()
             .id("ce-row-bg-layer")
             .debug_selector(|| "ce-row-bg-layer".into())
@@ -3223,6 +3286,27 @@ pub(crate) fn char_align_highlights(
     text: &str,
     highlights: &[(Range<usize>, HighlightStyle)],
 ) -> Vec<(Range<usize>, HighlightStyle)> {
+    // 快路径：输入已升序、互不重叠（`prev.end <= r.start`）、非空、且两端均在
+    // `text` 内且落在 UTF-8 字符边界上——逐段 `char_align_byte` 恒等、`cursor` 不
+    // 钳位、sort 无变化 ⇒ 输出逐字节等于输入克隆。样式合并/语法分片产物常态满足
+    // 该前提，免每行 `sorted` Vec 分配 + O(n log n) 排序 + 逐段对齐扫描。
+    let len = text.len();
+    let mut prev_end = 0usize;
+    let fast = highlights.iter().all(|(r, _)| {
+        r.start <= r.end
+            && r.start >= prev_end
+            && r.end <= len
+            && r.start < r.end
+            && text.is_char_boundary(r.start)
+            && text.is_char_boundary(r.end)
+            && {
+                prev_end = r.end;
+                true
+            }
+    });
+    if fast {
+        return highlights.to_vec();
+    }
     let mut sorted: Vec<&(Range<usize>, HighlightStyle)> = highlights.iter().collect();
     sorted.sort_by_key(|(r, _)| (r.start, r.end));
     let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(sorted.len());
@@ -3420,7 +3504,11 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
+        // WY_TRACE breakdown：编辑器根元素布局请求段（`ViewElement::prepaint` 内
+        // `layout_as_root` 的首步；与 `ed.render`/`ed.prepaint` 一起解释残差）。
+        let _t_layout = crate::prof::begin_gated();
         let layout_id = self.inner.request_layout(window, cx);
+        crate::prof::end_gated("ed.layout", _t_layout);
         (layout_id, ())
     }
 
@@ -4074,5 +4162,123 @@ mod tests {
         let runs = vec![(0..4, s), (4..9, s), (10..12, s)];
         let got = crop_highlights_to_window(text, &runs, &(2..8));
         assert_eq!(got, vec![(0..2, s), (2..6, s)]);
+    }
+
+    /// 旧实现（逐字转写：clone refs → sort(start,end) → 逐段 char_align_byte+cursor
+    /// 钳位/丢空 → 输出）作 oracle；用于验证快路径与慢路径逐字节等价。
+    fn char_align_highlights_legacy(
+        text: &str,
+        highlights: &[(Range<usize>, HighlightStyle)],
+    ) -> Vec<(Range<usize>, HighlightStyle)> {
+        let mut sorted: Vec<&(Range<usize>, HighlightStyle)> = highlights.iter().collect();
+        sorted.sort_by_key(|(r, _)| (r.start, r.end));
+        let mut out: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(sorted.len());
+        let mut cursor = 0usize;
+        for (r, style) in sorted {
+            let s = crate::util::char_align_byte(text, r.start).max(cursor);
+            let e = crate::util::char_align_byte(text, r.end).max(s);
+            if e <= s {
+                continue;
+            }
+            out.push((s..e, *style));
+            cursor = e;
+        }
+        out
+    }
+
+    fn style(i: usize) -> HighlightStyle {
+        HighlightStyle {
+            color: Some(gpui::hsla((i as f32 * 0.07) % 1.0, 1.0, 0.5, 1.0)),
+            ..Default::default()
+        }
+    }
+
+    /// `char_align_highlights` 快路径（已排序/不重叠/字符边界）与旧 oracle 逐字节一致；
+    /// 慢路径（乱序/重叠/越界/字符内部/空段/反向段）同样与 oracle 一致。
+    #[test]
+    fn char_align_highlights_matches_legacy_oracle() {
+        let text = "ab中文🎉cd\r\nefg中文";
+        // 1) 快路径输入：升序、相邻/不重叠、全在字符边界与长度内。
+        let fast_inputs = vec![
+            vec![],
+            vec![(0..2, style(0))],
+            vec![(0..2, style(0)), (2..5, style(1)), (5..9, style(2))],
+            vec![(0..0, style(0))], // 空段走慢路径（快路径要求 start < end）
+            vec![(2..5, style(0)), (5..5, style(1)), (5..9, style(2))],
+        ];
+        for input in &fast_inputs {
+            assert_eq!(
+                char_align_highlights(text, input),
+                char_align_highlights_legacy(text, input),
+                "fast-path 输入应与旧 oracle 逐字节一致: {input:?}"
+            );
+        }
+        // 2) 慢路径输入：乱序、重叠、越界、切进多字节字符内部、反向区间、空段。
+        let messy_inputs = vec![
+            vec![(5..9, style(0)), (0..2, style(1))],
+            vec![(0..5, style(0)), (2..5, style(1)), (5..9, style(2))],
+            vec![(0..999, style(0)), (3..4, style(1))],
+            vec![(1..3, style(0)), (4..6, style(1)), (8..10, style(2))],
+            vec![(8..5, style(0)), (5..5, style(1)), (0..2, style(2))],
+            vec![(0..text.len() + 10, style(0))],
+        ];
+        for input in &messy_inputs {
+            assert_eq!(
+                char_align_highlights(text, input),
+                char_align_highlights_legacy(text, input),
+                "slow-path 输入应与旧 oracle 逐字节一致: {input:?}"
+            );
+        }
+        // 3) 判别式（撤掉快路径仍绿，但输入必须是快路径条件时输出等于原样克隆；
+        //    构造 mixed 输入验证快路径不误命中：中间夹越界/乱序 → 走慢路径）。
+        let not_fast = vec![(0..2, style(0)), (2..5, style(1)), (1..3, style(2))];
+        assert_eq!(
+            char_align_highlights(text, &not_fast),
+            char_align_highlights_legacy(text, &not_fast)
+        );
+    }
+
+    /// headless 隔离微基准（`#[ignore]`）：快路径 vs 旧 oracle（排序+对齐）。
+    /// 注意：仅单函数 79-run 夹具的 debug 微读数（典型 ~1.1–1.3×，总量 µs 级），
+    /// 不代表帧级收益；慢路径与乱序/坏段仍走旧算法。
+    /// 运行：`cargo test -p editor char_align_highlights_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_char_align_highlights_fast_path_vs_legacy() {
+        use std::time::Instant;
+        let text: String = std::iter::repeat("let x = 12345; // comment line 中文\n")
+            .take(20)
+            .collect();
+        let mut runs = Vec::new();
+        let mut off = 0usize;
+        while off + 10 <= text.len() {
+            let s = text.floor_char_boundary(off);
+            let e = text.floor_char_boundary((off + 10).min(text.len()));
+            if e > s {
+                runs.push((s..e, style(runs.len())));
+            }
+            off = e;
+            if off >= text.len() {
+                break;
+            }
+        }
+        let n = 5000usize;
+        let mut acc = 0usize;
+        let t0 = Instant::now();
+        for _ in 0..n {
+            acc += char_align_highlights_legacy(&text, &runs).len();
+        }
+        let old_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        for _ in 0..n {
+            acc += char_align_highlights(&text, &runs).len();
+        }
+        let new_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(acc, n * runs.len() * 2);
+        println!(
+            "char_align_highlights runs={} N={n}: legacy={old_ms:.2}ms fast={new_ms:.2}ms speedup={:.2}x",
+            runs.len(),
+            old_ms / new_ms.max(1e-9)
+        );
     }
 }

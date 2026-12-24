@@ -39,6 +39,18 @@ pub(crate) fn bracket_guide_color(
     }
 }
 
+/// active 引导/括对本帧复用结果（见 [`CodeEditor::active_guide_info`]）：
+/// - `pair` = 活动括对（钩线、竖线、高亮色共用）；
+/// - `col` = `guide_pair_column_lite(&pair)`（块体列/钩线引导列同源）；
+/// - `group` = 块体 active 组 `(列, 体首可视, 体末可视 + 1)`（体空 → None）；
+/// - `highlight_color` = 活动括对高亮色（getter / 钩线 / 竖线 / 缩进 active 同源）。
+pub(super) struct ActiveGuideInfo {
+    pub(super) pair: BracketPairLite,
+    pub(super) col: usize,
+    pub(super) group: Option<(usize, usize, usize)>,
+    pub(super) highlight_color: gpui::Hsla,
+}
+
 impl CodeEditor {
     /// 统一按键：仅处理 keymap 未覆盖的 **Shift+方向**（gpui-component 的
     /// Select{Left,Right,Up,Down} 是组件内部 action、公共 keymap 用了它但我们无法
@@ -873,8 +885,14 @@ impl CodeEditor {
     /// 与测试 getter 共用同一个决定路径（K153 封口，防颜色路径再分叉）。
     pub(super) fn active_guide_highlight_color(&self) -> gpui::Hsla {
         self.active_pair()
-            .map(|ap| bracket_guide_color(&self.bracket_guide_palette, ap.depth, true))
+            .map(|ap| self.active_highlight_color_for_pair(&ap))
             .unwrap_or(self.active_guide_color)
+    }
+
+    /// 活动括对高亮色单源（getter / [`ActiveGuideInfo`] / render 钩线竖线共用）：
+    /// `palette[depth % 3]` 满 alpha；无括对由调用方回落 `active_guide_color`。
+    fn active_highlight_color_for_pair(&self, pair: &BracketPairLite) -> gpui::Hsla {
+        bracket_guide_color(&self.bracket_guide_palette, pair.depth, true)
     }
 
     /// （测试）`active_guide_highlight_color` 只读暴露（缩进 active 高亮色断言用）。
@@ -1133,14 +1151,27 @@ impl CodeEditor {
     ///
     /// 由 `selection.head()` 所在逻辑行派生 → 方向键/点击/横滚/折叠均跟随。
     pub(super) fn active_guide_group(&self) -> Option<(usize, usize, usize)> {
-        let p = self.active_pair()?;
-        let vo = self.folds.visual_row(p.open_line);
-        let vc = self.folds.visual_row(p.close_line);
+        self.active_guide_info().and_then(|i| i.group)
+    }
+
+    /// 一帧内复用的 active 引导/括对派生结果：`render` 每帧只算一次，供缩进 active 组、
+    /// 高亮色、括对钩线与竖线层共用（替代旧路径每帧重复 `active_pair`/`guide_pair_column_lite`
+    /// 2-4 次；各字段与旧单次调用逐项等价）。
+    pub(super) fn active_guide_info(&self) -> Option<ActiveGuideInfo> {
+        let pair = self.active_pair()?;
+        let col = self.guide_pair_column_lite(&pair);
+        let vo = self.folds.visual_row(pair.open_line);
+        let vc = self.folds.visual_row(pair.close_line);
         let first = vo.saturating_add(1);
-        if first >= vc {
-            return None; // 体空（单行配对 / 折叠压缩）→ 无高亮。
-        }
-        Some((self.guide_pair_column_lite(&p), first, vc))
+        // 体空（单行配对 / 折叠压缩）→ 无高亮组；但括对仍存在（钩线/高亮色照常）。
+        let group = (first < vc).then_some((col, first, vc));
+        let highlight_color = self.active_highlight_color_for_pair(&pair);
+        Some(ActiveGuideInfo {
+            pair,
+            col,
+            group,
+            highlight_color,
+        })
     }
 
     /// （测试）块体模型 active 组：`(active_col, 体首可视行, 体末可视行 + 1)`（半开，不含
@@ -1148,6 +1179,24 @@ impl CodeEditor {
     #[cfg(test)]
     pub fn test_active_guide_group(&self) -> Option<(usize, usize, usize)> {
         self.active_guide_group()
+    }
+
+    /// （测试）一帧复用派生结果快照 `(pair, group, col, highlight_color)`，供与旧单点
+    /// getter 对拍（K153 同源封口）。
+    #[cfg(test)]
+    #[allow(clippy::type_complexity)]
+    pub fn test_active_guide_info(
+        &self,
+    ) -> (
+        Option<BracketPairLite>,
+        Option<(usize, usize, usize)>,
+        Option<usize>,
+        Option<gpui::Hsla>,
+    ) {
+        match self.active_guide_info() {
+            Some(i) => (Some(i.pair), i.group, Some(i.col), Some(i.highlight_color)),
+            None => (None, None, None, None),
+        }
     }
 
     /// （测试）缩进引导线两色 = `(guide_color, active_guide_color)`（VSCode 默认灰，
@@ -1963,6 +2012,8 @@ impl CodeEditor {
                 .min(self.buffer.line_count());
             self.hl_dirty = Some((line_a, tail_new, delta));
         }
+        self.hl_top_fill_pending = None;
+        self.hl_top_fill_denied = None;
         self.anchor_top_logical_after_fold(top.0, top.1);
         self.caret.kick();
         self.reveal_caret();
@@ -2068,6 +2119,8 @@ impl CodeEditor {
                 .min(self.buffer.line_count());
             self.hl_dirty = Some((line_a, tail_new, delta));
         }
+        self.hl_top_fill_pending = None;
+        self.hl_top_fill_denied = None;
         self.anchor_top_logical_after_fold(top.0, top.1);
         self.caret.kick();
         self.reveal_caret();

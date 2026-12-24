@@ -23,7 +23,26 @@ pub(crate) fn pitch_for_line_height(lh: f32) -> f32 {
     ((lh - 0.5).ceil()).max(1.0)
 }
 
+/// 十进制位数（`n.to_string().len()` 的零分配等价；`n == 0` → 1）。
+/// `refresh_metrics` 每帧据此算 gutter 行号宽度，免每帧 `to_string()` 分配。
+pub(crate) fn decimal_digits(mut n: usize) -> usize {
+    let mut digits = 1usize;
+    while n >= 10 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}
+
 impl CodeEditor {
+    /// 测试：当前行高在给定缩放下的渲染行网格吸附行距（`row_bg_overlay` / 括对齐
+    /// 同源 `pitch_for_line_height(lh·sf)/sf`），供非整数行高几何断言。
+    #[cfg(test)]
+    pub fn test_row_pitch(&self, sf: f32) -> f32 {
+        let lh = self.line_height.as_f32().max(1.);
+        pitch_for_line_height(lh * sf) / sf
+    }
+
     /// 列表视口高（px，测试断言用：List 必须撑满容器，否则可见行数为 0）。
     // cfg(test) 探针面：拆 crate 后被 markdown 测试跨 crate 消费，转无条件 pub。
     pub fn list_viewport_height(&self) -> f32 {
@@ -254,7 +273,7 @@ impl CodeEditor {
         self.word_hl_dbl_bg = colors.editor_word_hl_dbl_bg.into();
         self.word_hl_dbl_peer_bg = colors.editor_word_hl_dbl_peer_bg.into();
 
-        let digits = self.buffer.line_count().max(1).to_string().len();
+        let digits = decimal_digits(self.buffer.line_count().max(1));
         self.gutter_chars = digits.max(3);
         // 总宽 = 数字格 + 左右内边距 + 固定箭头槽（槽替代旧 +4 缓冲：数字格因此
         // 恒 = gutter_chars×字宽，行号右缘锚点固定，不会被 overflow_hidden 裁槽）。
@@ -291,6 +310,8 @@ impl CodeEditor {
         // 整段重挂：滞留的高亮增量登记先作废；局部 undo/redo 由调用方在
         // `resync_list` 之后重新登记保守增量边界（整树/惰性替换仍走整段重解析）。
         self.hl_dirty = None;
+        self.hl_top_fill_pending = None;
+        self.hl_top_fill_denied = None;
         // 折叠投影总行数跟随文档行数（区间越界由 FoldMap 侧裁剪）。
         self.folds.set_total(new_n);
         // A1 WordWrap 段表同步到「折叠后可视行数」（占位 1 段/行；可见窗真值由
@@ -1208,5 +1229,25 @@ impl CodeEditor {
         // offset_for_char_column 夹到行尾；不再 chars().count() 扫整行）。
         let col_rel = (x_text / self.char_width.as_f32().max(1.)).floor() as usize;
         self.buffer.offset_for_char_column(row, col_rel)
+    }
+}
+
+#[cfg(test)]
+mod metrics_tests {
+    use super::decimal_digits;
+
+    /// 判据 oracle：零分配位数计算必须与 `to_string().len()` 逐值一致（0 与十进制
+    /// 进位边界是判别点；撤掉 helper 回退 to_string 不红，但改错位数会红）。
+    #[test]
+    fn decimal_digits_matches_to_string_len() {
+        for n in (0..=120_000usize)
+            .chain([999_999, 1_000_000, 9_999_999, usize::MAX])
+        {
+            assert_eq!(
+                decimal_digits(n),
+                n.to_string().len(),
+                "decimal_digits({n}) 应与 to_string().len() 一致"
+            );
+        }
     }
 }
