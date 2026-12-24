@@ -1949,6 +1949,20 @@ impl CodeEditor {
         self.mark_scan_dirty_incremental(line_a, min_stop, delta);
         self.selection = Selection::from_range(tx.before.0, tx.before.1);
         self.resync_list(true);
+        // 撤销后登记高亮保守增量边界（`resync_list` 会把 `hl_dirty` 清空，故在其后置位）：
+        // 旧实现撤销/重做不登记 → 下一帧无 dirty 落 full_reparse 整窗（真机 163/165ms）。
+        // 仅单 edit 事务登记：`line_a`/`line_b` 为撤销前（新坐标）受影响行包络、`delta`
+        // 为净行增量；撤销后恢复区行数 = 包络旧行数 + delta（至少 1 行），`tail_new` =
+        // 恢复区后首个不变行（当前坐标）。多 edit 事务版本跳变 >1 不登记（由 Highlighter
+        // 回落有界 full_reparse）；整树/惰性替换已在前面分流。
+        if tx.edits.len() == 1 {
+            let affected_pre_rows = line_b.saturating_sub(line_a) + 1;
+            let restored_rows = (affected_pre_rows as i64 + delta).max(1) as usize;
+            let tail_new = line_a
+                .saturating_add(restored_rows)
+                .min(self.buffer.line_count());
+            self.hl_dirty = Some((line_a, tail_new, delta));
+        }
         self.anchor_top_logical_after_fold(top.0, top.1);
         self.caret.kick();
         self.reveal_caret();
@@ -2041,6 +2055,19 @@ impl CodeEditor {
         self.mark_scan_dirty_incremental(line_a, min_stop, delta);
         self.selection = Selection::from_range(tx.after.0, tx.after.1);
         self.resync_list(true);
+        // 重做后登记高亮保守增量边界（镜像 `undo`，须在 `resync_list` 清空之后置位）：
+        // 仅单 edit 事务登记；`line_a`/`line_b` 为重做前（旧坐标）受影响行包络、`delta`
+        // 为净行增量；重做后新文本区行数 = 包络旧行数 + delta（至少 1 行），`tail_new`
+        // = 新文本区后首个不变行（当前坐标）。多 edit 事务版本跳变 >1 不登记（回落有界
+        // full_reparse）；整树/惰性替换已在前面分流走原有安全路径。
+        if tx.edits.len() == 1 {
+            let affected_pre_rows = line_b.saturating_sub(line_a) + 1;
+            let inserted_rows = (affected_pre_rows as i64 + delta).max(1) as usize;
+            let tail_new = line_a
+                .saturating_add(inserted_rows)
+                .min(self.buffer.line_count());
+            self.hl_dirty = Some((line_a, tail_new, delta));
+        }
         self.anchor_top_logical_after_fold(top.0, top.1);
         self.caret.kick();
         self.reveal_caret();

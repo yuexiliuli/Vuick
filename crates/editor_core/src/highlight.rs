@@ -1173,8 +1173,8 @@ impl Highlighter {
     ///
     /// **状态不变式**：返回 false 时缓存三段（`lines`/`saves`/`line_revs`）与 `base`/
     /// `gated_version`/`dirty`/`style_epoch` 必须原样保持（上层会落 D 重解析）。因此
-    /// 所有可预判的早退都在 `mem::take` 之前；`mem::take` 之后唯一的早退是尾部行映射
-    /// 越界，必须先把旧三段缓存原样归还再返回 false（绝不留空缓存 + 旧 base）。
+    /// 所有失败守卫都在 `mem::take` 之前；`take` 之后没有早退/归还缓存分支——尾部
+    /// 越界行改为续解析（受单帧行数/字节预算约束）。
     fn reparse_after_edit(
         &mut self,
         buffer: &Buffer,
@@ -1188,6 +1188,12 @@ impl Highlighter {
         let Some(syntax) = self.syntax else {
             return false;
         };
+        // 防御预检：请求窗底 `hi` 越出当前 buffer 行数（生产由 `highlight_window_impl`
+        // clamp 到 `line_count-1`；直接调用/异常路径）→ 直接放弃，缓存原样保留且不越界
+        // 读取 buffer。
+        if hi >= buffer.line_count() {
+            return false;
+        }
         // 守卫 1：编辑点（`reenter`）须离开口请求窗口（`lo`）足够近。整篇替换后
         // edit 点仍在文档头、视口却被 `reveal_caret()` 跳到文档末尾 → 增量要逐行
         // 跨越整段才能到窗口、且通常不可收敛（见守卫 2）——增量无意义，直接放弃。
@@ -1327,27 +1333,54 @@ impl Highlighter {
             r += 1;
         }
 
-        // 收敛 → 尾部（r+1..=hi）从旧缓存按位移复制（内容与解析状态都没变）。
-        // 每行都做界校验：若某尾部行映射到旧缓存之外（例如编辑与滚动在同一帧
-        // 合并、请求窗口底超出旧缓存上界），说明尾部不再能安全复用 → 归还旧缓存后
-        // 放弃增量，返回 false 让上层整段重解析（杜绝越界 panic 与空缓存残留）。
+        // 收敛 → 尾部（r+1..=hi）优先从旧缓存按位移复制（内容与解析状态都没变）。
+        // 删除类编辑（`delta < 0`）会把窗口底若干尾部行映射到旧缓存上界之外（旧缓存
+        // 只铺到上一次请求的 `hi`；新行 `rr` 对应旧行 `rr − delta` 恰超出旧缓存尾）：
+        // 这些行内容仍是未变尾部，沿用收敛行/上一复制行的解析状态续解析即可（受单帧
+        // 行数/字节预算约束）——不得因「映射越界」把整个增量作废落回 full_reparse
+        // （首次删换行合并两行只剩 1 行尾部续解析，而旧实现整窗重解析是 debug 大档
+        // ~150ms 根因）。
         if let Some(cr) = converged_at {
+            // 最近一次有效复制行的旧缓存下标；首次越界时据此恢复连续解析状态
+            // （循环跳出时 `parser` 停在收敛行 `cr`，中间若复制过旧行需对准最后一行）。
+            let mut parser_src: Option<usize> = None;
             for rr in (cr + 1)..=hi {
                 let or = shift(rr);
-                if or < old_base as i64 || (or as usize) - old_base >= old_len {
-                    self.lines = old_lines;
-                    self.saves = old_saves;
-                    self.line_revs = old_line_revs;
-                    return false;
-                }
-                let oi = (or as usize) - old_base;
-                lines.push(old_lines[oi].clone());
-                saves.push(old_saves[oi].clone());
-                if let Some(&old_rev) = old_line_revs.get(oi) {
-                    revs.push(old_rev);
+                let oi = if or >= old_base as i64 {
+                    let rel = (or as usize) - old_base;
+                    (rel < old_len).then_some(rel)
                 } else {
-                    revs.push(self.alloc_line_rev());
+                    None
+                };
+                if let Some(oi) = oi {
+                    lines.push(old_lines[oi].clone());
+                    saves.push(old_saves[oi].clone());
+                    if let Some(&old_rev) = old_line_revs.get(oi) {
+                        revs.push(old_rev);
+                    } else {
+                        revs.push(self.alloc_line_rev());
+                    }
+                    parser_src = Some(oi);
+                    continue;
                 }
+                // 映射越出旧缓存尾/头的尾部行：继续用当前解析状态解析（与主循环同款
+                // opaque 状态屏障与行修订分配），结果确定且预算已由上方守卫覆盖。
+                if let Some(last_oi) = parser_src.take() {
+                    parser = old_saves[last_oi].clone();
+                }
+                let rev_new = self.alloc_line_rev();
+                let (style, save) = if row_is_opaque(buffer, rr) {
+                    parser = ParseState::new(syntax);
+                    (Vec::new(), parser.clone())
+                } else {
+                    let text = buffer.line_text(rr);
+                    let mut style: Vec<(Range<usize>, Hsla)> = Vec::new();
+                    self.parse_line(&mut parser, text.as_ref(), &mut style, dark);
+                    (style, parser.clone())
+                };
+                lines.push(style);
+                saves.push(save);
+                revs.push(rev_new);
             }
         }
 
@@ -1870,7 +1903,7 @@ static _S: &str = \"多行
         );
     }
 
-    /// 回归：`reparse_after_edit` 的失败守卫（尾部映射越界 / 恢复保存点缺失）返回 false
+    /// 回归：`reparse_after_edit` 的失败守卫（`hi` 越界预检 / 恢复保存点缺失）返回 false
     /// 时必须原样保留旧缓存（lines/saves/line_revs/base/style_epoch），绝不能把三段缓存
     /// take 走后空着返回（旧实现会让 base 指向空缓存，且上层若未落 D 会直接空样式）。
     #[test]
@@ -1898,16 +1931,24 @@ static _S: &str = \"多行
         };
         let before = snapshot_state(&hl);
 
-        // 场景 A：编辑第 5 行并请求远超旧缓存上界的窗口 → 收敛后尾部映射越界，
-        // 走 `mem::take` 之后的归还分支 → 缓存必须完整归还。
+        // 场景 A：请求窗底 `hi` 越出当前 buffer 行数 → `take` 之前的越界预检直接拒绝，
+        // 不得越界读 buffer 也不得破坏缓存。
         let row = 5usize;
         buffer.apply_edit(
             buffer.line_start(row)..buffer.line_start(row + 1),
             "fn changed() { let y = 9; }\n",
         );
-        let far_hi = old_base + old_len + 2;
-        let ok = hl.reparse_after_edit(&buffer, row, row, far_hi, row, row + 1, 0);
-        assert!(!ok, "尾部映射越界应放弃增量");
+        let out_of_range_hi = buffer.line_count();
+        let ok = hl.reparse_after_edit(
+            &buffer,
+            row,
+            row,
+            out_of_range_hi,
+            row,
+            row + 1,
+            0,
+        );
+        assert!(!ok, "hi 越出 buffer 行数应放弃增量");
         assert_eq!(snapshot_state(&hl), before, "失败守卫必须保持缓存原样");
 
         // 场景 B：reenter 越过旧缓存上界（save_idx 缺失）→ take 之前的预检直接拒绝。
@@ -1924,6 +1965,146 @@ static _S: &str = \"多行
         );
         assert!(!ok, "恢复保存点缺失应放弃增量");
         assert_eq!(snapshot_state(&hl), before, "保存点缺失不得破坏缓存");
+    }
+
+    /// 回归（红测）：删换行（`delta = -1`）合并两行后，收敛尾部行 `rr = hi` 映射到
+    /// 旧缓存上界之外（旧实现归还缓存回落 full_reparse 整窗重解析；第 0 次编辑后的
+    /// 缓存被截到请求窗口底 `hi`，故所有删除类编辑都会撞上）。修复后越界尾部行以
+    /// 收敛解析状态续解析（受单帧行数/字节预算约束），`test_reparse_count` 不增且输出与
+    /// 全新 Highlighter 逐行一致。
+    #[test]
+    fn delete_newline_tail_beyond_cache_stays_incremental() {
+        // > `HL_OPEN_FIRST_SYNC_WARM_MAX_DOC`：首窗不预热，缓存恰为请求窗口 31 行，
+        // 与真机大档（同窗口）缓存/尾部映射形态一致。
+        let doc: String = (0..6000)
+            .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
+            .collect();
+        let mut b = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        let _ = hl.highlight_window(&b, 0, 30, 16).to_vec();
+        let rep0 = hl.test_reparse_count();
+        let parse0 = hl.test_syntect_parse_count();
+        let len0 = hl.test_cache_len();
+        assert_eq!(len0, 31, "大档首窗缓存应为请求窗口 31 行（无预热）");
+        // 删除第 10 行行尾换行：行数 -1，尾部整体上移；新行 30 → 旧行 31（越出缓存）。
+        let pos = b.line_end(10);
+        b.apply_edit(pos..pos + 1, "");
+        hl.set_dirty(Some((10, 11, -1)));
+        let after: Vec<_> = hl.highlight_window(&b, 0, 30, 16).to_vec();
+        assert_eq!(
+            hl.test_reparse_count(),
+            rep0,
+            "删换行尾部映射越界不得回落 full_reparse（旧实现 +1 红）"
+        );
+        let parsed = hl.test_syntect_parse_count() - parse0;
+        assert!(
+            parsed <= 6,
+            "应仅解析编辑行 + 收敛判定行 + 越界尾部行（实际 {parsed} 行，旧实现 31 行）"
+        );
+        let mut truth = Highlighter::new();
+        truth.set_language(Some("rust"));
+        let now = Buffer::new(&b.to_string());
+        let truth_rows: Vec<_> = truth.highlight_window(&now, 0, 30, 16).to_vec();
+        assert_eq!(after, truth_rows, "增量输出应与全量解析逐行逐样式一致");
+    }
+
+    /// 回归：越界尾部行落在 Extreme opaque 行时必须走「空样式 + 解析状态屏障」。
+    /// 旧行 0 开块注释、旧行 31（删换行后新行 30）为 opaque、旧行 32（新行 31）为
+    /// 普通代码；旧缓存只铺到旧行 30，故新行 30/31 都在续解析的越界尾部里——若
+    /// opaque 分支漏重置 parser，新行 31 会被误染成注释，与 fresh Highlighter oracle 不等。
+    #[test]
+    fn delete_newline_tail_beyond_cache_parses_opaque_row_and_resets_state() {
+        let mut rows: Vec<String> = (0..6000)
+            .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
+            .collect();
+        rows[0] = "/* open block\n".to_string();
+        rows[31] = format!("{}\n", "x".repeat(16_385));
+        rows[32] = "let after_opaque: u32 = 7;\n".to_string();
+        let doc: String = rows.concat();
+        let mut b = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        let _ = hl.highlight_window(&b, 0, 30, 16).to_vec();
+        assert_eq!(hl.test_cache_len(), 31, "大档首窗缓存应为请求窗口 31 行");
+        let rep0 = hl.test_reparse_count();
+        let parse0 = hl.test_syntect_parse_count();
+        // 删第 10 行行尾换行；请求窗扩到 31 → 新行 30/31 映射旧行 31/32（均越界）。
+        let pos = b.line_end(10);
+        b.apply_edit(pos..pos + 1, "");
+        hl.set_dirty(Some((10, 11, -1)));
+        let after: Vec<_> = hl.highlight_window(&b, 0, 31, 16).to_vec();
+        assert_eq!(
+            hl.test_reparse_count(),
+            rep0,
+            "越界尾部含 opaque 行时仍须增量，不得回落 full_reparse"
+        );
+        let parsed = hl.test_syntect_parse_count() - parse0;
+        assert!(
+            parsed <= 6,
+            "opaque 行不调 syntect，仅解析编辑行/收敛行/其后普通行（实际 {parsed} 行）"
+        );
+        assert!(
+            after[30].is_empty(),
+            "越界尾部 opaque 行（新行 30）必须产出空样式"
+        );
+        assert!(
+            !after[31].is_empty(),
+            "opaque 行后的新行 31 必须按重置后的解析状态正常着色"
+        );
+        let mut truth = Highlighter::new();
+        truth.set_language(Some("rust"));
+        let now = Buffer::new(&b.to_string());
+        let truth_rows: Vec<_> = truth.highlight_window(&now, 0, 31, 16).to_vec();
+        assert_eq!(
+            after, truth_rows,
+            "opaque 越界续解析应与 fresh Highlighter oracle 逐行逐样式一致"
+        );
+    }
+
+    /// 回归：`old_base > 0`（滚动后窗口顶部非 0）时删换行尾部越界仍走续解析。
+    #[test]
+    fn delete_newline_tail_beyond_cache_with_nonzero_base_stays_incremental() {
+        let doc: String = (0..6000)
+            .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
+            .collect();
+        let mut b = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        let _ = hl.highlight_window(&b, 100, 130, 16).to_vec();
+        let old_base = hl.base();
+        let old_len = hl.test_cache_len();
+        assert!(old_base > 0, "窗口顶部非 0 时缓存 base 应 >0（实际 {old_base}）");
+        assert_eq!(
+            old_len + old_base,
+            131,
+            "缓存应覆盖到请求窗底 130（base={old_base}, len={old_len}）"
+        );
+        let rep0 = hl.test_reparse_count();
+        let parse0 = hl.test_syntect_parse_count();
+        // 删第 110 行行尾换行；请求窗底 130 映射旧行 131（越出旧缓存上界）。
+        let pos = b.line_end(110);
+        b.apply_edit(pos..pos + 1, "");
+        hl.set_dirty(Some((110, 111, -1)));
+        let after: Vec<_> = hl.highlight_window(&b, 100, 130, 16).to_vec();
+        assert_eq!(
+            hl.test_reparse_count(),
+            rep0,
+            "old_base>0 时删换行尾部越界不得回落 full_reparse"
+        );
+        let parsed = hl.test_syntect_parse_count() - parse0;
+        assert!(
+            parsed <= 6,
+            "应仅解析编辑行 + 收敛判定行 + 越界尾部行（实际 {parsed} 行）"
+        );
+        let mut truth = Highlighter::new();
+        truth.set_language(Some("rust"));
+        let now = Buffer::new(&b.to_string());
+        let truth_rows: Vec<_> = truth.highlight_window(&now, 100, 130, 16).to_vec();
+        assert_eq!(
+            after, truth_rows,
+            "old_base>0 增量输出应与 fresh Highlighter oracle 逐行逐样式一致"
+        );
     }
 
     /// 容量自愈裁剪（`prepare_window` 前移 base、drain 顶部旧行）改变缓存覆盖范围 →

@@ -289,11 +289,21 @@ impl FindOverlay {
         self.visible = true;
         self.current = if focus_first && !self.matches.is_empty() {
             Some(0)
+        } else if self.matches.is_empty() {
+            None
         } else {
-            self.current.filter(|c| *c < self.matches.len())
+            // `focus_first=false`：保留既有 current（后台阶段 B 扩展/替换结果时不回跳），
+            // 越界则安全 clamp 到末个有效命中，避免悬空下标。
+            self.current.map(|c| c.min(self.matches.len() - 1))
         };
         // 快照进缓存（空查询不缓存）：同词重开/F3 可零扫描恢复。
         self.cache_current();
+    }
+
+    /// 后台落地是否应聚焦首个：首次/新查询（无 current 或当前展示结果已失效）→ true；
+    /// 同一查询已有新鲜结果（用户可能已导航）→ false，保持 current/光标/滚动不回跳。
+    pub fn should_focus_first(&self, buffer_version: u64, query: &str) -> bool {
+        self.current.is_none() || !self.fresh_for(buffer_version, query)
     }
 
     /// 落地一批**大档后台全扫**产物（`[`FindScanResult`]`）：匹配表 + 精确总数 + 桶画像。
@@ -720,6 +730,10 @@ fn is_valid_word_match(line: &str, start: usize, end: usize) -> bool {
 /// 正则/特殊折叠字面量走 `regex`（`case_insensitive(!case_sensitive)`，现状语义）；
 /// `whole_word=true` 时对每个命中做词边界后滤（对齐 Monaco）。正则编译失败 → 0 命中
 /// 不 panic（非法模式显式返回空，见 `invalid_regex_does_not_panic`）。
+///
+/// 「含 s/k 的忽略大小写 ASCII 字面量」自动消费文档 memo（[`Buffer::find_no_special_fold`]）：
+/// memo 未命中时只读探针 [`rope_no_special_fold`] 一次（调用方带守卫写回 memo 可跨查询复用）；
+/// 文档无 ſ/K → ByteFold 快路径，文档含 ſ/K → regex 保 Unicode 折叠字节恒等。
 pub fn compute_matches_with(
     buffer: &Buffer,
     query: &str,
@@ -728,9 +742,32 @@ pub fn compute_matches_with(
     if query.is_empty() || query.contains(['\n', '\r']) {
         return (Vec::new(), false);
     }
-    let Some(matcher) = LineMatcher::build(query, options, false) else {
+    let no_special_fold = if needs_no_special_fold_probe(query, options) {
+        buffer
+            .find_no_special_fold()
+            .unwrap_or_else(|| rope_no_special_fold(buffer.text()))
+    } else {
+        false
+    };
+    compute_matches_with_no_special_fold(buffer, query, options, no_special_fold)
+}
+
+/// 带显式 `no_special_fold` 的同步扫描入口（供已解析并回写 memo 的生产调用方复用，
+/// 避免重复消费/探测）；语义与 [`compute_matches_with`] 完全一致。
+pub fn compute_matches_with_no_special_fold(
+    buffer: &Buffer,
+    query: &str,
+    options: FindOptions,
+    no_special_fold: bool,
+) -> (Vec<Range<usize>>, bool) {
+    if query.is_empty() || query.contains(['\n', '\r']) {
+        return (Vec::new(), false);
+    }
+    let Some(matcher) = LineMatcher::build(query, options, no_special_fold) else {
         return (Vec::new(), false);
     };
+    #[cfg(test)]
+    note_sync_matcher(&matcher);
     let cap = options.cap.unwrap_or(usize::MAX);
     let mut matches = Vec::with_capacity(64);
     let mut capped = false;
@@ -1056,6 +1093,47 @@ pub fn rope_no_special_fold(rope: &Rope) -> bool {
         }
     }
     true
+}
+
+/// 该查询是否需要「文档无 ſ/K」判据：仅字面量 + 忽略大小写 + ASCII + 含 k/K/s/S
+/// 才有非 ASCII→ASCII 折叠特例（其余 matcher 不消费 `no_special_fold`）。
+pub fn needs_no_special_fold_probe(query: &str, options: FindOptions) -> bool {
+    !options.regex
+        && !options.case_sensitive
+        && query.is_ascii()
+        && query
+            .bytes()
+            .any(|b| matches!(b, b'k' | b'K' | b's' | b'S'))
+}
+
+/// 测试探针：最近一次同步扫描实际选中的 matcher 类别（判别「修回固定 false」=红）。
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SyncMatcherKind {
+    ByteExact,
+    ByteFold,
+    Regex,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static LAST_SYNC_MATCHER_KIND: std::cell::Cell<Option<SyncMatcherKind>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn note_sync_matcher(matcher: &LineMatcher) {
+    let kind = match matcher {
+        LineMatcher::ByteExact { .. } => SyncMatcherKind::ByteExact,
+        LineMatcher::ByteFold { .. } => SyncMatcherKind::ByteFold,
+        LineMatcher::Regex(_) => SyncMatcherKind::Regex,
+    };
+    LAST_SYNC_MATCHER_KIND.with(|slot| slot.set(Some(kind)));
+}
+
+#[cfg(test)]
+fn last_sync_matcher_kind() -> Option<SyncMatcherKind> {
+    LAST_SYNC_MATCHER_KIND.with(|slot| slot.get())
 }
 
 /// 整档连续文本扫描的单段产物（大档后台新路径；供两阶段组合）。
@@ -2821,7 +2899,7 @@ mod tests {
     // -----------------------------------------------------------------
 
     /// 旧 regex 路径参照（`regex::escape(query)` + `case_insensitive(!)`，逐行 `find_iter`、
-    /// 滤零长）——L1 字节快路径的字节恒等 oracle。`whole_word` 不参与参照（默认关）。
+    /// 滤零长）——L1 字节快路径的字节恒等 oracle；`whole_word` 按同一词边界后滤。
     fn regex_reference(buffer: &Buffer, query: &str, options: FindOptions) -> Vec<Range<usize>> {
         let source = if options.regex {
             query.to_string()
@@ -2836,8 +2914,12 @@ mod tests {
         for row in 0..buffer.line_count() {
             let ls = buffer.line_start(row);
             let line = buffer.line_view(row);
-            for m in re.find_iter(line.as_ref()) {
+            let text = line.as_ref();
+            for m in re.find_iter(text) {
                 if m.start() == m.end() {
+                    continue;
+                }
+                if options.whole_word && !is_valid_word_match(text, m.start(), m.end()) {
                     continue;
                 }
                 out.push(ls + m.start()..ls + m.end());
@@ -4281,5 +4363,259 @@ mod tests {
                 off += exp.len() + 1;
             }
         }
+    }
+
+    // -----------------------------------------------------------------
+    // 同步 matcher 特殊折叠判据 + 三方恒等（sync / async rope / regex）
+    // -----------------------------------------------------------------
+
+    /// 判别式·同步路径消费文档 memo：无 ſ/K 文档的 s/k 忽略大小写字面量必须走
+    /// ByteFold（撤修复=回固定 false → kind 变 Regex → 红）；含 ſ/K 文档仍走 regex
+    /// 且命中 teſt/Kelvin（ByteFold 会漏 → 红）；预写 memo 后必须真实读取（含反向
+    /// 写值判别：删 `find_no_special_fold()` 读取分支会红）；显式
+    /// `no_special_fold=false` 入口保持 regex 兜底。另断言 memo 写回后编辑推进版本即失效。
+    #[test]
+    fn sync_compute_uses_bytefold_when_no_special_fold_and_regex_guard() {
+        let ci = FindOptions {
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            cap: None,
+        };
+        let plain = buf("test TEST tested\nkeyboard K");
+        let (m, _) = compute_matches_with(&plain, "test", ci);
+        assert_eq!(
+            last_sync_matcher_kind(),
+            Some(SyncMatcherKind::ByteFold),
+            "无 ſ/K 文档的含 s 字面量应走 ByteFold（非 regex）"
+        );
+        assert_eq!(m, regex_reference(&plain, "test", ci));
+        let (k, _) = compute_matches_with(&plain, "k", ci);
+        assert_eq!(
+            last_sync_matcher_kind(),
+            Some(SyncMatcherKind::ByteFold),
+            "无 ſ/K 文档的含 k 字面量应走 ByteFold"
+        );
+        assert_eq!(k, regex_reference(&plain, "k", ci));
+
+        let special = buf("a teſt b\nplain test\nKelvin key");
+        let (ms, _) = compute_matches_with(&special, "test", ci);
+        assert_eq!(
+            last_sync_matcher_kind(),
+            Some(SyncMatcherKind::Regex),
+            "含 ſ 文档必须保留 regex 兜底"
+        );
+        assert_eq!(ms, regex_reference(&special, "test", ci));
+        assert_eq!(ms.len(), 2, "regex 命中 teſt + test（ByteFold 会漏 teſt）");
+        let (mk, _) = compute_matches_with(&special, "k", ci);
+        assert_eq!(
+            last_sync_matcher_kind(),
+            Some(SyncMatcherKind::Regex),
+            "含 K 文档必须保留 regex 兜底"
+        );
+        assert_eq!(mk, regex_reference(&special, "k", ci));
+        assert!(mk.len() >= 2, "regex 命中 Kelvin + key");
+
+        // 预写 memo 正例：无 ſ/K 预写 true → 读 memo 走 ByteFold；含 ſ/K 预写 false →
+        // 读 memo 走 Regex 且含 teſt 命中（不重新探针覆盖）。
+        let mut plain_memo = buf("test TEST tested\nkeyboard K");
+        plain_memo.set_find_no_special_fold(true);
+        let (plain_memo_hits, _) = compute_matches_with(&plain_memo, "test", ci);
+        assert_eq!(
+            last_sync_matcher_kind(),
+            Some(SyncMatcherKind::ByteFold),
+            "预写 memo=true → compute_matches_with 必须读 memo 走 ByteFold"
+        );
+        assert_eq!(plain_memo_hits, regex_reference(&plain_memo, "test", ci));
+
+        let special_text = "a teſt b\nplain test\nKelvin key";
+        let mut special_memo = buf(special_text);
+        special_memo.set_find_no_special_fold(false);
+        let (special_memo_hits, _) = compute_matches_with(&special_memo, "test", ci);
+        assert_eq!(
+            last_sync_matcher_kind(),
+            Some(SyncMatcherKind::Regex),
+            "预写 memo=false → compute_matches_with 必须读 memo 走 Regex"
+        );
+        assert_eq!(special_memo_hits, regex_reference(&special_memo, "test", ci));
+        assert!(
+            special_memo_hits
+                .iter()
+                .any(|r| &special_text[r.clone()] == "teſt"),
+            "含 ſ 文档预写 memo=false 时必须保留 regex 的 teſt 命中"
+        );
+
+        // 反向写值判别（仅测试合成）：memo 与文档真值相反时仍须按 memo 选路，
+        // 删 `find_no_special_fold()` 读取分支 → 回落 rope 探针 → kind 翻转为红。
+        let mut plain_forced = buf("plain test");
+        plain_forced.set_find_no_special_fold(false);
+        let (plain_forced_hits, _) = compute_matches_with(&plain_forced, "test", ci);
+        assert_eq!(
+            last_sync_matcher_kind(),
+            Some(SyncMatcherKind::Regex),
+            "memo=false 必须被读取（删读取分支会重探针成 ByteFold 红）"
+        );
+        assert_eq!(plain_forced_hits, regex_reference(&plain_forced, "test", ci));
+
+        let mut special_forced = buf(special_text);
+        special_forced.set_find_no_special_fold(true);
+        let (special_forced_hits, _) = compute_matches_with(&special_forced, "test", ci);
+        assert_eq!(
+            last_sync_matcher_kind(),
+            Some(SyncMatcherKind::ByteFold),
+            "memo=true 必须被读取（删读取分支会重探针成 Regex 红）"
+        );
+        assert_eq!(
+            special_forced_hits.len(),
+            1,
+            "memo=true 强制 ByteFold 只命中 ASCII test（漏 teſt）"
+        );
+        assert_eq!(&special_text[special_forced_hits[0].clone()], "test");
+
+        let _ = compute_matches_with_no_special_fold(&plain, "test", ci, false);
+        assert_eq!(
+            last_sync_matcher_kind(),
+            Some(SyncMatcherKind::Regex),
+            "显式 no_special_fold=false 入口仍退 regex（保字节恒等兜底）"
+        );
+
+        let mut mb = buf("plain test");
+        assert_eq!(mb.find_no_special_fold(), None, "初始无 memo");
+        mb.set_find_no_special_fold(true);
+        assert_eq!(mb.find_no_special_fold(), Some(true), "写回后可复用");
+        mb.apply_edit(0..1, "P");
+        assert_eq!(
+            mb.find_no_special_fold(),
+            None,
+            "编辑推进版本 → memo 自动失效（不拿旧内容占新版本）"
+        );
+    }
+
+    /// 判别式·三方逐区间一致：同步 `compute_matches_with`（自动 memo→ByteFold）、异步
+    /// `scan_contiguous_rope`（生产同款 no_special_fold 判定）、旧 regex 兜底参照在
+    /// 普通 ASCII / s·k / 含 ſ·K / whole_word / 大小写敏感与不敏感 / 正则 / 跨 chunk
+    /// 语料上 matches/total/桶全等。撤 ByteFold 修复或误放行含 ſ/K 文档 → 红。
+    #[test]
+    fn sync_async_regex_three_way_identity_with_special_fold_and_cross_chunk() {
+        let mut cross_plain = String::new();
+        for i in 0..90 {
+            cross_plain.push_str(&format!(
+                "fn f{i}() {{ let key = \"test {i}\"; g({i}); }}\n"
+            ));
+        }
+        cross_plain.push_str(&format!("{}test TEST tested\n", "a".repeat(1022)));
+        cross_plain.push_str("key kelvin K test_end\n");
+        let cross_special = format!(
+            "{}{}test\nKelvin teſt key\n{}",
+            "b".repeat(1022),
+            "x".repeat(1500),
+            "y".repeat(1500)
+        );
+        let corpora: [(&str, String); 4] = [
+            (
+                "ascii",
+                "needle TEST test tested\nkey kelvin K\ncat at scatter\nprefix ^test test$ . x"
+                    .to_string(),
+            ),
+            (
+                "special",
+                "teſt TEſT test TEST\nKelvin key K k\nneedle test_end".to_string(),
+            ),
+            ("cross_chunk_plain", cross_plain),
+            ("cross_chunk_special", cross_special),
+        ];
+        let probes: &[(&str, bool, bool, bool)] = &[
+            ("needle", false, false, false),
+            ("needle", false, true, false),
+            ("needle", false, false, true),
+            ("test", false, false, false),
+            ("test", false, false, true),
+            ("TEST", false, false, false),
+            ("test", false, true, false),
+            ("k", false, false, false),
+            ("kelvin", false, false, true),
+            ("Key", false, false, true),
+            ("te.t", true, false, false),
+            ("^test|k$", true, true, false),
+            ("t.st", true, false, true),
+        ];
+        for (label, corpus) in &corpora {
+            let b = buf(corpus);
+            let rope = b.text().clone();
+            let doc_lines = count_lf_lines(corpus);
+            let no_special = rope_no_special_fold(&rope);
+            assert_eq!(
+                no_special,
+                test_no_special_fold(corpus),
+                "[{label}] 生产/测试 no_special_fold 判据一致"
+            );
+            for (q, regex, cs, ww) in probes {
+                let opts = FindOptions {
+                    regex: *regex,
+                    case_sensitive: *cs,
+                    whole_word: *ww,
+                    cap: None,
+                };
+                let sync = compute_matches_with(&b, q, opts).0;
+                let async_res = scan_contiguous_rope(
+                    &rope,
+                    q,
+                    opts,
+                    usize::MAX,
+                    0,
+                    0,
+                    corpus.len(),
+                    doc_lines,
+                    8,
+                    no_special,
+                    true,
+                    false,
+                );
+                let fallback = regex_reference(&b, q, opts);
+                assert_eq!(
+                    sync, fallback,
+                    "[{label}] sync vs regex 兜底恒等（q={q:?} cs={cs} ww={ww} re={regex}）"
+                );
+                assert_eq!(
+                    async_res.matches, sync,
+                    "[{label}] async rope vs sync 恒等（q={q:?} cs={cs} ww={ww} re={regex}）"
+                );
+                assert_eq!(
+                    async_res.total,
+                    sync.len(),
+                    "[{label}] async total=匹配数（q={q:?}）"
+                );
+                assert_eq!(
+                    async_res.buckets.iter().map(|&n| n as usize).sum::<usize>(),
+                    sync.len(),
+                    "[{label}] async 桶合计=匹配数（q={q:?}）"
+                );
+            }
+        }
+    }
+
+    /// 判别式·后台落地聚焦/保持语义：`should_focus_first` 仅首查/失效结果聚焦首个；
+    /// `land(focus_first=false)` 保留已导航 current，越界安全 clamp 到末个有效命中。
+    #[test]
+    fn land_preserves_current_and_clamps_out_of_range() {
+        let mut f = FindOverlay::default();
+        f.query = "ab".into();
+        f.land(3, "ab".into(), vec![0..2, 4..6, 8..10], false, true);
+        f.current = Some(2);
+        assert!(!f.should_focus_first(3, "ab"), "同查询已有新鲜结果 → 不回跳");
+        f.land(3, "ab".into(), vec![0..2, 4..6], false, false);
+        assert_eq!(f.current, Some(1), "越界 current 安全 clamp 到末个有效命中");
+        f.current = Some(1);
+        f.land(3, "ab".into(), vec![0..2, 4..6, 8..10], false, false);
+        assert_eq!(f.current, Some(1), "同查询落地保留用户已导航的 current");
+        f.current = None;
+        assert!(f.should_focus_first(3, "ab"), "无 current → 聚焦首个");
+        f.land(3, "ab".into(), vec![0..2], false, true);
+        assert_eq!(f.current, Some(0));
+        f.current = Some(0);
+        assert!(
+            f.should_focus_first(4, "ab"),
+            "版本变（旧 matches 失效）→ 聚焦首个"
+        );
     }
 }

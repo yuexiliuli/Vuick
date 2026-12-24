@@ -185,6 +185,14 @@ const FIND_DEBOUNCE_MS: u64 = 200;
 /// （实时逐键跳转但不做无谓重活；Enter 立即 flush 取消防抖）。
 const GOTO_DEBOUNCE_MS: u64 = 300;
 
+/// WY_TRACE 操作会话起手：调用方一次性 `trace_active()` 门控后传入 `trace`；仅开启且
+/// 无在途操作时起一段 find 操作（不覆盖编辑/滚动会话；关闭时不查环境变量也不采样）。
+fn find_trace_begin(trace: bool, kind: &'static str, detail: &str) {
+    if trace && !crate::prof::op_pending() {
+        crate::prof::op_start_detail(kind, detail);
+    }
+}
+
 /// find 卡片图标按钮（上一项 / 下一项 / 关闭）：渲染层入口 + 悬停提示标识。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum FindBtn {
@@ -460,24 +468,42 @@ impl CodeEditor {
         if !self.find.matches.is_empty() && self.find.fresh_for(ver, &self.find.query) {
             return;
         }
+        let trace = crate::prof::trace_active();
         if self.buffer.line_count() > config::limits::FIND_ASYNC_MAX_LINES {
+            find_trace_begin(trace, "find_scan", "path=async");
             self.find.scanning = true; // 在途态：结果未落地前 status 显示「扫描中…」
-            self.start_find_background(cx);
+            self.start_find_background(trace, cx);
             return;
         }
+        find_trace_begin(trace, "find_scan", "path=sync");
         let query = self.find.query.clone();
-        let (matches, capped) = crate::editor::find::compute_matches_with(
+        let options = crate::editor::find::FindOptions {
+            regex: self.find.regex,
+            case_sensitive: self.find.case_sensitive,
+            whole_word: self.find.whole_word,
+            cap: Some(crate::editor::find::FIND_MATCH_CAP),
+        };
+        let no_special_fold = self.resolve_find_no_special_fold(&query, options);
+        let t_scan = trace.then(std::time::Instant::now);
+        let (matches, capped) = crate::editor::find::compute_matches_with_no_special_fold(
             &self.buffer,
             &query,
-            crate::editor::find::FindOptions {
-                regex: self.find.regex,
-                case_sensitive: self.find.case_sensitive,
-                whole_word: self.find.whole_word,
-                cap: Some(crate::editor::find::FIND_MATCH_CAP),
-            },
+            options,
+            no_special_fold,
         );
+        if let Some(t) = t_scan {
+            crate::prof::end("find.scan", t);
+        }
+        let t_land = trace.then(std::time::Instant::now);
         self.find.land(ver, query, matches, capped, true);
+        if let Some(t) = t_land {
+            crate::prof::end("find.land", t);
+        }
+        let t_reveal = trace.then(std::time::Instant::now);
         self.reveal_current_find();
+        if let Some(t) = t_reveal {
+            crate::prof::end("find.reveal", t);
+        }
         cx.notify();
         // 同步首落命中仍超上限（`capped`）→ 复用既有后台续扫把精确 total/桶补上，使
         // 「i/200+」只是过渡态。`start_find_background` 自带 `find_async_inflight` 单飞
@@ -485,8 +511,31 @@ impl CodeEditor {
         // ——已落地的「i/200+」保持可见直到后台阶段 B `land_detailed` 覆写精确数，无
         // 「扫描中…」回闪；阶段 A 早停收前 cap + 阶段 B 只计 total/桶，毫秒级后台无阻塞。
         if capped {
-            self.start_find_background(cx);
+            self.start_find_background(trace, cx);
         }
+    }
+
+    /// 解析「文档无 ſ/K」memo（同步路径用；仅含 s/k 的忽略大小写 ASCII 字面量需要）：
+    /// 命中 memo 直接复用；未命中只读探针一次并带 `(id, version)` 守卫写回，避免每次
+    /// 查询重扫全文。含 ſ/K 返回 false（matcher 仍走 regex 保 Unicode 折叠恒等）。
+    fn resolve_find_no_special_fold(
+        &mut self,
+        query: &str,
+        options: crate::editor::find::FindOptions,
+    ) -> bool {
+        if !crate::editor::find::needs_no_special_fold_probe(query, options) {
+            return false;
+        }
+        if let Some(v) = self.buffer.find_no_special_fold() {
+            return v;
+        }
+        let doc_id = self.buffer.id();
+        let ver = self.buffer.version();
+        let value = crate::editor::find::rope_no_special_fold(self.buffer.text());
+        if self.buffer.id() == doc_id && self.buffer.version() == ver {
+            self.buffer.set_find_no_special_fold(value);
+        }
+        value
     }
 
     /// 起一轮**大档后台 find 扫描**单飞循环（镜像 `refresh_fold_brackets` 的同款姿势），
@@ -518,7 +567,7 @@ impl CodeEditor {
     ///   随实体 drop 取消，无泄漏；
     /// - **关条守卫**：`close_bar` 不清 `scan_epoch`，落地前须 `open || visible` 复核，
     ///   防 Esc/× 关条后残留扫描拉起幽灵高亮（K26 同类竞态，镜像防抖关条守卫）。
-    fn start_find_background(&mut self, cx: &mut Context<Self>) {
+    fn start_find_background(&mut self, trace: bool, cx: &mut Context<Self>) {
         if self.find_async_inflight {
             return; // 已有循环在跑：其末尾会因 epoch 已变用最新快照重跑一轮。
         }
@@ -573,18 +622,23 @@ impl CodeEditor {
                     });
                     return;
                 }
+                let doc_lines = doc_lines.max(1);
+                let rope_len = rope.len();
+                let cap = crate::editor::find::FIND_MATCH_CAP;
+                let options = crate::editor::find::FindOptions {
+                    regex,
+                    case_sensitive,
+                    whole_word,
+                    cap: Some(cap),
+                };
                 // 「无 ſ/K」判据：仅 ByteFold 候选（含 s/k 的忽略大小写 ASCII 字面量）需要；
                 // 惰性 memo 已随 Buffer 迁入内容实体（key = buffer.id + 写入时 version，版本
                 // 推进自动失效），此处快照 `Option<bool>`；未命中则后台探针一次
                 // （`rope_no_special_fold` 零拷贝、发现即早停），回写带 (id,version) 守卫防
                 // 用旧内容探针结果以新版本号占领槽位。其余 matcher（ByteExact / regex /
                 // 无 s/k 的 ByteFold）不消费该值，传 true 无影响。
-                let needs_probe = !regex
-                    && !case_sensitive
-                    && query.is_ascii()
-                    && query
-                        .bytes()
-                        .any(|b| matches!(b, b'k' | b'K' | b's' | b'S'));
+                let needs_probe = crate::editor::find::needs_no_special_fold_probe(&query, options);
+                let stage_a_started = trace.then(std::time::Instant::now);
                 let no_special_fold = if needs_probe {
                     match memo {
                         Some(v) => v,
@@ -606,15 +660,6 @@ impl CodeEditor {
                     }
                 } else {
                     true
-                };
-                let doc_lines = doc_lines.max(1);
-                let rope_len = rope.len();
-                let cap = crate::editor::find::FIND_MATCH_CAP;
-                let options = crate::editor::find::FindOptions {
-                    regex,
-                    case_sensitive,
-                    whole_word,
-                    cap: Some(cap),
                 };
 
                 // —— 阶段 1：rope chunk 零拷贝整档扫（collect 前 cap + 行/桶簿记；后台。
@@ -644,6 +689,7 @@ impl CodeEditor {
                         })
                         .await
                 };
+                let stage_a_wait = stage_a_started.map(|t| t.elapsed());
                 let step = this.update(cx, |this, cx| {
                     if epoch != this.find.scan_epoch {
                         return Step::Rerun;
@@ -651,6 +697,14 @@ impl CodeEditor {
                     if !(this.find.open || this.find.visible) {
                         this.find_async_inflight = false;
                         return Step::Finish;
+                    }
+                    // 首次/新查询（current 为空或旧结果已失效）聚焦首个；已有同查询新鲜结果
+                    // （用户可能已导航）保持 current/光标/滚动，阶段 B 落地不得回跳。
+                    let focus_first = this.find.should_focus_first(ver, &query);
+                    let prev_current = this.find.current;
+                    find_trace_begin(trace, "find_land", "path=async stage=A");
+                    if let Some(d) = stage_a_wait {
+                        crate::prof::add_absolute("find.async_scan", d);
                     }
                     if part.at_cap {
                         // 常见词命中超 cap：先落地「i/200+」（毫秒可见），精确 total/桶
@@ -667,9 +721,21 @@ impl CodeEditor {
                             .take(cap)
                             .cloned()
                             .collect::<Vec<_>>();
+                        let t_land = trace.then(std::time::Instant::now);
                         this.find
-                            .land(ver, query.clone(), stage_a_front, true, true);
-                        this.reveal_current_find();
+                            .land(ver, query.clone(), stage_a_front, true, focus_first);
+                        if let Some(t) = t_land {
+                            crate::prof::end("find.land", t);
+                        }
+                        let should_reveal = focus_first
+                            || (prev_current.is_some() && this.find.current != prev_current);
+                        if should_reveal {
+                            let t_reveal = trace.then(std::time::Instant::now);
+                            this.reveal_current_find();
+                            if let Some(t) = t_reveal {
+                                crate::prof::end("find.reveal", t);
+                            }
+                        }
                         cx.notify();
                     } else {
                         // 稀有词：阶段 1 已扫到 EOF → 一次性落地完整结果。**同款护栏裁决**
@@ -689,6 +755,7 @@ impl CodeEditor {
                             .take(cap)
                             .cloned()
                             .collect::<Vec<_>>();
+                        let t_land = trace.then(std::time::Instant::now);
                         this.find.land_detailed(
                             ver,
                             query.clone(),
@@ -701,10 +768,21 @@ impl CodeEditor {
                             part.total,
                             part.buckets.clone(),
                             doc_lines,
-                            true,
+                            focus_first,
                         );
+                        if let Some(t) = t_land {
+                            crate::prof::end("find.land", t);
+                        }
                         this.find_async_inflight = false;
-                        this.reveal_current_find();
+                        let should_reveal = focus_first
+                            || (prev_current.is_some() && this.find.current != prev_current);
+                        if should_reveal {
+                            let t_reveal = trace.then(std::time::Instant::now);
+                            this.reveal_current_find();
+                            if let Some(t) = t_reveal {
+                                crate::prof::end("find.reveal", t);
+                            }
+                        }
                         cx.notify();
                         return Step::Finish;
                     }
@@ -728,6 +806,7 @@ impl CodeEditor {
                 let mut buckets = part.buckets.clone();
                 let mut next_byte = part.next_byte;
                 let mut next_row = part.next_row;
+                let mut phase_b_wait = std::time::Duration::ZERO;
                 loop {
                     if next_byte >= rope_len {
                         break;
@@ -738,6 +817,7 @@ impl CodeEditor {
                         config::limits::FIND_FULL_COLLECT_MAX_MATCHES
                             .saturating_sub(all_matches.len());
                     let collect = remaining > 0;
+                    let seg_started = trace.then(std::time::Instant::now);
                     let seg = {
                         let rope = rope.clone();
                         let query = query.clone();
@@ -760,6 +840,9 @@ impl CodeEditor {
                             })
                             .await
                     };
+                    if let Some(t) = seg_started {
+                        phase_b_wait += t.elapsed();
+                    }
                     all_matches.extend(seg.matches); // 预算用尽时 seg.matches 为空（只计不收集）
                     total += seg.total;
                     for (i, &v) in seg.buckets.iter().enumerate() {
@@ -800,6 +883,12 @@ impl CodeEditor {
                             this.find_async_inflight = false;
                             return Step::Finish;
                         }
+                        let focus_first = this.find.should_focus_first(ver, &query);
+                        let prev_current = this.find.current;
+                        find_trace_begin(trace, "find_land", "path=async stage=B");
+                        if trace {
+                            crate::prof::add_absolute("find.async_scan", phase_b_wait);
+                        }
                         let collect_all =
                             total <= config::limits::FIND_FULL_COLLECT_MAX_MATCHES;
                         // 降级分支截断回「前 cap 个」（阶段 A 已含触顶行尾部 >cap，见
@@ -810,6 +899,7 @@ impl CodeEditor {
                             .take(cap)
                             .cloned()
                             .collect::<Vec<_>>();
+                        let t_land = trace.then(std::time::Instant::now);
                         this.find.land_detailed(
                             ver,
                             query.clone(),
@@ -822,10 +912,21 @@ impl CodeEditor {
                             total,
                             buckets,
                             doc_lines,
-                            true,
+                            focus_first,
                         );
+                        if let Some(t) = t_land {
+                            crate::prof::end("find.land", t);
+                        }
                         this.find_async_inflight = false;
-                        this.reveal_current_find();
+                        let should_reveal = focus_first
+                            || (prev_current.is_some() && this.find.current != prev_current);
+                        if should_reveal {
+                            let t_reveal = trace.then(std::time::Instant::now);
+                            this.reveal_current_find();
+                            if let Some(t) = t_reveal {
+                                crate::prof::end("find.reveal", t);
+                            }
+                        }
                         cx.notify();
                         Step::Finish
                     })
@@ -1076,15 +1177,18 @@ impl CodeEditor {
         // —— 小档同步路径（与历史逐字节一致，零回归）——
         let query = self.find.query.clone();
         let repl = self.find_replace_text.clone();
-        let (matches, _capped) = crate::editor::find::compute_matches_with(
+        let options = crate::editor::find::FindOptions {
+            regex: self.find.regex,
+            case_sensitive: self.find.case_sensitive,
+            whole_word: self.find.whole_word,
+            cap: None, // 全部替换不受 FIND_MATCH_CAP 上限约束
+        };
+        let no_special_fold = self.resolve_find_no_special_fold(&query, options);
+        let (matches, _capped) = crate::editor::find::compute_matches_with_no_special_fold(
             &self.buffer,
             &query,
-            crate::editor::find::FindOptions {
-                regex: self.find.regex,
-                case_sensitive: self.find.case_sensitive,
-                whole_word: self.find.whole_word,
-                cap: None, // 全部替换不受 FIND_MATCH_CAP 上限约束
-            },
+            options,
+            no_special_fold,
         );
         if matches.is_empty() {
             return; // 0 匹配 → no-op
@@ -1153,13 +1257,16 @@ impl CodeEditor {
                 });
                 return;
             }
+            let rope_len = rope.len();
+            let doc_lines = doc_lines.max(1);
+            let options = crate::editor::find::FindOptions {
+                regex,
+                case_sensitive,
+                whole_word,
+                cap: None,
+            };
             // 「无 ſ/K」memo（仅 ByteFold 候选需要；缺则后台探针一次带守卫回写）。
-            let needs_probe = !regex
-                && !case_sensitive
-                && query.is_ascii()
-                && query
-                    .bytes()
-                    .any(|b| matches!(b, b'k' | b'K' | b's' | b'S'));
+            let needs_probe = crate::editor::find::needs_no_special_fold_probe(&query, options);
             let no_special_fold = if needs_probe {
                 match memo {
                     Some(v) => v,
@@ -1181,14 +1288,6 @@ impl CodeEditor {
                 }
             } else {
                 true
-            };
-            let rope_len = rope.len();
-            let doc_lines = doc_lines.max(1);
-            let options = crate::editor::find::FindOptions {
-                regex,
-                case_sensitive,
-                whole_word,
-                cap: None,
             };
             // 后台全档扫：全量收集全部命中（cap=None ⇔ usize::MAX + 不早停）。
             let scan = {

@@ -456,15 +456,15 @@ fn find_bar_does_not_break_scrolling(cx: &mut TestAppContext) {
     let _ = input;
 }
 
-/// 大文档（约 130k 行）匹配收集：同步首落截断 → 后台续扫**全量收集 + 精确 total**
-/// （2026-12-07：「i/200+」只是过渡态，同步首落后由既有后台续扫补精确数 + 全量导航）、
-/// 不崩。默认 `#[ignore]`（真机墙钟探针——收集墙钟在 debug 下随机器抖动，K3 只比相对值）；
-/// 常规套件用中小夹具覆盖同一逻辑（`find_cap_truncates_and_status` +
+/// 中大档（90k 行，低于 100k 检索异步阈值 → 同步首落）匹配收集：同步首落截断 → 后台
+/// 续扫**全量收集 + 精确 total**（「i/200+」只是过渡态，同步首落后由既有后台续扫补精确
+/// 数 + 全量导航）、不崩。默认 `#[ignore]`（真机墙钟探针——收集墙钟在 debug 下随机器抖动，
+/// K3 只比相对值）；常规套件用中小夹具覆盖同一逻辑（`find_cap_truncates_and_status` +
 /// `find_mid_doc_sync_capped_background_upgrades_precise`）。
 #[gpui::test]
-#[ignore = "大文档真机墙钟探针，手动运行：只验证不崩 + 同步首落截断→后台续扫全量+精确"]
+#[ignore = "中大档真机墙钟探针，手动运行：只验证不崩 + 同步首落截断→后台续扫全量+精确"]
 fn find_large_doc_ignored_cap(cx: &mut TestAppContext) {
-    let lines: Vec<String> = (0..130_000)
+    let lines: Vec<String> = (0..90_000)
         .map(|i| format!("log line {i} needle-{i}"))
         .collect();
     let text = lines.join("\n");
@@ -474,23 +474,23 @@ fn find_large_doc_ignored_cap(cx: &mut TestAppContext) {
     let ed = ed_of(&host, cx);
     let input = open_find(&host, cx);
     type_query(&host, cx, "needle", &input);
-    // 130k 行 ≤ 200k → 同步首落「i/200+」；type_query 内 settle 已泵满后台续扫 → 精确
-    // total + 全量收集（每行一处 needle，全量 matches.len()=130000，非 200 截断）。
+    // 90k 行 < 100k 异步阈值 → 同步首落「i/200+」；type_query 内 settle 已泵满后台续扫 →
+    // 精确 total + 全量收集（每行一处 needle，全量 matches.len()=90000，非 200 截断）。
     let n = cx.update(|_, cx| ed.read(cx).test_find_state().2);
     assert_eq!(
         n,
-        130_000,
-        "大文档全量收集：matches.len()=精确 N=130000（非 200 截断）"
+        90_000,
+        "中大档全量收集：matches.len()=精确 N=90000（非 200 截断）"
     );
-    // 130k 行 ≤ 200k → 同步首落「i/200+」；type_query 内 settle 已泵满后台续扫 → 精确 total。
+    // 90k 行 < 100k 异步阈值 → 同步首落「i/200+」；type_query 内 settle 已泵满后台续扫 → 精确 total。
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_find_total()),
-        Some(130_000),
-        "后台续扫应升级精确 total=130000（每行一处 needle）"
+        Some(90_000),
+        "后台续扫应升级精确 total=90000（每行一处 needle）"
     );
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_find_status()),
-        "1/130000",
+        "1/90000",
         "后台续扫后 status 显示精确 total（200+ 被取代）"
     );
     // 全量导航越过 200：连续 F3 到 idx 300（第 301 处命中）→ 落点命中文本 = needle。
@@ -510,7 +510,7 @@ fn find_large_doc_ignored_cap(cx: &mut TestAppContext) {
     );
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_find_status()),
-        "301/130000",
+        "301/90000",
         "越 200 后 status 仍精确 i/N"
     );
     let _ = input;
@@ -1569,7 +1569,7 @@ fn big_doc_text(rows: usize, every: usize) -> String {
 #[gpui::test]
 fn find_big_doc_async_no_block_and_lands(cx: &mut TestAppContext) {
     use std::time::Instant;
-    let rows = 400_000usize; // 远超 FIND_ASYNC_MAX_LINES(200k)；同档同步全扫 ~5.5s，阈值 100ms 余量足
+    let rows = 400_000usize; // 远超 FIND_ASYNC_MAX_LINES(100k)；同档同步全扫 ~5.5s，阈值 100ms 余量足
     // 随机抽样行布满 "test"（~10 万命中，cap 触发）→ 大档命中超上限路径真实。
     let mut lines: Vec<String> = Vec::with_capacity(rows);
     for i in 0..rows {
@@ -1698,7 +1698,7 @@ fn find_big_doc_async_generation_discards_stale(cx: &mut TestAppContext) {
 // 应用；小档同步路径零回归。判别式 = 撤后台化（`find_replace_all` 改回同步扫）红。
 // ---------------------------------------------------------------------------
 
-/// A7a 大档行数：远超 FIND_ASYNC_MAX_LINES(200k) 且不爆测试时间（每 5 行一处
+/// A7a 大档行数：远超 FIND_ASYNC_MAX_LINES(100k) 且不爆测试时间（每 5 行一处
 /// needle ≈ 46k 命中，扫描/替换量级可控）。
 const A7A_BIG_ROWS: usize = 230_000;
 
@@ -1991,16 +1991,16 @@ fn find_replace_all_big_doc_async_commit_fast_and_byte_identical(cx: &mut TestAp
     let _ = input;
 }
 
-/// RPX delta-1 判别式：**中等档（> 新阈值 20k、< 检索后台阈值 200k）**也走后台替换
+/// RPX delta-1 判别式：**中等档（> 新阈值 20k、< 检索后台阈值 100k）**也走后台替换
 /// 整链 + O(1) 提交（替换应用远比检索重，这个区间同步 `replace_region` 两次全行扫
-/// 就是用户实测 `大文档测试.rs` 156k 行卡死源）。合成 40k 行×每行 1 处 "test"：
+/// 旧实测卡死源在 20k–旧阈值之间）。合成 40k 行×每行 1 处 "test"：
 /// 判别红①（走新路径）：撤 `find_replace_all` 分流改回同步 → dispatch 内同步全扫+
 /// 替换 → `dispatch_ms < 100` 红；判别红②（O(1) 提交）：改回 `apply_edit_synced` →
 /// `commit_ms < 200` 红；判别红③（undo O(1)）：撤 Rope 快照 → `undo_ms < 100` 红。
 #[gpui::test]
 fn find_replace_all_mid_doc_async_path_below_find_scan_threshold(cx: &mut TestAppContext) {
     use std::time::Instant;
-    // 40k 行，> REPLACE_ALL_ASYNC_MIN_LINES(20k) 且 < FIND_ASYNC_MAX_LINES(200k)。
+    // 40k 行，> REPLACE_ALL_ASYNC_MIN_LINES(20k) 且 < FIND_ASYNC_MAX_LINES(100k)。
     let rows = 40_000usize;
     let text = replace_probe_doc(rows);
     let expected = text.replace("test", "test666");
@@ -2521,18 +2521,18 @@ fn find_big_doc_phase_b_inflight_new_query_discards_old_b(cx: &mut TestAppContex
 }
 
 // ---------------------------------------------------------------------------
-// 2026-12-07 delta：中档 ≤200k 行同步路径命中超 cap → 复用既有后台续扫升级精确 total/桶
+// 2026-12-07 delta：中档 ≤100k 行同步路径命中超 cap → 复用既有后台续扫升级精确 total/桶
 // （「200+」永远是过渡态）。判别式 = 撤「同步分支 capped → start_find_background」→
 // 泵满后仍停在「i/200+」→ 红。
 // ---------------------------------------------------------------------------
 
-/// 中档文档（≤200k 行、原走**同步**路径）命中超 cap：同步先落地「1/200+」过渡态，随后
-/// 复用既有后台续扫（`start_find_background`）升级「1/精确N」+ 桶标尺——用户实际 156k
-/// 行档的缩样（5k 行 × 每 10 行一处 test ≈ 500 命中）。同步首落不闪「扫描中…」。
+/// 中档文档（≤100k 行、走**同步**路径）命中超 cap：同步先落地「1/200+」过渡态，随后
+/// 复用既有后台续扫（`start_find_background`）升级「1/精确N」+ 桶标尺——低阈缩样：
+/// 5k 行 × 每 10 行一处 test ≈ 500 命中。同步首落不闪「扫描中…」。
 #[gpui::test]
 fn find_mid_doc_sync_capped_background_upgrades_precise(cx: &mut TestAppContext) {
     let rows = 5_000usize;
-    let text = big_doc_text(rows, 10); // ~500 命中 > cap(200)；行数 ≤ 200k → 同步路径
+    let text = big_doc_text(rows, 10); // ~500 命中 > cap(200)；行数 ≤ 100k → 同步路径
     let (host, cx) = open(cx, &text);
     focus(&host, cx);
     let ed = ed_of(&host, cx);
@@ -2617,7 +2617,7 @@ fn find_mid_doc_sync_capped_background_upgrades_precise(cx: &mut TestAppContext)
 /// 判别红：撤降级分支（恒全量收集）→ 60 万命中全进 matches（内存无界）→ 红。
 #[gpui::test]
 fn find_full_collect_guard_degrades_preserves_front_and_count(cx: &mut TestAppContext) {
-    // 1000 行 × 每行 600 个 "test" = 600,000 命中 > 护栏 500,000；行数 ≤ 200k → 同步路径。
+    // 1000 行 × 每行 600 个 "test" = 600,000 命中 > 护栏 500,000；行数 ≤ 100k → 同步路径。
     let rows = 1_000usize;
     let hits_per_row = 600usize;
     let text = vec!["test".repeat(hits_per_row); rows].join("\n");
@@ -2673,7 +2673,7 @@ fn find_full_collect_guard_degrades_preserves_front_and_count(cx: &mut TestAppCo
 /// 阶段 B 完整收集 + 精确 total 升级（>= 250 + 稀疏行命中）。
 #[gpui::test]
 fn find_big_doc_phase_a_takes_cap_when_top_line_over_cap(cx: &mut TestAppContext) {
-    let rows = 400_000usize; // > 200k → 直接走大档后台（A 先落地、B 续扫数百 tick 才完成）
+    let rows = 400_000usize; // > 100k → 直接走大档后台（A 先落地、B 续扫数百 tick 才完成）
     let every = 7usize;
     let top_hits = 250usize; // 行 0：250 个 "test"，单行命中 > cap(200)
     let mut text = format!("{}\n", "test ".repeat(top_hits));
@@ -2812,4 +2812,218 @@ fn find_rare_word_last_line_no_newline_over_cap_full_lands(cx: &mut TestAppConte
         "回绕到末位 i=N"
     );
     let _ = input;
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-24 查找 P0：后台 A/B 落地不回跳 + 159k 行档异步路由/关闭取消
+// ---------------------------------------------------------------------------
+
+/// 判别式·后台阶段 B 落地不得回跳：阶段 A 落地「i/200+」后用户导航到第 31 个命中，
+/// 阶段 B 全量收集落地时必须保留 current（idx 30）/光标/滚动，不得拉回首命中。
+/// 撤 `should_focus_first`/`land` 保持语义（回 focus_first=true）→ current 回 Some(0) 红。
+#[gpui::test]
+fn find_big_doc_phase_b_land_keeps_user_navigation(cx: &mut TestAppContext) {
+    let rows = 160_000usize;
+    assert!(
+        rows > config::limits::FIND_ASYNC_MAX_LINES,
+        "必须超过大档门限（走后台两阶段）"
+    );
+    let text = big_doc_text(rows, 7); // ~2.3 万命中；阶段 A 早停 200，B 续扫全档
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("test", window, scx));
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+
+    let cap_plus = format!("1/{}+", crate::editor::find::FIND_MATCH_CAP);
+    assert!(
+        tick_until_status(cx, &ed, &cap_plus, 3000),
+        "阶段 A 应先落地「i/200+」（B 仍在途）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_total()),
+        None,
+        "阶段 A 落地时 B 尚未完成精确 total"
+    );
+
+    // 用户导航到第 31 个命中（0 → 30），光标/滚动随 find_next 更新。
+    for _ in 0..30 {
+        cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+    }
+    let (idx, range, pos, scroll) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_state().3,
+            e.test_find_current_range(),
+            e.cursor_position(),
+            e.test_text_scroll_top(),
+        )
+    });
+    assert_eq!(idx, Some(30), "导航后 current=idx 30");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        format!("31/{}+", crate::editor::find::FIND_MATCH_CAP),
+        "导航后阶段 A 状态显示 31/200+"
+    );
+
+    // 泵阶段 B 到精确 total 落地（期间零用户输入）。
+    let mut landed = false;
+    for _ in 0..3000 {
+        if cx.update(|_, cx| ed.read(cx).test_find_total().is_some()) {
+            landed = true;
+            break;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        let _ = cx.refresh();
+    }
+    assert!(landed, "阶段 B 应落地精确 total");
+    let total = cx
+        .update(|_, cx| ed.read(cx).test_find_total())
+        .expect("B 精确 total");
+    assert!(total > crate::editor::find::FIND_MATCH_CAP);
+
+    let (idx_after, range_after, pos_after, scroll_after) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_state().3,
+            e.test_find_current_range(),
+            e.cursor_position(),
+            e.test_text_scroll_top(),
+        )
+    });
+    assert_eq!(idx_after, Some(30), "阶段 B 落地不得把 current 拉回首命中");
+    assert_eq!(range_after, range, "阶段 B 落地不得改动当前命中区间");
+    assert_eq!(pos_after, pos, "阶段 B 落地不得移动光标");
+    assert_eq!(scroll_after, scroll, "阶段 B 落地不得改变滚动位置");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        format!("31/{total}"),
+        "B 落地后 status 保留当前序 i=31 并升级精确 total"
+    );
+    let _ = input;
+    drop(text);
+}
+
+/// 构造成 159,350 行 / ≈6.7MB 的 Rust 风格大档（贴近用户 `大文档测试.rs` 7.1MB 规模），
+/// 仅 `rare_row` 含目标稀有 s 词 `test_desired_scroll_px`（忽略大小写含 s）。
+fn big_159k_rust_like_doc() -> (String, usize) {
+    const ROWS: usize = 159_350;
+    const FILLER: &str = "    let value = compute_something(index);";
+    let rare_row = ROWS / 2;
+    let mut text = String::with_capacity(ROWS * (FILLER.len() + 1));
+    for i in 0..ROWS {
+        if i == rare_row {
+            text.push_str("pub fn test_desired_scroll_px() {}");
+        } else {
+            text.push_str(FILLER);
+        }
+        if i + 1 < ROWS {
+            text.push('\n');
+        }
+    }
+    (text, rare_row)
+}
+
+/// 判别式·159k 行大档异步路由：输入含 s 的稀有词主线程调用 <100ms、立即「扫描中…」
+/// （旧 200k 阈值走同步 → 调用阻塞且直接出结果，红）；后台落地 hit 行/精确 total 正确、
+/// 最近命中为首个。随后对常见词起后台扫并同步关条 → 残留扫描不得拉回幽灵高亮/状态。
+#[gpui::test]
+fn find_159k_doc_async_rare_s_word_nonblocking_and_cancel_closes_cleanly(
+    cx: &mut TestAppContext,
+) {
+    use std::time::Instant;
+    let (text, rare_row) = big_159k_rust_like_doc();
+    assert!(
+        text.matches('\n').count() + 1 > config::limits::FIND_ASYNC_MAX_LINES,
+        "159,350 行必须超过大档门限"
+    );
+    assert!(text.len() > 6_000_000, "合成档应 ≈6.7MB（贴近真夹具 7.1MB）");
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("test_desired_scroll_px", window, scx));
+    });
+    settle(cx);
+    let t0 = Instant::now();
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+    let call_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert!(
+        call_ms < 100.0,
+        "159k/6.7MB 档同步调用主线程阻塞 {call_ms:.1}ms ≥ 100ms（应后台化）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        "扫描中…",
+        "159k 档应走后台异步（旧 200k 阈值同步路径直接落地 → 非「扫描中…」红）"
+    );
+    let (_, _, n_before, _, _) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert_eq!(n_before, 0, "后台落地前不得残留旧结果");
+
+    let mut landed = false;
+    for _ in 0..3000 {
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        if cx.update(|_, cx| ed.read(cx).test_find_total().is_some()) {
+            landed = true;
+            break;
+        }
+    }
+    assert!(landed, "159k 稀有 s 词后台扫描应落地");
+    let (_, vis, n, cur, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert!(vis);
+    assert_eq!(q, "test_desired_scroll_px");
+    assert_eq!(n, 1, "唯一命中落地");
+    assert_eq!(cur, Some(0), "首次落地聚焦首个");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_total()),
+        Some(1),
+        "奇数/后台落地精确 total"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_hit_lines()),
+        vec![rare_row],
+        "命中行 = 稀有词所在行"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        "1/1"
+    );
+
+    // 取消/关条守卫：常见词起后台扫后同步关条，后台完成不得复活幽灵高亮/结果。
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("let value", window, scx));
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| {
+            e.test_find_scan_now(window, ecx);
+            e.close_find(window, ecx);
+        });
+    });
+    for _ in 0..4 {
+        cx.run_until_parked();
+        let _ = cx.refresh();
+    }
+    let (open, vis, n, cur, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert!(!open, "关条后 open=false");
+    assert!(!vis, "关条后不得幽灵高亮");
+    assert_eq!(n, 0, "关条后 matches 清空且后台结果不落地");
+    assert_eq!(cur, None);
+    assert_eq!(q, "let value");
+    assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_total()), None);
+    let _ = input;
+    drop(text);
 }

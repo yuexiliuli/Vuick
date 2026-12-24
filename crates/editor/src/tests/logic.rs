@@ -958,6 +958,529 @@ fn coalesced_edits_before_highlight_match_full() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// 增量高亮：删换行尾部越界修复 + 多行作用域 oracle + undo/redo 增量边界
+// ---------------------------------------------------------------------------
+
+/// 生产口径 `hl_dirty` 三元组（与 `view/document.rs::apply_edit_synced` 同公式）：
+/// `(min_row, tail_new, delta)`。
+fn dirty_for_edit(
+    buf: &Buffer,
+    range: std::ops::Range<usize>,
+    text: &str,
+) -> (usize, usize, i64) {
+    let line_a = buf.line_of_offset(range.start);
+    let line_b = buf.line_of_offset(range.end);
+    let insert_rows = text.matches('\n').count() + 1;
+    let removed_rows = line_b.saturating_sub(line_a) + 1;
+    (
+        line_a,
+        line_a.saturating_add(insert_rows),
+        insert_rows as i64 - removed_rows as i64,
+    )
+}
+
+/// 应用一次编辑（生产口径登记 dirty）→ 请求 `[lo, hi]` 高亮并返回样式。
+fn apply_edit_with_incremental_hl(
+    buf: &mut Buffer,
+    hl: &mut Highlighter,
+    range: std::ops::Range<usize>,
+    text: &str,
+    lo: usize,
+    hi: usize,
+) -> Vec<Vec<(std::ops::Range<usize>, gpui::Hsla)>> {
+    let dirty = dirty_for_edit(buf, range.clone(), text);
+    buf.apply_edit(range, text);
+    hl.set_dirty(Some(dirty));
+    hl.highlight_window(buf, lo, hi, 16).to_vec()
+}
+
+/// 增量输出与全新 Highlighter 全量解析逐行逐样式等价（金标准 oracle）。
+fn assert_hl_matches_fresh(
+    buf: &Buffer,
+    actual: &[Vec<(std::ops::Range<usize>, gpui::Hsla)>],
+    lo: usize,
+    hi: usize,
+    ctx: &str,
+) {
+    let mut truth = Highlighter::new();
+    truth.set_language(Some("rust"));
+    let expected: Vec<_> = truth.highlight_window(buf, lo, hi, 16).to_vec();
+    assert_eq!(
+        actual, expected.as_slice(),
+        "增量高亮应与全量解析逐行逐样式一致（{ctx}）"
+    );
+}
+
+/// 红测（修复前必红）：完整复现真机「输入 24 字符 → Enter → 2×Backspace」序列。
+///
+/// 根因：首次 Backspace 删换行合并两行（`delta = -1`）时，上一次编辑的
+/// `reparse_after_edit` 已把缓存截到请求窗口底 `hi`，尾部行 `rr = hi` 映射到旧缓存
+/// `hi + 1` 越界 → 旧实现归还缓存并返回 false → 上层落 `full_reparse` 整窗重解析
+/// （真机 debug 首次 Backspace 210.9ms / hl 151.3ms）。修复后收敛行之后越界尾部行
+/// 以收敛解析状态续解析（有界 ≤ −delta 行），`test_reparse_count` 不增且解析行数有界。
+#[test]
+fn incremental_typing_enter_backspace_sequence_matches_full_and_bounded() {
+    let mut lines: Vec<String> = (0..400)
+        .map(|i| format!("let v{i}: u32 = {i}; // 注释 {i}"))
+        .collect();
+    lines[13] = "//!   不依赖 keymap/action 注册，天然拿到 `Modifiers`（Shift 扩展选区），".to_string();
+    lines[14] = "//!   也不与组件库按键映射打架；".to_string();
+    let src = lines.join("\n");
+    let mut b = Buffer::new(&src);
+    let mut hl = Highlighter::new();
+    hl.set_language(Some("rust"));
+    let (lo, hi) = (0usize, 30usize);
+    let _ = hl.highlight_window(&b, lo, hi, 16).to_vec();
+    let rep0 = hl.test_reparse_count();
+    let mut prev = hl.test_syntect_parse_count();
+
+    // ① 输入 24 字符（插在注释中间，对齐真机点击位置）。
+    let line13 = b.line_start(13);
+    let mut caret = line13 + "//!   不依赖 keymap/action 注册".len();
+    let typed = "lorem ipsum dolor sit am";
+    let rows = apply_edit_with_incremental_hl(&mut b, &mut hl, caret..caret, typed, lo, hi);
+    assert_eq!(hl.test_reparse_count(), rep0, "输入不应触发整窗重解析");
+    let parsed = hl.test_syntect_parse_count() - prev;
+    assert!(parsed <= 5, "输入应仅局部解析（实际 {parsed} 行）");
+    assert_hl_matches_fresh(&b, &rows, lo, hi, "输入 24 字符");
+    caret += typed.len();
+    prev = hl.test_syntect_parse_count();
+
+    // ② Enter：在光标处插入换行（行内注释无缩进）。
+    let rows = apply_edit_with_incremental_hl(&mut b, &mut hl, caret..caret, "\n", lo, hi);
+    assert_eq!(hl.test_reparse_count(), rep0, "Enter 不应触发整窗重解析");
+    let parsed = hl.test_syntect_parse_count() - prev;
+    assert!(parsed <= 6, "Enter 应仅局部解析（实际 {parsed} 行）");
+    assert_hl_matches_fresh(&b, &rows, lo, hi, "Enter 换行");
+    caret += 1;
+    prev = hl.test_syntect_parse_count();
+
+    // ③ 首次 Backspace：删行首换行合并两行（delta=-1）——判别式：旧实现此处
+    // `test_reparse_count` +1（整窗 full_reparse）且 syntect 解析 ≈ 窗口 31 行；修复后
+    // 不增且仅解析编辑行 + 越界尾部 1 行。
+    let nl = caret - 1;
+    let rows = apply_edit_with_incremental_hl(&mut b, &mut hl, nl..nl + 1, "", lo, hi);
+    assert_eq!(
+        hl.test_reparse_count(),
+        rep0,
+        "删换行合并必须走增量，不得因尾部映射越界回落 full_reparse"
+    );
+    let parsed = hl.test_syntect_parse_count() - prev;
+    assert!(
+        parsed <= 6,
+        "删换行合并应在有界几行内收敛（实际解析 {parsed} 行）"
+    );
+    assert_hl_matches_fresh(&b, &rows, lo, hi, "首次 Backspace 删换行");
+    caret -= 1;
+    prev = hl.test_syntect_parse_count();
+
+    // ④ 第二次 Backspace：删除 'm'（delta=0，对照：既有正确收敛路径）。
+    let rows = apply_edit_with_incremental_hl(&mut b, &mut hl, caret - 1..caret, "", lo, hi);
+    assert_eq!(hl.test_reparse_count(), rep0, "删字符不应触发整窗重解析");
+    let parsed = hl.test_syntect_parse_count() - prev;
+    assert!(parsed <= 5, "删字符应局部解析（实际 {parsed} 行）");
+    assert_hl_matches_fresh(&b, &rows, lo, hi, "第二次 Backspace 删字符");
+}
+
+/// 删换行合并跨多行作用域（注释/字符串/EOF/首行/连续合并）必须与全量 oracle 一致：
+/// 不得为了早停牺牲跨行作用域传播；修复后的越界尾部续解析同样需保持作用域连续。
+fn assert_delete_newline_cases(head: &[&str], row: usize, repeats: usize, ctx: &str) {
+    let mut lines: Vec<String> = head.iter().map(|s| (*s).to_string()).collect();
+    for i in 0..300 {
+        lines.push(format!("let tail{i}: u32 = {i};"));
+    }
+    let src = lines.join("\n");
+    let mut b = Buffer::new(&src);
+    let mut hl = Highlighter::new();
+    hl.set_language(Some("rust"));
+    let (lo, hi) = (0usize, 30usize);
+    let _ = hl.highlight_window(&b, lo, hi, 16).to_vec();
+    let rep0 = hl.test_reparse_count();
+    for k in 0..repeats {
+        let pos = b.line_end(row);
+        let rows = apply_edit_with_incremental_hl(&mut b, &mut hl, pos..pos + 1, "", lo, hi);
+        assert_eq!(
+            hl.test_reparse_count(),
+            rep0,
+            "{ctx} 第 {} 次删换行不应整窗重解析",
+            k + 1
+        );
+        assert_hl_matches_fresh(&b, &rows, lo, hi, &format!("{ctx} 第 {} 次删换行", k + 1));
+    }
+}
+
+#[test]
+fn incremental_delete_newline_multiline_scopes_match_full() {
+    // 1) 删换行合并开启块注释（注释作用域向下方传播，跨窗口底）。
+    assert_delete_newline_cases(
+        &["let a = 1;", "/* open block", "still comment", "*/ let b = 2;", "let c = 3;"],
+        0,
+        1,
+        "块注释开启",
+    );
+    // 2) 块注释内部删换行（合并后仍在同一注释作用域，末尾行闭合作用域）。
+    assert_delete_newline_cases(
+        &["/* block start", "middle line", "end */ let b = 2;", "let c = 3;"],
+        1,
+        1,
+        "块注释内部合并",
+    );
+    // 3) 多行字符串内部删换行（原第 0 行末尾有未闭合引号，合并后字符串落在单行内）。
+    assert_delete_newline_cases(
+        &["static S: &str = \"multi", "line str\";", "let b = 2;", "let c = 3;"],
+        0,
+        1,
+        "多行字符串合并",
+    );
+    // 4) 合并后新开启多行字符串作用域（影响下方所有行的着色直到闭合行）。
+    assert_delete_newline_cases(
+        &["let a = 1;", "let s = \"open", "still string", "close\"; let b = 2;"],
+        0,
+        1,
+        "合并开启字符串作用域",
+    );
+    // 5) 首行删换行合并（min_row == base == 0 的文首增量路径）。
+    assert_delete_newline_cases(
+        &["fn main() {", "    let x = 1;", "}", "let c = 3;"],
+        0,
+        1,
+        "首行合并",
+    );
+    // 6) 连续多行合并（同一行连续删换行：注释体逐行并入，作用域状态逐步变化）。
+    assert_delete_newline_cases(
+        &["let a = 1;", "/* c1", "c2", "c3 */ let b = 2;", "let c = 3;"],
+        1,
+        2,
+        "连续多行合并",
+    );
+    // 7) 删除尾随换行（与幻影末行合并，行数 -1，触及文档尾）。
+    let doc = "let a = 1;\n/* tail comment */\nlet last = 2;\n";
+    let mut b = Buffer::new(doc);
+    let mut hl = Highlighter::new();
+    hl.set_language(Some("rust"));
+    let (lo, hi) = (0usize, 3usize);
+    let _ = hl.highlight_window(&b, lo, hi, 16).to_vec();
+    let rep0 = hl.test_reparse_count();
+    let last_real = b.line_count() - 2; // 末尾幻影行前一条真实行
+    let pos = b.line_end(last_real);
+    let rows = apply_edit_with_incremental_hl(&mut b, &mut hl, pos..pos + 1, "", lo, hi);
+    assert_eq!(hl.test_reparse_count(), rep0, "EOF 删尾随换行不应整窗重解析");
+    assert_hl_matches_fresh(&b, &rows, lo, hi, "EOF 删尾随换行");
+}
+
+/// 回归：多行作用域中删除换行后下方仍受影响（作用域真的变化）必须继续传播，不得
+/// 在编辑行「样式巧合」处提前收敛。
+#[test]
+fn incremental_delete_newline_propagates_scope_change_below() {
+    let mut lines: Vec<String> = vec![
+        "let a = 1;".to_string(),
+        "/* block open".to_string(),
+    ];
+    for i in 0..40 {
+        lines.push(format!("still inside comment {i}"));
+    }
+    lines.push("*/ let after = 2;".to_string());
+    let src = lines.join("\n");
+    let mut b = Buffer::new(&src);
+    let mut hl = Highlighter::new();
+    hl.set_language(Some("rust"));
+    let (lo, hi) = (0usize, 20usize);
+    let _ = hl.highlight_window(&b, lo, hi, 16).to_vec();
+    let rep0 = hl.test_reparse_count();
+    let pos = b.line_end(0);
+    let rows = apply_edit_with_incremental_hl(&mut b, &mut hl, pos..pos + 1, "", lo, hi);
+    assert_eq!(hl.test_reparse_count(), rep0, "作用域传播仍走增量");
+    assert_hl_matches_fresh(&b, &rows, lo, hi, "删换行开启块注释传播");
+    // 合并后第 0 行开启块注释 → 窗口内后续行应为注释色（与 oracle 一致已覆盖，
+    // 此处额外断言样式确实变化，防 oracle 同时测成空样式假绿）。
+    assert_ne!(
+        rows[0], rows[19],
+        "合并行（开启注释）与下方注释行样式应有可区分差异（夹具有效性）"
+    );
+}
+
+/// 回归（红测）：局部编辑后的 undo/redo 必须走增量高亮，不再清空 dirty 落整窗
+/// `full_reparse`；结果须与 fresh Highlighter oracle 逐行逐样式一致；覆盖「输入 24
+/// 字符 → Enter → 2×Backspace → 3×Undo → 3×Redo」整链。
+#[gpui::test]
+fn incremental_undo_redo_local_edits_bounded_and_match_full(cx: &mut TestAppContext) {
+    let mut lines: Vec<String> = (0..400)
+        .map(|i| format!("let v{i}: u32 = {i}; // 注释 {i}"))
+        .collect();
+    lines[13] = "//!   不依赖 keymap/action 注册，天然拿到 `Modifiers`（Shift 扩展选区），".to_string();
+    lines[14] = "//!   也不与组件库按键映射打架；".to_string();
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_language(Some("rust"))));
+    // 显式预热小窗：小文档首窗同步预热（warm）建起缓存；首次编辑后缓存被截到窗口底，
+    // 与真机大档删换行触发的尾部映射越界同构。
+    let (lo, hi) = (0usize, 30usize);
+    let warm = cx.update(|window, cx| {
+        ed.update(cx, |e, _| e.test_build_rows_snapshot(window, lo, hi))
+    });
+    assert!(!warm.is_empty());
+    focus(&host, cx);
+    // settle 后基线（渲染窗口应命中预热缓存，不产生新解析）。
+    settle(cx);
+    let snap = |cx: &mut VisualTestContext,
+                ed: &Entity<CodeEditor>|
+     -> Vec<(String, Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>)> {
+        cx.update(|window, cx| {
+            ed.update(cx, |e, _| e.test_build_rows_snapshot(window, lo, hi))
+        })
+    };
+    let counts = |cx: &mut VisualTestContext, ed: &Entity<CodeEditor>| -> (usize, usize) {
+        cx.update(|_, cx| {
+            let e = ed.read(cx);
+            (e.test_highlighter_reparse_count(), e.test_highlighter_parse_count())
+        })
+    };
+    let assert_rows_match_fresh = |cx: &mut VisualTestContext,
+                                   ed: &Entity<CodeEditor>,
+                                   rows: &[(String, Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>)],
+                                   ctx: &str| {
+        let text = cx.update(|_, cx| ed.read(cx).text_string());
+        let b = Buffer::new(&text);
+        let mut truth = Highlighter::new();
+        truth.set_language(Some("rust"));
+        let expected: Vec<_> = truth
+            .highlight_window(&b, lo, hi, 16)
+            .iter()
+            .map(|runs| {
+                runs.iter()
+                    .map(|(r, c)| (r.clone(), Some(*c)))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let actual: Vec<_> = rows
+            .iter()
+            .map(|(_, styles)| {
+                styles
+                    .iter()
+                    .map(|(r, s)| (r.clone(), s.color))
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(actual, expected, "渲染高亮应与 fresh Highlighter 一致（{ctx}）");
+    };
+
+    let (rep0, parse0) = counts(cx, &ed);
+    let mut prev_parse = parse0;
+
+    // ① 输入 24 字符（单条 Typing 编辑，与合并后的连续打字等价）。
+    let line13_start = cx.update(|_, cx| ed.read(cx).offset_for_line_col(13, 0));
+    let prefix = "//!   不依赖 keymap/action 注册".len();
+    cx.update(|_, cx| {
+        ed.update(cx, |e, cx| {
+            e.set_caret_to(line13_start + prefix);
+            e.insert_text("lorem ipsum dolor sit am", cx);
+        });
+    });
+    let rows = snap(cx, &ed);
+    let (rep, parse) = counts(cx, &ed);
+    assert_eq!(rep, rep0, "输入不应整窗重解析");
+    assert!(parse - prev_parse <= 8, "输入解析行数应有界（{}）", parse - prev_parse);
+    assert_rows_match_fresh(cx, &ed, &rows, "输入 24 字符");
+    prev_parse = parse;
+
+    // ② Enter（键盘路径：Atomic 事务）。
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, Keystroke::parse("enter").unwrap());
+    let rows = snap(cx, &ed);
+    let (rep, parse) = counts(cx, &ed);
+    assert_eq!(rep, rep0, "Enter 不应整窗重解析");
+    assert!(parse - prev_parse <= 8, "Enter 解析行数应有界（{}）", parse - prev_parse);
+    assert_rows_match_fresh(cx, &ed, &rows, "Enter 换行");
+    prev_parse = parse;
+
+    // ③ 2×Backspace（删换行合并 + 删字符）。
+    for (step, ctx) in ["首次 Backspace 删换行", "第二次 Backspace 删字符"]
+        .into_iter()
+        .enumerate()
+    {
+        cx.dispatch_keystroke(w, Keystroke::parse("backspace").unwrap());
+        let rows = snap(cx, &ed);
+        let (rep, parse) = counts(cx, &ed);
+        assert_eq!(rep, rep0, "{ctx} 不应整窗重解析（step={step}）");
+        assert!(
+            parse - prev_parse <= 8,
+            "{ctx} 解析行数应有界（{}）",
+            parse - prev_parse
+        );
+        assert_rows_match_fresh(cx, &ed, &rows, ctx);
+        prev_parse = parse;
+    }
+    let after_backspaces = cx.update(|_, cx| ed.read(cx).text_string());
+
+    // ④ 3×Undo（Backspace 合并事务 → Enter → 输入 24 字符）均须增量。
+    for step in 0..3 {
+        cx.update(|_, cx| ed.update(cx, |e, cx| e.test_undo(cx)));
+        let rows = snap(cx, &ed);
+        let (rep, parse) = counts(cx, &ed);
+        assert_eq!(
+            rep, rep0,
+            "第 {} 次 Undo 不应整窗 full_reparse（旧实现 resync 清空 dirty → +1 红）",
+            step + 1
+        );
+        assert!(
+            parse - prev_parse <= 8,
+            "第 {} 次 Undo 解析行数应有界（{}）",
+            step + 1,
+            parse - prev_parse
+        );
+        assert_rows_match_fresh(cx, &ed, &rows, &format!("第 {} 次 Undo", step + 1));
+        prev_parse = parse;
+    }
+    assert_eq!(cx.update(|_, cx| ed.read(cx).text_string()), text, "3 次 Undo 应还原原文");
+
+    // ⑤ 3×Redo（输入 → Enter → Backspace 合并事务）均须增量。
+    for step in 0..3 {
+        cx.update(|_, cx| ed.update(cx, |e, cx| e.test_redo(cx)));
+        let rows = snap(cx, &ed);
+        let (rep, parse) = counts(cx, &ed);
+        assert_eq!(
+            rep, rep0,
+            "第 {} 次 Redo 不应整窗 full_reparse（旧实现 +1 红）",
+            step + 1
+        );
+        assert!(
+            parse - prev_parse <= 8,
+            "第 {} 次 Redo 解析行数应有界（{}）",
+            step + 1,
+            parse - prev_parse
+        );
+        assert_rows_match_fresh(cx, &ed, &rows, &format!("第 {} 次 Redo", step + 1));
+        prev_parse = parse;
+    }
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).text_string()),
+        after_backspaces,
+        "3 次 Redo 应还原到两次 Backspace 后的文本"
+    );
+}
+
+/// 可复现探针（debug；headless 足够）：同一窗 A/B 对比「增量」vs「整窗 full_reparse」
+/// 的墙钟、解析行数与 `test_reparse_count`，覆盖首次 Backspace 删换行与 Undo/Redo。
+/// 运行：`cargo test -p editor probe_edit_undo_redo_highlight_bounds -- --ignored
+///        --nocapture --test-threads=1`
+/// 夹具：`target/大文档测试.rs` 头部 200 行（缺夹具打 SKIP）；插入点 = 头部注释行
+/// 「不依赖 keymap/action 注册」之后，与真机 03-edit 场景同构。
+#[test]
+#[ignore]
+fn probe_edit_undo_redo_highlight_bounds() {
+    use std::time::Instant;
+
+    let path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/大文档测试.rs");
+    let doc: String = match std::fs::read_to_string(&path) {
+        Ok(s) => s.lines().take(200).collect::<Vec<_>>().join("\n"),
+        Err(_) => {
+            eprintln!("SKIP: missing target/大文档测试.rs");
+            return;
+        }
+    };
+    let Some(row) = doc.lines().position(|l| l.contains("不依赖 keymap/action 注册")) else {
+        eprintln!("SKIP: fixture 缺少锚点行");
+        return;
+    };
+    let line = doc.lines().nth(row).unwrap();
+    let cut = line.find("注册").map(|i| i + "注册".len()).unwrap();
+    let prefix = line[..cut].to_string();
+    let typed = "lorem ipsum dolor sit am";
+    // 与真机渲染窗同量级（render: lo=vis_top−nrows=0、hi=vis_top+2×nrows≈60 行）。
+    let (lo, hi) = (0usize, 60usize);
+
+    // 单轮：重放前缀到目标 stage 前状态，再执行目标编辑并计时高亮。
+    fn run_stage(
+        doc: &str,
+        row: usize,
+        prefix: &str,
+        typed: &str,
+        lo: usize,
+        hi: usize,
+        stage: &str,
+        with_dirty: bool,
+    ) -> (f64, usize, usize, bool) {
+        let mut b = Buffer::new(doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        let _ = hl.highlight_window(&b, lo, hi, 16).to_vec();
+        let mut caret = b.line_start(row) + prefix.len();
+        // ① 输入 24 字符 + ② Enter（两路径在旧实现上也走增量，按生产 dirty 登记）。
+        let _ = apply_edit_with_incremental_hl(&mut b, &mut hl, caret..caret, typed, lo, hi);
+        caret += typed.len();
+        let _ = apply_edit_with_incremental_hl(&mut b, &mut hl, caret..caret, "\n", lo, hi);
+        caret += 1;
+        if stage != "backspace1" {
+            // ③④ 2×Backspace（到达 Undo/Redo 的前置状态）。
+            let nl = caret - 1;
+            let _ = apply_edit_with_incremental_hl(&mut b, &mut hl, nl..nl + 1, "", lo, hi);
+            caret -= 1;
+            let _ = apply_edit_with_incremental_hl(&mut b, &mut hl, caret - 1..caret, "", lo, hi);
+            caret -= 1;
+        }
+        if stage == "redo" {
+            // 重做前置态 = 撤销后（把 "m\n" 插回），随后重做删除它。
+            let _ = apply_edit_with_incremental_hl(&mut b, &mut hl, caret..caret, "m\n", lo, hi);
+        }
+        let (range, text, dirty): (std::ops::Range<usize>, &str, Option<(usize, usize, i64)>) =
+            match stage {
+                "backspace1" => {
+                    let nl = caret - 1;
+                    (nl..nl + 1, "", Some((row, row + 1, -1)))
+                }
+                "undo" => (caret..caret, "m\n", Some((row, row + 2, 1))),
+                "redo" => (caret..caret + 2, "", Some((row, row + 1, -1))),
+                _ => unreachable!(),
+            };
+        b.apply_edit(range, text);
+        hl.set_dirty(if with_dirty { dirty } else { None });
+        let (rep0, parse0) = (hl.test_reparse_count(), hl.test_syntect_parse_count());
+        let t = Instant::now();
+        let rows = hl.highlight_window(&b, lo, hi, 16).to_vec();
+        let ms = t.elapsed().as_secs_f64() * 1000.0;
+        let rep_delta = hl.test_reparse_count() - rep0;
+        let parse_delta = hl.test_syntect_parse_count() - parse0;
+        let mut truth = Highlighter::new();
+        truth.set_language(Some("rust"));
+        let fresh = Buffer::new(&b.to_string());
+        let truth_rows: Vec<_> = truth.highlight_window(&fresh, lo, hi, 16).to_vec();
+        (ms, rep_delta, parse_delta, rows == truth_rows)
+    }
+
+    for stage in ["backspace1", "undo", "redo"] {
+        let mut new_ms = Vec::new();
+        let mut old_ms = Vec::new();
+        let mut new_stats = (0usize, 0usize, false);
+        let mut old_stats = (0usize, 0usize, false);
+        for _ in 0..5 {
+            let (ms, rep, parse, eq) =
+                run_stage(&doc, row, &prefix, typed, lo, hi, stage, true);
+            new_ms.push(ms);
+            new_stats = (rep, parse, eq);
+            let (ms, rep, parse, eq) =
+                run_stage(&doc, row, &prefix, typed, lo, hi, stage, false);
+            old_ms.push(ms);
+            old_stats = (rep, parse, eq);
+        }
+        new_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        old_ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        eprintln!(
+            "[PROBE] stage={stage} 增量: med={:.2}ms raw={new_ms:?} rep_delta={} parse_delta={} eq={} | 整窗full: med={:.2}ms raw={old_ms:?} rep_delta={} parse_delta={} eq={}",
+            new_ms[2],
+            new_stats.0,
+            new_stats.1,
+            new_stats.2,
+            old_ms[2],
+            old_stats.0,
+            old_stats.1,
+            old_stats.2,
+        );
+    }
+}
+
 /// 回归：整篇替换文档（新 Buffer 同为 version 0）后必须整段重解析，不得命中上一份
 /// 文档的缓存颜色（`Highlighter::invalidate` 防 version-0 冲突）。
 #[test]

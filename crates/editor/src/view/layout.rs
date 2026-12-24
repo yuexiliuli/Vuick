@@ -288,7 +288,8 @@ impl CodeEditor {
             "resync_list.desired_zero",
             &format!("row_count={new_n} defer_scans={defer_scans}"),
         );
-        // 整段重挂：滞留的高亮增量登记作废（撤销/重做后走整段重解析）。
+        // 整段重挂：滞留的高亮增量登记先作废；局部 undo/redo 由调用方在
+        // `resync_list` 之后重新登记保守增量边界（整树/惰性替换仍走整段重解析）。
         self.hl_dirty = None;
         // 折叠投影总行数跟随文档行数（区间越界由 FoldMap 侧裁剪）。
         self.folds.set_total(new_n);

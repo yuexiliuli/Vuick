@@ -1,7 +1,7 @@
 // ---------------------------------------------------------------------------
 // find 状态机 4 修复的**判别式回归测试**（2026-12-05；转正则）。
 //
-// 覆盖用户真机（>200k 行大档）4 步状态机缺陷，修复均已落地：
+// 覆盖用户真机大档（超过 FIND_ASYNC_MAX_LINES=100k 行走后台）4 步状态机缺陷，修复均已落地：
 //   1. 阶段 A 分块可打断（不再 ~18.9s 原子 A：阶段 A+B 合并同一条分块续扫循环，块间
 //      查代际可毫秒打断）——结构改动，探针证据见 [`probe_atomic_stage_a_full_scan_cost`]；
 //   2. 匹配新鲜度守卫（query/版本/开关与 matches 不一致 → status/highlight 不显旧结果）；
@@ -297,4 +297,188 @@ fn probe_atomic_stage_a_full_scan_cost() {
         );
         drop(s);
     }
+}
+
+/// 证据探针（`#[ignore]`，不入常规套件）：159k 行/≈7MB 档查找耗时分账——
+/// `rope_no_special_fold` 探针、同步 ByteFold（公开入口自动 memo）、旧 matcher
+/// (`no_special_fold=false` 强制 regex) 对照、后台阶段 1 / 全量扫描。真夹具
+/// `target/大文档测试.rs` 缺失时退化为 159,350 行合成档。
+#[test]
+#[ignore]
+fn probe_find_large_doc_scan_breakdown() {
+    use crate::editor::find::{
+        FIND_BUCKETS, FIND_MATCH_CAP, FindOptions, compute_matches_with,
+        compute_matches_with_no_special_fold, rope_no_special_fold, scan_contiguous_rope_collect,
+    };
+    use crate::editor::Buffer;
+    use config::limits::FIND_FULL_COLLECT_MAX_MATCHES;
+    use std::time::Instant;
+
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/大文档测试.rs");
+    let (name, text) = match std::fs::read_to_string(&fixture) {
+        Ok(t) => ("real 大文档测试.rs".to_string(), t),
+        Err(e) => {
+            eprintln!("[FIND-PROBE] fixture missing ({e}); fallback synthetic 159,350 lines");
+            const ROWS: usize = 159_350;
+            const FILLER: &str = "    let value = compute_something(index);";
+            let mut s = String::with_capacity(ROWS * (FILLER.len() + 1));
+            for i in 0..ROWS {
+                if i == ROWS / 2 {
+                    s.push_str("pub fn test_desired_scroll_px() {}");
+                } else {
+                    s.push_str(FILLER);
+                }
+                if i + 1 < ROWS {
+                    s.push('\n');
+                }
+            }
+            ("synthetic 159,350 lines".to_string(), s)
+        }
+    };
+    let mut buf = Buffer::new(&text);
+    let rows = buf.line_count();
+    let bytes = text.len();
+
+    let t = Instant::now();
+    let nsf = rope_no_special_fold(buf.text());
+    let probe_ms = t.elapsed().as_secs_f64() * 1000.0;
+    buf.set_find_no_special_fold(nsf);
+    eprintln!(
+        "[FIND-PROBE] {name}: bytes={bytes} rows={rows} no_special_fold={nsf} probe={probe_ms:.2}ms"
+    );
+
+    for q in ["test_desired_scroll_px", "pub fn"] {
+        let opts = FindOptions {
+            regex: false,
+            case_sensitive: false,
+            whole_word: false,
+            cap: Some(FIND_MATCH_CAP),
+        };
+        let t = Instant::now();
+        let (sync, capped) = compute_matches_with(&buf, q, opts);
+        let sync_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        let (legacy, _) = compute_matches_with_no_special_fold(&buf, q, opts, false);
+        let legacy_ms = t.elapsed().as_secs_f64() * 1000.0;
+
+        let rope = buf.text().clone();
+        let t = Instant::now();
+        let part = scan_contiguous_rope_collect(
+            &rope,
+            q,
+            opts,
+            FIND_MATCH_CAP,
+            FIND_FULL_COLLECT_MAX_MATCHES,
+            0,
+            0,
+            rope.len(),
+            rows,
+            FIND_BUCKETS,
+            nsf,
+            true,
+            true,
+        );
+        let async_a_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = Instant::now();
+        let full = scan_contiguous_rope_collect(
+            &rope,
+            q,
+            opts,
+            usize::MAX,
+            usize::MAX,
+            0,
+            0,
+            rope.len(),
+            rows,
+            FIND_BUCKETS,
+            nsf,
+            false,
+            false,
+        );
+        let async_full_ms = t.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "[FIND-PROBE] q={q:?} sync_memo_selector={sync_ms:.2}ms n={} capped={capped}; legacy_regex={legacy_ms:.2}ms n={}; async_stage_a={async_a_ms:.2}ms n={} total={} at_cap={} next_byte={}; async_full_scan={async_full_ms:.2}ms total={}",
+            sync.len(),
+            legacy.len(),
+            part.matches.len(),
+            part.total,
+            part.at_cap,
+            part.next_byte,
+            full.total
+        );
+    }
+    drop(text);
+}
+
+/// 证据探针（`#[ignore]`，不入常规套件）：真夹具 159k 行/7.1MB 的应用级查找墙钟——
+/// 主线程同步调用耗时（`test_find_scan_now` 返回）、立即状态、后台落地总墙钟与结果。
+#[gpui::test]
+#[ignore]
+fn probe_find_large_doc_ui_wall_clock(cx: &mut TestAppContext) {
+    use std::time::{Duration, Instant};
+
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/大文档测试.rs");
+    let (name, text) = match std::fs::read_to_string(&fixture) {
+        Ok(t) => ("real 大文档测试.rs".to_string(), t),
+        Err(e) => {
+            eprintln!("[FIND-UI-PROBE] fixture missing ({e}); fallback synthetic 159,350 lines");
+            const ROWS: usize = 159_350;
+            const FILLER: &str = "    let value = compute_something(index);";
+            let mut s = String::with_capacity(ROWS * (FILLER.len() + 1));
+            for i in 0..ROWS {
+                if i == ROWS / 2 {
+                    s.push_str("pub fn test_desired_scroll_px() {}");
+                } else {
+                    s.push_str(FILLER);
+                }
+                if i + 1 < ROWS {
+                    s.push('\n');
+                }
+            }
+            ("synthetic 159,350 lines".to_string(), s)
+        }
+    };
+    let bytes = text.len();
+    let rows = text.matches('\n').count() + 1;
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+
+    for q in ["test_desired_scroll_px", "pub fn"] {
+        cx.update(|window, cx| {
+            input.update(cx, |s, scx| s.set_value(q, window, scx));
+        });
+        settle(cx);
+        let t0 = Instant::now();
+        cx.update(|window, cx| {
+            ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+        });
+        let call_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let immediate_status = cx.update(|_, cx| ed.read(cx).test_find_status());
+        let mut landed = false;
+        for _ in 0..600 {
+            if cx.update(|_, cx| {
+                let e = ed.read(cx);
+                e.test_find_state().4 == q
+                    && e.test_find_status() != "扫描中…"
+                    && e.test_find_total().is_some()
+            }) {
+                landed = true;
+                break;
+            }
+            cx.executor().advance_clock(Duration::from_millis(16));
+            cx.run_until_parked();
+            let _ = cx.refresh();
+        }
+        let wall_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let total = cx.update(|_, cx| ed.read(cx).test_find_total());
+        let hits = cx.update(|_, cx| ed.read(cx).test_find_state().2);
+        eprintln!(
+            "[FIND-UI-PROBE] {name}: rows={rows} bytes={bytes} q={q:?} call_block={call_ms:.2}ms immediate_status={immediate_status:?} landed={landed} wall_to_land={wall_ms:.2}ms total={total:?} matches={hits}"
+        );
+    }
+    drop(text);
 }

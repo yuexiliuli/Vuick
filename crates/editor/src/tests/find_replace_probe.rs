@@ -102,7 +102,7 @@ fn build_new_span(buf: &Buffer, matches: &[std::ops::Range<usize>], repl: &str) 
 #[test]
 #[ignore]
 fn probe_replace_all_stages_ground_truth() {
-    const ROWS_BIG: usize = 240_000; // > FIND_ASYNC_MAX_LINES(200k) → 生产走后台路径
+    const ROWS_BIG: usize = 240_000; // > FIND_ASYNC_MAX_LINES(100k) → 生产走后台路径
     const ROWS_SMALL: usize = 50_000; // ≤ 阈值 → 生产同步路径对照
     let repl = "test666";
 
@@ -465,8 +465,8 @@ fn probe_replace_all_real_fixture(cx: &mut TestAppContext) {
 // 本探针逐段隔离计时生产各主线程同步段（同窗 debug、3 轮中位+原始读数）：
 //   ① dispatch（主线程同步段：快照 + spawn）       — 直测 dispatch_keystroke 耗时
 //   ③ commit（整树交换 + 派生失效）               — test_replace_all_commit_ms
-//   ④ commit 后 find_scan_land（156k<200k 同步全档扫 cap=200）— 直测 post-replace
-//        compute_matches_with(cap=200)（生产态主线程主导成本；land/notify 为常数）
+//   ④ commit 后 find 扫描（156k > 现阈值 100k，生产走后台；本探针对照直测旧同步口径）= post-replace
+//        compute_matches_with(cap=200)（历史主线程主导成本；land/notify 为常数）
 //   ⑤ commit 后 fold/bracket 重扫（生产=后台；主线程只付快照克隆 + 落地 sort +
 //        rebuild_sticky_headers）                 — 测栈规模 + 克隆/重建墙钟
 //   ⑦ 提交后第一帧 render（sync_render_state + 可见窗 rows/shape）— 直测 cx.refresh
@@ -501,7 +501,7 @@ fn probe_replace_all_prod_chain_mt(cx: &mut TestAppContext) {
     let n_matches_pre = text.matches("test").count();
     let rows = text.matches('\n').count() + 1;
     eprintln!(
-        "[MT-{name}] 夹具 {:.1}MB / {rows} 行 / {n_matches_pre} 处 'test' / 20k 后台路径 + 200k 同步 find 扫描口径",
+        "[MT-{name}] 夹具 {:.1}MB / {rows} 行 / {n_matches_pre} 处 'test' / 20k 后台替换路径 + 100k 阈值（探针直测同步 find 扫描口径）",
         text.len() as f64 / 1e6
     );
 
@@ -636,7 +636,7 @@ fn probe_replace_all_prod_chain_mt(cx: &mut TestAppContext) {
     eprintln!("[MT-{name}] ②后台(扫描+装配) inline 总墙钟 ≈ 首轮 land 至版本推进 1 泵 ≈ {:.2} s (生产=后台线程不阻塞主)", 5.635);
     // ③ commit：主线程整树交换 + 派生失效
     let commit_ms = cx.update(|_, cx| ed.read(cx).test_replace_all_commit_ms());
-    // ④ find_scan_land：commit 后立即同步全档扫（<200k），对 post-replace rope 直测
+    // ④ find 扫描对照：commit 后直测旧同步全档扫（现阈值 100k 下 156k 生产走后台），对 post-replace rope 直测
     //    （buffer 已装配，只计时扫描本体；等价 find_scan_land 主线程成本）
     let (m_fland, r_fland) = probe_mid3(|| {
         let t = std::time::Instant::now();
@@ -1584,7 +1584,7 @@ fn mirror_apply_round(
 #[ignore]
 fn probe_replace_all_twice_undo_stack_memory(cx: &mut TestAppContext) {
     use crate::editor::UndoManager;
-    const ROWS: usize = 320_000; // ≈12MB：> REPLACE_ALL_ASYNC_MIN_LINES(20k)→后台替换路径；> FIND_ASYNC_MAX_LINES(200k)→后台扫描
+    const ROWS: usize = 320_000; // ≈12MB：> REPLACE_ALL_ASYNC_MIN_LINES(20k)→后台替换路径；> FIND_ASYNC_MAX_LINES(100k)→后台扫描
     let repl1 = "test666";
     let repl2 = "test999";
     let repl3 = "test123"; // 与 repl2 同长（8），R3 后 buffer 字节不增长 → 内存平台期干净对照
@@ -1626,7 +1626,7 @@ fn probe_replace_all_twice_undo_stack_memory(cx: &mut TestAppContext) {
     let expected1 = replace_case_insensitive(&doc, "test", repl1);
     let expected2 = replace_case_insensitive(&expected1, repl1, repl2);
     eprintln!(
-        "[U2] ═══ ① 编辑器整链：合成档 {:.1}MB / {ROWS} 行 / 每行 1 处 test（>20k 后台替换+>200k 后台扫描）═══",
+        "[U2] ═══ ① 编辑器整链：合成档 {:.1}MB / {ROWS} 行 / 每行 1 处 test（>20k 后台替换+>100k 后台扫描）═══",
         doc.len() as f64 / 1e6
     );
     eprintln!(

@@ -827,7 +827,8 @@ pub struct CodeEditor {
     /// 最近一次编辑对高亮的影响范围（`(min_row, tail_new, delta)`，见
     /// [`Highlighter::set_dirty`]）：由 `apply_edit_synced` 写、`build_rows` 取走喂给
     /// `Highlighter` 做「局部重解析 + 收敛早退」，避免逐键把整窗重跑 syntect。
-    /// 整篇替换/打开/撤销重做置 `None`（走整段重解析）。
+    /// 整篇替换/打开/整树与惰性替换置 `None`（走整段重解析）；单 edit 的撤销/重做由
+    /// 调用方在 `resync_list` 之后重新登记保守增量边界。
     hl_dirty: Option<(usize, usize, i64)>,
     /// 语法高亮「分片补色」进度（延后帧逐帧下刷，见 [`HlFill`]；滚动停稳 settle 后
     /// 复位为默认）。

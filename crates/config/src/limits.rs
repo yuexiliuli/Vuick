@@ -4,10 +4,11 @@
 pub const EDITOR_WRAP_MAX_LINES: usize = 30_000;
 /// 编辑区内查找（Ctrl+F）**大档后台化阈值**：文档行数超过该值时，整档扫描移到
 /// **后台线程**（`Rope` O(1) COW 快照零拷贝），UI 主线程不再每键同步全档扫到
-/// EOF——治「126MB / 3.29M 行档逐键查稀有词主线程卡死」。与
-/// [`FOLD_CANDIDATE_FULL_MAX_LINES`]（200k）同量级：≤ 此档的空扫毫秒级、同步
-/// 保持现状逐字节不变（零回归）；越过即后台 + 代际合并（只服务最新 query）。
-pub const FIND_ASYNC_MAX_LINES: usize = 200_000;
+/// EOF——治「126MB / 3.29M 行档逐键查稀有词主线程卡死」，并覆盖 7MB / 159,350 行
+/// Rust 源码档（同步稀有词 regex 全扫 ≈1.4s、常见词 ≈1s 阻塞主线程）。
+/// 取 100_000：≤ 此档保持小/中档同步语义逐字节不变（零回归）；越过即后台两阶段
+/// + 代际合并（只服务最新 query）且可取消。
+pub const FIND_ASYNC_MAX_LINES: usize = 100_000;
 /// find 后台**全量收集匹配**的上限（「导航覆盖全部 N 次命中」的内存护栏）：后台续扫
 /// 从停点**收集剩余全部匹配**的过程中，收集到的匹配数超过此值 → **优雅降级**为
 /// 「前 [`FIND_MATCH_CAP`]（200）导航 + 精确 total/桶画像」（count-only，不收集全量）
@@ -19,10 +20,11 @@ pub const FIND_FULL_COLLECT_MAX_MATCHES: usize = 500_000;
 /// 整链（匹配收集 + 替换产物构建 + undo 文本）下沉后台线程，主线程只做 O(1) 整树
 /// Rope 交换提交（见 `find_goto::start_replace_all_background`）。
 ///
-/// **独立于 [`FIND_ASYNC_MAX_LINES`] 且更低**——替换**应用**远比检索重：检索（`find_scan_land`）
-/// 200k 行同步全扫毫秒级可接受；替换应用是 `replace_region` 两次**全档行扫**（行宽直方图
-/// 维护），156k 行 debug ≈3-4s 主线程卡死（用户实测 `大文档测试.rs` 6.1MB / 156,764 行
-/// test→test666 卡死即此）。取 20k：替换应用在 20k 行内同步 <~100ms 可接受；越过即后台。
+/// **独立于 [`FIND_ASYNC_MAX_LINES`] 且更低**——替换**应用**远比检索重：检索已按
+/// [`FIND_ASYNC_MAX_LINES`]（100k）后台化；替换应用是 `replace_region` 两次**全档行扫**
+/// （行宽直方图维护），156k 行 debug ≈3-4s 主线程卡死（用户实测 `大文档测试.rs`
+/// 6.1MB / 156,764 行 test→test666 卡死即此）。取 20k：替换应用在 20k 行内同步
+/// <~100ms 可接受；越过即后台。
 pub const REPLACE_ALL_ASYNC_MIN_LINES: usize = 20_000;
 /// 超过该字节数的**文本类文件**（元数据判断，无需读盘）走「后台打开」流水线：
 /// 读盘→归一化→Rope→行宽统计→(md)scan_blocks 全部在后台线程（统计与 scan_blocks
