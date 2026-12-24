@@ -1373,6 +1373,10 @@ impl CodeEditor {
                 // 只渲染已覆盖子区间 `[max(lo_l, base), hi_l]`（命中缓存，零解析）；
                 // `[lo_l, cov_lo)` 顶部过扫缺口留 `None`（调用方按空样式现物化、不入
                 // RowCache）。下一帧同窗口由 `fill_top_overscan_bounded` 有界补齐。
+                // 底部小缺口 `small_bottom_gap` 场景下 `hi_l > 缓存尾`：下方
+                // `highlight_window_with_revs(cov_lo, hi_l)` 走 `prepare_window` 的
+                // `extend_down` 同步补齐该小缺口（≤ `EXTEND_SYNC_BUDGET_*`），使
+                // `[cov_lo, hi_l]` 本帧完整覆盖；顶部缺口仍留待下一帧有界前插。
                 let cov_lo = cov_lo.max(lo_l).min(hi_l);
                 // 安全断言：Partial 缺口 `[lo_l, cov_lo)` 必须全部位于不可见过扫区
                 // （可见顶 vis_top_l 及其下均已覆盖）；可见行一旦进入缺口必须落回
@@ -1483,16 +1487,13 @@ impl CodeEditor {
         lookback
     }
 
-    /// 整窗重锚（`full_reparse` 含 lookback + 窗口）是否在单帧解析预算内（P1-C：
-    /// 与分片补色同源的双门——总行 `hi-start+1 ≤ HL_FILL_BUDGET_ROWS` 且解析字节
-    /// ≤ `HL_FILL_BUDGET_BYTES`）。超预算的同步重锚要延后（pending / 分片），不得
-    /// 一帧解析整屏（旧实现只看 64KiB 字节，短行整屏 ~100 行仍同步重锚造成尖峰）。
+    /// 整窗重锚（`full_reparse` 含 lookback + 窗口）是否在单帧解析字节预算内
+    /// （恢复 db6c9a9 语义：只按解析字节上界 `≤ HL_FILL_BUDGET_BYTES`=64KiB 约束，
+    /// 不设行数门——生产 3 屏请求窗 `[vis_top-nrows, vis_top+2*nrows]` + 回看可达
+    /// 一百多行，短行字节上界仍是安全闸；Extreme opaque 行计 0 字节可廉价越过）。
+    /// 超预算的同步重锚要延后（pending / 分片），不得一帧解析数百 KiB Long 行。
     fn reanchor_within_budget(&self, lo_l: usize, hi_l: usize, lookback: usize) -> bool {
         let start = lo_l.saturating_sub(lookback);
-        let total_rows = hi_l.saturating_sub(start).saturating_add(1);
-        if total_rows > HL_FILL_BUDGET_ROWS {
-            return false;
-        }
         self.parse_bytes_in_rows(start, hi_l, HL_FILL_BUDGET_BYTES) <= HL_FILL_BUDGET_BYTES
     }
 
@@ -1536,12 +1537,25 @@ impl CodeEditor {
     /// （供 `build_rows` 行缓存写入口径：真色行走缓存、占位空色不入缓存）+ 是否已
     /// 整窗覆盖（`done=true` → 调用方不再预约下一帧，静止）。
     ///
+    /// 已缓存可见前缀优先：进入时若缓存从 `start` 起连续覆盖到 `ce`（含窗口/版本变化
+    /// 刚重置会话的场景），先把游标推进到 `max(cursor, ce+1)`（缓存行不计入本帧新解析
+    /// 预算），本帧渲染范围 `[start, render_hi]` 连续包含该前缀 + 按 32 行/64KiB 双预算
+    /// 新解析的行；`highlight_window_with_revs` 对缓存前缀零解析。`ce >= hi_l` 时直接
+    /// 整窗命中收尾。
+    ///
+    /// 缓存失效/不覆盖 `start`（`valid_coverage_end` 为 `None`：主题/语言/文档切换、
+    /// 脏/force_full 等）：**重置游标回 `start`**，本帧用 `reanchor_window_with_revs`
+    /// 有界重锚（解析范围仅 `start-lookback..=fetch_hi`，绝不复用旧缓存跨缺口 extend
+    /// 桥接行）——避免旧 cursor 让整段前缀单帧 full_reparse，也避免远跳时 `extend_down`
+    /// 解析永不出屏的桥接行。
+    ///
     /// 相邻帧窗口一致且未编辑 → 游标继续下推（每次前缀变长 `HL_FILL_BUDGET_ROWS`）；
-    /// 窗口变了（仍在拖）/编辑器版本变了（编辑）→ 游标重锚回新窗口可见顶。下方
-    /// （`vis_top_l → hi_l`）补完后，剩余「上方过扫 `[lo_l, vis_top_l)`」由滚动停稳的
-    /// `settle_pending` 一次有界重锚补齐（本分支兜底：若 settle 未触发，也在下方补完后
-    /// 自己补一次整窗，保证缓存覆盖整个请求窗 → 下帧 `accept_deferred` 命中自动清
-    /// pending）。整窗覆盖后返回 `done=true`（无空转重绘，项目红线）。
+    /// 窗口变了（仍在拖）/编辑器版本变了（编辑）→ 游标重锚回新窗口可见顶（缓存仍可用的
+    /// 前缀立即由上述预推进纳入本帧输出）。下方（`vis_top_l → hi_l`）补完后，剩余
+    /// 「上方过扫 `[lo_l, vis_top_l)`」优先走 `fill_top_overscan_bounded_outcome` 有界
+    /// 前插/对齐到 `lo_l - lookback`（预算拒绝→收口不空转；不适用→回落有界重锚）；
+    /// 滚动停稳的 `settle_pending` 仍可一次有界重锚补齐（本分支兜底）。整窗覆盖后返回
+    /// `done=true`（无空转重绘，项目红线）。
     fn syntect_fill_deferred(
         &mut self,
         lo_l: usize,
@@ -1577,6 +1591,24 @@ impl CodeEditor {
             self.hl_fill.first_pass_done = true;
             return (out, None, false); // 未覆盖窗口 → 调用方预约下一帧开始补色
         }
+        // 已缓存可见前缀预推进：缓存从 `start` 起连续有效覆盖到 `ce` → 游标直接越过
+        // 该前缀（不占本帧解析预算），本帧渲染区间仍从 `start` 起连续输出（含前缀）。
+        // 窗口/版本刚变重置会话时同样生效：缓存前缀立即可用，无需重补。
+        let cache_prefix_end = self
+            .highlighter
+            .valid_coverage_end(&self.buffer, start)
+            .map(|e| e.min(hi_l));
+        match cache_prefix_end {
+            Some(ce) if ce >= start => {
+                self.hl_fill.cursor = self.hl_fill.cursor.max(ce + 1);
+            }
+            _ => {
+                // 缓存失效/不覆盖 start/脏/force_full/换语言等：必须重置游标回 start，
+                // 从 start 重来且每帧仍按有界预算推进（否则旧 cursor 会让本帧前缀整段
+                // 落入 `full_reparse`，单帧解析远超 32 行/64KiB 预算）。
+                self.hl_fill.cursor = start;
+            }
+        }
         if self.hl_fill.cursor <= hi_l {
             // 本帧可达上限：按「行数 + 解析字节」双预算推进（opaque 行不耗字节）。
             // 回看行（首次建缓存 `full_reparse` 会解析 `start-lookback..start`）同样
@@ -1592,16 +1624,34 @@ impl CodeEditor {
                 HL_FILL_BUDGET_BYTES,
             );
             let fetch_hi = self.fill_budget_end(self.hl_fill.cursor, hi_l, lookback_bytes);
-            // 请求整段前缀 `[start, fetch_hi]`：前半段在上帧已入缓存（命中、零解析），
-            // 只新解析本帧多出的 `BUDGET` 行（`extend_down`，单帧成本可控）。已解析行
-            // 的行修订不变 → `StyleLineStore` 直接复用旧样式，仅新行转换。
+            // 缓存前缀可用（`Some(ce)`）：请求整段 `[start, render_hi]`——前缀命中缓存
+            // 零解析，只 `extend_down` 本帧新增的预算行（`render_hi = max(fetch_hi, ce)`）。
+            // 缓存不可用（`None`）：走有界重锚 `reanchor_window_with_revs(start, fetch_hi)`，
+            // 解析范围仅 `start-lookback..=fetch_hi`（回看 + 本帧 32 行预算），绝不让
+            // `prepare_window` 从旧缓存尾跨缺口 `extend_down` 解析桥接行（远跳时旧缓存尾
+            // 到 start 的缺口 ≤160 行会一帧解析上百行）。已解析行的行修订不变 →
+            // `StyleLineStore` 直接复用旧样式，仅新行转换。
+            let render_hi = match cache_prefix_end {
+                Some(ce) if ce >= start => fetch_hi.max(ce).min(hi_l),
+                _ => fetch_hi,
+            };
             {
-                let (runs_slice, revs) = self.highlighter.highlight_window_with_revs(
-                    &self.buffer,
-                    start,
-                    fetch_hi,
-                    lookback,
-                );
+                let (runs_slice, revs) = match cache_prefix_end {
+                    Some(ce) if ce >= start => {
+                        self.highlighter.highlight_window_with_revs(
+                            &self.buffer,
+                            start,
+                            render_hi,
+                            lookback,
+                        )
+                    }
+                    _ => self.highlighter.reanchor_window_with_revs(
+                        &self.buffer,
+                        start,
+                        render_hi,
+                        lookback,
+                    ),
+                };
                 resolve_syntect_slice_into(
                     &mut out,
                     &self.buffer,
@@ -1615,8 +1665,8 @@ impl CodeEditor {
                     self.global_style_rev,
                 );
             }
-            colored = Some((start, fetch_hi));
-            self.hl_fill.cursor = fetch_hi + 1;
+            colored = Some((start, render_hi));
+            self.hl_fill.cursor = render_hi + 1;
         }
         // 下方（可见区顶 → 窗口底）已补完：把整段 `[start, hi_l]` 取回渲染（命中缓存）。
         // 若缓存仍未盖到窗口顶（上方过扫 `[lo_l, start)` 未入缓存 / `base > lo_l`），先补
@@ -1633,15 +1683,40 @@ impl CodeEditor {
                     HL_LOOKBACK_LINES,
                     HL_FILL_BUDGET_BYTES / 2,
                 );
-                if self.reanchor_within_budget(lo_l, hi_l, lookback) {
-                    let _ = self.highlighter.highlight_window(
-                        &self.buffer,
-                        lo_l,
-                        hi_l,
-                        lookback,
-                    );
-                } else {
-                    overscan_deferred = true;
+                match self.highlighter.fill_top_overscan_bounded_outcome(
+                    &self.buffer,
+                    lo_l,
+                    hi_l,
+                    lookback,
+                ) {
+                    TopFillOutcome::Filled => {
+                        // 前缀已前插/对齐到 `lo_l - lookback`（base 前移，既有行样式
+                        // 修订/同版本旧色可能被修正）→ 清 Sticky 缓存保持一致。
+                        self.sticky_hl_cache.clear();
+                    }
+                    TopFillOutcome::Covered => {
+                        // 请求窗本已完整覆盖且缓存有效（未改缓存）→ 无需求清 Sticky。
+                    }
+                    TopFillOutcome::BudgetDenied => {
+                        // 预算拒绝：可见区已着色，本会话收口不空转（后续由 settle/
+                        // 新窗口再处理上方过扫）；同时登记 no-retry 防收口后下一外部帧
+                        // 转 Partial 再预约一轮 RAF 重试。
+                        overscan_deferred = true;
+                        self.hl_top_fill_denied = Some((lo_l, hi_l, version));
+                    }
+                    TopFillOutcome::NotApplicable => {
+                        // 不适用（如缓存底未盖到 hi）：回落既有预算内整窗重锚。
+                        if self.reanchor_within_budget(lo_l, hi_l, lookback) {
+                            let _ = self.highlighter.highlight_window(
+                                &self.buffer,
+                                lo_l,
+                                hi_l,
+                                lookback,
+                            );
+                        } else {
+                            overscan_deferred = true;
+                        }
+                    }
                 }
             }
             self.hl_fill.cursor = hi_l + 1;

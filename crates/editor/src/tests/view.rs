@@ -4516,8 +4516,8 @@ fn row_cache_reuses_scrolled_rows_and_invalidates_on_edit(cx: &mut TestAppContex
 
     // 帧 3：编辑窗口内的行 20 → 仅行 20 的 LineKey 变化 → 行 20 重物化反映新文本，
     // 未受影响行（prefix 10..19 / suffix 21..60）键不变继续命中缓存。保留生产规模
-    // 51 行窗口 [10,60]：编辑增量用独立编辑预算走 Quick（若退回 16 行滚动预算则转 fill，
-    // 下方可见行被重置/丢色，命中数断言红）。
+    // 51 行窗口 [10,60]：编辑增量走 Quick（编辑/滚动预算均为 160 行/128KiB，容 51 行；
+    // 若收紧到更小行数预算则转 fill，下方可见行被重置/丢色，命中数断言红）。
     let off = cx.update(|_, cx| ed.read(cx).offset_for_line_col(20, 4));
     cx.update(|_, cx| {
         ed.update(cx, |ed, cp| {
@@ -4677,8 +4677,9 @@ fn style_line_store_deferred_fill_updates_and_matches_reference(cx: &mut TestApp
         newly_colored
     );
     let mut done = done2;
-    // P1-C：8 行/帧 → 81 行窗口需 ~11 步（旧 32 行/帧 ~4 步），上限放宽到 16 步。
-    for _ in 0..16 {
+    // 恢复预算：32 行/64KiB 每帧 → 81 行窗口需 3 步（若收紧到 8 行/帧才需 ~11 步），
+    // 上限 8 步留余量。
+    for _ in 0..8 {
         if done {
             break;
         }
@@ -5259,12 +5260,13 @@ fn quick_scroll_progressive_fill_reaches_full_color(cx: &mut TestAppContext) {
     //     顶部已有非空颜色、窗口底未补（不是全窗重锚）。
     let (range1, done1) = fill_step(&ed, cx, 71_900, 72_060, 71_960);
     assert_eq!(range1.0, 71_960, "补色起点=可见区顶部 vis_top（非窗口 lo）");
-    // P1-C：HL_FILL_BUDGET_ROWS=8 → 首步补 8 行前缀（旧 32 行/帧已收紧）。
-    assert_eq!(range1.1, 71_960 + 7, "首步恰好补 8 行 BUDGET 前缀");
+    // 恢复预算：HL_FILL_BUDGET_ROWS=32 / HL_FILL_BUDGET_BYTES=64KiB → 首步补 32 行前缀
+    // （短行 ~30B/行，字节远未触顶；回看 16 行另计但总字节仍 ≪64KiB）。
+    assert_eq!(range1.1, 71_960 + 31, "首步恰好补 32 行 BUDGET 前缀");
     assert!(!done1, "首步未整窗覆盖（分片推进中）");
     assert!(
-        (0..8).all(|k| row_runs(&ed, cx, 71_960 + k) > 0),
-        "首步后可见区顶部 8 行应已有非空颜色（不是全空）"
+        (0..32).all(|k| row_runs(&ed, cx, 71_960 + k) > 0),
+        "首步后可见区顶部 32 行应已有非空颜色（不是全空）"
     );
     assert!(
         row_runs(&ed, cx, 72_052) == 0,
@@ -5273,16 +5275,17 @@ fn quick_scroll_progressive_fill_reaches_full_color(cx: &mut TestAppContext) {
 
     // A2) 同窗口下一步：有色前缀变长（游标继续下推）。
     let (range2, done2) = fill_step(&ed, cx, 71_900, 72_060, 71_960);
-    assert!(range2.1 > range1.1, "同窗口下一帧有色前缀应变长（{}→{}）", range1.1, range2.1);
+    assert_eq!(range2.1, 71_960 + 63, "同窗口下一帧应再补 32 行到 64 行前缀");
     assert!(
-        (0..16).all(|k| row_runs(&ed, cx, 71_960 + k) > 0),
-        "第二次步进后 16 行前缀内全部有色（含上一帧的部分）"
+        (0..64).all(|k| row_runs(&ed, cx, 71_960 + k) > 0),
+        "第二次步进后 64 行前缀内全部有色（含上一帧的部分）"
     );
     assert!(!done2, "两步后仍未整窗覆盖");
 
     // A3) 继续步进到补满：整窗有色（done=true，缓存覆盖整个请求窗 → 下帧命中快路径）。
     let mut done_fill = done2;
-    for _ in 0..20 {
+    // 32 行/帧 → 101 行可见区再 2 步补完；上限 8 步留余量。
+    for _ in 0..8 {
         if done_fill {
             break;
         }
@@ -5308,8 +5311,8 @@ fn quick_scroll_progressive_fill_reaches_full_color(cx: &mut TestAppContext) {
     assert_eq!(range7.0, 72_100, "拖走后重锚回新可见顶");
     assert!(!done7, "新窗口步进中仍未覆盖全窗");
     assert!(
-        (0..8).all(|k| row_runs(&ed, cx, 72_100 + k) > 0),
-        "拖走后新窗口顶部也应立即有色带"
+        (0..32).all(|k| row_runs(&ed, cx, 72_100 + k) > 0),
+        "拖走后新窗口顶部 32 行也应立即有色带"
     );
     assert!(
         row_runs(&ed, cx, 73_192) == 0,
@@ -5322,8 +5325,8 @@ fn quick_scroll_progressive_fill_reaches_full_color(cx: &mut TestAppContext) {
         let ed2 = host.read(cx).ed.clone();
         ed2.update(cx, |ed, _| ed.test_scroll_to_px(73_960.0 * lh));
     });
-    // P1-C：8 行/帧 → 80 行深部需 ≥11 帧；给 24 帧上限（仍远快于单帧整窗重锚）。
-    for _ in 0..24 {
+    // 恢复预算 32 行/帧 → 80 行深部需 3 帧；给 10 帧上限（仍远快于单帧整窗重锚）。
+    for _ in 0..10 {
         let _ = cx.refresh();
         cx.update(|_, _| {});
     }
@@ -5335,7 +5338,7 @@ fn quick_scroll_progressive_fill_reaches_full_color(cx: &mut TestAppContext) {
         let ed2 = host.read(cx).ed.clone();
         ed2.update(cx, |ed, _| ed.test_scroll_to_px(74_000.0 * lh));
     });
-    for _ in 0..24 {
+    for _ in 0..10 {
         let _ = cx.refresh();
         cx.update(|_, _| {});
     }
@@ -5348,6 +5351,582 @@ fn quick_scroll_progressive_fill_reaches_full_color(cx: &mut TestAppContext) {
         row_runs(&ed, cx, 74_000) > 0 && row_runs(&ed, cx, 74_080) > 0,
         "再次远跳静止后新窗口整窗有色（告别死白）"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 拖动滚动条高亮慢半拍：停稳后继续滚动首帧可见行不得整片空样式
+// ---------------------------------------------------------------------------
+
+/// 真实 render 请求窗口的典型可见行数（`ceil(view_h / lh)`；headless 800px / 20px）。
+const DRAG_NROWS: usize = 40;
+
+type RowSnapshot = Vec<(String, Vec<(std::ops::Range<usize>, gpui::HighlightStyle)>)>;
+
+fn rust_large_doc_text() -> String {
+    (0..120_000)
+        .map(|i| match i % 4 {
+            0 => format!("fn foo{i}() {{ // c{i}\n"),
+            1 => format!("let x: u32 = {i} + 1;\n"),
+            2 => format!("core::writeln!(\"fmt {i}\");\n"),
+            _ => format!("struct S{i} {{ a: u32, }}\n"),
+        })
+        .collect()
+}
+
+/// 走真实 `build_rows` 窗口路径（同 `render.rs` 的 `[vis_top-nrows, vis_top+2*nrows]`）。
+fn drag_frame(
+    ed: &Entity<CodeEditor>,
+    cx: &mut VisualTestContext,
+    lo: usize,
+    hi: usize,
+    vis_top: usize,
+) -> RowSnapshot {
+    cx.update(|window, cx| {
+        ed.update(cx, |e, _| {
+            e.test_build_rows_window_unwarmed(window, lo, hi, vis_top)
+        })
+    })
+}
+
+fn assert_visible_rows_colored(
+    rows: &RowSnapshot,
+    lo: usize,
+    vis_top: usize,
+    nrows: usize,
+    label: &str,
+) {
+    let start = vis_top.saturating_sub(lo);
+    let end = (start + nrows).min(rows.len());
+    let blank: Vec<usize> = (start..end)
+        .filter(|&i| rows[i].1.is_empty())
+        .map(|i| lo + i)
+        .collect();
+    assert!(
+        blank.is_empty(),
+        "{label}: 可见行 [{vis_top}, {}] 有 {}/{} 行空样式占位（前若干={:?}，请求窗=[{lo}, {}]，返回 {} 行）",
+        vis_top + nrows - 1,
+        blank.len(),
+        end - start,
+        &blank[..blank.len().min(8)],
+        lo + rows.len().saturating_sub(1),
+        rows.len(),
+    );
+}
+
+/// 断言逻辑行区间 `[first, first+count)` 在返回快照中均有真颜色（非空样式占位）。
+fn assert_rows_colored(
+    rows: &RowSnapshot,
+    lo: usize,
+    first: usize,
+    count: usize,
+    label: &str,
+) {
+    let start = first.saturating_sub(lo);
+    let end = (start + count).min(rows.len());
+    let blank: Vec<usize> = (start..end)
+        .filter(|&i| rows[i].1.is_empty())
+        .map(|i| lo + i)
+        .collect();
+    assert!(
+        blank.is_empty(),
+        "{label}: 行区间 [{first}, {}] 有 {}/{} 行空样式占位（前若干={:?}，请求窗 lo={lo}，返回 {} 行）",
+        first + count - 1,
+        blank.len(),
+        end - start,
+        &blank[..blank.len().min(8)],
+        rows.len(),
+    );
+}
+
+/// 以真实请求窗驱动 fill 到稳定态（`test_invalidate_highlighter` 后反复 `build_rows`，
+/// 帧外直调无 RAF，与现有分片补色测试同姿势）；返回请求窗 `(lo, hi)`。
+fn run_stable_fill_window(
+    ed: &Entity<CodeEditor>,
+    cx: &mut VisualTestContext,
+    vis_top: usize,
+    nrows: usize,
+) -> (usize, usize) {
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_invalidate_highlighter()));
+    let lo = vis_top.saturating_sub(nrows);
+    let hi = vis_top + nrows * 2;
+    let mut last = Vec::new();
+    for _ in 0..32 {
+        last = drag_frame(ed, cx, lo, hi, vis_top);
+    }
+    assert_visible_rows_colored(&last, lo, vis_top, nrows, "初始稳定 fill");
+    (lo, hi)
+}
+
+#[gpui::test]
+fn scroll_down_one_row_after_stable_fill_keeps_visible_rows_colored(cx: &mut TestAppContext) {
+    let text = rust_large_doc_text();
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+
+    let nrows = DRAG_NROWS;
+    let vis_top = 5_000usize;
+    let (lo, hi) = run_stable_fill_window(&ed, cx, vis_top, nrows);
+
+    // 先停稳后向下拖 1 行：请求窗整体下移一行。旧缓存已覆盖整个新可见区，
+    // 单帧渲染就应全部有真颜色，不得退回「只补顶部一截（32 行预算）、其余可见行 None」。
+    let new_vis = vis_top + 1;
+    let rows = drag_frame(&ed, cx, lo + 1, hi + 1, new_vis);
+    assert_visible_rows_colored(&rows, lo + 1, new_vis, nrows, "停稳后向下拖 D=1 首帧");
+}
+
+#[gpui::test]
+fn scroll_down_forty_rows_keeps_visible_rows_colored_same_frame(cx: &mut TestAppContext) {
+    let text = rust_large_doc_text();
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+
+    let nrows = DRAG_NROWS;
+    let vis_top = 5_000usize;
+    let (lo, hi) = run_stable_fill_window(&ed, cx, vis_top, nrows);
+
+    // 停稳后向下拖一屏（D=40）：底部缺口 40 ≤ 恢复后的 EXTEND 160 预算 →
+    // `accept_deferred_with_visible` 走 Quick 单帧同步 extend（非 fill 重置游标路径），
+    // 该帧整窗可见行应立即着色；判别式：若退回收紧后的 16 行 EXTEND 预算则转 fill，
+    // 首帧只输出顶部 32 行前缀 → 红。
+    let new_vis = vis_top + 40;
+    let rows = drag_frame(&ed, cx, lo + 40, hi + 40, new_vis);
+    assert_visible_rows_colored(&rows, lo + 40, new_vis, nrows, "停稳后向下拖 D=40 首帧");
+}
+
+#[gpui::test]
+fn consecutive_drag_frames_do_not_blank_visible_rows(cx: &mut TestAppContext) {
+    let text = rust_large_doc_text();
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+
+    let nrows = DRAG_NROWS;
+    let vis_top = 5_000usize;
+    let _ = run_stable_fill_window(&ed, cx, vis_top, nrows);
+
+    // 模拟滚动条连续拖动：每帧窗口下移一屏（D=40）。每帧当前可见行都应有真颜色
+    // （新进入行属于同步 extend 预算内），不得在拖动期间整片空样式。
+    for k in 1..=6 {
+        let vis = vis_top + k * 40;
+        let lo = vis.saturating_sub(nrows);
+        let hi = vis + nrows * 2;
+        let rows = drag_frame(&ed, cx, lo, hi, vis);
+        assert_visible_rows_colored(
+            &rows,
+            lo,
+            vis,
+            nrows,
+            &format!("连续拖动第 {k} 帧 (vis_top={vis})"),
+        );
+    }
+}
+
+#[gpui::test]
+fn fill_preserves_already_cached_visible_rows(cx: &mut TestAppContext) {
+    let text = rust_large_doc_text();
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+
+    let nrows = DRAG_NROWS;
+    let vis_top = 5_000usize;
+    let lo = vis_top - nrows;
+    let hi = vis_top + nrows * 2;
+    // 预置缓存正好覆盖完整可见区 [vis_top, vis_top+nrows-1]（不含请求窗底部过扫）：
+    // 请求窗底部缺口 hi−cached_end = 41 ≤ 恢复后的 EXTEND 160 预算 → 实际走 Quick
+    // 同步 extend（非 Deferred/fill），锁 Quick 路径保留已缓存可见行不丢失。
+    // 真正 Deferred/fill 路径的缓存保留由
+    // `fill_deferred_preserves_cached_visible_rows_when_bottom_gap_beyond_extend_budget`
+    // （底部缺口 201 > 160）覆盖。
+    let cached_end = vis_top + nrows - 1;
+    assert!(
+        hi - cached_end <= 160,
+        "夹具前提：底部缺口 {} 行 ≤ EXTEND 160 行，走 Quick 同步扩展",
+        hi - cached_end
+    );
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_invalidate_highlighter()));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_warm_highlight_rows(lo, cached_end))
+    });
+
+    let rows = drag_frame(&ed, cx, lo, hi, vis_top);
+    assert_visible_rows_colored(
+        &rows,
+        lo,
+        vis_top,
+        nrows,
+        "Quick 扩展首帧（可见行已缓存，不丢）",
+    );
+}
+
+/// 恢复预算不变量：稳定 fill 后锚点应覆盖请求窗 lo 侧过扫（settle/top-fill 对齐到
+/// `lo - lookback` 附近）、不残留 pending；同窗口下一帧纯命中（零 parse）且可见行全有色。
+/// 判别式：撤掉 settle/锚点前插（锚点仍 > lo 或 pending 残留）→ base/parse 断言红。
+#[gpui::test]
+fn stable_fill_window_covers_request_window_and_next_frame_is_pure_hit(cx: &mut TestAppContext) {
+    let text = rust_large_doc_text();
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+
+    let nrows = DRAG_NROWS;
+    let vis_top = 5_000usize;
+    let (lo, hi) = run_stable_fill_window(&ed, cx, vis_top, nrows);
+    let base = cx.update(|_, cx| ed.read(cx).test_highlighter_base());
+    assert!(
+        base <= lo,
+        "稳定 fill 后锚点应 ≤ 请求窗 lo（覆盖 lo 侧过扫；期望 lo−16={} 附近，实际 base={base}）",
+        lo.saturating_sub(16)
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_highlighter_pending()),
+        None,
+        "稳定 fill 后不得残留 pending"
+    );
+
+    let parse0 = cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count());
+    let rows = drag_frame(&ed, cx, lo, hi, vis_top);
+    let parse1 = cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count());
+    assert_eq!(
+        parse1 - parse0,
+        0,
+        "同窗口稳定后下一帧应纯命中缓存（零 parse，{parse0}→{parse1}）"
+    );
+    assert_visible_rows_colored(&rows, lo, vis_top, nrows, "稳定后同窗口纯命中");
+}
+
+/// 分片补色（Deferred）首帧必须保留已缓存可见行：请求窗 `[vis−200, vis+400]` 底部
+/// 缺口 201 > EXTEND 预算 160 → 走 fill；预热缓存 `[lo, vis+199]` 覆盖整个可见区但
+/// 不含底部过扫。首帧应经 `valid_coverage_end` 预推进游标并把已缓存可见行一并输出
+/// （全部有色）。判别式：撤掉已缓存可见前缀预推进/输出 → 首帧只覆盖顶部 32 行、
+/// 可见行 32+ 空样式红。
+#[gpui::test]
+fn fill_deferred_preserves_cached_visible_rows_when_bottom_gap_beyond_extend_budget(
+    cx: &mut TestAppContext,
+) {
+    let text = rust_large_doc_text();
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+
+    let nrows = 200usize;
+    let vis_top = 5_000usize;
+    let lo = vis_top - nrows;
+    let hi = vis_top + nrows * 2;
+    let cached_end = vis_top + nrows - 1;
+    assert!(
+        hi - cached_end > 160,
+        "夹具前提：底部缺口 {} 行 > EXTEND 预算 160 行，走 Deferred/fill",
+        hi - cached_end
+    );
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_invalidate_highlighter()));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_warm_highlight_rows(lo, cached_end))
+    });
+
+    let rows = drag_frame(&ed, cx, lo, hi, vis_top);
+    assert_visible_rows_colored(
+        &rows,
+        lo,
+        vis_top,
+        nrows,
+        "Deferred fill 首帧（可见 200 行已缓存前缀）",
+    );
+}
+
+/// 评审回归（远跳不桥接 extend）：稳定 fill 后缓存尾≈vis+80=5080；远跳 D=200 到
+/// `new_vis=5200`、窗口 `[5160,5280]`。旧缺陷下首帧 fill 以旧缓存尾为起点
+/// `extend_down` 5081..=5231（151 行，含永不出屏的桥接行）；修复后 `valid_coverage_end`
+/// 判旧缓存不覆盖可见顶 → 游标重置回 5200 + 有界重锚 `5184..=5231` 仅 48 行、reparse 1。
+/// 判别式：撤掉 reset/reanchor_window_with_revs → 首帧 parse 增量 >100 红。
+#[gpui::test]
+fn far_jump_fill_reanchors_within_fill_budget_no_bridge_extend(cx: &mut TestAppContext) {
+    let text = rust_large_doc_text();
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+
+    let nrows = DRAG_NROWS;
+    let vis_top = 5_000usize;
+    let _ = run_stable_fill_window(&ed, cx, vis_top, nrows);
+
+    let new_vis = vis_top + 200;
+    let new_lo = new_vis - nrows;
+    let new_hi = new_vis + nrows * 2;
+    assert_eq!((new_lo, new_hi), (5160, 5280), "远跳窗口几何固定");
+    let (parse0, rep0) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_reparse_count(),
+        )
+    });
+    let rows1 = drag_frame(&ed, cx, new_lo, new_hi, new_vis);
+    let (parse1, rep1) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_reparse_count(),
+        )
+    });
+    let first_parse = parse1 - parse0;
+    assert!(
+        first_parse > 0 && first_parse <= 16 + 32,
+        "远跳首帧应走有界重锚（lookback16 + 32 行预算 ≤48；旧缺陷桥接 extend 151 行），实际 {first_parse}"
+    );
+    assert_eq!(
+        rep1 - rep0,
+        1,
+        "旧缓存不覆盖远跳可见顶 → 有界重锚 full_reparse 恰 1 次"
+    );
+    assert_rows_colored(&rows1, new_lo, new_vis, 32, "远跳首帧可见顶部 32 行");
+
+    // 同窗口第二帧：缓存前缀命中，仅按 32 行/帧继续 extend；可见 40 行全部有色。
+    let rows2 = drag_frame(&ed, cx, new_lo, new_hi, new_vis);
+    let (parse2, rep2) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_reparse_count(),
+        )
+    });
+    let second_parse = parse2 - parse1;
+    assert!(
+        second_parse <= 32,
+        "同窗口第二帧只按 32 行/帧预算推进（实际 {second_parse}）"
+    );
+    assert_eq!(rep2, rep1, "同窗口后续帧不得重复 full_reparse");
+    assert_visible_rows_colored(&rows2, new_lo, new_vis, nrows, "远跳第二帧可见 40 行");
+
+    // 收尾（再 1~2 帧）：顶部/底部可见最终全有色；不得每帧重复 full_reparse
+    // （收尾首帧顶部过扫有界补齐若上下文失配，至多一次有界重锚；次帧必须零重解析）。
+    let mut rep_prev = rep1;
+    for k in 3..=4 {
+        let rows = drag_frame(&ed, cx, new_lo, new_hi, new_vis);
+        let rep = cx.update(|_, cx| ed.read(cx).test_highlighter_reparse_count());
+        let d = rep - rep_prev;
+        if k == 3 {
+            assert!(
+                d <= 1,
+                "收尾首帧 top-fill 前缀上下文失配至多一次有界重锚（增量 +{d}）"
+            );
+        } else {
+            assert_eq!(d, 0, "重锚收口后收尾帧不得再 full_reparse（frame {k}）");
+        }
+        rep_prev = rep;
+        assert_rows_colored(
+            &rows,
+            new_lo,
+            new_vis,
+            1,
+            &format!("远跳收尾帧 {k} 顶部可见行"),
+        );
+        assert_rows_colored(
+            &rows,
+            new_lo,
+            new_vis + nrows - 1,
+            1,
+            &format!("远跳收尾帧 {k} 底部可见行"),
+        );
+        assert_visible_rows_colored(
+            &rows,
+            new_lo,
+            new_vis,
+            nrows,
+            &format!("远跳收尾帧 {k} 可见 40 行"),
+        );
+    }
+}
+
+/// 评审回归（fill 中切语言 stale cursor 重置）：预置缓存覆盖 `[lo, vis+199]` 后推进
+/// 一帧 fill（游标 ~5232、fill 进行中），随后切语言 → highlighter 缓存失效
+/// （`force_full`）但 `hl_fill` 保留旧 cursor。修复后同窗口下一帧经
+/// `valid_coverage_end=None` 重置游标回可见顶并走 `reanchor_window_with_revs`
+/// 有界重锚（只解析 lookback16+32=48 行、base=vis−16）；未修时旧 cursor 残留让
+/// `highlight_window_with_revs(5000, ~5263)` 整段前缀 `full_reparse` ~280 行 → 红。
+/// 判别式：撤掉 fill 路径 cursor 重置（或改回 `highlight_window_with_revs`）→ parse 增量红。
+#[gpui::test]
+fn language_switch_mid_fill_resets_cursor_and_bounds_parse(cx: &mut TestAppContext) {
+    let text: String = (0..120_000)
+        .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
+        .collect();
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+
+    let nrows = 200usize;
+    let vis_top = 5_000usize;
+    let lo = vis_top - nrows;
+    let hi = vis_top + nrows * 2;
+    let cached_end = vis_top + nrows - 1;
+    assert!(
+        hi - cached_end > 160,
+        "夹具前提：底部缺口 {} 行 > EXTEND 160，走 Deferred/fill",
+        hi - cached_end
+    );
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_invalidate_highlighter()));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_warm_highlight_rows(lo, cached_end))
+    });
+
+    // 一帧 fill：缓存前缀 [lo, cached_end] 预推进游标 → 再补 32 行到 ~5232。
+    let _ = drag_frame(&ed, cx, lo, hi, vis_top);
+    let (win, fill_vis, cursor) = cx
+        .update(|_, cx| ed.read(cx).test_hl_fill())
+        .expect("test_hl_fill 应返回当前分片会话");
+    assert_eq!(win, (lo, hi), "fill 会话窗口应登记为当前请求窗");
+    assert_eq!(fill_vis, vis_top, "fill 起点应为可见区顶部");
+    assert!(
+        cursor > cached_end,
+        "fill 应已越过预置缓存前缀并处于进行中（cursor={cursor}, cached_end={cached_end}）"
+    );
+
+    let (parse0, rep0) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_reparse_count(),
+        )
+    });
+    // 中途中切语言：highlighter 缓存/快照清空 + force_full，但不清 `hl_fill`。
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("python")));
+    });
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_hl_fill()).map(|f| f.2),
+        Some(cursor),
+        "语言切换不得清 hl_fill（夹具前提：旧 cursor 仍在）"
+    );
+
+    let rows_switched = drag_frame(&ed, cx, lo, hi, vis_top);
+    let (parse1, rep1) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_highlighter_parse_count(),
+            e.test_highlighter_reparse_count(),
+        )
+    });
+    let switched_parse = parse1 - parse0;
+    assert!(
+        switched_parse > 0 && switched_parse <= 16 + 32,
+        "切语言后同窗口 fill 应重置游标并有界重锚（lookback16+32=48 行；旧 cursor 残留会整段前缀 full_reparse ~280 行），实际 {switched_parse}"
+    );
+    assert_eq!(
+        rep1 - rep0,
+        1,
+        "陈旧缓存迫使有界重锚 full_reparse 恰 1 次"
+    );
+    let base = cx.update(|_, cx| ed.read(cx).test_highlighter_base());
+    assert!(
+        base <= vis_top,
+        "重锚锚点应对齐可见顶（期望 vis−16={}，实际 base={base}）",
+        vis_top - 16
+    );
+    assert_rows_colored(&rows_switched, lo, vis_top, 32, "切语言后首帧可见顶部 32 行");
+
+    // 后续帧按 32 行推进直到可见 200 行全部有色；不得反复 full_reparse。
+    let mut rows = rows_switched;
+    let mut prev_parse = parse1;
+    let mut prev_rep = rep1;
+    let mut all_colored = false;
+    let start = vis_top - lo;
+    for frame in 1..=8 {
+        rows = drag_frame(&ed, cx, lo, hi, vis_top);
+        let (parse_n, rep_n) = cx.update(|_, cx| {
+            let e = ed.read(cx);
+            (
+                e.test_highlighter_parse_count(),
+                e.test_highlighter_reparse_count(),
+            )
+        });
+        let step_parse = parse_n - prev_parse;
+        assert!(
+            step_parse <= 32,
+            "切语言后续帧 {frame} 只按 32 行/帧预算推进（实际 {step_parse}）"
+        );
+        assert_eq!(rep_n, prev_rep, "续帧 {frame} 不得反复 full_reparse");
+        prev_parse = parse_n;
+        prev_rep = rep_n;
+        all_colored = (start..start + nrows).all(|i| !rows[i].1.is_empty());
+        if all_colored {
+            break;
+        }
+    }
+    assert!(all_colored, "后续帧按 32 行推进后可见 200 行应全部有色");
+    assert_visible_rows_colored(&rows, lo, vis_top, nrows, "切语言后 fill 收敛可见 200 行");
+}
+
+/// 真实几何上滚 D=40：稳定 fill 后上移整屏（`new_lo=lo−40, new_vis=vis−40`）。首帧
+/// Partial（可见区已覆盖、顶部过扫留空）；同窗口下一帧 top-fill 前缀（回看 16 + 缺口 24
+/// + 边界 1 = 41 行 ≤ 前缀预算 256 行/64KiB）应成功前插并对齐锚点到 `new_lo − lookback`，
+/// 可见行全有色。判别式：退回旧 prefix 32 行预算会 BudgetDenied（base 保持 > new_lo）红。
+#[gpui::test]
+fn upscroll_real_window_top_fill_prefix_succeeds_and_aligns_base(cx: &mut TestAppContext) {
+    let text = rust_large_doc_text();
+    let (host, cx) = open(cx, &text);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.set_language(Some("rust")));
+    });
+    settle(cx);
+
+    let nrows = DRAG_NROWS;
+    let vis_top = 5_000usize;
+    let (lo, hi) = run_stable_fill_window(&ed, cx, vis_top, nrows);
+    let version = cx.update(|_, cx| ed.read(cx).test_buffer_version());
+    let d = 40usize;
+    let new_lo = lo - d;
+    let new_hi = hi - d;
+    let new_vis = vis_top - d;
+
+    let parse0 = cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count());
+    let rows1 = drag_frame(&ed, cx, new_lo, new_hi, new_vis);
+    let parse1 = cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count());
+    assert_eq!(
+        parse1, parse0,
+        "上滚首帧应走 Partial 纯缓存渲染（零 parse，{parse0}→{parse1}）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()),
+        Some((new_lo, new_hi, version)),
+        "上滚首帧应登记顶部过扫补齐"
+    );
+    assert_visible_rows_colored(&rows1, new_lo, new_vis, nrows, "上滚首帧 Partial");
+
+    let rows2 = drag_frame(&ed, cx, new_lo, new_hi, new_vis);
+    let base = cx.update(|_, cx| ed.read(cx).test_highlighter_base());
+    assert!(
+        base <= new_lo,
+        "top-fill 前缀成功后锚点应 ≤ new_lo（期望 new_lo−16={} 附近，实际 base={base}）",
+        new_lo.saturating_sub(16)
+    );
+    assert_visible_rows_colored(&rows2, new_lo, new_vis, nrows, "上滚第二帧 top-fill 对齐");
 }
 
 // ---------------------------------------------------------------------------
@@ -8605,8 +9184,8 @@ fn sticky_chain_styles_cached_no_churn_syntax(cx: &mut TestAppContext) {
     });
     settle(cx);
     // 预热行 500 附近窗口：避免主高亮器分片补色在测量窗口内推进（隔离 Sticky 变量）。
-    // P1-C：8 行/帧分片补色较慢 → 预热窗口扩到 [430,660] 覆盖滚动后整窗 [~446,~608]，
-    // 保证测量帧走缓存命中而非仍在逐帧 fill 推进。
+    // 恢复预算分片补色 32 行/64KiB 每帧：预热窗口 [430,660] 覆盖滚动后整窗
+    // [~446,~608]，保证测量帧走缓存命中而非仍在逐帧 fill 推进。
     cx.update(|window, cx| {
         ed.update(cx, |e, _| {
             let _ = e.test_build_rows_snapshot(window, 430, 660);
@@ -8618,9 +9197,9 @@ fn sticky_chain_styles_cached_no_churn_syntax(cx: &mut TestAppContext) {
     });
     settle(cx);
     // 一帧真实绘制：滚动后渲染（Sticky 缓存可能已由 settle 填充/命中）。
-    // P1-C：分片补色 8 行/帧，若滚动后高亮缓存仍跨出预热窗且分片推进中，先泵到
+    // 分片补色 32 行/64KiB 每帧：若滚动后高亮缓存仍跨出预热窗且分片推进中，先泵到
     // 解析计数稳定（补色收口/静止）再立稳定帧基线——否则「稳定帧」会恰好是下一片
-    // fill（+8 行 parse）造成假 churn。
+    // fill（+32 行 parse）造成假 churn。
     let mut last_parse = cx.update(|_, cx| ed.read(cx).test_highlighter_parse_count());
     let mut stable_draws = 0usize;
     for _ in 0..80 {
@@ -8872,17 +9451,21 @@ fn syntect_fill_deferred_budgets_lookback_and_reanchor(cx: &mut TestAppContext) 
         ed_a.update(cx, |e, _| e.test_fill_step(0, 60, 16))
     });
     assert_eq!(range_a.0, 16, "补色从可见顶 16 开始");
-    // P1-C：回看字节预算 = 16KiB/2 = 8192B → 16 行 Long(4200B) 只容 1 行回看(4200B)；
-    // 填 8 行/帧（行预算 8，字节 4200+8×1200=13800 ≤16KiB）→ 到行 23（16+7）。
+    // 恢复预算：回看字节预算 = HL_FILL_BUDGET_BYTES/2 = 64KiB/2 = 32KiB → 16 行
+    // Long(4200B) 只容 7 行回看（29400B；第 8 行 33600B 超）；行预算 32 / 字节预算
+    // 64KiB → 回看 29400B + 30 行 Normal(1200B) = 65400B ≤ 64KiB（第 31 行 66600B 超）
+    // → 首步到行 45（16+29）。旧路径不把回看计入预算 → 仍 32 行到 47。
     assert_eq!(
-        range_a.1, 23,
-        "回看字节应计入预算（1 行回看 + 8 行预算 → 23）；old 不计回看/32 行帧 → 47"
+        range_a.1, 45,
+        "回看字节应计入预算（7 行回看 + 30 行 → 45）；old 不计回看/32 行帧 → 47"
     );
     assert!(!done_a, "首步未覆盖整窗");
 
-    // B) 整窗重锚预算：25 行全 Long（4200B）；window [0,20]，vis_top=15。
-    //    窗口总行 21 > 8 且字节 88200 > 16KiB → after-bottom 过扫重锚必须延后。
-    let text_b = (0..25)
+    // B) 顶部过扫前缀/整窗重锚预算：100 行全 Long（4200B）；window [0,80]，vis_top=60。
+    //    首帧 full_reparse 锚点 = 60 − lookback(7) = 53；可见区补完后上方过扫前缀
+    //    [new_base=0, tail=53] 共 54 行 ≈227KiB > 前缀字节预算 64KiB → after-bottom
+    //    过扫必须 BudgetDenied 延后（不得再整窗重锚）。
+    let text_b = (0..100)
         .map(|_| "w".repeat(4_200))
         .collect::<Vec<_>>()
         .join("\n");
@@ -8899,15 +9482,15 @@ fn syntect_fill_deferred_budgets_lookback_and_reanchor(cx: &mut TestAppContext) 
     // 清空主高亮器缓存（在初始渲染之后），确保首步走 full_reparse（base=lo_l-lookback > 0）。
     cx.update(|cx| ed_b.update(cx, |e, _| e.test_invalidate_highlighter()));
     let r0 = cx.update(|cx| ed_b.read(cx).test_highlighter_reparse_count());
-    let mut last_end = 14usize;
+    let mut last_end = 59usize;
     let mut done_b = false;
     let mut steps = 0usize;
     while !done_b && steps < 10 {
         let (rb, db) = cx.update(|cx| {
-            ed_b.update(cx, |e, _| e.test_fill_step(0, 20, 15))
+            ed_b.update(cx, |e, _| e.test_fill_step(0, 80, 60))
         });
-        assert_eq!(rb.0, 15, "补色起点从可见顶 15 开始");
-        assert!(rb.1 >= 15 && rb.1 <= 20, "本帧着色上限应在 [15,20]");
+        assert_eq!(rb.0, 60, "补色起点从可见顶 60 开始");
+        assert!(rb.1 >= 60 && rb.1 <= 80, "本帧着色上限应在 [60,80]");
         assert!(
             rb.1 > last_end || db,
             "每步应推进（或当步收口）：range={:?} done={db}",
@@ -8917,13 +9500,16 @@ fn syntect_fill_deferred_budgets_lookback_and_reanchor(cx: &mut TestAppContext) 
         done_b = db;
         steps += 1;
     }
-    assert!(steps <= 10, "8 行/16KiB 预算下应在有限步内补完");
-    assert_eq!(last_end, 20, "最终应覆盖可见区 15..=20");
+    assert!(
+        steps <= 10,
+        "32 行/64KiB 预算（含回看字节）下应在有限步内补完"
+    );
+    assert_eq!(last_end, 80, "最终应覆盖可见区 60..=80");
     let r1c = cx.update(|cx| ed_b.read(cx).test_highlighter_reparse_count());
     assert_eq!(
         r1c - r0,
         1,
-        "after-bottom 整窗重锚超预算应延后（旧路径会再整窗 full_reparse → 2 次）"
+        "after-bottom 过扫前缀超预算应延后（旧路径会再整窗 full_reparse → 2 次）"
     );
     assert!(
         done_b,
@@ -8931,7 +9517,7 @@ fn syntect_fill_deferred_budgets_lookback_and_reanchor(cx: &mut TestAppContext) 
     );
     // 再步进同窗口：不得再触发 full_reparse、done 保持 true。
     let (_r2, d2) = cx.update(|cx| {
-        ed_b.update(cx, |e, _| e.test_fill_step(0, 20, 15))
+        ed_b.update(cx, |e, _| e.test_fill_step(0, 80, 60))
     });
     let r2c = cx.update(|cx| ed_b.read(cx).test_highlighter_reparse_count());
     assert_eq!(r2c, r1c, "过扫延后后同窗口步进不得再解析");
@@ -10313,17 +10899,18 @@ fn bench_hl_sync_budget_frames(cx: &mut TestAppContext) {
             rep1 - rep0
         );
     };
-    // 滚动下移：8 行/帧 ×10（起点 vis=40 → 窗口从已覆盖 [0,120] 开始）。
+    // 滚动下移：每帧步进 8 行 ×10（恢复预算分片补色 32 行/64KiB；起点 vis=40 →
+    // 窗口从已覆盖 [0,120] 开始）。
     for k in 0..10 {
-        frame("down8", 40 + k * 8, cx);
+        frame("down", 40 + k * 8, cx);
     }
-    // 远跳：vis=2000 同窗口连续 4 帧（首帧 + 分片推进 + 收尾）。
+    // 远跳：vis=2000 同窗口连续 4 帧（首帧 + 分片推进 + 收尾；32 行/帧）。
     for _ in 0..4 {
         frame("far", 2_000, cx);
     }
-    // 上滚：8 行/帧 ×6。
+    // 上滚：每帧步进 8 行 ×6（分片预算 32 行/64KiB）。
     for k in 1..=6 {
-        frame("up8", 2_000 - k * 8, cx);
+        frame("up", 2_000 - k * 8, cx);
     }
     // 上滚停稳：同窗口连续 4 帧。
     for _ in 0..4 {
@@ -10337,8 +10924,9 @@ fn bench_hl_sync_budget_frames(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn upscroll_top_overscan_gap_partial_render_fills_next_frame(cx: &mut TestAppContext) {
-    // P1-C：顶部过扫总预算 16 行 → 用文档顶部小窗口 [2,12]（new_base=0，总范围
-    // [0,12]=13 行 ≤16），保留 Partial→有界补齐→缓存命中全链路覆盖。
+    // 恢复预算：顶部过扫前缀 256 行/64KiB、总范围 160 行/128KiB；仍用文档顶部小窗口
+    // [2,12]（new_base=0，前缀 [0,4]=5 行、总范围 [0,12]=13 行），保持夹具紧凑并保留
+    // Partial→有界补齐→缓存命中全链路覆盖。
     let text: String = (0..60)
         .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
         .collect();
@@ -10420,7 +11008,8 @@ fn upscroll_top_overscan_gap_partial_render_fills_next_frame(cx: &mut TestAppCon
         "仅新增已覆盖且未缓存的 9 行（4..=12）；缺失过扫 2 行不得写入 RowCache"
     );
 
-    // 第二帧（同窗口）：有界补齐顶部过扫（总范围 13 行 ≤16）→ 整窗覆盖、全部行与 oracle 一致。
+    // 第二帧（同窗口）：有界补齐顶部过扫（前缀 [0,4]=5 行 ≤ 前缀预算 256 行/64KiB，
+    // 总范围 13 行 ≤160）→ 整窗覆盖、全部行与 oracle 一致。
     let rows2 = cx.update(|window, cx| {
         ed.update(cx, |e, _| {
             e.test_build_rows_window_unwarmed(window, 2, 12, 6)
@@ -10437,9 +11026,10 @@ fn upscroll_top_overscan_gap_partial_render_fills_next_frame(cx: &mut TestAppCon
     assert_eq!(rep2, rep0, "有界补齐不得触发整窗重锚（旧实现 settle +1）");
     assert_eq!(base2, 0, "补齐后 base 前移到 lo−16 饱和为 0");
     let fill_parses = parse2 - parse1;
-    assert!(
-        fill_parses > 0 && fill_parses <= 16,
-        "补齐只解析缺口+回看（≤16 行预算），实际 {fill_parses}"
+    let prefix_rows = 4usize - 0 + 1;
+    assert_eq!(
+        fill_parses, prefix_rows,
+        "补齐只解析前缀+边界（{prefix_rows} 行，回看 4+边界 1 ≤ 前缀预算 256 行/64KiB），实际 {fill_parses}"
     );
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()),
@@ -10749,8 +11339,9 @@ fn sticky_empty_cache_and_version_change_fall_back_without_stale_reuse(cx: &mut 
 /// 正文同行一致（旧实现 StickyHlCache 同键同修订命中旧色 → 与正文分叉）。
 #[gpui::test]
 fn sticky_clears_cached_style_after_partial_top_fill_correction(cx: &mut TestAppContext) {
-    // P1-C：顶部过扫总预算收紧为 16 行 → 用近顶部窗口 [2,12]（总范围 [0,12]=13 行）；
-    // 注释起点放新回看区行 2（旧锚点 base=4 看不到，行 4 被当代码）。
+    // 恢复预算：顶部过扫前缀 256 行/64KiB、总范围 160 行/128KiB；仍用近顶部窗口
+    // [2,12]（前缀 [0,4]=5 行、总范围 [0,12]=13 行）保持夹具紧凑；注释起点放新回看区
+    // 行 2（旧锚点 base=4 看不到，行 4 被当代码）。
     let mut lines: Vec<String> = Vec::new();
     for i in 0..60 {
         if i == 2 {
@@ -10815,8 +11406,9 @@ fn sticky_clears_cached_style_after_partial_top_fill_correction(cx: &mut TestApp
     assert_eq!(sticky_before_fill, old_sticky, "补齐前钉头仍是旧色");
     assert_eq!(stats2, stats1, "Sticky 缓存命中不得再走主/快照/兜底");
 
-    // ③ 第二帧同窗口：有界补齐（总范围 13 行 ≤16）发现上下文失配 → 重锚修正主缓存
-    //    （同版本旧修订/旧色被新修订替换）→ 清 Sticky 缓存。正文行 4 变为新样式。
+    // ③ 第二帧同窗口：有界补齐（总范围 13 行 ≤160 行/128KiB 总预算）发现上下文失配 →
+    //    有界重锚修正主缓存（同版本旧修订/旧色被新修订替换）→ 清 Sticky 缓存。
+    //    正文行 4 变为新样式。
     let rows2 = cx.update(|window, cx| {
         ed.update(cx, |e, _| {
             e.test_build_rows_window_unwarmed(window, 2, 12, 6)
@@ -10844,10 +11436,12 @@ fn sticky_clears_cached_style_after_partial_top_fill_correction(cx: &mut TestApp
     assert_eq!(stats3.2, stats2.2, "补齐后不应走临时兜底");
 }
 
-/// P1-C 回归（真机窗口形态）：普通大窗口（~3 屏 105 行）上滚小缺口且上下文一致时，
-/// top-fill 只按实际前缀 `[new_base, base]`（回看16+缺口8+边界1=25 行）走小预算，
-/// 第二帧应前插 `Filled`；旧实现按总范围 `[new_base, hi]`=121 行 >16 恒拒 BudgetDenied，
-/// 导致上滚过扫补齐失效 → 断言红。
+/// 回归（真机窗口形态）：普通大窗口（~3 屏 105 行）上滚小缺口且上下文一致时，
+/// top-fill 只按实际前缀 `[new_base, base]`（回看 16+缺口 8+边界 1=25 行）走
+/// `TOP_FILL_PREFIX_BUDGET_*`（256 行/64KiB），第二帧应前插 `Filled` 并只解析前缀 25 行。
+/// 恢复后的总范围 `[new_base, hi]`=121 行虽在 EXTEND 160 行/128KiB 总预算内，本测仍锁
+/// 「前缀快道收敛、不整窗重解析」：若误走失配重锚/整窗解析（parse 105+ 或 reparse+1）
+/// → 断言红。
 #[gpui::test]
 fn upscroll_top_overscan_large_window_small_gap_prepends_filled(cx: &mut TestAppContext) {
     let text: String = (0..260)
@@ -10901,7 +11495,8 @@ fn upscroll_top_overscan_large_window_small_gap_prepends_filled(cx: &mut TestApp
     });
     assert_eq!((rep1, parse1), (rep0, parse0), "Partial 首帧零解析");
 
-    // 第二帧同窗口：上下文一致，只解析前缀+边界 25 行 → 前插 Filled（旧总范围120行误拒）。
+    // 第二帧同窗口：上下文一致，只解析前缀+边界 25 行（≤ 前缀预算 256 行/64KiB）→
+    // 前插 Filled；总范围 121 行虽也在恢复后的 EXTEND 160/128KiB 内，但不得整窗重解析。
     let rows2 = cx.update(|window, cx| {
         ed.update(cx, |e, _| {
             e.test_build_rows_window_unwarmed(window, 36, 140, 60)
@@ -10916,11 +11511,11 @@ fn upscroll_top_overscan_large_window_small_gap_prepends_filled(cx: &mut TestApp
         )
     });
     assert_eq!(base2, 20, "前插后 base 应前移到 lo−16=20");
-    assert_eq!(rep2, rep0, "一致前缀前插不得 full_reparse（旧总范围拒绝/误重锚均红）");
+    assert_eq!(rep2, rep0, "一致前缀前插不得 full_reparse（回落失配重锚/整窗重解析均红）");
     assert_eq!(
         parse2 - parse1,
         44 - 20 + 1,
-        "只解析前缀+边界行（25 行，含回看16+缺口8+边界），不得解析总窗 105+ 行"
+        "只解析前缀+边界行（25 行，含回看16+缺口8+边界），不得解析总窗 121 行"
     );
     assert!(
         cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()).is_none(),
@@ -10945,8 +11540,9 @@ fn upscroll_top_overscan_budget_denied_no_retry_and_window_change_retries(
     cx: &mut TestAppContext,
 ) {
     // 短行夹具：行 2 块注释起点位于新回看区，使前缀边界 `(style,save)` 与旧缓存失配；
-    // 窗口 [2,20] 总范围 0..=20=21 行 >16 → 失配重锚超总预算，触发 BudgetDenied。
-    let mut lines: Vec<String> = (0..60)
+    // 窗口 [2,200]：前缀 [new_base=0, base=4]=5 行（≪前缀预算 256 行/64KiB，可临时解析
+    // 判定），总范围 0..=200=201 行 > EXTEND 160 行 → 失配重锚超总预算，触发 BudgetDenied。
+    let mut lines: Vec<String> = (0..220)
         .map(|i| format!("let v{i}: u32 = {i}; // c{i}"))
         .collect();
     lines[2] = "/* comment start".to_string();
@@ -10959,8 +11555,8 @@ fn upscroll_top_overscan_budget_denied_no_retry_and_window_change_retries(
     });
     settle(cx);
     cx.update(|_, cx| ed.update(cx, |e, _| e.test_invalidate_highlighter()));
-    // 预热 [20,30] → base=4，缓存覆盖 4..=30。
-    cx.update(|_, cx| ed.update(cx, |e, _| e.test_warm_highlight_rows(20, 30)));
+    // 预热 [20,200] → base=4，缓存覆盖 4..=200。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_warm_highlight_rows(20, 200)));
     let version = cx.update(|_, cx| ed.read(cx).test_buffer_version());
     let (rep0, parse0, base0) = cx.update(|_, cx| {
         let e = ed.read(cx);
@@ -10970,7 +11566,7 @@ fn upscroll_top_overscan_budget_denied_no_retry_and_window_change_retries(
             e.test_highlighter_base(),
         )
     });
-    assert_eq!(base0, 4, "预热窗口 [20,30] 锚点应为 20−16");
+    assert_eq!(base0, 4, "预热窗口 [20,200] 锚点应为 20−16");
     assert!(
         cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()).is_none(),
         "预热后无 pending"
@@ -10980,11 +11576,11 @@ fn upscroll_top_overscan_budget_denied_no_retry_and_window_change_retries(
         "预热后无 denied"
     );
 
-    // ① 第一帧 Partial：lo=2 < base=4，可见 [6,20] 已覆盖 → 顶部缺口 [2,4) 留 None，
+    // ① 第一帧 Partial：lo=2 < base=4，可见 [6,200] 已覆盖 → 顶部缺口 [2,4) 留 None，
     //    登记下一帧补齐（零解析）。
     let rows1 = cx.update(|window, cx| {
         ed.update(cx, |e, _| {
-            e.test_build_rows_window_unwarmed(window, 2, 20, 6)
+            e.test_build_rows_window_unwarmed(window, 2, 200, 6)
         })
     });
     let (rep1, parse1, base1) = cx.update(|_, cx| {
@@ -10998,23 +11594,23 @@ fn upscroll_top_overscan_budget_denied_no_retry_and_window_change_retries(
     assert_eq!((rep1, parse1, base1), (rep0, parse0, base0), "Partial 帧零解析/不改锚点");
     assert!(
         cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending())
-            == Some((2, 20, version)),
-        "Partial 帧应登记 (2,20,version) 补齐"
+            == Some((2, 200, version)),
+        "Partial 帧应登记 (2,200,version) 补齐"
     );
     assert!(cx.update(|_, cx| ed.read(cx).test_hl_top_fill_denied()).is_none());
-    assert_eq!(rows1.len(), 19);
+    assert_eq!(rows1.len(), 199);
     for i in 0..2 {
         assert!(rows1[i].1.is_empty(), "缺口行 {} 应为空样式占位", 2 + i);
     }
     assert!(!rows1[4].1.is_empty(), "可见行 6 应有已覆盖样式");
     let rows1_visible = rows1[4].1.clone();
 
-    // ② 第二帧同窗口：前缀 [new_base=0, base=4]（5 行含边界）在小预算内临时解析并
-    //    发现失配，但总范围 [0,20] = 21 行 > 16 → 必须 BudgetDenied：仅前缀临时解析
-    //    （≤小预算、丢弃）、零 full_reparse、base 不变、不写 pending、denied 登记。
+    // ② 第二帧同窗口：前缀 [new_base=0, base=4]（5 行含边界）在前缀预算内临时解析并
+    //    发现失配，但总范围 [0,200] = 201 行 > EXTEND 160 → 必须 BudgetDenied：仅前缀
+    //    临时解析（≤前缀预算、丢弃）、零 full_reparse、base 不变、不写 pending、denied 登记。
     let rows2 = cx.update(|window, cx| {
         ed.update(cx, |e, _| {
-            e.test_build_rows_window_unwarmed(window, 2, 20, 6)
+            e.test_build_rows_window_unwarmed(window, 2, 200, 6)
         })
     });
     let (rep2, parse2, base2) = cx.update(|_, cx| {
@@ -11031,11 +11627,11 @@ fn upscroll_top_overscan_budget_denied_no_retry_and_window_change_retries(
     assert_eq!(
         parse2 - parse1,
         prefix_rows,
-        "BudgetDenied 只允许临时解析前缀边界行（{prefix_rows} 行，受小预算；不得解析总窗 21 行）"
+        "BudgetDenied 只允许临时解析前缀边界行（{prefix_rows} 行，受前缀预算；不得解析总窗 201 行）"
     );
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_hl_top_fill_denied()),
-        Some((2, 20, version)),
+        Some((2, 200, version)),
         "应记录 no-retry 登记"
     );
     assert!(
@@ -11048,7 +11644,7 @@ fn upscroll_top_overscan_budget_denied_no_retry_and_window_change_retries(
     // ③ 第三帧同窗口同版本：denied 命中 → 不再尝试解析、不再预约；状态/样式稳定。
     let rows3 = cx.update(|window, cx| {
         ed.update(cx, |e, _| {
-            e.test_build_rows_window_unwarmed(window, 2, 20, 6)
+            e.test_build_rows_window_unwarmed(window, 2, 200, 6)
         })
     });
     let (rep3, parse3, base3) = cx.update(|_, cx| {
@@ -11062,7 +11658,7 @@ fn upscroll_top_overscan_budget_denied_no_retry_and_window_change_retries(
     assert_eq!((rep3, parse3, base3), (rep2, parse2, base2), "no-retry 帧不得再解析");
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_hl_top_fill_denied()),
-        Some((2, 20, version)),
+        Some((2, 200, version)),
         "同窗同版本 denied 保持"
     );
     assert!(cx.update(|_, cx| ed.read(cx).test_hl_top_fill_pending()).is_none());
@@ -11084,7 +11680,7 @@ fn upscroll_top_overscan_budget_denied_no_retry_and_window_change_retries(
         "Deferred 应登记高亮器回退待对齐窗口（lo=0, hi=2, lookback=16）"
     );
 
-    // ⑤ 窗口变化 [0,10]（总范围 [0,10] = 11 行 ≤16，总预算内）：
+    // ⑤ 窗口变化 [0,10]（总范围 [0,10] = 11 行 ≤160 行/128KiB，总预算内）：
     //    denied 自动清除并可重试；第一帧 Partial，第二帧前缀失配但总窗在预算内 →
     //    允许一次有界重锚并补齐成功。
     let rows4 = cx.update(|window, cx| {
@@ -11132,11 +11728,12 @@ fn upscroll_top_overscan_budget_denied_no_retry_and_window_change_retries(
     assert_eq!(
         rep5,
         rep4 + 1,
-        "失配且总范围 11≤16：允许一次有界 full_reparse（超总预算才拒绝）"
+        "失配且总范围 11≤160：允许一次有界 full_reparse（超总预算才拒绝）"
     );
-    assert!(
-        parse5 > parse4 && parse5 - parse4 <= 16,
-        "前缀临时解析 + 总预算内重锚（11 行）单帧解析量有界，实际 +{}",
+    assert_eq!(
+        parse5 - parse4,
+        16,
+        "前缀临时解析 5 行 + 总预算内重锚 11 行 = 16 行，实际 +{}",
         parse5 - parse4
     );
     assert!(

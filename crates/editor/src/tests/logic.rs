@@ -515,10 +515,11 @@ fn deferred_scroll_skips_syntect_until_settled() {
 fn medium_gap_scroll_defers_until_settled() {
     // I3 回归：中速拖动/惯性滚「缺口 ~500 行」——修复前缺口 < 旧 `REANCHOR_GAP`(1024)
     // 走 `extend_down` 每帧同步逐行重跑整个缺口（~63µs/行，~500 行 ≈ 40-100ms/跳
-    // release / 百 ms 级 debug → 滑块跟不上鼠标）；修复后缺口超过 `EXTEND_SYNC_BUDGET_ROWS`
-    // 一律延后（登记 pending、本帧跳过 syntect、空样式渲染），静止 settle 一次**有界
-    // 重锚**（O(窗口+回看)≈一屏）上色——与既有大缺口路径共用同一 pending/settle 机制。
-    // 此测试锁定「~500 行缺口（100-900 行中速带）」也走延后，不再吃旧的同步扩展行为。
+    // release / 百 ms 级 debug → 滑块跟不上鼠标）；修复后缺口超过恢复预算
+    // `EXTEND_SYNC_BUDGET_ROWS`(160 行) / `EXTEND_SYNC_BUDGET_BYTES`(128KiB) 一律延后
+    // （登记 pending、本帧跳过 syntect、空样式渲染），静止 settle 一次**有界重锚**
+    // （O(窗口+回看)≈一屏）上色——与既有大缺口路径共用同一 pending/settle 机制。
+    // 此测试锁定「~500 行缺口（>160 行恢复预算、< 旧 1024 阈值）」也走延后，不再吃旧的同步扩展行为。
     let text: String = (0..2_000)
         .map(|i| match i % 4 {
             0 => format!("fn foo{i}() {{ // c{i}\n"),
@@ -535,7 +536,7 @@ fn medium_gap_scroll_defers_until_settled() {
     let top = hl.highlight_window(&b, 0, 108, 16).to_vec();
     assert!(!top[0].is_empty(), "首屏顶部应有颜色");
 
-    // 中速大缺口（~500 行，落在 100-900 中速带、且 < 旧 1024 阈值）：应延后而非同步扩展。
+    // 中速大缺口（~500 行，>160 行恢复预算、且 < 旧 1024 阈值）：应延后而非同步扩展。
     let (lo, hi) = (500usize, 608usize);
     assert!(
         !hl.accept_deferred(&b, lo, hi, 16),
@@ -558,9 +559,10 @@ fn medium_gap_scroll_defers_until_settled() {
 
 #[test]
 fn small_gap_scroll_stays_sync_path() {
-    // I3 护栏：缺口 ≤ `EXTEND_SYNC_BUDGET_ROWS`（滚轮/惯性微跳，每帧几~几十行）维持
-    // 现状**同步扩展**——`accept_deferred` 返回快路径、不登记 pending、颜色即时，
-    // 避免每帧都延后一帧的延迟；且扩展保持 `base` 不动（作用域栈连续，非重锚）。
+    // I3 护栏：缺口 ≤ `EXTEND_SYNC_BUDGET_ROWS`(160 行) 且 ≤ `EXTEND_SYNC_BUDGET_BYTES`
+    // (128KiB)（滚轮/惯性微跳，每帧几~上百行）维持现状**同步扩展**——`accept_deferred`
+    // 返回快路径、不登记 pending、颜色即时，避免每帧都延后一帧的延迟；且扩展保持
+    // `base` 不动（作用域栈连续，非重锚）。
     let text: String = (0..2_000)
         .map(|i| format!("let x: u32 = {i}; // c{i}\n"))
         .collect();
@@ -571,12 +573,12 @@ fn small_gap_scroll_stays_sync_path() {
     // 缓存仅止于请求窗 [0,108]（不再是旧 160 行预热后的 [0,~268]）。
     assert!(!hl.accept_deferred(&b, 0, 108, 16), "大首窗应延后分片补色");
     let _ = hl.highlight_window(&b, 0, 108, 16).to_vec();
-    // P1-C：`EXTEND_SYNC_BUDGET_ROWS` 收紧为 16 → 把缓存前缀扩到 124（gap 16 ≤16，
-    // 同步扩展；旧窗口 160 行缺口已属超预算延后）。
+    // 恢复预算：`EXTEND_SYNC_BUDGET_ROWS`=160 行 / 128KiB → 把缓存前缀从 [0,108] 扩到
+    // 124（gap 16 ≤160 且字节远小于 128KiB，同步扩展）。
     assert!(hl.accept_deferred(&b, 96, 124, 16), "≤预算缺口应同步扩展");
     let _ = hl.highlight_window(&b, 96, 124, 16).to_vec();
 
-    // 小缺口下滚：窗口 [110,139] 越出缓存上界 125 共 15 行（≤16 预算）→ 同步扩展、颜色即时。
+    // 小缺口下滚：窗口 [110,139] 越出缓存上界 125 共 15 行（≤160 预算）→ 同步扩展、颜色即时。
     let (lo, hi) = (110usize, 139usize);
     assert!(hl.accept_deferred(&b, lo, hi, 16), "小缺口应走同步快路径（不延后）");
     assert_eq!(hl.pending(), None, "同步路径不登记 pending");
@@ -584,6 +586,121 @@ fn small_gap_scroll_stays_sync_path() {
     let rows = hl.highlight_window(&b, lo, hi, 16).to_vec();
     assert_eq!(rows.len(), hi - lo + 1, "切片与请求窗口对齐");
     assert!(!rows[0].is_empty(), "同步扩展立即有颜色");
+
+    // 恢复预算判别式（行数边界 160/161）：同一缓存上界下，
+    // 160 行缺口（hi+1 − cached_end = 160）仍同步 Quick、不登记 pending、base 不动；
+    // 161 行缺口（>160）必须 Deferred + pending，settle 前不提前重锚、settle 后有界重锚。
+    let cached_end = hl.base() + hl.test_cache_len();
+    assert_eq!(cached_end, 140, "夹具前提：缓存覆盖到行 139（exclusive 上界 140）");
+    let base_before = hl.base();
+    let hi160 = cached_end + 160 - 1;
+    let lo160 = hi160 - 29;
+    assert_eq!(hi160 + 1 - cached_end, 160, "夹具前提：恰 160 行缺口");
+    assert!(
+        hl.accept_deferred(&b, lo160, hi160, 16),
+        "160 行缺口（≤160 行且 ≤128KiB）应走同步 Quick"
+    );
+    assert_eq!(hl.pending(), None, "160 行缺口不登记 pending");
+    assert_eq!(hl.base(), base_before, "Quick 判定不移动缓存 base");
+
+    let hi161 = cached_end + 161 - 1;
+    let lo161 = hi161 - 29;
+    assert_eq!(hi161 + 1 - cached_end, 161, "夹具前提：恰 161 行缺口");
+    assert!(
+        !hl.accept_deferred(&b, lo161, hi161, 16),
+        "161 行缺口（>160 行预算）必须 Deferred"
+    );
+    assert_eq!(
+        hl.pending(),
+        Some((lo161, hi161, 16)),
+        "超预算应登记 pending 供 settle"
+    );
+    assert_eq!(
+        hl.base(),
+        base_before,
+        "settle 前不得提前重锚（本帧空样式渲染前提）"
+    );
+    assert!(hl.settle_pending(&b), "settle 应补齐缓存");
+    assert_eq!(hl.base(), lo161 - 16, "settle 有界重锚到 lo − lookback");
+    let settled = hl.highlight_window(&b, lo161, hi161, 16).to_vec();
+    assert_eq!(
+        settled.len(),
+        hi161 - lo161 + 1,
+        "settle 后切片与请求窗口对齐"
+    );
+    assert!(!settled[0].is_empty(), "settle 后窗口应有颜色");
+}
+
+#[test]
+fn scroll_gap_byte_budget_boundary_quick_and_deferred() {
+    // 恢复预算判别式（字节边界）：行数 ≤160 时仍受 `EXTEND_SYNC_BUDGET_BYTES`(128KiB)
+    // 约束——缺口解析字节 ≤128KiB 走 Quick（即使超旧 P1-C 紧预算 24KiB），
+    // >128KiB（行数仍 ≤160）必须 Deferred + pending，settle 后有界重锚。
+    // 夹具：文档 >5000 行跳过首屏预热（首屏缓存只覆盖短行 [0,10]）；缺口行放 40 行
+    // ~3.4KiB Normal 长行，但 settle 窗口落在其后短行区 → 长行只计字节不被解析。
+    let short = "let x: u32 = 1; // c\n";
+    let long = format!("// {}\n", "a".repeat(3396));
+    let long_len = long.trim_end_matches('\n').len();
+    assert!(
+        (3300..=4096).contains(&long_len),
+        "夹具前提：长行应属 Normal 且约 3.4KiB（实际 {long_len}）"
+    );
+    let text: String = (0..5_100)
+        .map(|i| if (11..51).contains(&i) { long.as_str() } else { short })
+        .collect();
+    let b = Buffer::new(&text);
+    let mut hl = Highlighter::new();
+    hl.set_language(Some("rust"));
+
+    // 首屏小窗 [0,10] 同步 Quick（11 行短行，字节远小于首屏 64KiB 字节预算）。
+    assert!(hl.accept_deferred(&b, 0, 10, 16), "首屏小窗应同步 Quick");
+    let _ = hl.highlight_window(&b, 0, 10, 16).to_vec();
+    let cached_end = hl.base() + hl.test_cache_len();
+    assert_eq!(hl.base(), 0, "首屏缓存应从 0 起锚");
+    assert_eq!(hl.test_reparse_count(), 1, "首屏建缓存恰一次整段重解析");
+    let base_before = hl.base();
+
+    // 12 行缺口（40 行长行区的前 12 行 ≈40.8KiB）：≤128KiB → Quick（旧 P1-C 24KiB 会延后）。
+    let hi12 = cached_end + 12 - 1;
+    let gap12_bytes: usize = (cached_end..=hi12).map(|r| b.line_len(r)).sum();
+    assert!(
+        gap12_bytes > 24 * 1024 && gap12_bytes <= 128 * 1024,
+        "夹具前提：12 行缺口字节应落在旧 24KiB 与恢复 128KiB 之间（实际 {gap12_bytes}）"
+    );
+    assert!(
+        hl.accept_deferred(&b, hi12, hi12, 16),
+        "12 行缺口（≤128KiB）应走同步 Quick"
+    );
+    assert_eq!(hl.pending(), None, "128KiB 内字节缺口不登记 pending");
+    assert_eq!(hl.base(), base_before, "Quick 判定不移动缓存 base");
+
+    // 60 行缺口（40 行长行 + 20 行短行 ≈136KiB，行数 ≤160）→ 字节超 128KiB 必须
+    // Deferred + pending；窗口底落在短行区，settle 有界重锚只解析回看短行。
+    let hi60 = cached_end + 60 - 1;
+    let gap60_bytes: usize = (cached_end..=hi60).map(|r| b.line_len(r)).sum();
+    assert!(
+        gap60_bytes > 128 * 1024 && hi60 + 1 - cached_end <= 160,
+        "夹具前提：60 行缺口行数 ≤160 但字节 >128KiB（实际 {gap60_bytes}）"
+    );
+    assert!(
+        !hl.accept_deferred(&b, hi60, hi60, 16),
+        "60 行缺口字节 >128KiB 必须 Deferred"
+    );
+    assert_eq!(
+        hl.pending(),
+        Some((hi60, hi60, 16)),
+        "字节超预算应登记 pending 供 settle"
+    );
+    assert_eq!(
+        hl.base(),
+        base_before,
+        "settle 前不得提前重锚（本帧空样式渲染前提）"
+    );
+    assert!(hl.settle_pending(&b), "settle 应补齐缓存");
+    assert_eq!(hl.base(), hi60 - 16, "settle 有界重锚到 lo − lookback");
+    let settled = hl.highlight_window(&b, hi60, hi60, 16).to_vec();
+    assert_eq!(settled.len(), 1, "settle 后切片与请求窗口对齐");
+    assert!(!settled[0].is_empty(), "settle 后窗口应有颜色");
 }
 
 /// 回跳快照 LRU 半程续栈回归（主需求）：打开 → 远跳下滚 → 回看顶部 → 再回跳下滚。
@@ -698,9 +815,10 @@ fn edit_clears_snapshots_next_reanchor_full_reparse() {
     b.apply_edit(off..off, "X\n");
     hl.set_dirty(Some((50, 51, 1)));
 
-    // P1-C：编辑增量守卫受 `EXTEND_SYNC_BUDGET_ROWS`(16) 限制 → 编辑请求窗收窄到
-    // 编辑行附近 16 行（[40,55]：lo 距编辑行 50 为 10、扫描 50..=55 =6 行 ≤16），
-    // 验证编辑增量路径仍就地改色且不整段重解析。
+    // 编辑增量走**独立**编辑预算 `EDIT_SYNC_BUDGET_ROWS`=160 行 / `EDIT_SYNC_BUDGET_BYTES`
+    // =128KiB（与滚动预算解耦）→ 编辑请求窗收窄到编辑行附近（[40,55]：lo 距编辑行
+    // 50 为 10、扫描 50..=55 =6 行 ≤160/128KiB），验证普通视口编辑走 Quick 增量
+    // 就地改色且不整段重解析。
     let after: Vec<_> = hl.highlight_window(&b, 40, 55, 16).to_vec();
     let mut truth = Highlighter::new();
     truth.set_language(Some("rust"));
@@ -2004,8 +2122,8 @@ fn bench_progressive_append_highlight_reuse() {
 /// ——即「UI 线程每帧要付的 syntect 成本」；最后静止一帧 settle。
 /// 旧行为（缺口 < 1024 走 `extend_down`）：每帧同步逐行扫整个缺口（~63µs/行，
 /// ~500 行 ≈ 40ms+ release / 百 ms 级 debug）→ 滑块跟不上鼠标；
-/// 本改动（> `EXTEND_SYNC_BUDGET_ROWS` 一律延后 + settle 有界重锚一屏）：拖动帧≈0
-/// syntect（延后帧空样式渲染）、settle 帧≈一屏（O(窗口+回看)）。
+/// 本改动（> `EXTEND_SYNC_BUDGET_ROWS`(160 行)/128KiB 一律延后 + settle 有界重锚一屏）：
+/// 拖动帧≈0 syntect（延后帧空样式渲染）、settle 帧≈一屏（O(窗口+回看)）。
 /// 运行：`cargo test --bin vuick bench_medium_gap_scroll_frames -- --ignored --nocapture`
 #[test]
 #[ignore]

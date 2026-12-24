@@ -86,17 +86,16 @@ use config::layout::BracketGuidesMode;
 /// 代码行高亮回看行数（多行注释/字符串上下文不错位）。
 const HL_LOOKBACK_LINES: usize = 16;
 /// 语法高亮「分片补色」每帧行数预算（`build_rows` 延后帧：从可见区顶部起本帧只解析
-/// 这么些行的真颜色，窗口其余行仍空样式）。P1-C：**8 行/帧**（debug `bench_hl_sync_budget_frames`
-/// 校准 ~2.0ms/行 → 约 16–22ms/帧；含首片回看 16 行时约 24 行 ~40–60ms）。
-/// 旧 32 行/帧的 40–80ms 级单帧尖峰（Long/密集行时 100–180ms）由本预算 + 下行字节门
-/// 与其同源 `reanchor_within_budget`（8 行/16KiB）共同压住；颜色逐帧从可见顶往下补，
-/// 滚动停稳后由 `settle_pending` 在预算内补齐（超预算则延后/分片，不一次整屏同步）。
-const HL_FILL_BUDGET_ROWS: usize = 8;
-/// 语法高亮「分片补色」每帧**解析字节预算**（16 KiB；与行数预算同时生效，二者任一超限
+/// 这么些行的真颜色，窗口其余行仍空样式）。**32 行/帧**（恢复滚动即时上色预算：普通
+/// 3 屏请求窗可见区 ~40 行可在 1–2 帧内补满；Long/密集行仍由下行字节门约束）。
+/// 与其同源 `reanchor_within_budget`（仅解析字节门 64KiB）共同压住单帧尖峰；颜色逐帧
+/// 从可见顶往下补，滚动停稳后由 `settle_pending` 在预算内补齐（超预算则延后/分片）。
+const HL_FILL_BUDGET_ROWS: usize = 32;
+/// 语法高亮「分片补色」每帧**解析字节预算**（64 KiB；与行数预算同时生效，二者任一超限
 /// 即停止本帧推进）。只统计可进入 syntect 的 Long/Normal 行字节：Extreme opaque 行不解析、
 /// 计 0 字节（可廉价成批推进，不挤占普通行预算）。防「少行 + 巨型 Long 行」按行数放行
 /// 把整行/多行同步解析压到一帧。每步至少推进一行（即使单行超预算）避免游标不前进。
-const HL_FILL_BUDGET_BYTES: usize = 16 * 1024;
+const HL_FILL_BUDGET_BYTES: usize = 64 * 1024;
 /// 光标条宽（px）。
 const CARET_WIDTH_PX: f32 = 2.;
 /// 可见行数下限（首帧视口未知时也至少预取这么多）。
@@ -773,8 +772,9 @@ pub(crate) static CODE_EDITOR_FULL_RESET_CALLS: std::sync::atomic::AtomicUsize =
 ///
 /// 背景：大 `.rs` 拖滚动条/远跳时，`Highlighter::accept_deferred` 把窗口登记为
 /// `pending`（本帧延后满窗空样式）。改进 = 延后帧不再全空：本帧只从**可见区顶部**
-/// 逻辑行起解析 `HL_FILL_BUDGET_ROWS` 行真颜色（其余行空样式），相邻帧窗口一致 →
-/// 游标继续下推，直到 `settle`（滚动停稳）一次有界重锚补齐整窗、清 pending。这样
+/// 逻辑行起按 `HL_FILL_BUDGET_ROWS` 行/`HL_FILL_BUDGET_BYTES` 字节双预算解析真颜色
+/// （其余行空样式），相邻帧窗口一致 → 游标继续下推，直到 `settle`（滚动停稳）一次有界
+/// 重锚补齐整窗、清 pending。这样
 /// 「滚动中可见区顶部一段始终有色、停稳后首批颜色几十 ms 出现」，告别全程死白。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct HlFill {

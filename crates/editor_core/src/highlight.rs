@@ -49,53 +49,47 @@ use syntax::{SemanticStyleResolver, find_syntax, github_theme_cached, semantic_n
 use crate::editor::buffer::Buffer;
 use crate::line_stats::{LineClass, LinePolicy};
 
-/// 单帧**同步**逐行扩展（`extend_down`）的行数预算（P1-C：**16 行**）：滚动缺口
-/// （目标窗口底 − 缓存上界 + 1）不超过此值时允许 UI 线程同步逐行续解析——滚轮/惯性微跳
-/// （每帧几~十几行）保持即时上色、作用域栈完整；超过预算（中速拖动/惯性滚，缺口
-/// 100-900 行）改走 [`Self::pending`] 延后 + settle **有界重锚**（`full_reparse`，
-/// O(窗口+回看)≈一屏）：拖动帧只付空样式渲染（帧廉价、0 syntect），余量交 settle 补齐，
-/// 不再每帧把整个缺口逐行重跑——大 `.rs` debug ~2ms/行，16 行 ≈ 32ms 上界。**注意**：
-/// 首屏（缓存为空）不走此延后路径（见 [`Self::accept_deferred`] / 分片补色）。
-const EXTEND_SYNC_BUDGET_ROWS: usize = 16;
-/// 单帧同步向下扩展的**解析字节预算**（24 KiB；与行数预算同时生效，二者任一超限即延后）。
+/// 单帧**同步**逐行扩展（`extend_down`）的行数预算（**160 行**，≈ 1.5× 典型视口行数）：
+/// 滚动缺口（目标窗口底 − 缓存上界 + 1）不超过此值时允许 UI 线程同步逐行续解析——
+/// 滚轮/惯性/拖动滚动条微跳（每帧几~上百行）保持即时上色、作用域栈完整；超过预算
+/// （中速拖动/惯性滚，缺口 200-900 行）改走 [`Self::pending`] 延后 + settle
+/// **有界重锚**（`full_reparse`，O(窗口+回看)≈一屏）：拖动帧只付空样式渲染（帧廉价、
+/// 0 syntect），余量交 settle 补齐，不再每帧把整个缺口逐行重跑。**注意**：首屏（缓存为空）
+/// 不走此延后路径（见 [`Self::accept_deferred`] / 分片补色）。
+const EXTEND_SYNC_BUDGET_ROWS: usize = 160;
+/// 单帧同步向下扩展的**解析字节预算**（128 KiB；与行数预算同时生效，二者任一超限即延后）。
 /// 只统计可进入 syntect 的行字节：Extreme opaque 行计 0（规则见 [`LinePolicy`]）——否则
 /// 「少行 + 巨型行」窗口（如若干 260k/214k 行）会按行数放行同步扩展，在 UI 线程整行
 /// 解析巨型行。与 `EXTEND_SYNC_BUDGET_ROWS` 共用「超出即 pending + settle」语义。
-/// P1-C：debug 单行 Rust syntect ≈1.3–1.7ms → 16 行/24KiB 约 20–30ms 上界，避免
-/// P1-B 实测 100–180ms 单帧尖峰（旧 160 行/128KiB）。
-const EXTEND_SYNC_BUDGET_BYTES: usize = 24 * 1024;
+const EXTEND_SYNC_BUDGET_BYTES: usize = 128 * 1024;
 
 /// **编辑增量**单帧同步预算（独立于滚动预算）：普通视口编辑（`hl_dirty` 在途、
 /// 缓存仍覆盖请求窗）必须保持 Quick 增量语义——`edit_incremental_within_budget`
-/// 与 `reparse_after_edit` 共用此门。旧实现把编辑也塞进 16 行滚动预算，导致普通
-/// 视口（>16 行）每次打字都转 Deferred/fill；fill 每键从头只补 8 行，下方可见行
-/// 逐键失去语法色。编辑增量恢复 160 行/128KiB 上限（超出仍安全回落整窗重锚），
-/// 滚动 extend 与 fill 继续使用收紧后的 16 行/24KiB、8 行/16KiB。
+/// 与 `reparse_after_edit` 共用此门，160 行/128KiB 上限（超出仍安全回落整窗重锚）。
 const EDIT_SYNC_BUDGET_ROWS: usize = 160;
 /// 编辑增量单帧同步的解析字节预算（与 `EDIT_SYNC_BUDGET_ROWS` 同时生效）。
 const EDIT_SYNC_BUDGET_BYTES: usize = 128 * 1024;
 
 /// 顶部过扫「前缀收敛/前插」路径的单帧预算（独立于整窗总预算）：预算对象是
 /// 实际解析范围 `[new_base, base]`（回看 + 小缺口 + 边界收敛行），不把窗口底部
-/// 过扫 `hi` 算进来——否则普通 3 屏窗口（~100+ 行）上滚小缺口会恒超 16 行总范围
-/// 预算而被误拒。32 行 = 回看 16 + 缺口/边界余量，小缺口（≤15 行）可同步前插；
-/// 字节仍受 24KiB 限制。失配后是否允许整窗重锚另由总范围 `[new_base, hi]` 的
+/// 过扫 `hi` 算进来——否则普通 3 屏窗口（~nrows+lookback 前缀）上滚小缺口会恒超
+/// 总范围预算而被误拒（常见 `BudgetDenied` 死锁）。256 行 = 回看 16 + 缺口/边界余量，
+/// 字节仍受 64KiB 限制。失配后是否允许整窗重锚另由总范围 `[new_base, hi]` 的
 /// `EXTEND_SYNC_BUDGET_*` 双门决定。
-const TOP_FILL_PREFIX_BUDGET_ROWS: usize = EXTEND_SYNC_BUDGET_ROWS * 2;
-/// 顶部过扫前缀路径的解析字节预算（与 `TOP_FILL_PREFIX_BUDGET_ROWS` 同时生效）。
-const TOP_FILL_PREFIX_BUDGET_BYTES: usize = 24 * 1024;
+const TOP_FILL_PREFIX_BUDGET_ROWS: usize = 256;
+/// 顶部过扫前缀路径的解析字节预算（64 KiB，与 `TOP_FILL_PREFIX_BUDGET_ROWS` 同时生效）。
+const TOP_FILL_PREFIX_BUDGET_BYTES: usize = 64 * 1024;
 
 /// 首屏「空缓存」拆分的窗口行数门限：有语法文档首窗逻辑行 ≤ 此值时仍**同步整窗上色**
 /// （小文档/小视口，解析快，首屏即全彩）；超过此值（大视口或大文档，debug ~1.5ms/行 →
-/// 整窗几百 ms 冻结）改走延后**分片补色**（`syntect_fill_deferred` 每帧 8 行/16KiB）——首帧先出
+/// 整窗几百 ms 冻结）改走延后**分片补色**（`syntect_fill_deferred` 逐帧按预算补）——首帧先出
 /// 纯文本、颜色逐帧从可见顶往下补，根除「打开大 .rs 先空白/被冻结几百 ms」。txt 无语法
 /// 恒同步（填空==0ms），不受影响。
-const HL_OPEN_FIRST_SYNC_MAX_ROWS: usize = 16;
-/// 首屏同步整窗上色的**解析字节预算**（16 KiB，与行数门限同时生效）：首个窗口行数再少，
+const HL_OPEN_FIRST_SYNC_MAX_ROWS: usize = 48;
+/// 首屏同步整窗上色的**解析字节预算**（64 KiB，与行数门限同时生效）：首个窗口行数再少，
 /// 只要可解析行字节合计超此值（例如小行数窗口里混入 Long 行）也不得在 UI 线程同步整窗
 /// 解析，改写 `deferred_first` 走分片补色。Extreme opaque 行计 0 字节（不解析，可廉价覆盖）。
-/// P1-C：与分片补色单帧预算同源，首开单帧同步解析上界 ≈16 行/16KiB。
-const HL_OPEN_FIRST_SYNC_MAX_BYTES: usize = 16 * 1024;
+const HL_OPEN_FIRST_SYNC_MAX_BYTES: usize = 64 * 1024;
 /// 首帧「预热 160 行」的**文档行数上限**：仅小文档（≤此值）首帧空缓存整窗解析时做预热
 /// （促进打开后首次下滚平滑）；大文档走分片补色，预热会一次性多解析 160 行（~240ms）
 /// 把首帧又冻结回白屏，故不做。
@@ -218,7 +212,10 @@ pub enum CachedRowOrigin {
 /// 可见行窗口延后判定结果（[`Highlighter::accept_deferred_with_visible`]）：
 /// - `Quick`：请求窗可走命中/小扩展快路径（`highlight_window` 安全）；
 /// - `Partial(covered_lo)`：`[lo, covered_lo)` 为顶部过扫缺口（未在缓存），
-///   `[covered_lo, hi]` 已完整覆盖且**可见行全在其中** → 允许只渲染已覆盖子区间，
+///   `[covered_lo, hi]` 已完整覆盖且**可见行全在其中** —— 或仅窗口底部相对缓存尾
+///   有小缺口 `small_bottom_gap`（行数/字节 ≤ `EXTEND_SYNC_BUDGET_*`）：前缀
+///   `[covered_lo, cached_end]` 已覆盖，`[cached_end+1, hi]` 由 view 的 Partial 分支
+///   调用 `highlight_window` 同步 extend 补齐后再完整覆盖 → 允许只渲染已覆盖子区间，
 ///   缺口以 `None` 表示并延后在有界预算内补，不得触发整窗重锚；
 /// - `Deferred`：可见行也未被覆盖 / 大缺口滚动中，沿用 `pending` 延后重锚。
 #[doc(hidden)]
@@ -230,11 +227,13 @@ pub enum VisibleAccept {
 }
 
 /// 顶部过扫有界补齐结果（[`Highlighter::fill_top_overscan_bounded_outcome`]）：
-/// - `Covered`：请求窗本已完整覆盖（未改缓存）；
+/// - `Covered`：请求窗本已完整覆盖且缓存有效/非陈旧（未改缓存）；陈旧状态
+///   （`force_full`/dirty/版本或文档不符/行长度不变量失配）一律返回 `NotApplicable`
+///   而非 `Covered`；
 /// - `Filled`：本次补齐成功（前插缺口或上下文失配后有界重锚，可能修改主缓存）；
 /// - `BudgetDenied`：总范围 `[lo-lookback, hi]` 行数或解析字节超单帧预算——**未解析、
 ///   未改任何缓存**（调用方记录 no-retry，窗口/版本变化后再试，禁止无限 RAF）；
-/// - `NotApplicable`：状态不符/不是顶部缺口等，未改任何缓存。
+/// - `NotApplicable`：状态不符（含陈旧缓存）/不是顶部缺口等，未改任何缓存。
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopFillOutcome {
@@ -727,6 +726,28 @@ impl Highlighter {
         lo >= self.base && hi.saturating_add(1) <= self.base.saturating_add(self.lines.len())
     }
 
+    /// 只读覆盖查询（供视图层 fill 输出已缓存可见行）：仅当缓存对当前 buffer 有效
+    /// （`!force_full && dirty.is_none() && gated_id == buffer.id() &&
+    /// gated_version == buffer.version()` 且非空）且 `row ∈ [base, base+lines.len())` 时，
+    /// 返回当前缓存连续覆盖末行 `base + lines.len() - 1`；否则 `None`。纯只读，不改任何
+    /// 状态/访问钟/修订代际。
+    #[doc(hidden)]
+    pub fn valid_coverage_end(&self, buffer: &Buffer, row: usize) -> Option<usize> {
+        if self.force_full
+            || self.dirty.is_some()
+            || self.lines.is_empty()
+            || self.gated_id != buffer.id()
+            || self.gated_version != buffer.version()
+        {
+            return None;
+        }
+        let end = self.base.saturating_add(self.lines.len());
+        if row < self.base || row >= end {
+            return None;
+        }
+        Some(end - 1)
+    }
+
     /// 纯尾部追加门控（A0）：版本虽推进但变更完全落在当前已解析窗口之下，缓存仍准确。
     fn tail_append_gate_hit(&self, buffer: &Buffer, version: u64) -> bool {
         if self.force_full
@@ -918,13 +939,36 @@ impl Highlighter {
             return VisibleAccept::Deferred;
         }
         // 上滚小步：`lo` 落在缓存 base 之上（顶部过扫缺口），但可见行到窗口底都已被
-        // 当前缓存覆盖 → 允许部分渲染；缺口交下一帧 `fill_top_overscan_bounded` 有界
-        // 补齐（不置 pending、不触发 settle 整窗重锚）。
-        if lo < self.base {
+        // 当前缓存覆盖（或仅窗口底部小缺口 ≤ `EXTEND_SYNC_BUDGET_*`，由 view 的 Partial
+        // 分支用 `highlight_window_with_revs(cov_lo, hi)` 同步 extend 补齐）→ 允许部分渲染；
+        // 缺口交下一帧 `fill_top_overscan_bounded` 有界补齐（不置 pending、不触发 settle
+        // 整窗重锚）。陈旧缓存（编辑/主题/换文档）不得 Partial，走既有 Deferred/pending。
+        let doc_id = buffer.id();
+        let version = buffer.version();
+        let stale = self.force_full
+            || self.gated_id != doc_id
+            || self.dirty.is_some()
+            || (version != self.gated_version
+                && !self.tail_append_gate_hit(buffer, version));
+        if lo < self.base && !stale {
             let vis_lo = visible_lo.max(lo).min(hi);
-            if self.covered(vis_lo, hi) && self.base <= hi {
-                self.pending = None;
-                return VisibleAccept::Partial(self.base);
+            if vis_lo >= self.base && self.base <= hi {
+                let cached_end = self.base + self.lines.len() - 1;
+                let full_covered = hi <= cached_end && self.covered(vis_lo, hi);
+                let small_bottom_gap = hi > cached_end
+                    && vis_lo <= cached_end
+                    && (hi - cached_end) <= EXTEND_SYNC_BUDGET_ROWS
+                    && parse_bytes_in_window(
+                        buffer,
+                        cached_end + 1,
+                        hi,
+                        EXTEND_SYNC_BUDGET_BYTES,
+                        EXTEND_SYNC_BUDGET_ROWS,
+                    ) <= EXTEND_SYNC_BUDGET_BYTES;
+                if full_covered || small_bottom_gap {
+                    self.pending = None;
+                    return VisibleAccept::Partial(self.base);
+                }
             }
         }
         let needs_reanchor = if lo >= self.base {
@@ -1095,9 +1139,8 @@ impl Highlighter {
         if lo > hi {
             return TopFillOutcome::NotApplicable;
         }
-        if self.covered(lo, hi) {
-            return TopFillOutcome::Covered;
-        }
+        // 版本/状态失效校验必须先于 `covered`：陈旧缓存即使行数覆盖请求窗也不得报
+        // `Covered`（否则调用方误以为已按当前版本/色板/语言着色而跳过补齐）。
         let version = buffer.version();
         if self.force_full
             || self.lines.is_empty()
@@ -1108,6 +1151,9 @@ impl Highlighter {
             || self.line_revs.len() != self.lines.len()
         {
             return TopFillOutcome::NotApplicable;
+        }
+        if self.covered(lo, hi) {
+            return TopFillOutcome::Covered;
         }
         // 只处理「顶部过扫缺口」：lo 在 base 之上，且 base..=hi 已被主缓存覆盖。
         if lo >= self.base || self.base > hi || !self.covered(self.base, hi) {
@@ -1232,7 +1278,7 @@ impl Highlighter {
         hi: usize,
         lookback: usize,
     ) -> &[Vec<(Range<usize>, Hsla)>] {
-        self.highlight_window_impl(buffer, lo, hi, lookback).0
+        self.highlight_window_impl(buffer, lo, hi, lookback, false).0
     }
 
     /// 同 [`Self::highlight_window`]，但同时返回与窗口对齐的**行级样式修订**切片
@@ -1245,7 +1291,24 @@ impl Highlighter {
         hi: usize,
         lookback: usize,
     ) -> (&[Vec<(Range<usize>, Hsla)>], &[u64]) {
-        self.highlight_window_impl(buffer, lo, hi, lookback)
+        self.highlight_window_impl(buffer, lo, hi, lookback, false)
+    }
+
+    /// 强制有界重锚的窗口请求（同 [`Self::highlight_window_with_revs`] 返回对齐切片）：
+    /// 跳过 `prepare_window` 的缓存命中/向下扩展桥接，直接走 [`Self::reparse_or_restore`]
+    /// （`full_reparse` 锚点 `lo - lookback`，或快照半程续栈）——远跳时即使旧缓存尾到
+    /// `lo` 的缺口 ≤ `EXTEND_SYNC_BUDGET_ROWS` 也不得 `extend_down` 逐行解析永不出屏的
+    /// 桥接行，单帧解析量固定为 O(lookback + hi - lo + 1)。分片补色首帧（缓存失效/不覆盖
+    /// `start`）用它保证每帧只解析 `lookback + 预算` 行。
+    #[doc(hidden)]
+    pub fn reanchor_window_with_revs(
+        &mut self,
+        buffer: &Buffer,
+        lo: usize,
+        hi: usize,
+        lookback: usize,
+    ) -> (&[Vec<(Range<usize>, Hsla)>], &[u64]) {
+        self.highlight_window_impl(buffer, lo, hi, lookback, true)
     }
 
     fn highlight_window_impl(
@@ -1254,6 +1317,7 @@ impl Highlighter {
         lo: usize,
         hi: usize,
         lookback: usize,
+        force_reanchor: bool,
     ) -> (&[Vec<(Range<usize>, Hsla)>], &[u64]) {
         let line_count = buffer.line_count();
         if line_count == 0 {
@@ -1269,6 +1333,8 @@ impl Highlighter {
             self.base = 0;
             self.gated_version = 0;
             self.dirty = None;
+            self.pending = None;
+            self.force_full = false;
             if changed {
                 self.bump_style_epoch();
             }
@@ -1286,7 +1352,14 @@ impl Highlighter {
 
         // 全部可变操作集中在 prepare（命中 / 扩展 / 编辑增量 / 整段重解析），
         // 结束后才借 `self.lines` 返回切片——避免「返回切片潜伏借用」与可变操作冲突。
-        self.prepare_window(buffer, lo, hi, lookback, version, line_count);
+        // `force_reanchor`（[`Self::reanchor_window_with_revs`]）跳过缓存命中/桥接扩展，
+        // 直接走有界重锚 `reparse_or_restore`（锚点 lo−lookback / 快照恢复）。
+        if force_reanchor {
+            self.reparse_or_restore(buffer, lo, hi, lookback, version, line_count);
+            debug_assert!(self.covered(lo, hi));
+        } else {
+            self.prepare_window(buffer, lo, hi, lookback, version, line_count);
+        }
 
         // 读取对齐切片（prepare 保证缓存覆盖 [lo, hi] 且 base ≤ lo）。
         let rel = lo - self.base;
@@ -1478,22 +1551,21 @@ impl Highlighter {
         // 补色，若继续预热会一次性多解析 160 行（~240ms）把首帧又冻结回白屏（违背
         // 「先出纯文本」意图），故跳过——分片补色本身逐帧从保存点续栈，滚进新行等价平滑。
         let requested_hi = hi;
-        // 预热总行数（请求窗 + 额外预热）封顶 `EXTEND_SYNC_BUDGET_ROWS`（16 行）：旧实现
-        // 额外预热就可达 160 行（+240ms 首帧冻结）；现在窗口 16 行时不再额外预热，窗口
-        // 较小时最多补到总 16 行（预热量 ≤ 2×视口 且 ≤ 剩余额度）。
+        // 预热：额外预解析 ≤2×视口（封顶 `EXTEND_SYNC_BUDGET_ROWS`=160 行，与 db6c9a9
+        // 旧语义一致）——确保窗口 ≤160 行时总预热与旧版一致。
         let window_rows = hi.saturating_sub(lo).saturating_add(1);
-        let warm_target = EXTEND_SYNC_BUDGET_ROWS.saturating_sub(window_rows);
         let mut warm_rows = if self.lines.is_empty()
             && lo == 0
             && !self.deferred_first
             && line_count <= HL_OPEN_FIRST_SYNC_WARM_MAX_DOC
-            && warm_target > 0
         {
-            window_rows.saturating_mul(2).min(warm_target)
+            window_rows
+                .saturating_mul(2)
+                .min(EXTEND_SYNC_BUDGET_ROWS)
         } else {
             0
         };
-        // 空缓存首窗被延后的「分片补色」只跳过**首次**建缓存的预热（分片切片每次 ≤8 行，
+        // 空缓存首窗被延后的「分片补色」只跳过**首次**建缓存的预热（分片切片逐帧按预算，
         // 无需额外预热）；建完后即清标，此后 `full_reparse` 恢复既有行为。
         self.deferred_first = false;
         // 末真实行：`line_count - 1` 为幻影空行（尾换行 → 该行长 0）则减一，否则即末行。
@@ -1548,6 +1620,7 @@ impl Highlighter {
             self.gated_version = version;
             self.gated_id = buffer.id();
             self.dirty = None;
+            self.pending = None;
             self.force_full = false;
             return;
         };
@@ -2135,21 +2208,19 @@ static _S: &str = \"多行
         let mut buffer = Buffer::new(&doc);
         let mut hl = Highlighter::new();
         hl.set_language(Some("rust"));
-        // P1-C：编辑增量扫描受 `EXTEND_SYNC_BUDGET_ROWS`(16) 行预算约束，用 ≤16 行窗口
-        // 验证增量路径本身不被守卫误伤（大窗口编辑由视图层转分片 fill，见 rows.rs）。
-        let _ = hl.highlight_window(&buffer, 0, 12, 16).to_vec();
+        let _ = hl.highlight_window(&buffer, 0, 100, 16).to_vec();
         assert_eq!(hl.test_reparse_count(), 1, "顶部缓存应整窗重解析 1 次");
         // 单行编辑（第 5 行，同换行数 → delta=0），编辑点在窗口内、收敛可达。
         let row = 5usize;
         buffer.apply_edit(buffer.line_start(row)..buffer.line_start(row + 1), "fn changed() {}\n");
         hl.set_dirty(Some((row, row + 1, 0)));
-        let runs = hl.highlight_window(&buffer, 0, 12, 16).to_vec();
+        let runs = hl.highlight_window(&buffer, 0, 100, 16).to_vec();
         assert_eq!(
             hl.test_reparse_count(),
             1,
             "小编辑应仍走编辑增量（计数不 +1）——守卫不得误伤"
         );
-        assert_eq!(runs.len(), 13, "窗口行数不变");
+        assert_eq!(runs.len(), 101, "窗口行数不变");
     }
 
     /// P5 回归：大 `.rs` 打开首帧不再整窗同步解析（"先空白→才加载"根因）。空缓存 +
@@ -2164,25 +2235,25 @@ static _S: &str = \"多行
         let buffer = Buffer::from_parts(ropey::Rope::from_str(&body), 0, Default::default());
         let mut hl = Highlighter::new();
         hl.set_language(Some("rust"));
-        // 大首窗（200 行 > 16）→ 延后分片补色；不置 pending（防 settle 整窗重锚）。
+        // 大首窗（200 行 > 48）→ 延后分片补色；不置 pending（防 settle 整窗重锚）。
         assert!(
             !hl.accept_deferred(&buffer, 0, 199, 16),
             "大文档首帧应延后分片补色（不整窗同步解析）"
         );
         assert!(hl.pending().is_none(), "延后首窗不得置 pending");
-        // 分片补色首切片：只解析 8 行（无预热），首帧帧成本 O(8) 非 O(200+)。
-        let slice = hl.highlight_window(&buffer, 0, 7, 16);
-        assert_eq!(slice.len(), 8, "首切片应对齐 8 行");
+        // 分片补色首切片：只解析 32 行（无预热），首帧帧成本 O(32) 非 O(200+)。
+        let slice = hl.highlight_window(&buffer, 0, 31, 16);
+        assert_eq!(slice.len(), 32, "首切片应对齐 32 行");
         assert!(
-            hl.test_cache_len() <= 16,
+            hl.test_cache_len() <= 48,
             "首切片缓存应受限（无预热，实际 {} 行）",
             hl.test_cache_len()
         );
-        // 小首窗（≤ 16 行）仍同步整窗上色（首屏即全彩、解析快）。
+        // 小首窗（≤ 48 行）仍同步整窗上色（首屏即全彩、解析快）。
         let mut small = Highlighter::new();
         small.set_language(Some("rust"));
         assert!(
-            small.accept_deferred(&buffer, 0, 10, 16),
+            small.accept_deferred(&buffer, 0, 30, 16),
             "小首窗应保持同步整窗上色"
         );
         // txt（无语法）恒同步（填空==0ms）。
@@ -2378,18 +2449,18 @@ static _S: &str = \"多行
     /// take 走后空着返回（旧实现会让 base 指向空缓存，且上层若未落 D 会直接空样式）。
     #[test]
     fn reparse_after_edit_failed_guards_leave_cache_intact() {
-        let doc = (0..80)
+        let doc = (0..300)
             .map(|i| format!("fn f_{i}() {{ let x = {i}; }}\n"))
             .collect::<String>();
         let mut buffer = Buffer::new(&doc);
         let mut hl = Highlighter::new();
         hl.set_language(Some("rust"));
-        let _ = hl.highlight_window(&buffer, 0, 10, 0).to_vec();
+        let _ = hl.highlight_window(&buffer, 0, 80, 0).to_vec();
         let old_len = hl.test_cache_len();
         let old_base = hl.base();
         assert!(
             old_len >= EXTEND_SYNC_BUDGET_ROWS,
-            "应已建起顶部缓存（P1-C 预热总数 ≤16，实际 {old_len} 行）"
+            "应已建起顶部缓存（恢复预热后含 160 行预解析，实际 {old_len} 行）"
         );
         let snapshot_state = |hl: &Highlighter| -> (usize, usize, u64, Vec<Option<u64>>, usize) {
             (
@@ -2447,7 +2518,7 @@ static _S: &str = \"多行
     /// 全新 Highlighter 逐行一致。
     #[test]
     fn delete_newline_tail_beyond_cache_stays_incremental() {
-        // > `HL_OPEN_FIRST_SYNC_WARM_MAX_DOC`：首窗不预热，缓存恰为请求窗口 31 行，
+        // > `HL_OPEN_FIRST_SYNC_WARM_MAX_DOC`：首窗不预热，缓存恰为请求窗口 15 行，
         // 与真机大档（同窗口）缓存/尾部映射形态一致。
         let doc: String = (0..6000)
             .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
@@ -2455,7 +2526,8 @@ static _S: &str = \"多行
         let mut b = Buffer::new(&doc);
         let mut hl = Highlighter::new();
         hl.set_language(Some("rust"));
-        // P1-C：窗口缩为 15 行（≤16 行编辑预算），保持「删换行后尾部映射越界旧缓存尾」。
+        // P1-C：窗口缩为 15 行（≤ `EDIT_SYNC_BUDGET_ROWS`=160 行编辑预算），
+        // 保持「删换行后尾部映射越界旧缓存尾」。
         let _ = hl.highlight_window(&b, 0, 14, 16).to_vec();
         let rep0 = hl.test_reparse_count();
         let parse0 = hl.test_syntect_parse_count();
@@ -2484,9 +2556,9 @@ static _S: &str = \"多行
     }
 
     /// 回归：越界尾部行落在 Extreme opaque 行时必须走「空样式 + 解析状态屏障」。
-    /// 旧行 0 开块注释、旧行 31（删换行后新行 30）为 opaque、旧行 32（新行 31）为
-    /// 普通代码；旧缓存只铺到旧行 30，故新行 30/31 都在续解析的越界尾部里——若
-    /// opaque 分支漏重置 parser，新行 31 会被误染成注释，与 fresh Highlighter oracle 不等。
+    /// 旧行 0 开块注释、旧行 15（删换行后新行 14）为 opaque、旧行 16（新行 15）为
+    /// 普通代码；旧缓存只铺到旧行 14，故新行 14/15 都在续解析的越界尾部里——若
+    /// opaque 分支漏重置 parser，新行 15 会被误染成注释，与 fresh Highlighter oracle 不等。
     #[test]
     fn delete_newline_tail_beyond_cache_parses_opaque_row_and_resets_state() {
         let mut rows: Vec<String> = (0..6000)
@@ -2494,7 +2566,8 @@ static _S: &str = \"多行
             .collect();
         rows[0] = "/* open block\n".to_string();
         // P1-C：旧缓存窗口 [0,14]（15 行）；opaque 放旧行 15（删除后新行 14，越界尾部），
-        // 其后旧行 16（新行 15）为普通代码——请求窗 [0,15]（16 行）复核 barrier 重置。
+        // 其后旧行 16（新行 15）为普通代码——请求窗 [0,15]（窗口长 16 行，≤
+        // `EDIT_SYNC_BUDGET_ROWS`=160）复核 barrier 重置。
         rows[15] = format!("{}\n", "x".repeat(16_385));
         rows[16] = "let after_opaque: u32 = 7;\n".to_string();
         let doc: String = rows.concat();
@@ -2547,7 +2620,8 @@ static _S: &str = \"多行
         let mut b = Buffer::new(&doc);
         let mut hl = Highlighter::new();
         hl.set_language(Some("rust"));
-        // P1-C：窗口缩为 15 行（[100,114]），编辑扫描 reenter110..hi114 =5 行 ≤16 预算。
+        // P1-C：窗口缩为 15 行（[100,114]），编辑扫描 reenter110..hi114 =5 行
+        // ≤ `EDIT_SYNC_BUDGET_ROWS`=160 预算。
         let _ = hl.highlight_window(&b, 100, 114, 16).to_vec();
         let old_base = hl.base();
         let old_len = hl.test_cache_len();
@@ -2624,8 +2698,6 @@ static _S: &str = \"多行
     /// 收敛后与 fresh Highlighter oracle 逐行逐样式一致。
     #[test]
     fn upscroll_visible_covered_skips_reanchor_and_fills_top_bounded() {
-        // P1-C：EXTEND 总预算收紧为 16 行 → 用文档顶部小窗口 [2,14]（new_base=0，
-        // 总范围 [0,14]=15 行 ≤16）保留「预算内补齐成功」路径覆盖。
         let text: String = (0..60)
             .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
             .collect();
@@ -2661,7 +2733,7 @@ static _S: &str = \"多行
             "部分渲染子区间零 syntect parse"
         );
 
-        // 下一帧有界补齐顶部过扫（new_base=0 → tail=4；总范围 [0,14]=15 行 ≤16）。
+        // 下一帧有界补齐顶部过扫（new_base=0 → tail=4；前缀 [0,4]+边界=5 行落前缀预算）。
         let parse_before_fill = hl.test_syntect_parse_count();
         assert!(
             hl.fill_top_overscan_bounded(&b, 2, 14, 16),
@@ -2675,8 +2747,8 @@ static _S: &str = \"多行
         );
         let filled_parses = hl.test_syntect_parse_count() - parse_before_fill;
         assert!(
-            filled_parses > 0 && filled_parses <= EXTEND_SYNC_BUDGET_ROWS,
-            "补齐只解析缺口+回看（≤16 行预算），实际 {filled_parses} 行"
+            filled_parses > 0 && filled_parses <= TOP_FILL_PREFIX_BUDGET_ROWS,
+            "补齐只解析缺口+回看（≤前缀预算），实际 {filled_parses} 行"
         );
         let got = hl.highlight_window(&b, 2, 14, 16).to_vec();
         assert_eq!(got.len(), 13);
@@ -2692,8 +2764,7 @@ static _S: &str = \"多行
     /// 输出与 fresh full_reparse oracle 一致，不留下永久错色/旧色。
     #[test]
     fn upscroll_top_fill_detects_context_mismatch_and_matches_fresh_oracle() {
-        // P1-C：顶部过扫总预算 16 行 → 用文档顶部小窗口 [2,14]（总范围 [0,14]=15 行）；
-        // 块注释起点放新回看区行 2（旧锚点 base=4 看不到）。
+        // 块注释起点放新回看区行 2（旧锚点 base=4 看不到）；总范围 [0,14]=15 行落预算内。
         let mut lines: Vec<String> = (0..40)
             .map(|i| format!("let v{i}: u32 = {i};"))
             .collect();
@@ -2720,7 +2791,7 @@ static _S: &str = \"多行
         );
         assert!(
             hl.fill_top_overscan_bounded(&b, 2, 14, 16),
-            "上下文不一致应走有界重锚并补齐（总范围 15 行 ≤16）"
+            "上下文不一致应走有界重锚并补齐（总范围 15 行 ≤160）"
         );
         let got = hl.highlight_window(&b, 2, 14, 16).to_vec();
         let new_row4 = vec![got[4 - 2].clone()];
@@ -2734,51 +2805,52 @@ static _S: &str = \"多行
         assert_eq!(got, want, "重锚后应与 fresh full_reparse oracle 逐行逐样式一致");
     }
 
-    /// P1-C 回归判别：普通大窗口（~3 屏 105 行）小缺口且上下文一致时，top-fill 只按
-    /// 实际前缀范围 `[new_base, base]`（回看16+缺口8+边界1=25 行）做小预算，必须前插
-    /// `Filled`；旧实现对总范围 `[new_base, hi]`（0..140=121 行）做 16 行预算恒拒
-    /// `BudgetDenied` → 上滚过扫补齐失效（测试红）。
+    /// 回归判别：普通 3 屏窗口前缀（207 行：回看 16 + 缺口 190 + 边界 1）上下文一致时，
+    /// top-fill 只按实际前缀范围 `[new_base, base]` 走 `TOP_FILL_PREFIX_BUDGET_*`（256 行/
+    /// 64KiB），必须前插 `Filled`；若误用 `EXTEND_SYNC_BUDGET_ROWS`(160 行) 作前缀门限会
+    /// 拒绝（192 行级缺口任务常触发 `BudgetDenied` 死锁 → 上滚过扫补齐失效）。
     #[test]
     fn upscroll_top_fill_large_window_small_gap_converges_without_total_budget() {
-        let text: String = (0..260)
-            .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
-            .collect();
+        let text: String = (0..600)
+            .map(|i| format!("let v{i}: u32 = {i}; // c{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let b = Buffer::new(&text);
         let mut hl = Highlighter::new();
         hl.set_language(Some("rust"));
-        // 预热 [60,180] → base=44，覆盖 44..=180。
-        let _ = hl.highlight_window(&b, 60, 180, 16).to_vec();
-        assert_eq!(hl.base(), 44);
+        // 建缓存 [300,420] → base=284，覆盖 284..=420。
+        let _ = hl.highlight_window(&b, 300, 420, 16).to_vec();
+        assert_eq!(hl.base(), 284);
         let rep0 = hl.test_reparse_count();
         let parse0 = hl.test_syntect_parse_count();
         assert_eq!(
-            hl.accept_deferred_with_visible(&b, 36, 140, 16, 60),
-            VisibleAccept::Partial(44),
-            "上滚小缺口（lo=36<base=44）且可见行 [60,140] 已覆盖 → Partial"
+            hl.accept_deferred_with_visible(&b, 94, 420, 16, 284),
+            VisibleAccept::Partial(284),
+            "上滚大缺口（lo=94<base=284）且可见行 [284,420] 已覆盖 → Partial"
         );
-        let outcome = hl.fill_top_overscan_bounded_outcome(&b, 36, 140, 16);
+        let outcome = hl.fill_top_overscan_bounded_outcome(&b, 94, 420, 16);
         assert_eq!(
             outcome,
             TopFillOutcome::Filled,
-            "大窗口小缺口上下文一致应前插 Filled（旧总范围 121 行 >16 误拒 BudgetDenied）"
+            "大前缀小预算上下文一致应前插 Filled（误用 160 行门会误拒 BudgetDenied）"
         );
-        assert_eq!(hl.base(), 20, "前插后 base 前移到 lo−16=20");
+        assert_eq!(hl.base(), 78, "前插后 base 前移到 lo−16=78");
         assert_eq!(hl.test_reparse_count(), rep0, "一致前缀前插不得 full_reparse");
-        let prefix_rows = 44 - 20 + 1;
+        let prefix_rows = 284 - 78 + 1;
         assert_eq!(
             hl.test_syntect_parse_count() - parse0,
             prefix_rows,
-            "只解析前缀+边界行（25 行，含回看16+缺口8+边界），不得解析总窗 121 行"
+            "只解析前缀+边界行（207 行，含回看16+缺口190+边界），不得解析总窗 343 行"
         );
         assert!(
             prefix_rows > EXTEND_SYNC_BUDGET_ROWS
                 && prefix_rows <= TOP_FILL_PREFIX_BUDGET_ROWS,
-            "夹具前提：前缀实际解析范围应超过 16 行旧总预算但在小预算内"
+            "夹具前提：前缀实际解析范围应超过 160 行总预算但在前缀预算 256 内"
         );
-        let got = hl.highlight_window(&b, 36, 140, 16).to_vec();
+        let got = hl.highlight_window(&b, 94, 420, 16).to_vec();
         let mut truth = Highlighter::new();
         truth.set_language(Some("rust"));
-        let want = truth.highlight_window(&b, 36, 140, 16).to_vec();
+        let want = truth.highlight_window(&b, 94, 420, 16).to_vec();
         assert_eq!(got, want, "前插后大窗口应与 fresh oracle 逐行逐样式一致");
         assert!(got.iter().all(|runs| !runs.is_empty()));
     }
@@ -2787,7 +2859,7 @@ static _S: &str = \"多行
     /// 占位语义，交由后续自然滚动/重锚处理，不无限 RAF/不阻塞 UI）。
     #[test]
     fn upscroll_top_fill_respects_parse_byte_budget() {
-        // 12 行 Long（12000B/行）合计远超 24KiB 前缀字节预算。
+        // 10 行 Long（12000B/行）合计远超 64KiB 前缀字节预算。
         let mut lines: Vec<String> = (0..30)
             .map(|i| format!("let v{i}: u32 = {i};"))
             .collect();
@@ -2824,13 +2896,13 @@ static _S: &str = \"多行
         );
     }
 
-    /// 评审红测（默认快测）：短行夹具，总范围 `[new_base, hi]` 行数 >16 触发失配路径
-    /// `BudgetDenied`。前缀 `[new_base, base]`（5 行）在小预算内可临时解析并比较边界，
+    /// 评审红测（默认快测）：短行夹具，总范围 `[new_base, hi]` 行数 >160 触发失配路径
+    /// `BudgetDenied`。前缀 `[new_base, base]`（5 行）在前缀预算内可临时解析并比较边界，
     /// 但失配后的整窗重锚超总预算 → 不得 `full_reparse`；前缀只作临时判定丢弃，主缓存/
     /// base/epoch/revs/pending 均不变，单帧解析量受前缀小预算约束。
     #[test]
     fn upscroll_top_fill_total_rows_budget_denied_bounded_prefix_no_reparse() {
-        let mut lines: Vec<String> = (0..60)
+        let mut lines: Vec<String> = (0..200)
             .map(|i| format!("let v{i}: u32 = {i}; // c{i}"))
             .collect();
         // 注释起点位于新回看区 `[new_base, base)` 内（旧缓存锚点 base=4 看不到）。
@@ -2839,8 +2911,9 @@ static _S: &str = \"多行
         let b = Buffer::new(&text);
         let mut hl = Highlighter::new();
         hl.set_language(Some("rust"));
-        // 旧窗口 [20,30] → base=4，覆盖 4..=30（旧锚点在注释体内，行 4 被当代码）。
-        let _ = hl.highlight_window(&b, 20, 30, 16).to_vec();
+        // 旧窗口 [20,165] → base=4，覆盖 4..=165（旧锚点在注释体内，行 4 被当代码）。
+        let hi = 165usize;
+        let _ = hl.highlight_window(&b, 20, hi, 16).to_vec();
         assert_eq!(hl.base(), 4);
         let rep0 = hl.test_reparse_count();
         let parse0 = hl.test_syntect_parse_count();
@@ -2848,35 +2921,20 @@ static _S: &str = \"多行
         let epoch0 = hl.style_epoch();
         let snap0 = hl.test_snapshot_hit_count();
         assert_eq!(
-            hl.accept_deferred_with_visible(&b, 2, 20, 16, 6),
-            VisibleAccept::Partial(4)
+            hl.accept_deferred_with_visible(&b, 2, hi, 16, 6),
+            VisibleAccept::Partial(4),
+            "可见行覆盖应 Partial"
         );
-        // 红点前提：旧缺口门控（缺口行数/字节）能过，且整窗字节也在预算内，但总行数
-        // `[new_base, hi]` = 0..=20 共 21 行 > 16（P1-C 新预算）。
+        // 红点前提：整窗字节在预算内，但总行数 `[new_base, hi]` = 0..=165 共 166 行
+        // > 160（恢复后的总预算）。
         let new_base = 2usize.saturating_sub(16);
-        let gap_rows = 4 - new_base;
-        let total_rows = 20 - new_base + 1;
-        let gap_bytes = parse_bytes_in_window(
-            &b,
-            new_base,
-            4,
-            EXTEND_SYNC_BUDGET_BYTES,
-            EXTEND_SYNC_BUDGET_ROWS,
-        );
+        let total_rows = hi - new_base + 1;
         let total_bytes = parse_bytes_in_window(
             &b,
             new_base,
-            20,
+            hi,
             EXTEND_SYNC_BUDGET_BYTES,
             EXTEND_SYNC_BUDGET_ROWS,
-        );
-        assert!(
-            gap_rows <= EXTEND_SYNC_BUDGET_ROWS,
-            "夹具前提：旧缺口行数应在预算内（{gap_rows}）"
-        );
-        assert!(
-            gap_bytes <= EXTEND_SYNC_BUDGET_BYTES,
-            "夹具前提：旧缺口字节应在预算内（{gap_bytes}）"
         );
         assert!(
             total_bytes <= EXTEND_SYNC_BUDGET_BYTES,
@@ -2893,9 +2951,9 @@ static _S: &str = \"多行
         );
         let rev10_before = hl.cached_row_for_reuse(&b, 10, false).unwrap().1;
         assert_eq!(
-            hl.fill_top_overscan_bounded_outcome(&b, 2, 20, 16),
+            hl.fill_top_overscan_bounded_outcome(&b, 2, hi, 16),
             TopFillOutcome::BudgetDenied,
-            "总行数超限应返回 BudgetDenied（不得 full_reparse 整窗 21 行）"
+            "总行数超限应返回 BudgetDenied（不得 full_reparse 整窗 166 行）"
         );
         let parsed = hl.test_syntect_parse_count() - parse0;
         assert_eq!(
@@ -2916,14 +2974,14 @@ static _S: &str = \"多行
         );
         // 直接重调仍 BudgetDenied、仍只临时解析有界前缀且主状态不变（视图层 no-retry
         // 负责同窗不再调用）。
-        assert!(!hl.fill_top_overscan_bounded(&b, 2, 20, 16));
+        assert!(!hl.fill_top_overscan_bounded(&b, 2, hi, 16));
         assert!(hl.test_syntect_parse_count() - parse0 <= prefix_rows * 2);
         assert_eq!(hl.test_reparse_count(), rep0);
         assert_eq!(hl.base(), 4);
     }
 
     /// 慢测（`#[ignore]`）：密集近 3KiB 行，前缀 `[new_base, base]` 字节落小预算且
-    /// 总行数 ≤16，但失配后整窗 `[new_base, hi]` 字节 >24KiB（总预算）——验证字节维度
+    /// 总行数 ≤160，但失配后整窗 `[new_base, hi]` 字节 >128KiB（总预算）——验证字节维度
     /// 的总预算门控同样只临时解析前缀、不 full_reparse、零主状态修改。手动运行：
     /// `cargo test -p editor_core upscroll_top_fill_mismatch_total_budget_byte_denied_slow -- --ignored --test-threads=1`
     #[test]
@@ -2931,7 +2989,7 @@ static _S: &str = \"多行
     fn upscroll_top_fill_mismatch_total_budget_byte_denied_slow() {
         let pad = "a".repeat(2900);
         let dense = |i: usize| format!("let v{i}: u32 = {i}; // {pad}");
-        let mut lines: Vec<String> = (0..40).map(dense).collect();
+        let mut lines: Vec<String> = (0..60).map(dense).collect();
         // 注释起点位于新回看区 `[new_base, base)` 内（旧缓存锚点 base=4 看不到）。
         lines[2] = format!("/* {pad}");
         let text = lines.join("\n");
@@ -2946,13 +3004,16 @@ static _S: &str = \"多行
         let len0 = hl.test_cache_len();
         let epoch0 = hl.style_epoch();
         let snap0 = hl.test_snapshot_hit_count();
+        let hi = 49usize;
         assert_eq!(
-            hl.accept_deferred_with_visible(&b, 2, 14, 16, 6),
-            VisibleAccept::Partial(4)
+            hl.accept_deferred_with_visible(&b, 2, hi, 16, 6),
+            VisibleAccept::Partial(4),
+            "可见行覆盖且底部缺口 21 行 ≤160、字节 ≤128KiB 应 Partial"
         );
-        // 红点前提：总行数 [0,14]=15 ≤16（行数门通过），缺口 [0,4) 字节约 11.7KiB
-        // ≤24KiB（旧缺口字节门通过），但失配整窗总字节约 44KiB >24KiB。
+        // 红点前提：总行数 [0,49]=50 ≤160（行数门通过），前缀 [0,4] 字节约 14.6KiB
+        // ≤64KiB（前缀字节门通过），但失配整窗总字节约 146KiB >128KiB。
         let prefix_rows = 4 - 0 + 1;
+        let total_rows = hi + 1;
         let prefix_bytes = parse_bytes_in_window(
             &b,
             0,
@@ -2963,11 +3024,11 @@ static _S: &str = \"多行
         let total_bytes = parse_bytes_in_window(
             &b,
             0,
-            14,
+            hi,
             EXTEND_SYNC_BUDGET_BYTES,
             EXTEND_SYNC_BUDGET_ROWS,
         );
-        assert!(15 <= EXTEND_SYNC_BUDGET_ROWS, "夹具前提：总行数应 ≤16");
+        assert!(total_rows <= EXTEND_SYNC_BUDGET_ROWS, "夹具前提：总行数应 ≤160");
         assert!(
             prefix_rows <= TOP_FILL_PREFIX_BUDGET_ROWS
                 && prefix_bytes <= TOP_FILL_PREFIX_BUDGET_BYTES,
@@ -2978,7 +3039,7 @@ static _S: &str = \"多行
             "夹具前提：失配整窗总字节应超预算（{total_bytes}）"
         );
         assert!(
-            hl.fill_top_overscan_bounded_outcome(&b, 2, 14, 16) == TopFillOutcome::BudgetDenied,
+            hl.fill_top_overscan_bounded_outcome(&b, 2, hi, 16) == TopFillOutcome::BudgetDenied,
             "总字节超限应返回 BudgetDenied（不得 full_reparse 越预算整窗）"
         );
         assert_eq!(
@@ -2993,7 +3054,7 @@ static _S: &str = \"多行
         assert_eq!(hl.test_snapshot_hit_count(), snap0, "超预算路径不得沉降快照/恢复");
         assert_eq!(hl.pending(), None, "超预算路径不得改 pending");
         // 直接重调仍 BudgetDenied、仍只临时解析有界前缀且主状态不变。
-        assert!(!hl.fill_top_overscan_bounded(&b, 2, 14, 16));
+        assert!(!hl.fill_top_overscan_bounded(&b, 2, hi, 16));
         assert!(hl.test_syntect_parse_count() - parse0 <= prefix_rows * 2);
         assert_eq!(hl.test_reparse_count(), rep0);
         assert_eq!(hl.base(), 4);
@@ -3030,13 +3091,65 @@ static _S: &str = \"多行
         );
     }
 
-    /// P1-C 判别红测：顶部预解析 [0,31] 后一次下滚请求 [32,111]（80 行缺口 >16，
-    /// 且自缓存底连续）。旧 160 行滚动预算会 `Quick` 并在单帧同步 extend 80 行 → 红；
-    /// 新 16 行预算必须 `Deferred` + pending，由 fill 按 8 行/帧分 10 帧补色（每帧 parse
-    /// ≤ `EXTEND_SYNC_BUDGET_*`），不得整窗重锚，收敛后与 fresh oracle 逐行逐样式一致。
+    /// 恢复预算判别：顶部预解析 [0,31] 后一次下滚 80 行缺口（≤160 行且 ≤128KiB）应走
+    /// `Quick` 单帧同步 extend（恢复 db6c9a9 滚动即时高亮预算；收紧到 16 行时会 Deferred
+    /// 慢半拍）——不得整窗重锚，输出与 fresh oracle 逐行逐样式一致。
     #[test]
-    fn downward_scroll_page_gap_frames_within_budget_and_matches_oracle() {
-        let rows = 160usize;
+    fn downward_scroll_quick_within_restored_budget_and_matches_oracle() {
+        let rows = 6000usize;
+        let doc: String = (0..rows)
+            .map(|i| format!("let v{i}: u32 = {i}; // comment c{i}\n"))
+            .collect();
+        let b = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        let _ = hl.highlight_window(&b, 0, 31, 0).to_vec();
+        let rep0 = hl.test_reparse_count();
+        assert_eq!(rep0, 1, "顶部预解析应只整窗重解析 1 次");
+        assert_eq!(hl.base(), 0);
+        assert_eq!(
+            hl.test_cache_len(),
+            32,
+            "大档（>5000 行）首窗无预热，缓存恰为请求窗口 32 行"
+        );
+        let parse0 = hl.test_syntect_parse_count();
+
+        // 80 行缺口：≤160 行且解析字节 ≤128KiB → Quick（同步 extend）。
+        let (lo, hi) = (32usize, 111usize);
+        assert_eq!(
+            hl.accept_deferred_with_visible(&b, lo, hi, 16, lo),
+            VisibleAccept::Quick,
+            "恢复后 80 行缺口应 Quick（16 行预算会 Deferred → 红）"
+        );
+        assert!(hl.pending().is_none(), "Quick 不得登记 pending");
+        let got = hl.highlight_window(&b, lo, hi, 16).to_vec();
+        assert_eq!(got.len(), hi - lo + 1);
+        assert_eq!(
+            hl.test_reparse_count(),
+            rep0,
+            "80 行小扩展应走 extend_down，不得整窗重锚"
+        );
+        let parsed = hl.test_syntect_parse_count() - parse0;
+        assert!(
+            parsed > 0 && parsed <= EXTEND_SYNC_BUDGET_ROWS,
+            "同步 extend 80 行应落恢复后的滚动预算（实际 {parsed} 行）"
+        );
+        let mut truth = Highlighter::new();
+        truth.set_language(Some("rust"));
+        let want = truth.highlight_window(&b, lo, hi, 16).to_vec();
+        assert_eq!(got, want, "Quick 80 行扩展应与 fresh oracle 逐行逐样式一致");
+    }
+
+    /// 恢复预算判别：200 行缺口（>160 行滚动预算）必须 `Deferred` + pending，由 fill
+    /// 按 view 分片补色预算（32 行/帧、64KiB 解析字节上界含回看字节）逐帧补色，
+    /// 不得整窗重锚，收敛后与 fresh oracle 逐行逐样式一致。
+    #[test]
+    fn downward_scroll_page_gap_beyond_budget_defers_and_frames_within_budget() {
+        // 与 view 层 `HL_FILL_BUDGET_ROWS` / `HL_FILL_BUDGET_BYTES` 同源
+        // （editor_core 无法跨 crate 引用 view 常量，测试内显式定义并锁口径）。
+        const FILL_ROWS: usize = 32;
+        const FILL_BYTES: usize = 64 * 1024;
+        let rows = 6000usize;
         let doc: String = (0..rows)
             .map(|i| format!("let v{i}: u32 = {i}; // comment c{i}\n"))
             .collect();
@@ -3048,28 +3161,29 @@ static _S: &str = \"多行
         assert_eq!(rep0, 1, "顶部预解析应只整窗重解析 1 次");
         let mut parse_prev = hl.test_syntect_parse_count();
 
-        // 一帧下滚 80 行：旧预算 160 会判 Quick（单帧解析 80 行）；新预算须 Deferred。
-        let (lo, hi) = (32usize, 111usize);
+        // 一帧下滚 200 行：>160 行滚动预算 → Deferred + pending。
+        let (lo, hi) = (32usize, 231usize);
         let accept = hl.accept_deferred_with_visible(&b, lo, hi, 16, lo);
         assert_eq!(
             accept,
             VisibleAccept::Deferred,
-            "80 行缺口超 16 行滚动预算必须 Deferred（旧 160 预算 Quick → 红）"
+            "200 行缺口超 160 行滚动预算必须 Deferred"
         );
         assert!(
             hl.pending().is_some(),
             "超预算下滚应登记 pending 待 settle"
         );
 
-        // 模拟 view 的 fill 帧：从可见顶 lo 起每帧只推进 8 行前缀（lookback 已由顶部缓存
-        // 覆盖），累计 10 帧；每帧新增 parse 行/字节均须落收紧后的滚动预算。
+        // 模拟 view 的 fill 帧：从可见顶 lo 起每帧推进 `FILL_ROWS`(32) 行前缀（lookback
+        // 已由顶部缓存覆盖）；每帧新增 parse 行数 ≤32、新增解析字节 + 回看字节 ≤64KiB。
+        let lookback_bytes: usize = ((lo - 16)..lo).map(|r| b.line_len(r)).sum();
         let mut cursor = lo;
         let mut last_hi = lo - 1;
         let mut frames = 0usize;
         let mut max_parse_rows = 0usize;
         let mut max_parse_bytes = 0usize;
         while cursor <= hi {
-            let fetch_hi = (cursor + 7).min(hi);
+            let fetch_hi = (cursor + FILL_ROWS - 1).min(hi);
             let got = hl.highlight_window(&b, lo, fetch_hi, 16).to_vec();
             assert_eq!(got.len(), fetch_hi - lo + 1);
             let parse_now = hl.test_syntect_parse_count();
@@ -3077,12 +3191,13 @@ static _S: &str = \"多行
             parse_prev = parse_now;
             let delta_bytes: usize = ((last_hi + 1)..=fetch_hi).map(|r| b.line_len(r)).sum();
             assert!(
-                delta_rows <= EXTEND_SYNC_BUDGET_ROWS,
-                "fill 单帧新增 parse 行应 ≤16（实际 {delta_rows}，frame={frames}）"
+                delta_rows <= FILL_ROWS,
+                "fill 单帧新增 parse 行应 ≤{FILL_ROWS}（实际 {delta_rows}，frame={frames}）"
             );
             assert!(
-                delta_bytes <= EXTEND_SYNC_BUDGET_BYTES,
-                "fill 单帧新增 parse 字节应 ≤24KiB（实际 {delta_bytes}，frame={frames}）"
+                delta_bytes.saturating_add(lookback_bytes) <= FILL_BYTES,
+                "fill 单帧解析字节（含回看字节）应 ≤64KiB（实际 {}，frame={frames}）",
+                delta_bytes + lookback_bytes
             );
             assert_eq!(
                 hl.test_reparse_count(),
@@ -3090,13 +3205,24 @@ static _S: &str = \"多行
                 "fill 分片不得整窗重锚（frame={frames}）"
             );
             max_parse_rows = max_parse_rows.max(delta_rows);
-            max_parse_bytes = max_parse_bytes.max(delta_bytes);
+            max_parse_bytes = max_parse_bytes.max(delta_bytes + lookback_bytes);
             last_hi = fetch_hi;
             cursor = fetch_hi + 1;
             frames += 1;
         }
-        assert_eq!(frames, 10, "80 行缺口按 8 行/帧应分 10 帧补齐");
-        assert!(max_parse_rows > 0 && max_parse_rows <= EXTEND_SYNC_BUDGET_ROWS);
+        assert_eq!(
+            frames,
+            (hi - lo + 1).div_ceil(FILL_ROWS),
+            "200 行缺口按 32 行/帧应分 7 帧补齐"
+        );
+        assert!(
+            max_parse_rows > 0 && max_parse_rows <= FILL_ROWS,
+            "单帧最大 parse 行应落 32 行预算（实际 {max_parse_rows}）"
+        );
+        assert!(
+            max_parse_bytes > 0 && max_parse_bytes <= FILL_BYTES,
+            "单帧最大解析字节（含回看）应落 64KiB 预算（实际 {max_parse_bytes}）"
+        );
 
         let got_final = hl.highlight_window(&b, lo, hi, 16).to_vec();
         let mut truth = Highlighter::new();
@@ -3104,12 +3230,359 @@ static _S: &str = \"多行
         let want_final = truth.highlight_window(&b, lo, hi, 16).to_vec();
         assert_eq!(
             got_final, want_final,
-            "80 行大缺口分片收敛后应与 fresh oracle 逐行逐样式一致"
+            "200 行大缺口分片收敛后应与 fresh oracle 逐行逐样式一致"
         );
         assert_eq!(
             hl.test_reparse_count(),
             rep0,
             "整个大缺口下滚过程不得出现整窗重锚"
+        );
+    }
+
+    /// 恢复预算字节门：缺口行数 ≤160 但解析字节 >128KiB（Long 行密集）→ 必须
+    /// `Deferred` + pending；字节落 128KiB 内（13 行 Long）→ `Quick`。防少行巨型行
+    /// 绕过行数门把整段解析压到 UI 线程。
+    #[test]
+    fn downward_scroll_byte_budget_exceeded_defers_and_within_quick() {
+        let long = format!("// {}", "z".repeat(10_000));
+        let mut lines: Vec<String> = (0..6001)
+            .map(|i| format!("let v{i}: u32 = {i}; // c{i}"))
+            .collect();
+        for i in 1..=20 {
+            lines[i] = format!("{long}{i}");
+        }
+        let doc = lines.join("\n");
+        let b = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        // 大档（6001 行 >5000）首窗无预热：缓存恰为 [0,0] 1 行。
+        let _ = hl.highlight_window(&b, 0, 0, 0).to_vec();
+        assert_eq!(hl.test_cache_len(), 1);
+        // 13 行 Long 约 130KiB ≤128KiB 边界：Quick。
+        assert_eq!(
+            hl.accept_deferred_with_visible(&b, 1, 13, 0, 1),
+            VisibleAccept::Quick,
+            "13 行 Long 字节落 128KiB 内应 Quick"
+        );
+        assert!(hl.pending().is_none());
+        // 再加 1 行 Long（14 行 ≈140KiB >128KiB）：Deferred + pending。
+        assert_eq!(
+            hl.accept_deferred_with_visible(&b, 1, 14, 0, 1),
+            VisibleAccept::Deferred,
+            "14 行 Long 字节超 128KiB 必须 Deferred"
+        );
+        assert!(
+            hl.pending().is_some(),
+            "字节超预算下滚应登记 pending 待 settle"
+        );
+    }
+
+    /// `valid_coverage_end` 判别：命中返回缓存连续覆盖末行；越界/空缓存/换文档/dirty/
+    /// 版本不符/force_full 一律 `None`；纯只读不改任何计数/epoch/修订。
+    #[test]
+    fn valid_coverage_end_hit_bounds_stale_and_readonly() {
+        let doc: String = (0..6000)
+            .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
+            .collect();
+        let b = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        assert_eq!(
+            hl.valid_coverage_end(&b, 0),
+            None,
+            "空缓存必须返回 None"
+        );
+        // 大档（>5000 行）无预热：窗口 [20,40] 回看 16 → base=4，连续覆盖末行 40。
+        let _ = hl.highlight_window(&b, 20, 40, 16).to_vec();
+        assert_eq!(hl.base(), 4);
+        assert_eq!(hl.test_cache_len(), 37);
+        let rep0 = hl.test_reparse_count();
+        let parse0 = hl.test_syntect_parse_count();
+        let epoch0 = hl.style_epoch();
+        let rev10 = hl.line_style_rev(10);
+        assert_eq!(hl.valid_coverage_end(&b, 4), Some(40), "base 行命中→末行 40");
+        assert_eq!(hl.valid_coverage_end(&b, 40), Some(40), "缓存末行命中→末行 40");
+        assert_eq!(hl.valid_coverage_end(&b, 3), None, "row < base 越界→None");
+        assert_eq!(hl.valid_coverage_end(&b, 41), None, "row >= 覆盖末行+1→None");
+        assert_eq!(hl.valid_coverage_end(&b, 500), None, "远越界→None");
+        // 纯只读：查询不得改计数/epoch/行修订。
+        assert_eq!(hl.test_reparse_count(), rep0);
+        assert_eq!(hl.test_syntect_parse_count(), parse0);
+        assert_eq!(hl.style_epoch(), epoch0);
+        assert_eq!(hl.line_style_rev(10), rev10);
+
+        // dirty 在途 → None（随后清 dirty 恢复命中）。
+        hl.set_dirty(Some((10, 11, 0)));
+        assert_eq!(hl.valid_coverage_end(&b, 10), None, "dirty 在途必须 None");
+        hl.set_dirty(None);
+        assert_eq!(hl.valid_coverage_end(&b, 10), Some(40), "清 dirty 后恢复命中");
+
+        // 换文档（id 不符）→ None。
+        let other = Buffer::new(&doc);
+        assert_eq!(
+            hl.valid_coverage_end(&other, 10),
+            None,
+            "换文档（id 不符）必须 None"
+        );
+
+        // 编辑推进版本（未重解析缓存）→ None。
+        let mut b_edit = Buffer::new(&doc);
+        let mut hl_edit = Highlighter::new();
+        hl_edit.set_language(Some("rust"));
+        let _ = hl_edit.highlight_window(&b_edit, 20, 40, 16).to_vec();
+        assert_eq!(hl_edit.valid_coverage_end(&b_edit, 10), Some(40));
+        b_edit.apply_edit(b_edit.line_start(10)..b_edit.line_start(11), "let x = 1; // c10\n");
+        hl_edit.set_dirty(None);
+        assert_eq!(
+            hl_edit.valid_coverage_end(&b_edit, 10),
+            None,
+            "版本不符必须 None"
+        );
+
+        // force_full（切色板）→ None。
+        hl.set_dark(true);
+        assert_eq!(
+            hl.valid_coverage_end(&b, 10),
+            None,
+            "force_full（切色板）必须 None"
+        );
+    }
+
+    /// `accept_deferred_with_visible` Partial stale 守卫：非陈旧时顶部过扫 Partial；
+    /// dirty/版本不符/换文档/force_full 等陈旧状态下不得 Partial（防旧色渲染），走既有
+    /// Deferred/pending 逻辑。
+    #[test]
+    fn accept_deferred_with_visible_partial_rejects_stale_cache() {
+        let doc: String = (0..6000)
+            .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
+            .collect();
+        let b = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        let _ = hl.highlight_window(&b, 20, 40, 16).to_vec();
+        assert_eq!(hl.base(), 4);
+        assert_eq!(hl.test_cache_len(), 37);
+        // 非陈旧：顶部过扫 lo=2<base=4，可见 [6,30] 被覆盖 → Partial(4)。
+        assert_eq!(
+            hl.accept_deferred_with_visible(&b, 2, 30, 16, 6),
+            VisibleAccept::Partial(4),
+            "非陈旧覆盖应 Partial"
+        );
+        assert!(hl.pending().is_none());
+
+        // dirty 在途 → 不得 Partial，走 Deferred/pending。
+        hl.set_dirty(Some((10, 11, 0)));
+        assert_eq!(
+            hl.accept_deferred_with_visible(&b, 2, 30, 16, 6),
+            VisibleAccept::Deferred,
+            "dirty 在途必须拒绝 Partial（防旧色）"
+        );
+        assert!(hl.pending().is_some(), "陈旧时应登记 pending");
+        hl.set_dirty(None);
+        assert_eq!(
+            hl.accept_deferred_with_visible(&b, 2, 30, 16, 6),
+            VisibleAccept::Partial(4),
+            "清 dirty 后恢复 Partial"
+        );
+
+        // 换文档（id 不符）→ 不得 Partial。
+        let other = Buffer::new(&doc);
+        assert_eq!(
+            hl.accept_deferred_with_visible(&other, 2, 30, 16, 6),
+            VisibleAccept::Deferred,
+            "换文档必须拒绝 Partial"
+        );
+        assert!(hl.pending().is_some());
+
+        // 编辑推进版本（dirty 为空）→ 不得 Partial。
+        let mut edited = Buffer::new(&doc);
+        // 另建同文档高亮器验证版本跳变 guard（避免影响上面的缓存状态）。
+        let mut hl2 = Highlighter::new();
+        hl2.set_language(Some("rust"));
+        let _ = hl2.highlight_window(&edited, 20, 40, 16).to_vec();
+        assert_eq!(
+            hl2.accept_deferred_with_visible(&edited, 2, 30, 16, 6),
+            VisibleAccept::Partial(4)
+        );
+        edited.apply_edit(edited.line_start(10)..edited.line_start(11), "let x = 1;\n");
+        hl2.set_dirty(None);
+        assert_eq!(
+            hl2.accept_deferred_with_visible(&edited, 2, 30, 16, 6),
+            VisibleAccept::Deferred,
+            "版本不符（非 tail_append）必须拒绝 Partial"
+        );
+        assert!(hl2.pending().is_some());
+
+        // force_full（切色板）→ 不得 Partial。
+        let mut hl3 = Highlighter::new();
+        hl3.set_language(Some("rust"));
+        let _ = hl3.highlight_window(&b, 20, 40, 16).to_vec();
+        hl3.set_dark(true);
+        assert_eq!(
+            hl3.accept_deferred_with_visible(&b, 2, 30, 16, 6),
+            VisibleAccept::Deferred,
+            "force_full 必须拒绝 Partial"
+        );
+        assert!(hl3.pending().is_some());
+    }
+
+    /// `accept_deferred_with_visible` 底部小缺口 Partial：可见行已覆盖、仅窗口底部过扫
+    /// `hi` 超出缓存尾 ≤160 行且字节 ≤128KiB → Partial(base)（view 的 Partial 分支会用
+    /// `highlight_window_with_revs(cov_lo, hi)` 同步 extend 该小缺口）；缺口超行/字节预算
+    /// 或可见行未覆盖 → 保持 Deferred/pending。
+    #[test]
+    fn accept_deferred_with_visible_partial_small_bottom_gap() {
+        let doc: String = (0..6000)
+            .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
+            .collect();
+        let b = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        // 缓存 [base=4, 40]（覆盖末行 40）。
+        let _ = hl.highlight_window(&b, 20, 40, 16).to_vec();
+        assert_eq!(hl.base(), 4);
+        let cached_end = hl.base() + hl.test_cache_len() - 1;
+        assert_eq!(cached_end, 40);
+
+        // 正好 160 行底部缺口（hi=200，40+160）→ Partial(base=4)。
+        assert_eq!(
+            hl.accept_deferred_with_visible(&b, 2, 200, 16, 6),
+            VisibleAccept::Partial(4),
+            "底部缺口 =160 行（预算内）应 Partial"
+        );
+        assert!(hl.pending().is_none(), "Partial 不得登记 pending");
+
+        // 161 行缺口（hi=201）超行数预算 → 不 Partial，走 Deferred/pending。
+        assert_eq!(
+            hl.accept_deferred_with_visible(&b, 2, 201, 16, 6),
+            VisibleAccept::Deferred,
+            "底部缺口 161 行超预算必须 Deferred"
+        );
+        assert!(hl.pending().is_some());
+
+        // 可见行起点低于 base（visible_lo < base）→ 不得 Partial。
+        let mut hl2 = Highlighter::new();
+        hl2.set_language(Some("rust"));
+        let _ = hl2.highlight_window(&b, 20, 40, 16).to_vec();
+        assert_eq!(
+            hl2.accept_deferred_with_visible(&b, 2, 20, 16, 2),
+            VisibleAccept::Deferred,
+            "可见行 [2,20] 越过 base=4 未覆盖必须 Deferred"
+        );
+        assert!(hl2.pending().is_some());
+
+        // 字节预算：底部 14 行 Long ≈140KiB >128KiB（行数 ≤160）→ 不得 Partial。
+        let long = format!("// {}", "z".repeat(10_000));
+        let mut lines: Vec<String> = (0..6001)
+            .map(|i| format!("let v{i}: u32 = {i}; // c{i}"))
+            .collect();
+        for i in 41..=60 {
+            lines[i] = format!("{long}{i}");
+        }
+        let doc_long = lines.join("\n");
+        let bl = Buffer::new(&doc_long);
+        let mut hl3 = Highlighter::new();
+        hl3.set_language(Some("rust"));
+        let _ = hl3.highlight_window(&bl, 20, 40, 16).to_vec();
+        assert_eq!(hl3.base(), 4);
+        assert_eq!(
+            hl3.accept_deferred_with_visible(&bl, 2, 54, 16, 6),
+            VisibleAccept::Deferred,
+            "底部 14 行 Long 字节超 128KiB 必须拒绝 Partial"
+        );
+        assert!(hl3.pending().is_some());
+    }
+
+    /// 防桥接判别式：旧缓存覆盖 [0,120] 后远跳请求 [240,271]（lookback=16）。
+    /// 若走 `highlight_window_with_revs`（prepare_window），旧缓存尾 120 与 lo=240 缺口
+    /// 151 行 ≤ `EXTEND_SYNC_BUDGET_ROWS`(160) 且字节 ≤128KiB → `extend_down` 会解析
+    /// 121..=271 共 151 行（含 121..=239 永不出屏的桥接行）；`reanchor_window_with_revs`
+    /// 强制走有界重锚，锚点 = 240−16 = 224，只解析 224..=271 共 48 行（回看 16 + 窗 32）。
+    #[test]
+    fn reanchor_window_with_revs_skips_bridge_extend_and_matches_oracle() {
+        let doc: String = (0..6000)
+            .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
+            .collect();
+        let b = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        // 大档（> `HL_OPEN_FIRST_SYNC_WARM_MAX_DOC`）首窗无预热：缓存恰为 [0,120]。
+        let _ = hl.highlight_window(&b, 0, 120, 0).to_vec();
+        assert_eq!(hl.base(), 0);
+        assert_eq!(hl.test_cache_len(), 121);
+        let rep0 = hl.test_reparse_count();
+        let parse0 = hl.test_syntect_parse_count();
+
+        let (runs, revs) = hl.reanchor_window_with_revs(&b, 240, 271, 16);
+        assert_eq!(runs.len(), 32, "返回切片应与 [240,271] 对齐（32 行）");
+        assert_eq!(revs.len(), 32, "修订切片与窗口对齐");
+        assert!(revs.iter().all(|&r| r != 0), "重锚新解析行应有有效修订");
+        let got = runs.to_vec();
+        let parsed = hl.test_syntect_parse_count() - parse0;
+        assert!(
+            parsed <= 16 + 32,
+            "有界重锚只解析 lookback16 + 窗 32 = 48 行（旧桥接 extend 会解析 151 行，实际 {parsed}）"
+        );
+        assert_eq!(parsed, 48, "无快照命中应恰解析 224..=271 共 48 行");
+        assert_eq!(
+            hl.test_reparse_count(),
+            rep0 + 1,
+            "强制重锚走 full_reparse 一次（快照不覆盖远跳区）"
+        );
+        assert_eq!(hl.base(), 240 - 16, "重锚锚点应为 lo−lookback=224");
+
+        let mut truth = Highlighter::new();
+        truth.set_language(Some("rust"));
+        let want = truth.highlight_window(&b, 240, 271, 16).to_vec();
+        assert_eq!(got, want, "有界重锚输出应与 fresh oracle 逐行逐样式一致");
+    }
+
+    /// `fill_top_overscan_bounded_outcome` API 契约：版本/状态失效校验先于 `covered`——
+    /// 陈旧缓存即使覆盖请求窗也必须返回 `NotApplicable` 而非 `Covered`；恢复有效后
+    /// （清 dirty / 重解析清 force_full）才返回 `Covered`。
+    #[test]
+    fn fill_top_overscan_covered_stale_returns_not_applicable() {
+        let doc: String = (0..6000)
+            .map(|i| format!("let v{i}: u32 = {i}; // c{i}\n"))
+            .collect();
+        let b = Buffer::new(&doc);
+        let mut hl = Highlighter::new();
+        hl.set_language(Some("rust"));
+        // 缓存 [base=4, 40]，请求窗 [10,30] 落在覆盖内。
+        let _ = hl.highlight_window(&b, 20, 40, 16).to_vec();
+        assert_eq!(
+            hl.fill_top_overscan_bounded_outcome(&b, 10, 30, 16),
+            TopFillOutcome::Covered,
+            "缓存有效且覆盖请求窗应 Covered"
+        );
+
+        // dirty 在途：覆盖仍成立但缓存陈旧 → 必须 NotApplicable（旧顺序返回 Covered）。
+        hl.set_dirty(Some((10, 11, 0)));
+        assert_eq!(
+            hl.fill_top_overscan_bounded_outcome(&b, 10, 30, 16),
+            TopFillOutcome::NotApplicable,
+            "dirty 陈旧缓存不得返回 Covered"
+        );
+        hl.set_dirty(None);
+        assert_eq!(
+            hl.fill_top_overscan_bounded_outcome(&b, 10, 30, 16),
+            TopFillOutcome::Covered,
+            "清 dirty 恢复有效后应 Covered"
+        );
+
+        // force_full（切色板）：覆盖仍成立但强制重解析未做 → NotApplicable。
+        hl.set_dark(true);
+        assert_eq!(
+            hl.fill_top_overscan_bounded_outcome(&b, 10, 30, 16),
+            TopFillOutcome::NotApplicable,
+            "force_full 陈旧缓存不得返回 Covered"
+        );
+        // 重解析恢复有效（清 force_full）后重新命中 Covered。
+        let _ = hl.highlight_window(&b, 10, 30, 16).to_vec();
+        assert_eq!(
+            hl.fill_top_overscan_bounded_outcome(&b, 10, 30, 16),
+            TopFillOutcome::Covered,
+            "force_full 重解析恢复有效后应 Covered"
         );
     }
 }
