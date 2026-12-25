@@ -34,8 +34,9 @@ actions!(
         QuickOpenFile,
         // 命令面板闭环：Ctrl+G 跳转到指定行。
         GoToLine,
-        // 编辑区内查找：Ctrl+F 打开查找条；F3 / Shift+F3 复用上次查找词跳转。
+        // 编辑区内查找：Ctrl+F 打开查找条；Ctrl+H 展开替换；F3 / Shift+F3 复用上次查找词跳转。
         Find,
+        FindReplace,
         FindNext,
         FindPrev,
         // 音乐播放器：Ctrl+M 切换整窗音乐模式。

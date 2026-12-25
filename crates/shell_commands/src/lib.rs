@@ -144,6 +144,16 @@ pub const FIND: Command = Command {
     key: "ctrl-f",
     ctx: BindingCtx::Root,
 };
+/// 编辑区内替换（Ctrl+H 打开查找条并展开替换行；只在活动文本选项卡有意义）。
+/// `Ctrl+Shift+H`（全部替换）保持编辑区 raw keydown，不在根键位绑定。
+pub const REPLACE: Command = Command {
+    id: "replace",
+    label: "替换",
+    menu_label: "替换",
+    shortcut: "Ctrl+H",
+    key: "ctrl-h",
+    ctx: BindingCtx::Root,
+};
 pub const FIND_NEXT: Command = Command {
     id: "find-next",
     label: "查找下一个",
@@ -287,7 +297,7 @@ pub const THEME: Command = Command {
 /// 全部命令（表投影源；测试/文档用）。菜单与面板按各自结构引用其中部分常量。
 pub const ALL_COMMANDS: &[Command] = &[
     NEW_FILE, OPEN_FILE, OPEN_FOLDER, SAVE, SAVE_AS, QUIT, CLOSE_TAB, QUICK_OPEN,
-    TOGGLE_COMMAND_PALETTE, GOTO_LINE, FIND, FIND_NEXT, FIND_PREV, TOGGLE_MUSIC_PLAYER,
+    TOGGLE_COMMAND_PALETTE, GOTO_LINE, FIND, REPLACE, FIND_NEXT, FIND_PREV, TOGGLE_MUSIC_PLAYER,
     TOGGLE_WRAP, INCREASE_FONT, DECREASE_FONT, RESET_FONT, FOLLOW_THEME, UNDO, REDO, CUT, COPY,
     PASTE, SELECT_ALL, PREVIEW, TOGGLE_SIDEBAR, THEME,
 ];
@@ -307,6 +317,7 @@ pub fn root_keybindings() -> Vec<KeyBinding> {
         KeyBinding::new(TOGGLE_COMMAND_PALETTE.key, ToggleCommandPalette, None),
         KeyBinding::new(GOTO_LINE.key, GoToLine, None),
         KeyBinding::new(FIND.key, Find, None),
+        KeyBinding::new(REPLACE.key, FindReplace, None),
         KeyBinding::new(FIND_NEXT.key, FindNext, None),
         KeyBinding::new(FIND_PREV.key, FindPrev, None),
         KeyBinding::new(TOGGLE_MUSIC_PLAYER.key, ToggleMusicPlayer, None),
@@ -353,6 +364,7 @@ mod tests {
             ("ctrl-shift-p".into(), "editor_app::ToggleCommandPalette".into()),
             ("ctrl-g".into(), "editor_app::GoToLine".into()),
             ("ctrl-f".into(), "editor_app::Find".into()),
+            ("ctrl-h".into(), "editor_app::FindReplace".into()),
             ("f3".into(), "editor_app::FindNext".into()),
             ("shift-f3".into(), "editor_app::FindPrev".into()),
             ("ctrl-m".into(), "editor_app::ToggleMusicPlayer".into()),
@@ -375,5 +387,33 @@ mod tests {
                 assert!(!c.key.is_empty(), "{} 根级命令缺键位串", c.id);
             }
         }
+    }
+
+    /// Ctrl+H 替换命令表与根键位守卫：命令表元数据齐全、根键位恰绑 ctrl-h →
+    /// `editor_app::FindReplace`；`ctrl-shift-h`（全部替换）保持编辑区 raw keydown，
+    /// 根键位不得绑定或覆盖它。
+    #[test]
+    fn replace_command_binds_ctrl_h_and_keeps_ctrl_shift_h_free() {
+        assert_eq!(REPLACE.id, "replace");
+        assert_eq!(REPLACE.label, "替换");
+        assert_eq!(REPLACE.shortcut, "Ctrl+H");
+        assert_eq!(REPLACE.key, "ctrl-h");
+        assert_eq!(REPLACE.ctx, BindingCtx::Root);
+        assert!(ALL_COMMANDS.iter().any(|c| c.id == REPLACE.id));
+
+        let bindings = root_keybindings();
+        let mut ctrl_h = bindings
+            .iter()
+            .filter(|b| b.keystrokes().iter().any(|k| k.unparse() == "ctrl-h"));
+        let first = ctrl_h.next().expect("根键位应绑定 ctrl-h");
+        assert_eq!(first.action().name(), "editor_app::FindReplace");
+        assert!(ctrl_h.next().is_none(), "ctrl-h 不得重复绑定");
+        assert!(
+            bindings.iter().all(|b| b
+                .keystrokes()
+                .iter()
+                .all(|k| k.unparse() != "ctrl-shift-h")),
+            "ctrl-shift-h 必须保持未绑定（编辑区 raw keydown 全部替换）"
+        );
     }
 }

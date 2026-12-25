@@ -135,6 +135,8 @@ impl CodeEditor {
             self.selection.set_head(head);
             self.selection
                 .remember_column(self.preferred_goal_for_offset(window, goal) as usize);
+            // 多击（双击选词/三击选行）是显式选区变化 → 同步查找锚点。
+            self.sync_find_anchor_from_selection();
             self.dragging = true;
             self.pending_drag = None;
             self.caret.kick();
@@ -155,6 +157,8 @@ impl CodeEditor {
             self.selection
                 .remember_column(self.preferred_goal_for_offset(window, offset) as usize);
         }
+        // 单击/Shift+单击是显式光标/选区变化 → 同步查找锚点。
+        self.sync_find_anchor_from_selection();
         // 单击（plain/shift 均可，触发语义写死）：点处有词 → 钉 Single（聚焦该词）；
         // 点空白/标点（`word_range_at` 空）→ 清钉。每次 mousedown **重算** pin。
         let word = movement::word_range_at(self.buffer.text(), offset);
@@ -222,6 +226,8 @@ impl CodeEditor {
         // A1 ISSUE#2：wrap 下拖选扩选的首选列记忆走段相对目标列（同上）。
         self.selection
             .remember_column(self.preferred_goal_for_offset(window, offset) as usize);
+        // 拖选扩选是显式选区变化 → 同步查找锚点。
+        self.sync_find_anchor_from_selection();
         self.caret.kick();
         self.reveal_caret_vertical();
         // 拖拽扩选过程实时刷新（状态栏选区头跟随鼠标）。

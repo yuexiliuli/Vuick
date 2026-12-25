@@ -26,6 +26,7 @@ mod input;
 mod render;
 
 mod document;
+mod edit_delta;
 mod editing;
 mod interaction;
 mod layout;
@@ -38,7 +39,7 @@ mod rows;
 #[allow(dead_code)]
 mod find_goto;
 
-pub(crate) use find_goto::{FindBtn, FindTipState, FindToggle};
+pub(crate) use find_goto::{FIND_TIP_GAP_PX, FindBtn, FindTipState, FindToggle};
 // 惰性撤销/重做全文重建（生产 `editing::start_lazy_apply` 调用；探针经 crate 级 re-export
 // 复用同一函数做逐字节恒等判别）。
 pub(crate) use find_goto::{rebuild_redo_rope, rebuild_undo_rope};
@@ -60,6 +61,10 @@ pub(crate) use render::{test_advance_cache_stats, test_reset_advance_cache};
 pub(crate) use editing::bracket_guide_color;
 #[cfg(test)]
 pub(crate) use render::{LONG_LINE_DIRECT_SCAN_BUDGET_BYTES, LONG_LINE_WIDTH_INDEX_MAX_LINE_BYTES};
+#[cfg(test)]
+pub(crate) use find_goto::{find_replace_button_colors, find_toggle_colors};
+#[cfg(test)]
+pub(crate) use render::find_card_layout;
 
 use std::{
     cell::{Cell, RefCell},
@@ -73,6 +78,8 @@ use gpui::{
     Bounds, FocusHandle, HighlightStyle, Hsla, ListState, Pixels, Point, ScrollHandle,
     SharedString, Window, point, px,
 };
+
+use edit_delta::HlDirty;
 
 use crate::editor::buffer::LineKey;
 use crate::editor::fold::{BracketChar, BracketPair, Fold, FoldMap};
@@ -826,7 +833,7 @@ pub struct CodeEditor {
     /// `Highlighter` 做「局部重解析 + 收敛早退」，避免逐键把整窗重跑 syntect。
     /// 整篇替换/打开/整树与惰性替换置 `None`（走整段重解析）；单 edit 的撤销/重做由
     /// 调用方在 `resync_list` 之后重新登记保守增量边界。
-    hl_dirty: Option<(usize, usize, i64)>,
+    hl_dirty: Option<HlDirty>,
     /// 语法高亮「分片补色」进度（延后帧逐帧下刷，见 [`HlFill`]；滚动停稳 settle 后
     /// 复位为默认）。
     hl_fill: HlFill,
@@ -1726,6 +1733,12 @@ impl CodeEditor {
     #[cfg(test)]
     pub(crate) fn test_buffer_version(&self) -> u64 {
         self.buffer.version()
+    }
+
+    /// 测试用：当前待发布高亮脏槽（见 [`Self::hl_dirty`]）。
+    #[cfg(test)]
+    pub(crate) fn test_pending_hl_dirty(&self) -> Option<(usize, usize, i64)> {
+        self.hl_dirty.map(HlDirty::as_tuple)
     }
 
     /// 测试用：当前顶部过扫待补登记（见 [`Self::hl_top_fill_pending`]）。

@@ -300,7 +300,7 @@ impl CodeEditor {
             return;
         }
         if let Some(d) = self.hl_dirty.take() {
-            self.highlighter.set_dirty(Some(d));
+            self.highlighter.set_dirty(Some(d.as_tuple()));
         }
         let _ = self
             .highlighter
@@ -1261,7 +1261,7 @@ impl CodeEditor {
             // P1-C：编辑被延后/逐帧 fill 时高亮器会保留 dirty 跨帧使用；后续帧
             // `hl_dirty` 已空不得用 `set_dirty(None)` 把它清掉（否则增量丢失回落整窗）。
             if let Some(d) = self.hl_dirty.take() {
-                self.highlighter.set_dirty(Some(d));
+                self.highlighter.set_dirty(Some(d.as_tuple()));
             }
             let buf_version = self.buffer.version();
             let current_fill = (lo_l, hi_l, buf_version);

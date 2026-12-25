@@ -299,11 +299,8 @@ impl CodeEditor {
             "resync_list.desired_zero",
             &format!("row_count={new_n} defer_scans={defer_scans}"),
         );
-        // 整段重挂：滞留的高亮增量登记先作废；局部 undo/redo 由调用方在
-        // `resync_list` 之后重新登记保守增量边界（整树/惰性替换仍走整段重解析）。
-        self.hl_dirty = None;
-        self.hl_top_fill_pending = None;
-        self.hl_top_fill_denied = None;
+        // 高亮增量槽（hl_dirty / hl_top_fill_pending / hl_top_fill_denied）不在此清理：
+        // 所有权归调用方显式置位/清空（整篇替换、undo/redo、whole-tree 各自负责）。
         // 折叠投影总行数跟随文档行数（区间越界由 FoldMap 侧裁剪）。
         self.folds.set_total(new_n);
         // A1 WordWrap 段表同步到「折叠后可视行数」（占位 1 段/行；可见窗真值由
@@ -634,6 +631,105 @@ impl CodeEditor {
             self.scroll_to_px(seg as f32 * lh);
         } else if seg >= cur_top + rows_visible {
             let target = seg.saturating_add(1).saturating_sub(rows_visible);
+            self.scroll_to_px(target as f32 * lh);
+        }
+    }
+
+    /// 逻辑行内全局字节偏移 `off` 所在 wrap 段的**局部段下标**（0 基）。
+    /// 需该行 `WrappedLine` 在 `wrap_cache` 中且实际段数与 `wrap_index` 一致（未收敛/
+    /// 未 shape/折叠隐藏行/Extreme 单行 → `None`，由调用方走保守兜底）。
+    fn wrap_local_seg_of_offset(&self, logical: usize, off: usize) -> Option<usize> {
+        let line_start = self.buffer.line_start(logical);
+        let line_len = self.buffer.line_len(logical);
+        let rel = off.saturating_sub(line_start).min(line_len);
+        let vis = self.folds.visual_row(logical);
+        // 折叠隐藏行不映射段（沿既有「折首 reveal」语义）。
+        if self.folds.logical_row(vis) != logical {
+            return None;
+        }
+        let count = self.wrap_index.segment_count(vis).max(1);
+        let key = (self.buffer.line_key(logical), self.wrap_width_px.to_bits());
+        let wl = self.wrap_cache.get(key)?;
+        let ranges = crate::editor::wrap::wrap_segment_ranges(&wl);
+        if ranges.len() != count {
+            return None; // 段表与布局不一致（未收敛）→ 不据其下结论
+        }
+        // rel ∈ [r.start, r.end) 所在段（半开区间：恰在段界起始字节归下一段，与渲染切片
+        // 同源）；行尾/空段兜底取末段。
+        Some(
+            ranges
+                .iter()
+                .position(|r| rel >= r.start && rel < r.end)
+                .unwrap_or(ranges.len().saturating_sub(1)),
+        )
+    }
+
+    /// 查找匹配范围仅在**不在当前可见行带**时纵向滚动使其可见：
+    /// 用当前 folds/wrap 按匹配**实际起止字节偏移**映射到所在段，视口内 no-op
+    /// （不滚顶部、不动横向）；视口外向上贴顶/向下居中（夹到量程）。横向居中后置。
+    /// 无布局/未收敛时保守兜底：绝不向上滚走可见目标；仅当整行明确在视口下方才向下滚
+    /// 到行首段。
+    pub(super) fn reveal_find_range_if_outside(&mut self, range: std::ops::Range<usize>) {
+        let (lo, hi) = if range.start <= range.end {
+            (range.start, range.end)
+        } else {
+            (range.end, range.start)
+        };
+        let len = self.buffer.len();
+        let lo = lo.min(len);
+        let hi = hi.min(len);
+        let start_line = self.buffer.line_of_offset(lo);
+        // 末字节定位（半开尾 hi；空范围退 lo）：避免 hi 恰在下一行行首时把末行算到下一行。
+        let end_off = if hi > lo { hi - 1 } else { hi };
+        let end_line = self.buffer.line_of_offset(end_off);
+        let start_vis = self.folds.visual_row(start_line);
+        let end_vis = self.folds.visual_row(end_line);
+        let mut layout_known = true;
+        let (start_seg, end_seg) = if self.wrap {
+            let base_s = self.wrap_index.segment_of_visual(start_vis);
+            let start_seg = match self.wrap_local_seg_of_offset(start_line, lo) {
+                Some(i) => base_s + i,
+                None => {
+                    layout_known = false;
+                    base_s
+                }
+            };
+            let base_e = self.wrap_index.segment_of_visual(end_vis);
+            let total_e = self.wrap_index.segment_count(end_vis).max(1);
+            let end_seg = match self.wrap_local_seg_of_offset(end_line, end_off) {
+                Some(i) => base_e + i,
+                None => {
+                    layout_known = false;
+                    base_e + total_e.saturating_sub(1)
+                }
+            };
+            (start_seg, end_seg.max(start_seg))
+        } else {
+            (start_vis, end_vis)
+        };
+        let lh = self.line_height.as_f32().max(1.);
+        let view = self.list_state.viewport_bounds().size.height.as_f32();
+        let scrollbar = ui::scrollbar::scrollbar_width().as_f32();
+        let rows_visible = ((view - scrollbar) / lh).floor().max(1.) as usize;
+        let cur_top = (self.scroll_top_px() / lh).floor() as usize;
+        if layout_known {
+            if start_seg >= cur_top && end_seg < cur_top + rows_visible {
+                return; // 已在可见行带内：完全 no-op（顶部/横向都不动）
+            }
+            let target = if start_seg < cur_top {
+                start_seg
+            } else {
+                // 起点已在视口内（仅末端超出）时不向上滚（max(cur_top)），避免目标滚走。
+                start_seg.saturating_sub(rows_visible / 2).max(cur_top)
+            };
+            self.scroll_to_px(target as f32 * lh);
+            return;
+        }
+        // 保守兜底（段映射未知）：行首段已在视口上方/内 → 不滚动（宁可少滚，绝不把
+        // 可能可见的目标向上滚走）；仅当整行首段明确在视口下方才向下滚到行首段。
+        let line_top_seg = self.wrap_index.segment_of_visual(start_vis);
+        if line_top_seg >= cur_top + rows_visible {
+            let target = line_top_seg.saturating_sub(rows_visible / 2);
             self.scroll_to_px(target as f32 * lh);
         }
     }

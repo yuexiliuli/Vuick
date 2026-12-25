@@ -23,7 +23,8 @@ use crate::editor::markdown::MarkdownDecor;
 use crate::editor::rope_ext::RopeExt;
 use crate::editor::undo::{EditIntent, UndoManager};
 use crate::editor::{Buffer, Selection};
-use super::find_goto::AsyncReplacePayload;
+use super::edit_delta::{EditDelta, EditEffects, EditOrigin, WrapPolicy};
+use super::find_goto::{AsyncReplacePayload, map_replace_selection};
 
 /// 字节是否为折叠候选/括号配对的扫描触发字符（括号字符：行内含它们才登记后台重扫）。
 pub(super) fn is_bracket_byte(b: u8) -> bool {
@@ -494,6 +495,8 @@ impl CodeEditor {
         self.selection = Selection::collapsed(0);
         // 整篇替换 = 文档被换掉：查找匹配表全部失效，关条清高亮（保留 last_query 不重置）。
         self.find.close_bar();
+        // 同步当前文档身份：换文档后 version 归零，缓存/新鲜度校验按 doc_id 拒绝旧文档结果。
+        self.find.doc_id = self.buffer.id();
         // 整篇替换 = 文档被换掉：find 大档「无 ſ/K」memo 已随 Buffer 迁入内容实体，换文档
         // 即新 Buffer（新 id）或 replace_text_keep_id（版本推进）→ memo 自动失效，无需手动复位。
         // 任何进行中的鼠标拖选都失去意义，一并取消。
@@ -560,7 +563,8 @@ impl CodeEditor {
 
     /// 批量增量替换（切回「预览编辑测试」整篇写回用）：按**从后往前**应用一组互不
     /// 重叠、已整行对齐的 `(字节区间, 文本)`，把文档改写为目标内容。每处走
-    /// [`Self::apply_edit_synced`] 的 O(log n) Rope 编辑 + 窗口化高亮增量登记，**不整篇
+    /// [`Self::apply_edit_synced_core`] 的 O(log n) Rope 编辑 + 结构失效，高亮增量槽在
+    /// 批次末尾统一发布一次，**不整篇
     /// 重建**（区别于 `set_text` 的 `reset_document`：保留滚动/折叠/行静态缓存，只在高亮
     /// 器按编辑登记/版本跳变局部重解析）——按 diff 改写大文档只在受影响区间重解析，
     /// 典型小改动落到数百 ms 内（旧整篇 `set_text` 级联重排 debug ~11s）。
@@ -576,26 +580,14 @@ impl CodeEditor {
             .set(self.apply_replaces_calls.get() + 1);
         // 与 `set_text` 同语义：整篇写回 = 原子替换，撤销栈清空（旧内容快照作废）。
         self.undo.clear();
-        let mut min_line_a = usize::MAX;
-        let mut total_rows_delta: i64 = 0;
+        let mut only_delta = None;
         for (range, text) in replaces.iter().rev() {
-            // 编辑前行跨度（后→前应用：较晚偏移 hunk 不位移较早偏移 hunk 的行号）。
-            let line_a = self.buffer.line_of_offset(range.start);
-            let line_b = self.buffer.line_of_offset(range.end);
-            total_rows_delta += text.matches('\n').count() as i64 + 1;
-            total_rows_delta -= line_b.saturating_sub(line_a) as i64 + 1;
-            min_line_a = min_line_a.min(line_a);
-            // 缓冲写入 + 折叠同步 + 高亮增量登记（单 hunk 场景即精确值）。
-            self.apply_edit_synced(range.clone(), text);
+            // 缓冲写入 + 折叠同步 + 结构失效；高亮槽延后到批次末尾统一发布一次。
+            let (_, delta) = self.apply_edit_synced_core(range.clone(), text, false);
+            only_delta = Some(delta);
         }
-        // 多 hunk：`apply_edit_synced` 的单槽登记彼此覆盖 → 归并为粗略一份；高亮器按
-        // 编辑版本跳变（>1）回落有界整段重解析（O(窗口)，正确且与旧实现代价相当）。
-        if replaces.len() > 1 {
-            let tail = min_line_a.saturating_add(total_rows_delta.max(0) as usize);
-            self.hl_dirty = Some((min_line_a, tail, total_rows_delta));
-        }
-        self.hl_top_fill_pending = None;
-        self.hl_top_fill_denied = None;
+        // 高亮槽：单 hunk 发布精确增量；多 hunk 留空走版本跳变回落。
+        self.publish_hl_after_edits(replaces.len(), only_delta);
         // 与 `set_text` 一致：整篇写回后光标行首、无待重放的单笔编辑轨迹。
         self.selection = Selection::collapsed(0);
         self.last_edit = None;
@@ -610,8 +602,8 @@ impl CodeEditor {
     /// 缓冲区。两者从同一「toggle ON 的源码 COW Rope 快照」起步、live 会话期间本缓冲区
     /// 不被改写 → op 字节坐标恒等，按序重放即得最终态。语义对齐 [`Self::set_text`] /
     /// [`Self::apply_replaces`]：清空撤销栈（整篇写回 = 原子替换）、光标收行首、无编辑事件；
-    /// 每处走 [`Self::apply_edit_synced`] 的 O(log n) Rope 编辑 + 窗口化高亮增量登记，
-    /// **不整篇重建**（区别于 `set_text` 的 reset_document 级联）。
+    /// 每处走 [`Self::apply_edit_synced_core`] 的 O(log n) Rope 编辑 + 结构失效，高亮增量槽
+    /// 在批次末尾统一发布一次，**不整篇重建**（区别于 `set_text` 的 reset_document 级联）。
     ///
     /// **护栏**（护栏成本必须 O(编辑量)+O(1)，绝不做全篇 O(n) 比对——那会把 6.4MB 大文档
     /// 的「1 字符切回」顶到几十 ms）：先在临时 COW Rope 上按序干跑一次，逐 op 校验越界 /
@@ -645,9 +637,12 @@ impl CodeEditor {
         }
         // —— 自检通过：落盘（与 apply_replaces 同语义的原子整篇写回）——
         self.undo.clear();
+        let mut only_delta = None;
         for (range, text) in ops {
-            self.apply_edit_synced(range.clone(), text.as_ref());
+            let (_, delta) = self.apply_edit_synced_core(range.clone(), text.as_ref(), false);
+            only_delta = Some(delta);
         }
+        self.publish_hl_after_edits(ops.len(), only_delta);
         self.selection = Selection::collapsed(0);
         self.last_edit = None;
         self.marked_range = None;
@@ -779,7 +774,8 @@ impl CodeEditor {
     /// 宿主导入/模式切换写回后恢复源码视口与选区（不置脏、不产生撤销、不发事件）：
     /// `top_line=None` 时按恢复后的光标所在行定位视口顶；偏移先夹到缓冲边界、再向下
     /// 取整到字符边界（避免多字节字符中部非法选区）；`anchor/head` 为同源字节偏移
-    /// （折叠光标时相等）。
+    /// （折叠光标时相等）。**不更新查找锚点**（恢复视图/选区非用户显式光标操作，保持
+    /// 现有 find 起点语义；显式选区收口见 [`Self::set_selection_range`]）。
     pub fn restore_view_and_selection(
         &mut self,
         top_line: Option<usize>,
@@ -802,12 +798,18 @@ impl CodeEditor {
     }
 
     /// 选中字节区间（搜索跳转高亮/程序化选区）：滚动到可见并通知。
+    /// 统一显式选区收口：同步查找锚点到 `selection.head()`（非 find 自身选中——find 静默
+    /// 选中走 `find_select_match_silent`/`restore_replace_selection_silent` 直接写 selection，
+    /// 不经本入口；仅在查找打开/可见时写入，见 [`Self::sync_find_anchor_from_selection`]）。
     pub fn set_selection_range(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
         let s = self.buffer.clip(range.start);
         let e = self.buffer.clip(range.end);
         self.selection = Selection::from_range(s, e);
         self.undo.set_cooperative(false);
         self.caret.kick();
+        // 程序化显式选区变化统一收口 → 同步查找锚点（侧栏搜索 set_caret_to +
+        // set_selection_range 的最终锚 = 本选区 head，即匹配尾）。
+        self.sync_find_anchor_from_selection();
         self.reveal_caret();
         // 程序化定位（搜索跳转/侧边栏目录）也发光标变化事件，状态栏跟随。
         cx.emit(EditorEvent::SelectionChanged);
@@ -948,6 +950,8 @@ impl CodeEditor {
     /// 光标移动到字节偏移（折叠选区）。
     pub fn set_caret_to(&mut self, offset: usize) {
         self.selection.place(self.buffer.clip(offset));
+        // 程序化显式光标跳转（侧栏搜索/目录/测试）→ 同步查找锚点（find 自身不调用本入口）。
+        self.sync_find_anchor_from_selection();
         self.undo.set_cooperative(false);
     }
 
@@ -959,6 +963,77 @@ impl CodeEditor {
         self.undo.can_redo()
     }
 
+    /// 编辑 mutation 前快照（行数 + 折叠后可视行数），供 [`Self::commit_edit_delta`] 判断
+    /// 行结构/可视行数是否变化。
+    pub(super) fn capture_edit_origin(&self) -> EditOrigin {
+        EditOrigin {
+            prev_rows: self.row_count,
+            visual_before: self.folds.visual_line_count(),
+        }
+    }
+
+    /// 统一编辑提交：按固定顺序更新行数/长行高亮/折叠/高亮增量/换行段表。
+    /// 调用方须已完成 buffer mutation，并在 mutation 前用 [`Self::capture_edit_origin`]
+    /// 取好 `origin`。`publish_hl=false` 时不改高亮增量槽（供批量路径归并后自行发布）。
+    pub(super) fn commit_edit_delta(
+        &mut self,
+        origin: EditOrigin,
+        delta: EditDelta,
+        effects: EditEffects,
+    ) {
+        self.row_count = self.buffer.line_count().max(1);
+        // 编辑推进版本：背景 Long 行结果与在途任务立即作废（跨行上下文可能变化）。
+        self.invalidate_long_hl();
+        // 折叠同步：编辑进折叠体 → 自动展开；折叠后整体平移；锚被删 → 丢弃。
+        self.folds.sync_edit_lines(
+            delta.first_old,
+            delta.last_old,
+            delta.insert_lines(),
+            self.row_count,
+        );
+        // 编辑推进版本：顶部过扫待补/no-retry 登记属于旧版本，立即作废。
+        self.hl_top_fill_pending = None;
+        self.hl_top_fill_denied = None;
+        // 高亮增量登记：编辑前最小受影响行 + 编辑后首个未变尾部行 + 净行增量。
+        // （一次性消费；`Highlighter` 据此从 `first_old - 回看` 局部重解析并收敛早退。）
+        if effects.publish_hl {
+            self.hl_dirty = delta.to_hl_dirty();
+        }
+        // A1 WordWrap（ISSUE#1 失效源）：`row_count` 变化（插/删换行）**或**折叠同步
+        // 改变了可视行数（编辑进折叠体自动展开）→ 段表按可视行动画 index 全部失效。
+        // A1 ISSUE#4：**行内编辑**（不改行结构、上面的重建不触发）也会让已收敛/半收敛
+        // 段表在受影响行处 stale → 收敛前沿回缩到受影响首可视行。
+        // wrap 关闭时段表不被消费 → 归一为 Skip（与各分支内 `self.wrap` 门控等价）。
+        let wrap = if self.wrap {
+            effects.wrap
+        } else {
+            WrapPolicy::Skip
+        };
+        match wrap {
+            WrapPolicy::Normal => {
+                if self.row_count != origin.prev_rows
+                    || self.folds.visual_line_count() != origin.visual_before
+                {
+                    self.wrap_sync_after_rows();
+                }
+                let vis_affected = self.folds.visual_row(delta.first_old);
+                self.wrap_index.rewind_converge(vis_affected);
+            }
+            WrapPolicy::FastIdentity => {
+                if self.row_count != origin.prev_rows
+                    || self.folds.visual_line_count() != origin.visual_before
+                {
+                    self.wrap_index
+                        .set_total(self.folds.visual_line_count().max(1));
+                    self.wrap_index.mark_edit();
+                }
+                let vis_affected = self.folds.visual_row(delta.first_old);
+                self.wrap_index.rewind_converge(vis_affected);
+            }
+            WrapPolicy::Skip => {}
+        }
+    }
+
     /// 就地编辑并同步行数（O(log n) 缓冲编辑）。固定窗口虚拟化下列表条目数与文档
     /// 无关，无需 splice——只更新 `row_count`；后续 `reveal_caret` 会按新光标行
     /// 重新定位窗口。
@@ -967,67 +1042,65 @@ impl CodeEditor {
         range: Range<usize>,
         text: &str,
     ) -> crate::editor::buffer::Edit {
+        self.apply_edit_synced_core(range, text, true).0
+    }
+
+    /// 批量路径末尾统一发布高亮增量槽：单 edit 发布精确增量，多 edit 留空走版本跳变
+    /// 整段重解析回落；0 edit 为 no-op（不覆盖槽）。1/multi edit 批次后清零顶部过扫
+    /// 待补/denied。
+    fn publish_hl_after_edits(&mut self, edits: usize, only_delta: Option<EditDelta>) {
+        if edits == 0 {
+            return;
+        }
+        self.hl_dirty = if edits == 1 {
+            only_delta.and_then(EditDelta::to_hl_dirty)
+        } else {
+            None
+        };
+        self.hl_top_fill_pending = None;
+        self.hl_top_fill_denied = None;
+    }
+
+    /// [`Self::apply_edit_synced`] 的可复用核心：返回 `Edit` 与显式 [`EditDelta`]，
+    /// `publish_hl=false` 时高亮增量槽由批量调用方（B1c）归并后自行发布。
+    pub(super) fn apply_edit_synced_core(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        publish_hl: bool,
+    ) -> (crate::editor::buffer::Edit, EditDelta) {
         // WY_TRACE breakdown：编辑主链「缓冲应用」段（O(log n) Rope 编辑 + 高亮增量登记）。
         let _t_apply = crate::prof::begin();
-        // 先取被替换区间的**编辑前**行跨度（折叠区间同步需要，编辑后行号已变）。
-        let prev_rows = self.row_count;
+        // 先取编辑前快照与被替换区间的**编辑前**行跨度（折叠区间同步需要，编辑后行号已变）。
+        let origin = self.capture_edit_origin();
         let line_a = self.buffer.line_of_offset(range.start);
         let line_b = self.buffer.line_of_offset(range.end);
         let edit = self.buffer.apply_edit(range, text);
-        // 编辑推进版本：背景 Long 行结果与在途任务立即作废（跨行上下文可能变化）。
-        self.invalidate_long_hl();
-        self.row_count = self.buffer.line_count().max(1);
-        // 高亮增量登记：编辑前最小受影响行 + 编辑后首个未变尾部行 + 净行增量。
-        // （一次性消费；`Highlighter` 据此从 `line_a - 回看` 局部重解析并收敛早退。）
         let insert_rows = text.matches('\n').count() + 1;
-        let removed_rows = line_b.saturating_sub(line_a) + 1;
-        self.hl_dirty = Some((
-            line_a,
-            line_a.saturating_add(insert_rows),
-            insert_rows as i64 - removed_rows as i64,
-        ));
-        // 编辑推进版本：顶部过扫待补/no-retry 登记属于旧版本，立即作废。
-        self.hl_top_fill_pending = None;
-        self.hl_top_fill_denied = None;
-        // 折叠同步：编辑进折叠体 → 自动展开；折叠后整体平移；锚被删 → 丢弃。
-        let visual_before = self.folds.visual_line_count();
-        self.folds.sync_edit(line_a, line_b, text, self.row_count);
-        // A1 WordWrap（ISSUE#1 失效源）：`row_count` 变化（插/删换行）**或**折叠同步
-        // 改变了可视行数（编辑进折叠体自动展开）→ 段表按可视行动画 index 全部失效：
-        // 重同步到可视行槽 + 回恒等（安全低估；可见行下帧 `set_segment_count` 自修正）。
-        if self.row_count != prev_rows || self.folds.visual_line_count() != visual_before {
-            self.wrap_sync_after_rows();
-        }
-        // A1 ISSUE#4：**行内编辑**（不改行结构、上面的 wrap_sync_after_rows 不触发）
-        // 也会让已收敛/半收敛段表在受影响行处 stale（`is_converged` 谎报、「长行化后
-        // off-window 该区 total/reach/line_of_seg 全偏」）。把收敛前沿回缩到受影响
-        // 首可视行（min(当前, 受影响行)），后台摊平自该行重算——wrap_cache 按
-        // buffer.version 门控：编辑推进版本后该行 re-shape 即给新段数（`rewind_converge`
-        // 与上面的整表重建幂等；行内编辑 + 折叠展开两路径都覆盖）。
-        if self.wrap {
-            let vis_affected = self.folds.visual_row(line_a);
-            self.wrap_index.rewind_converge(vis_affected);
-        }
+        let delta = EditDelta::new(line_a, line_b, insert_rows);
+        self.commit_edit_delta(
+            origin,
+            delta,
+            EditEffects {
+                publish_hl,
+                wrap: WrapPolicy::Normal,
+            },
+        );
         // 折叠候选 / 括号配对：**不再同步整篇重扫**（大文档逐键卡顿）。行数变了或
         // 文本含括号字符 → 登记**单个**受影响行段描述，由下一帧 render 挂起一轮
         // 后台**增量**刷新（受影响包络局部重扫 + 尾部行号平移，见 `fold.rs`）。
-        let has_bracket = text
-            .bytes()
-            .any(|b| matches!(b, b'{' | b'}' | b'(' | b')' | b'[' | b']'))
-            || edit
-                .old_text
-                .bytes()
-                .any(|b| matches!(b, b'{' | b'}' | b'(' | b')' | b'[' | b']'));
-        if self.row_count != prev_rows || has_bracket {
+        let has_bracket =
+            text.bytes().any(is_bracket_byte) || edit.old_text.bytes().any(is_bracket_byte);
+        if self.row_count != origin.prev_rows || has_bracket {
             // min_stop = 新坐标下首个未受影响行（替换文本占 `insert_rows` 行）。
             self.mark_scan_dirty_incremental(
-                line_a,
-                line_a.saturating_add(insert_rows),
-                insert_rows as i64 - removed_rows as i64,
+                delta.first_old,
+                delta.tail_new(),
+                delta.line_delta(),
             );
         }
         crate::prof::end("ed.apply_sync", _t_apply);
-        edit
+        (edit, delta)
     }
 
     /// 大档「find 全部替换」后台化路径的**主线程核心交换**：把后台建好的新全文 Rope
@@ -1039,8 +1112,8 @@ impl CodeEditor {
     /// （[`Self::finish_replace_all_background`]）负责撤销事务/选区/查找失效/通知尾部。
     fn apply_replace_all_swap(&mut self, payload: AsyncReplacePayload) -> crate::editor::buffer::Edit {
         let dbg = std::env::var_os("RPX_DEBUG").map(|_| std::time::Instant::now());
-        let prev_rows = self.row_count;
-        // 编辑前受影响行跨度（buffer 尚未交换，偏移仍锚旧文，供折叠同步/高亮增量登记）。
+        // 编辑前快照 + 受影响行跨度（buffer 尚未交换，偏移仍锚旧文，供折叠同步/高亮增量登记）。
+        let origin = self.capture_edit_origin();
         let line_a = self.buffer.line_of_offset(payload.start);
         let line_b = self.buffer.line_of_offset(payload.start + payload.old_span.len());
         if let Some(t) = dbg {
@@ -1048,41 +1121,27 @@ impl CodeEditor {
         }
         // 整树交换 + 版本推进 + 行宽统计抽样占位（O(1)，无全行扫）。
         let edit = self.buffer.replace_text_full(payload.new_text, payload.start);
-        self.invalidate_long_hl();
         if let Some(t) = dbg {
             eprintln!("[RPX] replace_text_full {:?}ms", t.elapsed().as_secs_f64() * 1000.0);
         }
-        self.row_count = self.buffer.line_count().max(1);
-        // 高亮增量登记（同 apply_edit_synced）：受影响行段 [line_a, line_a+insert_rows)。
         // 行数/括号触发已由后台在构建 payload 时算好（主线程免 O(新文) 全扫）。
-        let insert_rows = payload.insert_rows;
-        let removed_rows = line_b.saturating_sub(line_a) + 1;
-        let delta = insert_rows as i64 - removed_rows as i64;
-        self.hl_dirty = Some((line_a, line_a.saturating_add(insert_rows), delta));
-        self.hl_top_fill_pending = None;
-        self.hl_top_fill_denied = None;
-        // 折叠同步（换行数已后台预知，走 `sync_edit_lines`：免 `sync_edit` 内部再扫新文）。
-        let visual_before = self.folds.visual_line_count();
-        self.folds.sync_edit_lines(line_a, line_b, insert_rows.saturating_sub(1), self.row_count);
-        // A1 WordWrap：行数/可视行数变化 → 段表回恒等占位（set_total + mark_edit，
-        // O(N) 轻量）；行内容变化 → 收敛前沿回缩。**不做** `wrap_sync_after_rows` 的
-        // `rebuild_estimate`（O(可视行 × line_text 预算)）——大档 replace-all 后把它
-        // 带上会重新引入 240k 行主线程重活；恒等占位由下一帧 build_rows/后台摊平修正。
-        if self.wrap
-            && (self.row_count != prev_rows || self.folds.visual_line_count() != visual_before)
-        {
-            self.wrap_index
-                .set_total(self.folds.visual_line_count().max(1));
-            self.wrap_index.mark_edit();
-        }
-        if self.wrap {
-            let vis_affected = self.folds.visual_row(line_a);
-            self.wrap_index.rewind_converge(vis_affected);
-        }
+        let delta = EditDelta::new(line_a, line_b, payload.insert_rows);
+        self.commit_edit_delta(
+            origin,
+            delta,
+            EditEffects {
+                publish_hl: true,
+                wrap: WrapPolicy::FastIdentity,
+            },
+        );
         // 折叠候选 / 括号配对：行数变了或含括号字符 → 增量扫描登记（下一帧后台刷新）。
         // `has_bracket` 后台预判（见 `build_replace_all_payload`），主线程免新文扫描。
-        if self.row_count != prev_rows || payload.has_bracket {
-            self.mark_scan_dirty_incremental(line_a, line_a.saturating_add(insert_rows), delta);
+        if self.row_count != origin.prev_rows || payload.has_bracket {
+            self.mark_scan_dirty_incremental(
+                delta.first_old,
+                delta.tail_new(),
+                delta.line_delta(),
+            );
         }
         // 整树交换 = 新内容 → 行宽统计回抽样占位，允许新一轮后台补全（镜像整篇替换）。
         self.stats_completion_attempted = false;
@@ -1105,9 +1164,15 @@ impl CodeEditor {
         let _dbg = std::env::var_os("RPX_DEBUG").map(|_| std::time::Instant::now());
         #[cfg(test)]
         let _t_commit = std::time::Instant::now();
+        // commit 时（swap 前）捕获选区 + 视口内容锚：后台运行期间用户可能已移动选区/滚动，
+        // 必须映射「此刻」的状态，不能沿用派发时快照。视口锚记逻辑行/段/偏移而非旧 px
+        // （swap 后 FastIdentity 段表重置为 1 段/行，旧 px 会指向另一逻辑行）。
+        let before_sel = self.selection;
+        let top_anchor = self.capture_replace_top_anchor();
+        let saved_hscroll = self.hscroll_cols;
         // 撤销事务（单撤销单元，同 insert_edit(Atomic)）：before 选区 = 当前选区。
         self.undo
-            .start_tx(EditIntent::Atomic, (self.selection.anchor, self.selection.head));
+            .start_tx(EditIntent::Atomic, (before_sel.anchor, before_sel.head));
         if let Some(t) = _dbg {
             eprintln!("[RPX] start_tx {:.2}ms", t.elapsed().as_secs_f64() * 1000.0);
         }
@@ -1126,10 +1191,16 @@ impl CodeEditor {
         let lazy_matches = payload.matches.clone();
         let lazy_orig = payload.orig.clone();
         let lazy_repl = payload.repl.clone();
+        // 把 commit 时选区经旧匹配区间映射到替换后偏移（方向保持）。
+        let (mapped_anchor, mapped_head) =
+            map_replace_selection(&lazy_matches, lazy_repl.len(), before_sel);
         let edit = self.apply_replace_all_swap(payload);
         if let Some(t) = _dbg {
             eprintln!("[RPX] swap+derived {:.2}ms", t.elapsed().as_secs_f64() * 1000.0);
         }
+        // swap 内已完成 fold/wrap 同步（含 FastIdentity 段表重置）→ 先按新表恢复视口
+        // 内容锚（旧 px 坐标系已失效）。lazy 三件套尚未移交 undo，可零克隆复用。
+        self.restore_replace_top_anchor(top_anchor, &lazy_matches, lazy_repl.len());
         // Edit 已瘦身：插入区/被替换区终点与本事务尾段几何改由替换区间元数据推导。
         let head = replace_meta.start + replace_meta.new_len;
         let old_end = replace_meta.start + replace_meta.old_len;
@@ -1139,8 +1210,9 @@ impl CodeEditor {
         // `editing.rs::start_lazy_apply` 的逆/正向重建义务）。
         self.undo.attach_replace_lazy(lazy_matches, lazy_orig, lazy_repl);
         self.undo.attach_replace_meta(replace_meta);
-        // 整批替换 = 原子动作：光标落新文本末尾（镜像 insert_edit(Atomic)）。
-        self.selection.place(head);
+        // 静默恢复映射后的选区（方向保持、不滚动、不 reveal_caret）；视口已在 swap 后
+        // 按新 fold/wrap 表恢复内容锚。
+        self.restore_replace_selection_silent(mapped_anchor, mapped_head);
         self.undo.set_cooperative(false);
         // 内存修复（3×→2×，2026-12-06）：本替换事务**立即**入 undo 栈并触发字节逐出。
         // 不显式 commit 时事务滞留 pending，靠下一次 start_tx 才 commit_pending 入栈；
@@ -1148,13 +1220,12 @@ impl CodeEditor {
         // 不触发 → 第 1 条事务（持原档+中间档）在 R2 完成↔下一次提交之间常驻栈上、pending
         // 再持 R2 事务（中间+新）→ 原+中间+新 **3 棵**全文并存（用户实测 190→340→487MB）。
         // 显式 commit 后：本次 finish 即入栈 + 逐出最旧一条，栈恒 1 条大事务、内存停 2×。
-        // after = 当前选区（head 已 place 到新文本末尾；与 commit_pending(None) 经
-        // replace_meta 推导 (start+new_len, start+new_len) 逐字节一致）；commit 后
-        // pending 腾空，undo()/redo() 照常 pop/push，撤销语义不变。
+        // after = 映射后选区；commit 后 pending 腾空，undo()/redo() 照常 pop/push，
+        // 撤销恢复 before、重做恢复映射后选区（语义不变）。
         self.undo
             .commit((self.selection.anchor, self.selection.head));
         self.caret.kick();
-        self.reveal_caret();
+        self.set_hscroll(saved_hscroll);
         if let Some(t) = _dbg {
             eprintln!("[RPX] post-edit {:?}", t.elapsed().as_secs_f64() * 1000.0);
         }

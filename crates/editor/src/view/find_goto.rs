@@ -2,14 +2,102 @@
 //! 防抖、匹配/导航、按钮悬停提示状态（`FindBtn` / `FindTipState`）与测试探针。
 //! 状态机本体在 `crate::editor::find` / `crate::editor::goto`，本层只做接线。
 
-use std::{ops::Range, time::Duration};
+use std::{cell::Cell, ops::Range, rc::Rc, time::Duration};
 
-use gpui::{AppContext, Context, HighlightStyle, Window};
+use gpui::{AppContext, Bounds, Context, HighlightStyle, Pixels, Window};
 
+use crate::editor::find::{
+    FindLandIntent, find_current_for_selection, map_offset_through_replacements, move_after,
+    prev_before, seed_query_from_selection,
+};
 use crate::editor::undo::EditIntent;
 
-use super::CodeEditor;
 use super::document::is_bracket_byte;
+use super::{CodeEditor, EditorEvent};
+
+/// 把替换前的选区两端经「旧匹配区间 + 替换串字节长」映射到替换后新文坐标
+/// （方向保持：anchor/head 分别映射；复用 F1a [`map_offset_through_replacements`]）。
+/// 只取 `start < max(anchor, head)` 的匹配即可：`offset <= range.start` 时映射与
+/// 前缀增量恒等，`take_while` 避免大档全量分配替换元组表（matches 升序且非重叠）。
+pub(super) fn map_replace_selection(
+    matches: &[Range<usize>],
+    repl_len: usize,
+    selection: crate::editor::Selection,
+) -> (usize, usize) {
+    let bound = selection.anchor.max(selection.head);
+    let replacements: Vec<(Range<usize>, usize)> = matches
+        .iter()
+        .take_while(|m| m.start < bound)
+        .map(|m| (m.clone(), repl_len))
+        .collect();
+    (
+        map_offset_through_replacements(&replacements, selection.anchor),
+        map_offset_through_replacements(&replacements, selection.head),
+    )
+}
+
+/// 均匀替换（全部命中都替换为 `repl_len` 字节）下把旧坐标偏移映射到新文坐标：
+/// 与 [`map_offset_through_replacements`] 逐位等价，但零分配且只扫到偏移所在匹配为止
+/// （大档 240k 命中的提交路径不在主线程分配替换元组表）。
+fn map_offset_through_uniform_replacements(
+    matches: &[Range<usize>],
+    repl_len: usize,
+    offset: usize,
+) -> usize {
+    let mut delta: isize = 0;
+    for m in matches {
+        if offset < m.start {
+            break;
+        }
+        if offset < m.end {
+            let rel = (offset - m.start).min(repl_len);
+            return (m.start as isize + delta) as usize + rel;
+        }
+        delta += repl_len as isize - m.len() as isize;
+    }
+    (offset as isize + delta) as usize
+}
+
+/// 替换前捕获的视口顶**内容锚**：逻辑行行首字节偏移 + 行内段序号 + 段内像素偏移。
+/// 替换（尤其 wrap/折叠/行数变化）会让旧像素坐标指向另一逻辑行，故不用旧 px，而在
+/// fold/wrap 同步完成后按「经 replacement 映射的新字节偏移 → 新逻辑行」经 B1 的
+/// [`CodeEditor::anchor_top_logical_after_fold`] 按新表恢复（大档 FastIdentity 段表
+/// 重置为 1 段/行后亦正确）。
+pub(super) struct ReplaceTopAnchor {
+    top_offset: usize,
+    seg_i: usize,
+    off_px: f32,
+}
+
+impl CodeEditor {
+    /// 替换前捕获视口顶内容锚（替换前 fold/wrap 表下的顶逻辑行行首 + 段锚）。
+    pub(super) fn capture_replace_top_anchor(&self) -> ReplaceTopAnchor {
+        let (top_logical, seg_i, off_px) = self.capture_top_logical();
+        let line = top_logical.min(self.row_count.saturating_sub(1));
+        ReplaceTopAnchor {
+            top_offset: self.buffer.line_start(line),
+            seg_i,
+            off_px,
+        }
+    }
+
+    /// 替换后按新 fold/wrap 表恢复视口顶内容锚：顶行行首偏移经本次替换（旧匹配区间 +
+    /// 替换串长度）映射到新文坐标 → 新逻辑行 → 经 B1 锚点 helper 换算新视觉/段坐标。
+    /// 顶行落在被替换区间内时映射夹到替换起点（合理夹取）；改行数/展开折叠后仍锚同一
+    /// 内容行，而非旧 px 指向另一行。
+    pub(super) fn restore_replace_top_anchor(
+        &mut self,
+        anchor: ReplaceTopAnchor,
+        matches: &[Range<usize>],
+        repl_len: usize,
+    ) {
+        let new_offset =
+            map_offset_through_uniform_replacements(matches, repl_len, anchor.top_offset);
+        let new_line = self.buffer.line_of_offset(new_offset.min(self.buffer.len()));
+        let top_logical = new_line.min(self.row_count.saturating_sub(1));
+        self.anchor_top_logical_after_fold(top_logical, anchor.seg_i, anchor.off_px);
+    }
+}
 
 /// 把 rope 的一段切片文本 push 进目标 String（单 chunk 借用零拷贝；跨 chunk 拼接兜底）。
 /// 供 [`CodeEditor::build_replace_all_payload`] 后台装配替换产物用（可能在诊断期调用，
@@ -203,12 +291,13 @@ pub(crate) enum FindBtn {
 }
 
 impl FindBtn {
-    /// 按钮内嵌字形（基础 unicode，非 emoji/COLR；主题色下可辨）。
-    pub(crate) fn glyph(&self) -> &'static str {
+    /// 按钮图标（复用 `ui::icon` 线性图标：上一项 = ChevronUp、下一项 = ChevronDown、
+    /// 关闭 = WindowClose；单色 currentColor 由调用方传 `text_color` 上色）。
+    pub(crate) fn icon_name(&self) -> ui::icon::IconName {
         match self {
-            FindBtn::Prev => "↑",
-            FindBtn::Next => "↓",
-            FindBtn::Close => "×",
+            FindBtn::Prev => ui::icon::IconName::ChevronUp,
+            FindBtn::Next => ui::icon::IconName::ChevronDown,
+            FindBtn::Close => ui::icon::IconName::WindowClose,
         }
     }
 
@@ -253,12 +342,21 @@ impl FindToggle {
         }
     }
 
-    /// 开关标签文字。
+    /// 开关标签文字（VSCode 风格：`Aa` 大小写 / `ab` 整词 / `.*` 正则）。
     pub(crate) fn label(&self) -> &'static str {
         match self {
-            FindToggle::Regex => "正则",
+            FindToggle::Regex => ".*",
             FindToggle::Case => "Aa",
             FindToggle::WholeWord => "ab",
+        }
+    }
+
+    /// 悬停提示文案（中文小浮层；风格对齐 `FindBtn::tip_label`）。
+    pub(crate) fn tip_label(&self) -> &'static str {
+        match self {
+            FindToggle::Case => "区分大小写",
+            FindToggle::WholeWord => "全字匹配",
+            FindToggle::Regex => "使用正则表达式",
         }
     }
 
@@ -272,21 +370,188 @@ impl FindToggle {
     }
 }
 
-/// find 卡片按钮悬停提示状态（本地小浮层，无全局浮层机制）：当前悬停按钮 +
-/// 是否已过延迟显示期。延迟排单走 `cx.spawn` + 后台 timer（到点仍悬停该钮才 shown），
-/// 无需跨帧持久计时器（离开即清、关闭即复位）。
-#[derive(Debug, Default)]
+/// 开关 chip 状态色（纯函数，供渲染与单测复用）：`active` = accent 强调（18% 底 +
+/// 60% 边 + 前景）；inactive 常态透明底，hover = selected_bg，pressed = pressed_bg。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FindToggleColors {
+    pub bg: gpui::Hsla,
+    pub border: gpui::Hsla,
+    pub fg: gpui::Hsla,
+}
+
+/// 开关 chip 视觉状态纯函数（亮/暗主题均取 `ui::theme` 语义色，不写死颜色）。
+pub(crate) fn find_toggle_colors(
+    active: bool,
+    hovered: bool,
+    pressed: bool,
+    colors: &ui::theme::ColorScheme,
+) -> FindToggleColors {
+    let accent: gpui::Hsla = colors.accent.into();
+    let fg: gpui::Hsla = colors.fg.into();
+    let fg_muted: gpui::Hsla = colors.fg_muted.into();
+    let border: gpui::Hsla = colors.border.into();
+    let selected_bg: gpui::Hsla = colors.selected_bg.into();
+    let pressed_bg: gpui::Hsla = colors.pressed_bg.into();
+    if active {
+        let bg = if pressed {
+            accent.opacity(0.28)
+        } else if hovered {
+            accent.opacity(0.24)
+        } else {
+            accent.opacity(0.18)
+        };
+        FindToggleColors {
+            bg,
+            border: accent.opacity(0.60),
+            fg,
+        }
+    } else if pressed {
+        FindToggleColors {
+            bg: pressed_bg,
+            border,
+            fg,
+        }
+    } else if hovered {
+        FindToggleColors {
+            bg: selected_bg,
+            border,
+            fg,
+        }
+    } else {
+        FindToggleColors {
+            bg: gpui::transparent_black(),
+            border: gpui::transparent_black(),
+            fg: fg_muted,
+        }
+    }
+}
+
+/// 替换/全部替换文本按钮状态色（纯函数）：可用 = 常态 selected_bg / hover accent 18%
+/// / pressed accent 28% + 前景；禁用 = 透明底 + `fg_disabled` 置灰。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FindReplaceButtonColors {
+    pub bg: gpui::Hsla,
+    pub fg: gpui::Hsla,
+}
+
+/// 替换按钮视觉状态纯函数（hover/pressed/disabled 三态齐；亮暗主题走语义色）。
+pub(crate) fn find_replace_button_colors(
+    enabled: bool,
+    hovered: bool,
+    pressed: bool,
+    colors: &ui::theme::ColorScheme,
+) -> FindReplaceButtonColors {
+    let fg: gpui::Hsla = colors.fg.into();
+    if !enabled {
+        return FindReplaceButtonColors {
+            bg: gpui::transparent_black(),
+            fg: colors.fg_disabled.into(),
+        };
+    }
+    let accent: gpui::Hsla = colors.accent.into();
+    let bg = if pressed {
+        accent.opacity(0.28)
+    } else if hovered {
+        accent.opacity(0.18)
+    } else {
+        colors.selected_bg.into()
+    };
+    FindReplaceButtonColors { bg, fg }
+}
+
+/// find 卡片悬停提示目标：图标按钮（`FindBtn`）与内嵌开关 chip（`FindToggle`）
+/// 共用同一套延迟/显隐状态与 `find-tip` 浮层。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum FindTipTarget {
+    Btn(FindBtn),
+    Toggle(FindToggle),
+}
+
+impl FindTipTarget {
+    /// 悬停提示文案（中文小浮层）。
+    pub(crate) fn tip_label(&self) -> &'static str {
+        match self {
+            FindTipTarget::Btn(btn) => btn.tip_label(),
+            FindTipTarget::Toggle(toggle) => toggle.tip_label(),
+        }
+    }
+
+    /// 稳定槽位下标（0..6）：`FindTipState::targets` 的 bounds cell 按此索引。
+    pub(crate) fn index(&self) -> usize {
+        match self {
+            FindTipTarget::Btn(FindBtn::Prev) => 0,
+            FindTipTarget::Btn(FindBtn::Next) => 1,
+            FindTipTarget::Btn(FindBtn::Close) => 2,
+            FindTipTarget::Toggle(FindToggle::Case) => 3,
+            FindTipTarget::Toggle(FindToggle::WholeWord) => 4,
+            FindTipTarget::Toggle(FindToggle::Regex) => 5,
+        }
+    }
+}
+
+/// find 卡片全部悬停提示目标数（3 图标钮 + 3 开关 chip）。
+pub(crate) const FIND_TIP_TARGET_COUNT: usize = 6;
+
+/// find 悬停提示浮层与按钮盒上缘的竖直间距（px）：对齐音乐播放器
+/// `crates/music/src/view/mod.rs` 的 `TOOLTIP_GAP_PX = 10.0`——浮层底边中点锚在
+/// 按钮盒上方该距离处（`Anchor::BottomCenter`）。
+pub(crate) const FIND_TIP_GAP_PX: f32 = 10.0;
+
+/// find 卡片悬停提示状态（本地小浮层，无全局浮层机制）：当前悬停目标 +
+/// 是否已过延迟显示期。延迟排单走 `cx.spawn` + 后台 timer（到点仍悬停该目标才 shown），
+/// 无需跨帧持久计时器（离开即清、关闭即复位；换目标由目标相等自检防旧 timer 串台）。
+/// 各目标按钮自身窗口坐标盒由 prepaint canvas 写入 `targets`（同音乐 `theme::bounds_canvas`）。
+#[derive(Debug)]
 pub(crate) struct FindTipState {
-    /// 当前悬停的按钮（None = 未悬停）。
-    pub(crate) hover: Option<FindBtn>,
-    /// 是否已显示提示（延迟 [`FIND_TIP_DELAY_MS`] 到期且仍悬停该钮）。
+    /// 当前悬停的目标（None = 未悬停）。
+    pub(crate) hover: Option<FindTipTarget>,
+    /// 是否已显示提示（延迟 [`FIND_TIP_DELAY_MS`] 到期且仍悬停该目标）。
     pub(crate) shown: bool,
+    /// 各提示目标的按钮窗口坐标盒（下标 = [`FindTipTarget::index`]；默认 0 大小）。
+    pub(crate) targets: [Rc<Cell<Bounds<Pixels>>>; FIND_TIP_TARGET_COUNT],
+}
+
+impl Default for FindTipState {
+    fn default() -> Self {
+        Self {
+            hover: None,
+            shown: false,
+            targets: std::array::from_fn(|_| Rc::new(Cell::new(Bounds::default()))),
+        }
+    }
 }
 
 impl FindTipState {
-    /// 当前应显示的提示按钮（hover 且已过延迟）；无则 `None`。
-    pub(crate) fn shown_btn(&self) -> Option<FindBtn> {
+    /// 当前应显示的提示目标（hover 且已过延迟）；无则 `None`。
+    pub(crate) fn shown_target(&self) -> Option<FindTipTarget> {
         if self.shown { self.hover } else { None }
+    }
+
+    /// 指定按钮当前是否悬停（渲染层 hover 视觉派生）。
+    pub(crate) fn hovering_btn(&self, btn: FindBtn) -> bool {
+        self.hover == Some(FindTipTarget::Btn(btn))
+    }
+
+    /// 目标按钮的窗口坐标盒 cell（渲染层挂 `bounds_canvas`、提示浮层读取）。
+    pub(crate) fn target_cell(&self, target: FindTipTarget) -> Rc<Cell<Bounds<Pixels>>> {
+        self.targets[target.index()].clone()
+    }
+
+    /// 图标按钮（Prev/Next/Close）的窗口坐标盒 cell。
+    pub(crate) fn btn_bounds_cell(&self, btn: FindBtn) -> Rc<Cell<Bounds<Pixels>>> {
+        self.target_cell(FindTipTarget::Btn(btn))
+    }
+
+    /// 开关 chip（Aa/ab/.*）的窗口坐标盒 cell。
+    pub(crate) fn toggle_bounds_cell(&self, toggle: FindToggle) -> Rc<Cell<Bounds<Pixels>>> {
+        self.target_cell(FindTipTarget::Toggle(toggle))
+    }
+
+    /// 当前应显示提示目标的按钮盒（宽/高为 0 = 首帧尚未 prepaint，返回 None 跳过浮层）。
+    pub(crate) fn shown_bounds(&self) -> Option<Bounds<Pixels>> {
+        let target = self.shown_target()?;
+        let b = self.targets[target.index()].get();
+        (b.size.width.as_f32() > 0.0 && b.size.height.as_f32() > 0.0).then_some(b)
     }
 }
 
@@ -295,7 +560,21 @@ const FIND_TIP_DELAY_MS: u64 = 400;
 
 impl CodeEditor {
     /// 打开 find 条（Ctrl+F）：输入框自动聚焦 + 自动带上最近一次查询（若有）。
+    /// 首次打开/关闭后重开复位折叠替换行（`replace_revealed=false`）；已打开时保留当前
+    /// 展开态（不重锚/不重扫/不移动）。
     pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find_impl(window, cx, false);
+    }
+
+    /// Ctrl+H：打开/聚焦替换（对齐 VSCode 语义）：非只读强制展开替换行；无选区聚焦
+    /// find，单行选区 seed 查询并聚焦 replace；已打开时在 find/replace 间切换焦点
+    /// （不重锚/不重扫/不滚动，除非 seed 才更新查询重扫）。只读不展开不 seed
+    /// （关闭态只打开折叠 find 并聚焦 find；既有展开旧态不动）。
+    pub fn open_find_replace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_find_impl(window, cx, true);
+    }
+
+    fn open_find_impl(&mut self, window: &mut Window, cx: &mut Context<Self>, force_reveal: bool) {
         // 首次打开懒创建输入框实体 + 订阅「文本变化 → 置脏 + 防抖；Enter/Esc（组件
         // 统一上抛 Submit/Cancel）→ 导航 / 关闭」。
         if self.find_input.is_none() {
@@ -314,7 +593,13 @@ impl CodeEditor {
                 ed.update(cx, |ed, cx| match ev {
                     ui::input::InputEvent::Change => {
                         let q = input_entity.read(cx).value().to_string();
-                        ed.find_query_changed(q, cx);
+                        if ed.find.pending_echo.as_deref() == Some(q.as_str()) {
+                            ed.find.pending_echo = None;
+                            ed.find_query_echoed(q, cx);
+                        } else {
+                            ed.find.pending_echo = None;
+                            ed.find_query_changed(q, cx);
+                        }
                     }
                     ui::input::InputEvent::Submit { shift } => ed.find_step(!shift, cx),
                     ui::input::InputEvent::Cancel => ed.close_find(window, cx),
@@ -348,27 +633,164 @@ impl CodeEditor {
                 }));
             self.find_replace = Some(input);
         }
+        // 焦点判定：在聚焦任何输入框前读当前焦点（find/replace 输入框是否持焦）。
+        let find_focused = self
+            .find_input
+            .as_ref()
+            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+        let replace_focused = self
+            .find_replace
+            .as_ref()
+            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
         let was_open = self.find.open;
-        self.find.open_bar();
-        self.find_tip = FindTipState::default();
-        // 首次打开（或上次 Esc 关闭后再次打开）：把最近一次查询带进输入框回显。
-        if !was_open && let Some(input) = self.find_input.clone() {
-            let q = self.find.query.clone();
-            input.update(cx, |s, scx| s.replace(q, window, scx));
+        if was_open {
+            if !force_reveal {
+                // 已打开时重复 Ctrl+F：只聚焦 find 输入框（不重锚、不重扫、不移动/不滚，
+                // 且保留当前替换行展开态）。
+                self.focus_find_input(window, cx);
+                cx.notify();
+                return;
+            }
+            // 已打开 Ctrl+H。
+            if self.readonly {
+                // 只读：不展开/不 seed、不改变既有展开旧态；聚焦 find。
+                self.focus_find_input(window, cx);
+                cx.notify();
+                return;
+            }
+            self.find.set_replace_revealed(true);
+            if find_focused {
+                // find 输入已聚焦 → 切 replace 输入（不改 query/不扫/不锚）。
+                self.focus_replace_input(window, cx);
+            } else if replace_focused {
+                // replace 输入已聚焦 → 切回 find 输入（展开态保持 true）。
+                self.focus_find_input(window, cx);
+            } else if self.seed_find_from_selection(window, cx) {
+                // 编辑器有单行选区 → seed 查询 + Inspect 重扫落地 + 聚焦 replace。
+                self.focus_replace_input(window, cx);
+            } else {
+                // 无选区/空或多行选区 → 聚焦 find。
+                self.focus_find_input(window, cx);
+            }
+            cx.notify();
+            return;
         }
-        // 替换串同样回显（持久化，同 `find_replace_text`）。
-        if !was_open && let Some(input) = self.find_replace.clone() {
+        // 关闭态打开：捕获查找起点 = 编辑器当前选区活动端（光标）。
+        self.find.set_start_position(self.selection.head());
+        self.find.open_bar();
+        if force_reveal && !self.readonly {
+            self.find.set_replace_revealed(true);
+        }
+        self.find.land_intent = FindLandIntent::Inspect;
+        self.find.pending_land = None;
+        self.find.pending_nav = None;
+        self.find_tip = FindTipState::default();
+        // Ctrl+H 且非只读且焦点不在 find/replace 输入且有单行非空选区 → seed；
+        // Ctrl+F/只读/无选区/多行选区不 seed。
+        let seed = if force_reveal && !self.readonly && !find_focused && !replace_focused {
+            self.find_selection_seed()
+        } else {
+            None
+        };
+        if let Some(seed) = seed {
+            self.apply_find_seed(seed, window, cx);
+            // 替换串同样回显（持久化，同 `find_replace_text`）。
+            self.echo_find_replace_text(window, cx);
+            self.focus_replace_input(window, cx);
+            // seed 后按 Inspect 真正扫描并落地（保留选区/滚动/start_position）。
+            if !self.find.query.is_empty() {
+                self.find_scan_land(cx);
+            }
+            cx.notify();
+            return;
+        }
+        // 首次打开（或上次 Esc 关闭后再次打开）：把最近一次查询带进输入框回显。
+        // 回显触发的 Change 走 `pending_echo` guard → 分类为 Inspect（不当作输入 MoveAfter）。
+        if let Some(input) = self.find_input.clone() {
+            let q = self.find.query.clone();
+            let shown = input.read(cx).value().to_string();
+            if shown != q {
+                self.find.pending_echo = Some(q.clone());
+                input.update(cx, |s, scx| s.replace(q, window, scx));
+            }
+        }
+        self.echo_find_replace_text(window, cx);
+        // 输入框自动聚焦（Ctrl+F / Ctrl+H 无选区或只读都聚焦 find）。
+        self.focus_find_input(window, cx);
+        // 有旧查询：按 Inspect 恢复缓存或发起扫描（不选匹配、不移动 selection、不滚动）。
+        if !self.find.query.is_empty() {
+            self.find_scan_land(cx);
+        }
+        cx.notify();
+    }
+
+    /// 选区 seed 文本（Ctrl+H）：非只读 + 选区非空单行（无 `\n`/`\r`）+ 按正则开关转义。
+    /// 焦点守卫（不在 find/replace 输入）由调用方判定。
+    fn find_selection_seed(&self) -> Option<String> {
+        if self.readonly {
+            return None;
+        }
+        let range = self.selection.range();
+        if range.is_empty() {
+            return None;
+        }
+        let text = self.buffer.text_in_range(range);
+        seed_query_from_selection(&text, self.find.regex)
+    }
+
+    /// 把 seed 查询词写入查找状态与输入框（`pending_echo` 守卫防 Change 被当用户输入
+    /// MoveAfter/重复扫），置脏 + 推进 `scan_epoch` 丢弃旧在途/防抖，意图 Inspect
+    /// （保留原选区、不滚动、`start_position` 保持打开时值）。
+    fn apply_find_seed(&mut self, seed: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.find.query = seed.clone();
+        self.find.invalidate();
+        self.find.land_intent = FindLandIntent::Inspect;
+        self.find.pending_land = None;
+        self.find.pending_nav = None;
+        self.find.pending_echo = None;
+        if let Some(input) = self.find_input.clone() {
+            let shown = input.read(cx).value().to_string();
+            if shown != seed {
+                self.find.pending_echo = Some(seed.clone());
+                input.update(cx, |s, scx| s.replace(seed, window, scx));
+            }
+        }
+    }
+
+    /// 已打开 Ctrl+H 的编辑器选区 seed：写入查询 + Inspect 重扫落地；返回是否 seed。
+    fn seed_find_from_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(seed) = self.find_selection_seed() else {
+            return false;
+        };
+        self.apply_find_seed(seed, window, cx);
+        self.find_scan_land(cx);
+        true
+    }
+
+    /// 替换串回显进替换输入框（持久化，同 `find_replace_text`）。
+    fn echo_find_replace_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.find_replace.clone() {
             let v = self.find_replace_text.clone();
             if !v.is_empty() {
                 input.update(cx, |s, scx| s.replace(v, window, scx));
             }
         }
-        // 输入框自动聚焦（已打开时重复 Ctrl+F 也聚焦回输入框）。
+    }
+
+    /// 聚焦 find 输入框（未创建则 no-op）。
+    fn focus_find_input(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(input) = self.find_input.clone() {
             let fh = input.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
         }
-        cx.notify();
+    }
+
+    /// 聚焦替换输入框（未创建则 no-op）。
+    fn focus_replace_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(input) = self.find_replace.clone() {
+            let fh = input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        }
     }
 
     /// 关闭 find 条（Esc）：移除全部高亮、保留 last query 供 F3 复用、焦点归还编辑器。
@@ -389,10 +811,41 @@ impl CodeEditor {
         self.find_step(false, cx);
     }
 
+    /// 输入框回显（`open_find` 的 `replace(old_query)` → Change guard）：对齐 VSCode
+    /// `research(false)`，只保证查询词一致并按 Inspect 刷新 current，不按用户输入走 MoveAfter。
+    fn find_query_echoed(&mut self, query: String, cx: &mut Context<Self>) {
+        self.find.pending_echo = None;
+        self.find.doc_id = self.buffer.id();
+        if self.find.query != query {
+            self.find.query = query;
+        }
+        self.find.land_intent = FindLandIntent::Inspect;
+        let ver = self.buffer.version();
+        if !self.find.query.is_empty()
+            && self.find.matches_current(ver)
+            && !self.find.dirty
+        {
+            self.find_apply_landing(self.find.is_complete(), cx);
+        }
+        cx.notify();
+    }
+
+    /// 用户真正改查询词后的统一重扫前置：清 current/旧 pending，意图 = 从查找起点向后找
+    /// （`start_position` 优先，否则当前选区 head）。
+    fn find_begin_user_query(&mut self) {
+        self.find.invalidate();
+        let anchor = self
+            .find
+            .start_position
+            .unwrap_or_else(|| self.selection.head());
+        self.find.land_intent = FindLandIntent::MoveAfter { anchor };
+    }
+
     /// 输入框文本变化（订阅回调）：更新查询词并走防抖重算。
     /// 显式清空成 "" → **同步清 last_query**（防「清空→关→开」复活旧词，见 fix #3）
     /// 且不排防抖、直接落地空态（空框/空结果/不扫描）。
     fn find_query_changed(&mut self, query: String, cx: &mut Context<Self>) {
+        self.find.pending_echo = None;
         self.find.query = query;
         if self.find.query.is_empty() {
             // fix #3：显式清空 = 用户不再想保留该词 → 同步清 last_query（open_bar 只
@@ -401,18 +854,34 @@ impl CodeEditor {
             self.find.invalidate();
             self.find_scan_land(cx);
         } else {
-            self.find.invalidate();
+            self.find_begin_user_query();
             self.schedule_find_debounce(cx);
         }
         cx.notify();
     }
 
+    /// 显式光标/选区变化同步查找锚点（VSCode `findDecorations._startPosition` 语义）：
+    /// 键盘移动/选区、鼠标点击/拖选/多击、IME 选区、undo/redo 选区恢复、goto/钉头跳转、
+    /// 程序化跳转（`set_caret_to`）等**显式**路径调用。仅在查找栏打开或高亮可见时写入
+    /// （find 关闭时不写脏锚）；find 自身产生的选区（`find_select_match_silent`/落地/
+    /// 导航）绝不调用本 helper。
+    pub(super) fn sync_find_anchor_from_selection(&mut self) {
+        if !self.find.open && !self.find.visible {
+            return;
+        }
+        self.find.set_start_position(self.selection.head());
+    }
+
     /// 文本编辑失效（insert/undo/redo 编辑主链调用）：匹配表按版本重算（防抖同一条路径）。
+    /// 编辑后重扫固定 Inspect（不 focus_first / 不 reveal / 不跳顶）；顺带把 start_position
+    /// 更新为当前 selection.head（为 F1b2/替换铺垫）。
     pub(super) fn find_edit_invalidate(&mut self, cx: &mut Context<Self>) {
         if !self.find.open && !self.find.visible {
             return; // 未在查找（也未经 F3 拉高亮）：编辑无需重算。
         }
+        self.sync_find_anchor_from_selection();
         self.find.invalidate();
+        self.find.land_intent = FindLandIntent::Inspect;
         self.schedule_find_debounce(cx);
     }
 
@@ -449,23 +918,40 @@ impl CodeEditor {
         // 消费脏标记：本次落地/起扫即清（否则每次导航都误判「待重算」重定位回首个）；
         // 后台落地以 `scan_epoch` 代号核准（见 `start_find_background`），不依赖脏位。
         self.find.dirty = false;
+        // 绑定当前文档身份：缓存恢复/匹配表新鲜度按 doc_id 校验（换文档 version 归零仍拒绝旧结果）。
+        self.find.doc_id = self.buffer.id();
         let ver = self.buffer.version();
         // 空查询（用户显式清空 / 空框）→ 不扫描，直接落地空态（matches 与 query 对齐
         // → status「无匹配」、无高亮；`land` 同步清 total/桶与 last_query）。
         if self.find.query.is_empty() {
             self.find.land(ver, String::new(), Vec::new(), false, false);
+            self.find.pending_land = None;
+            self.find.pending_nav = None;
+            self.find.land_intent = FindLandIntent::Keep;
             cx.notify();
             return;
         }
         // 同词重开/关条后 F3：结果已在缓存且键一致 → **零扫描恢复**（免整档重扫、
-        // 不出「扫描中」，重开直接可交互）。
+        // 不出「扫描中」，重开直接可交互）。恢复后按意图 Inspect/Keep 处理（不选/不滚）。
         if self.find.restore_cached(ver) {
-            self.reveal_current_find();
+            let complete = self.find.is_complete();
+            self.find_apply_landing(complete, cx);
+            // Partial 缓存不是完整结果：续扫补全（Degraded 是稳定终态，不重扫）。
+            if !complete {
+                self.find.land_intent = FindLandIntent::Inspect;
+                self.find.scanning = true;
+                let trace = crate::prof::trace_active();
+                self.start_find_background(trace, cx);
+            }
             cx.notify();
             return;
         }
-        // 展示结果已新鲜（同词已落地、无编辑/开关变更在途）→ 早退不重扫。
-        if !self.find.matches.is_empty() && self.find.fresh_for(ver, &self.find.query) {
+        // 展示结果已新鲜（同词已落地、无编辑/开关变更在途）→ 不重扫，但仍按当前意图
+        // 落地（例如 ensure/重开 Inspect 只需更新 current，不选匹配）。
+        if self.find.fresh_for(ver, &self.find.query) {
+            let complete = self.find.is_complete();
+            self.find_apply_landing(complete, cx);
+            cx.notify();
             return;
         }
         let trace = crate::prof::trace_active();
@@ -495,21 +981,16 @@ impl CodeEditor {
             crate::prof::end("find.scan", t);
         }
         let t_land = trace.then(std::time::Instant::now);
-        self.find.land(ver, query, matches, capped, true);
+        self.find.land(ver, query, matches, capped, false);
+        // 同步完整（!capped）按完整态处理（无候选可回绕首匹配）；capped 前缀按部分态
+        // 处理（锚后无候选挂 pending_land，待后台 B 完整后回绕/定位）。
+        self.find_apply_landing(!capped, cx);
         if let Some(t) = t_land {
             crate::prof::end("find.land", t);
         }
-        let t_reveal = trace.then(std::time::Instant::now);
-        self.reveal_current_find();
-        if let Some(t) = t_reveal {
-            crate::prof::end("find.reveal", t);
-        }
         cx.notify();
-        // 同步首落命中仍超上限（`capped`）→ 复用既有后台续扫把精确 total/桶补上，使
-        // 「i/200+」只是过渡态。`start_find_background` 自带 `find_async_inflight` 单飞
-        // 守卫（幂等：已有循环在跑则其因 epoch 已变用最新快照重跑），且**不碰 `scanning`**
-        // ——已落地的「i/200+」保持可见直到后台阶段 B `land_detailed` 覆写精确数，无
-        // 「扫描中…」回闪；阶段 A 早停收前 cap + 阶段 B 只计 total/桶，毫秒级后台无阻塞。
+        // 同步首落命中仍超上限（`capped`）→ 复用既有后台续扫把精确 total/桶 + 全量匹配
+        // 补上，使「i/200+」只是过渡态。
         if capped {
             self.start_find_background(trace, cx);
         }
@@ -536,6 +1017,162 @@ impl CodeEditor {
             self.buffer.set_find_no_special_fold(value);
         }
         value
+    }
+
+    /// 静默选中完整匹配范围（不调用会 `reveal_caret` 的 `set_selection_range`）：
+    /// 触发 SelectionChanged / caret.kick / notify，保持高亮与光标正常。
+    fn find_select_match_silent(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let start = self.buffer.clip(range.start);
+        let end = self.buffer.clip(range.end);
+        self.selection = crate::editor::Selection::from_range(start, end);
+        self.undo.set_cooperative(false);
+        self.caret.kick();
+        cx.emit(EditorEvent::SelectionChanged);
+        cx.notify();
+    }
+
+    /// 仅目标不在可见视口时纵向 reveal（视口内 no-op，纵向滚动；横向后置）。
+    fn reveal_find_match(&mut self, range: Range<usize>) {
+        self.reveal_find_range_if_outside(range);
+    }
+
+    /// 设置 current 为 `idx` → 静默选中整匹配 → 仅视口外 reveal。
+    fn select_and_reveal_find_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.find.current = Some(idx);
+        if let Some(r) = self.find.matches.get(idx).cloned() {
+            self.find_select_match_silent(r.clone(), cx);
+            self.reveal_find_match(r);
+        }
+    }
+
+    /// 阶段 A 前缀（Partial）下 Prev 是否安全直接单步：仅当当前选区起点仍在前缀覆盖
+    /// 范围内（`selection.start <= 前缀末匹配 end`）——否则未知匹配可能落在前缀尾与
+    /// 选区之间，直接 `prev_before` 会错误回跳前缀末匹配，须挂 pending_nav 等 B。
+    /// 边界含等号：`selection.start == last.end` 时 `prev_before` 取 last 恰为全局最近。
+    fn find_partial_prev_safe(&self) -> bool {
+        self.find
+            .matches
+            .last()
+            .is_some_and(|last| self.selection.start() <= last.end)
+    }
+
+    /// 按当前选区在已有 matches 内试一步导航；`settled` 时边界回绕（next→0 / prev→last）。
+    fn find_nav_attempt(&mut self, next: bool, settled: bool, cx: &mut Context<Self>) -> bool {
+        if self.find.matches.is_empty() {
+            return false;
+        }
+        let sel = self.selection;
+        let idx = if next {
+            match move_after(&self.find.matches, sel.end(), false) {
+                Some(i) => Some(i),
+                None if settled => move_after(&self.find.matches, sel.end(), true),
+                None => None,
+            }
+        } else {
+            match prev_before(&self.find.matches, sel.start()) {
+                Some(i) => Some(i),
+                None if settled => Some(self.find.matches.len() - 1),
+                None => None,
+            }
+        };
+        if let Some(i) = idx {
+            self.select_and_reveal_find_index(i, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 扫描落地后按 `land_intent`/`pending_land`/`pending_nav` 执行落地策略：
+    /// `complete` = 当前是部分前缀（false）还是完整/降级终态（true）。
+    fn find_apply_landing(&mut self, complete: bool, cx: &mut Context<Self>) {
+        let intent = std::mem::replace(&mut self.find.land_intent, FindLandIntent::Keep);
+        let degraded = self.find.is_degraded();
+        // 用户在扫描在途按了 Enter/Shift+Enter（pending_nav）：**导航意图优先**，跳过
+        // MoveAfter/Inspect 的当前匹配选区动作与 pending_land，直接从原 selection 走
+        // pending_nav 单步（阶段 A/B 落地同款），防止「先选锚后匹配 i，再从 i 步进」
+        // 多走一格（Enter 落 i+1 / Prev 选回自身）。A 前缀内安全即走，边界未知继续挂起。
+        let has_pending_nav = self.find.pending_nav.is_some();
+        if has_pending_nav {
+            self.find.pending_land = None;
+        } else {
+            match intent {
+                FindLandIntent::Keep => {}
+                FindLandIntent::Inspect => {
+                    let selection = self.selection.range();
+                    let current = find_current_for_selection(&self.find.matches, selection);
+                    self.find.current = current;
+                    if current.is_none() && !complete {
+                        self.find.pending_land = Some(FindLandIntent::Inspect);
+                    } else {
+                        self.find.pending_land = None;
+                    }
+                }
+                FindLandIntent::MoveAfter { anchor } => {
+                    // 锚点取**当前** start_position（防抖/长扫描期间显式光标 hooks 已刷新；
+                    // 旧快照仅在无 start_position 时兜底——防按旧锚跳）。
+                    let anchor = self.find.start_position().unwrap_or(anchor);
+                    // 部分前缀严格向后不回绕；完整终态才回绕；降级终态不回绕。
+                    let wrap = complete && !degraded;
+                    match move_after(&self.find.matches, anchor, wrap) {
+                        Some(i) => {
+                            self.find.pending_land = None;
+                            self.select_and_reveal_find_index(i, cx);
+                        }
+                        None => {
+                            self.find.current = None;
+                            self.find.pending_land = if complete {
+                                None
+                            } else {
+                                Some(FindLandIntent::MoveAfter { anchor })
+                            };
+                        }
+                    }
+                }
+            }
+            if complete {
+                if let Some(pending) = self.find.pending_land.take() {
+                    match pending {
+                        FindLandIntent::MoveAfter { anchor } => {
+                            // 锚点同取当前 start_position（B 落地前显式光标移动也生效）。
+                            let anchor = self.find.start_position().unwrap_or(anchor);
+                            // 完整 B：锚后无候选才回绕首匹配；降级终态不回绕。
+                            let wrap = !degraded;
+                            match move_after(&self.find.matches, anchor, wrap) {
+                                Some(i) => self.select_and_reveal_find_index(i, cx),
+                                None => self.find.current = None,
+                            }
+                        }
+                        FindLandIntent::Inspect => {
+                            // 部分阶段无候选的 Inspect：B 只更新 current，不移动 selection。
+                            let selection = self.selection.range();
+                            self.find.current =
+                                find_current_for_selection(&self.find.matches, selection);
+                        }
+                        FindLandIntent::Keep => {}
+                    }
+                }
+            }
+        }
+        // 等待完整结果的导航意图：A 前缀内能安全走就走；边界未知留给完整落地回绕。
+        if let Some(next) = self.find.pending_nav {
+            if self.find.matches.is_empty() {
+                if complete {
+                    self.find.pending_nav = None;
+                }
+            } else if complete {
+                self.find.pending_nav = None;
+                let _ = self.find_nav_attempt(next, true, cx);
+            } else {
+                // 部分前缀安全判定：Next 找到前缀内锚后候选即全局最近（前缀升序最早）；
+                // Prev 仅当原 selection 位于前缀覆盖范围内（selection.start ≤ 前缀末匹配
+                // end）才安全——否则未知匹配可能落在前缀尾与 selection 之间，须等 B。
+                let safe = next || self.find_partial_prev_safe();
+                if safe && self.find_nav_attempt(next, false, cx) {
+                    self.find.pending_nav = None;
+                }
+            }
+        }
     }
 
     /// 起一轮**大档后台 find 扫描**单飞循环（镜像 `refresh_fold_brackets` 的同款姿势），
@@ -691,17 +1328,16 @@ impl CodeEditor {
                 };
                 let stage_a_wait = stage_a_started.map(|t| t.elapsed());
                 let step = this.update(cx, |this, cx| {
-                    if epoch != this.find.scan_epoch {
+                    if epoch != this.find.scan_epoch
+                        || this.buffer.version() != ver
+                        || this.buffer.id() != doc_id
+                    {
                         return Step::Rerun;
                     }
                     if !(this.find.open || this.find.visible) {
                         this.find_async_inflight = false;
                         return Step::Finish;
                     }
-                    // 首次/新查询（current 为空或旧结果已失效）聚焦首个；已有同查询新鲜结果
-                    // （用户可能已导航）保持 current/光标/滚动，阶段 B 落地不得回跳。
-                    let focus_first = this.find.should_focus_first(ver, &query);
-                    let prev_current = this.find.current;
                     find_trace_begin(trace, "find_land", "path=async stage=A");
                     if let Some(d) = stage_a_wait {
                         crate::prof::add_absolute("find.async_scan", d);
@@ -723,19 +1359,13 @@ impl CodeEditor {
                             .collect::<Vec<_>>();
                         let t_land = trace.then(std::time::Instant::now);
                         this.find
-                            .land(ver, query.clone(), stage_a_front, true, focus_first);
+                            .land(ver, query.clone(), stage_a_front, true, false);
                         if let Some(t) = t_land {
                             crate::prof::end("find.land", t);
                         }
-                        let should_reveal = focus_first
-                            || (prev_current.is_some() && this.find.current != prev_current);
-                        if should_reveal {
-                            let t_reveal = trace.then(std::time::Instant::now);
-                            this.reveal_current_find();
-                            if let Some(t) = t_reveal {
-                                crate::prof::end("find.reveal", t);
-                            }
-                        }
+                        // 阶段 A 前缀落地：按落点意图（MoveAfter/Inspect/Keep）处理；
+                        // 找到候选则转 Keep（B 只更新 total/匹配、不回跳），无候选挂 pending。
+                        this.find_apply_landing(false, cx);
                         cx.notify();
                     } else {
                         // 稀有词：阶段 1 已扫到 EOF → 一次性落地完整结果。**同款护栏裁决**
@@ -768,21 +1398,13 @@ impl CodeEditor {
                             part.total,
                             part.buckets.clone(),
                             doc_lines,
-                            focus_first,
+                            false,
                         );
                         if let Some(t) = t_land {
                             crate::prof::end("find.land", t);
                         }
                         this.find_async_inflight = false;
-                        let should_reveal = focus_first
-                            || (prev_current.is_some() && this.find.current != prev_current);
-                        if should_reveal {
-                            let t_reveal = trace.then(std::time::Instant::now);
-                            this.reveal_current_find();
-                            if let Some(t) = t_reveal {
-                                crate::prof::end("find.reveal", t);
-                            }
-                        }
+                        this.find_apply_landing(true, cx);
                         cx.notify();
                         return Step::Finish;
                     }
@@ -852,7 +1474,10 @@ impl CodeEditor {
                     next_row = seg.next_row;
                     let st = this
                         .update(cx, |this, _cx| {
-                            if epoch != this.find.scan_epoch {
+                            if epoch != this.find.scan_epoch
+                                || this.buffer.version() != ver
+                                || this.buffer.id() != doc_id
+                            {
                                 return Step::Rerun;
                             }
                             if !(this.find.open || this.find.visible) {
@@ -876,15 +1501,16 @@ impl CodeEditor {
                 //   精确 total/桶（count-only，同上轮实现），不收集全量 → 不撑爆内存。
                 let fin = this
                     .update(cx, |this, cx| {
-                        if epoch != this.find.scan_epoch {
+                        if epoch != this.find.scan_epoch
+                            || this.buffer.version() != ver
+                            || this.buffer.id() != doc_id
+                        {
                             return Step::Rerun;
                         }
                         if !(this.find.open || this.find.visible) {
                             this.find_async_inflight = false;
                             return Step::Finish;
                         }
-                        let focus_first = this.find.should_focus_first(ver, &query);
-                        let prev_current = this.find.current;
                         find_trace_begin(trace, "find_land", "path=async stage=B");
                         if trace {
                             crate::prof::add_absolute("find.async_scan", phase_b_wait);
@@ -912,21 +1538,15 @@ impl CodeEditor {
                             total,
                             buckets,
                             doc_lines,
-                            focus_first,
+                            false,
                         );
                         if let Some(t) = t_land {
                             crate::prof::end("find.land", t);
                         }
                         this.find_async_inflight = false;
-                        let should_reveal = focus_first
-                            || (prev_current.is_some() && this.find.current != prev_current);
-                        if should_reveal {
-                            let t_reveal = trace.then(std::time::Instant::now);
-                            this.reveal_current_find();
-                            if let Some(t) = t_reveal {
-                                crate::prof::end("find.reveal", t);
-                            }
-                        }
+                        // 阶段 B 完整落地：按 Keep 保留已选 current/选区/滚动；若 A 无候选
+                        // 挂有 pending_land/pending_nav 则在此解决（完整回绕/首匹配定位）。
+                        this.find_apply_landing(true, cx);
                         cx.notify();
                         Step::Finish
                     })
@@ -947,6 +1567,8 @@ impl CodeEditor {
     /// 窗口宽，这是可见的位置错误导航）。只能在本查询匹配表仍新鲜时沿用（同查询重扫在途
     /// = 位置仍可用）。首次搜索 matches 空 → `find::step` 天然 no-op，不受影响。
     fn ensure_find_fresh(&mut self, cx: &mut Context<Self>) {
+        // 先绑定当前文档身份再判新鲜度（换文档后旧文档匹配表不得被当新鲜）。
+        self.find.doc_id = self.buffer.id();
         let ver = self.buffer.version();
         let q = self.find.query.clone();
         let fresh = self.find.fresh_for(ver, &q);
@@ -954,26 +1576,57 @@ impl CodeEditor {
             return;
         }
         if !fresh || !self.find.visible {
+            // 重扫只做 Inspect/Keep：不得先选一个匹配（否则 F3/单替换会多跳一格）。
+            self.find.land_intent = FindLandIntent::Inspect;
+            self.find.pending_nav = None;
             self.find.scan_epoch = self.find.scan_epoch.wrapping_add(1);
             self.find_scan_land(cx);
         }
     }
 
-    /// F3 / Shift+F3 / Enter（find 条内）统一导航：当前命中 → 下一个/上一个（回绕），
-    /// 滚动使当前命中可见；无匹配不动作、不回绕。
+    /// F3 / Shift+F3 / Enter（find 条内）统一导航：以当前 selection 为锚找下一个/上一个，
+    /// 选中完整匹配，仅目标在视口外才滚动；已 settled 才在边界回绕。
     pub(super) fn find_step(&mut self, next: bool, cx: &mut Context<Self>) {
         // 无查询词（从未查找过）→ 不动作。
         if self.find.query.is_empty() {
             return;
         }
         self.ensure_find_fresh(cx);
-        if let Some((idx, off)) = self.find.step(next) {
-            self.find.current = Some(idx);
-            // 程序化定位（find 导航）也发光标变化事件：宿主状态栏 `Ln x, Col y` 即时
-            // 跟随（对齐 goto_flush 用 `set_selection_range` 的 emit 姿势；`set_caret_to`
-            // 只改选区不发事件）。
-            self.set_selection_range(off..off, cx);
-            self.reveal_current_find();
+        // 用户导航（成功选到目标 / 挂起 pending_nav / 无可用匹配）一律清掉旧的阶段 A
+        // 落地意图：防 B 落地执行旧 MoveAfter/Inspect 覆盖本次导航结果。
+        self.find.pending_land = None;
+        let ver = self.buffer.version();
+        let matches_usable = !self.find.matches.is_empty()
+            && self.find.matches_current(ver)
+            && !self.find.dirty;
+        if !matches_usable {
+            // 无可用匹配：完整零匹配 → 不动作；在途/部分空 → 记 pending_nav 等落地。
+            let settled_empty = self.find.matches.is_empty()
+                && self.find.matches_current(ver)
+                && self.find.is_settled();
+            if settled_empty {
+                self.find.pending_nav = None;
+            } else {
+                self.find.pending_nav = Some(next);
+            }
+            cx.notify();
+            return;
+        }
+        let settled = self.find.is_settled();
+        if !settled && !next && !self.find_partial_prev_safe() {
+            // 阶段 A 前缀覆盖不到选区（选区已在已知前缀末匹配之后）：未知匹配可能落在
+            // 前缀尾与选区之间，直接 prev_before 会错误回跳前缀末匹配 → 挂起等 B 从
+            // 原 selection 解出真正上一匹配（同 find_apply_landing 的部分安全门）。
+            self.find.pending_nav = Some(false);
+            cx.notify();
+            return;
+        }
+        if self.find_nav_attempt(next, settled, cx) {
+            self.find.pending_nav = None;
+        } else if !settled {
+            self.find.pending_nav = Some(next);
+        } else {
+            self.find.pending_nav = None;
         }
         cx.notify();
     }
@@ -1029,7 +1682,7 @@ impl CodeEditor {
     /// 不必等防抖）。默认关（字面量匹配，与历史一致）。
     pub(super) fn find_apply_regex_toggle(&mut self, cx: &mut Context<Self>) {
         self.find.regex = !self.find.regex;
-        self.find.invalidate();
+        self.find_begin_user_query();
         self.find_scan_land(cx);
         cx.notify();
     }
@@ -1037,7 +1690,7 @@ impl CodeEditor {
     /// 大小写开关：翻转 + 立即重扫（同上）。默认关 = 忽略大小写（与历史一致）。
     pub(super) fn find_apply_case_toggle(&mut self, cx: &mut Context<Self>) {
         self.find.case_sensitive = !self.find.case_sensitive;
-        self.find.invalidate();
+        self.find_begin_user_query();
         self.find_scan_land(cx);
         cx.notify();
     }
@@ -1046,7 +1699,7 @@ impl CodeEditor {
     /// 开 = 命中需为整词（对齐 Monaco `isValidMatch` 词边界，字面量与正则同源）。
     pub(super) fn find_apply_whole_word_toggle(&mut self, cx: &mut Context<Self>) {
         self.find.whole_word = !self.find.whole_word;
-        self.find.invalidate();
+        self.find_begin_user_query();
         self.find_scan_land(cx);
         cx.notify();
     }
@@ -1077,6 +1730,58 @@ impl CodeEditor {
     /// 路径维持 `FIND_MATCH_CAP` 上限，与「全部替换 cap=None」互不影响。
     pub(super) fn find_replace_allowed(&self) -> bool {
         !self.readonly && !self.find.query.is_empty()
+    }
+
+    /// 替换行是否渲染（Ctrl+H 展开且非只读）：只读时整行与折叠箭头隐藏（不是只禁用）。
+    /// 注意不要用 `find_replace_allowed()`（其含空查询禁用语义）决定可见性——否则
+    /// Ctrl+H 空查询时替换行会消失（VSCode 展开态与查询无关）。
+    pub(super) fn find_replace_row_visible(&self) -> bool {
+        self.find.replace_revealed() && !self.readonly
+    }
+
+    /// 折叠箭头点击（`find-toggle-replace-btn`）：翻转展开态；从 replace 聚焦点击收起时
+    /// 焦点回 find 输入框（S3）；只读不动作且箭头本就隐藏。
+    pub(super) fn find_toggle_replace_clicked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.readonly {
+            return;
+        }
+        let replace_focused = self
+            .find_replace
+            .as_ref()
+            .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window));
+        let revealed = self.find.toggle_replace_revealed();
+        if !revealed && replace_focused {
+            self.focus_find_input(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// 单处「替换」就绪：匹配表须当前版本新鲜且已 settled（完整/降级终态），才能按
+    /// 当前 selection 安全算 nextMatch；Partial 前缀/脏表/在途不用旧匹配乱选（no-op）。
+    /// 与「全部替换」分开：ReplaceAll 不依赖 complete（render 仍按 matches 非空）。
+    pub(super) fn find_replace_current_ready(&self) -> bool {
+        self.find_replace_allowed()
+            && !self.find.matches.is_empty()
+            && self.find.matches_current(self.buffer.version())
+            && self.find.is_settled()
+    }
+
+    /// 静默恢复替换后的选区（方向保持：anchor/head 分别落回；先夹到缓冲边界并下取整
+    /// 字符边界）；不滚动、不 reveal（视口由调用方另外恢复）。
+    pub(super) fn restore_replace_selection_silent(&mut self, anchor: usize, head: usize) {
+        let a = self.buffer.clip(anchor);
+        let h = self.buffer.clip(head);
+        let (a, h) = {
+            let text = self.buffer.text();
+            (text.floor_char_boundary(a), text.floor_char_boundary(h))
+        };
+        self.selection = crate::editor::Selection::from_range(a, h);
+        self.undo.set_cooperative(false);
+        self.caret.kick();
     }
 
     /// find 卡片「替换 / 全部替换」按钮点击：单处 = 替换当前命中并前进；全部 = 全量
@@ -1115,43 +1820,59 @@ impl CodeEditor {
         self.find_replace_all(cx);
     }
 
-    /// 单处替换：把**当前命中区间**替换为替换串（一笔原子编辑主链 → 单撤销单元），
-    /// 随后立即重扫并把「当前命中」前进到替换起点之后的首个匹配（滚动可见 + 光标落位）。
-    /// 只读 / 空查询 / 0 匹配 → no-op（不 panic）。
+    /// 单处替换（对齐 VSCode `findModel.replace`）：先按当前 selection 取 `nextMatch`
+    /// （首个 `start >= selection.start`，不 wrap；匹配表须 settled/新鲜，否则 no-op）。
+    /// - selection 范围 ≠ nextMatch：**只静默选中 nextMatch** + 仅视口外 reveal，不改文本，
+    ///   `start_position = selection.head()`；
+    /// - selection 范围 == nextMatch：一笔 Atomic 编辑替换 → 恢复替换前视口（不跳顶）→
+    ///   以 `MoveAfter { anchor = selection.start + repl.len }` 重扫（完整/settled 无候选
+    ///   才回绕首匹配；Partial 挂 pending 等 B；Degraded 不回绕；仅视口外 reveal）。
     pub(super) fn find_replace_current(&mut self, cx: &mut Context<Self>) {
-        if self.readonly || self.find.query.is_empty() {
+        if !self.find_replace_current_ready() {
             return;
         }
-        self.ensure_find_fresh(cx);
-        let Some(range) = self
-            .find
-            .current
-            .and_then(|i| self.find.matches.get(i))
-            .cloned()
-        else {
-            return; // 0 匹配 → no-op
+        let selection = self.selection;
+        let sel_range = selection.range();
+        // VSCode `model.findNextMatch` 在搜索范围末后回绕首匹配（selection 在末匹配之后
+        // 仍先选中首匹配，不 no-op）。
+        let Some(next_idx) = move_after(&self.find.matches, sel_range.start, true) else {
+            return;
         };
-        let anchor = range.start;
-        let repl = self.find_replace_text.clone();
-        // 编辑主链（undo/高亮/折叠/预览 dirty/防抖失效一条龙）；Atomic = 单撤销单元。
-        self.insert_edit(range, &repl, EditIntent::Atomic, cx);
-        // 版本已变：立即重扫；重扫后把当前命中定位到「替换起点（新坐标锚点）之后」的
-        // 首个匹配（替换串自身若含查询词新造命中，也自此为准）。
-        self.find_scan_land(cx);
-        if let Some(idx) = self.find.matches.iter().position(|m| m.start >= anchor) {
-            self.find.current = Some(idx);
-            let off = self.find.matches[idx].start;
-            self.set_selection_range(off..off, cx);
-            self.reveal_current_find();
-        } else {
-            // 替换点之后无匹配：显式收拢当前命中——`find_scan_land` 的 focus_first 已把
-            // current 置为首个残留匹配，此处必须清掉，否则替换最后一处后高亮会停在首个
-            // 残留上，与「无下一匹配」语义矛盾（判别式测试 `find_replace_last_current_resets_to_none`）。
-            self.find.current = None;
+        let Some(next_match) = self.find.matches.get(next_idx).cloned() else {
+            return;
+        };
+        if sel_range != next_match {
+            // VSCode：未整匹配选中 → 只选中下一匹配，起点更新为原选区活动端。
+            self.find.current = Some(next_idx);
+            self.find_select_match_silent(next_match.clone(), cx);
+            self.reveal_find_match(next_match);
+            self.find.set_start_position(selection.head());
+            cx.notify();
+            return;
         }
-        // 消费掉 `insert_edit` 排的防抖（200ms 后带 focus_first 重扫会把 current 拉回首）
-        // ：推进扫描代号，让残留防抖任务到期判定 epoch 失配而丢弃。
+        let repl = self.find_replace_text.clone();
+        let anchor = next_match.start + repl.len();
+        // insert_edit 会 place(replace尾) 并 reveal_caret（大档/远端会跳顶）→ 先捕获
+        // 视口顶内容锚（逻辑行/段/偏移）与横向位置。
+        let top_anchor = self.capture_replace_top_anchor();
+        let saved_hscroll = self.hscroll_cols;
+        let single = [next_match.clone()];
+        self.insert_edit(next_match, &repl, EditIntent::Atomic, cx);
+        // 恢复映射后的选区 + 按新 fold/wrap 表恢复视口内容锚，避免 reveal_caret 的副作用
+        // 把视口拉走；旧像素坐标在跨折叠/改行数/段表重置后会指向另一逻辑行。
+        let (mapped_anchor, mapped_head) = map_replace_selection(&single, repl.len(), selection);
+        self.restore_replace_selection_silent(mapped_anchor, mapped_head);
+        self.restore_replace_top_anchor(top_anchor, &single, repl.len());
+        self.set_hscroll(saved_hscroll);
+        // 重扫意图：从替换尾锚向后找下一匹配。先推进 scan_epoch 丢弃 insert_edit 内
+        // `find_edit_invalidate` 排的 200ms Inspect 防抖，再起扫（bump 在新扫描快照前，
+        // 避免尾部 epoch++ 把刚启动的异步扫描作废）。
+        self.find.set_start_position(anchor);
+        self.find.land_intent = FindLandIntent::MoveAfter { anchor };
+        self.find.pending_land = None;
+        self.find.pending_nav = None;
         self.find.scan_epoch = self.find.scan_epoch.wrapping_add(1);
+        self.find_scan_land(cx);
         cx.notify();
     }
 
@@ -1164,7 +1885,9 @@ impl CodeEditor {
     /// 门槛（默认 20k 行）——文档行数**超过**它时，把整链（匹配扫描 + 替换产物构建 +
     /// undo 文本）移到后台线程（复用 [`Self::start_find_background`] 的 scan_epoch 代际
     /// + 单飞 + rope 零拷贝设施，见 [`Self::start_replace_all_background`]），完成后
-    /// 主线程单笔 O(1) 整树交换提交；小档（≤ 门槛）保持**同步**路径逐字节不变（零回归）。
+    /// 主线程单笔 O(1) 整树交换提交；小档（≤ 门槛）保持**同步**路径（文本替换逐字节不变）。
+    /// 两路均对齐 VSCode `replaceAll`：commit 时映射选区（方向保持）+ 恢复原视口（不
+    /// reveal/不跳顶），重扫用 Inspect 仅重算 current（不选匹配、不滚动）。
     pub(super) fn find_replace_all(&mut self, cx: &mut Context<Self>) {
         if self.readonly || self.find.query.is_empty() {
             return;
@@ -1193,6 +1916,12 @@ impl CodeEditor {
         if matches.is_empty() {
             return; // 0 匹配 → no-op
         }
+        // 替换前选区（方向保持）与视口内容锚：commit 后静默恢复映射选区 + 按新 fold/wrap
+        // 表恢复内容锚（不用旧 px——跨折叠/改行数后旧 px 指向另一逻辑行）。
+        let before_sel = self.selection;
+        let top_anchor = self.capture_replace_top_anchor();
+        let saved_hscroll = self.hscroll_cols;
+        let (mapped_anchor, mapped_head) = map_replace_selection(&matches, repl.len(), before_sel);
         // 拼接首匹配起点 → 末匹配终点的「替换后文本」：匹配间原文保留（非重叠升序，
         // 与 `apply_replaces` 的后→前逐 hunk 等价，但单笔编辑 = 单撤销单元）。
         let first = matches[0].start;
@@ -1205,11 +1934,23 @@ impl CodeEditor {
             prev = m.end;
         }
         new_span.push_str(&self.buffer.text_in_range(prev..last));
-        // 编辑主链（单撤销单元）；完成后重扫（版本已变自失效）。
+        // 编辑主链（单撤销单元）；insert_edit 会把光标放到 span 末并 reveal_caret。
         self.insert_edit(first..last, &new_span, EditIntent::Atomic, cx);
-        self.find_scan_land(cx);
-        // 丢弃残留防抖（同单处替换，防把 current 拉回首）。
+        // 静默恢复映射后的选区（方向保持）+ 原视口；不 reveal 顶部。
+        self.restore_replace_selection_silent(mapped_anchor, mapped_head);
+        // 单撤销单元立即入栈（after = 映射后选区，undo 恢复 before、redo 恢复映射态）。
+        self.undo
+            .commit((self.selection.anchor, self.selection.head));
+        self.restore_replace_top_anchor(top_anchor, &matches, repl.len());
+        self.set_hscroll(saved_hscroll);
+        self.sync_find_anchor_from_selection();
+        // 替换后重扫按 Inspect（只重算 current，不选匹配/不滚动/不 focus_first）。
+        // 先推进 scan_epoch 丢弃 insert_edit 内 find_edit_invalidate 排的防抖，再起扫。
+        self.find.land_intent = FindLandIntent::Inspect;
+        self.find.pending_land = None;
+        self.find.pending_nav = None;
         self.find.scan_epoch = self.find.scan_epoch.wrapping_add(1);
+        self.find_scan_land(cx);
         cx.notify();
     }
 
@@ -1227,8 +1968,8 @@ impl CodeEditor {
     ///   buffer 版本 + 文档 id（切文档/编辑双保险）、`open || visible`（关条）——
     ///   任一变化 → 旧结果作废**不应用**（无半套；用户可重按）。先解单飞再守卫
     ///   （成败都复位，防单飞标记泄漏）；
-    /// - **应用**：主线程拼接首→末匹配区间 + 单笔 `insert_edit(Atomic)` +
-    ///   `find_scan_land` + 推进 `scan_epoch` 丢残留防抖（镜像同步路径尾部）；
+    /// - **应用**：主线程换装（commit 时捕获并映射选区/视口，不 reveal）→ 推进
+    ///   `scan_epoch` 丢 `find_edit_invalidate` 排的防抖 → `find_scan_land`（Inspect）；
     /// - **单飞** `find_replace_all_inflight`：连续点击不堆积；句柄 `.detach()` 幂等、
     ///   随实体 drop 取消（`WeakEntity::update` 失败即退），无泄漏。
     fn start_replace_all_background(&mut self, cx: &mut Context<Self>) {
@@ -1355,6 +2096,12 @@ impl CodeEditor {
                 if !(this.find.open || this.find.visible) {
                     return;
                 }
+                // 后台期间替换串被改写：派发时快照的旧替换串已非用户当前意图，拒绝落盘
+                // （undo tx 尚未开始/无半套状态；用户可用新替换串重按）。
+                if this.find_replace_text != repl {
+                    cx.notify();
+                    return;
+                }
                 let Some(payload) = payload else {
                     // 0 匹配 → no-op；或同词短路 → 整档无变化、跳过提交与重扫。与其他
                     // 复位路径（空查 :995 / 成功路径 :1107 后）一致：通知一次重绘，防
@@ -1366,28 +2113,48 @@ impl CodeEditor {
                 // 撤销记录安装（undo 文本已在后台备好，主线程零大拷贝）——替代原
                 // `insert_edit(Atomic)` 的 `replace_region` 两次全档行扫（大档 ≈4.2s）。
                 this.finish_replace_all_background(payload, cx);
-                this.find_scan_land(cx);
-                // 丢弃残留防抖（同同步路径，防把 current 拉回首）。
+                // 替换后重扫按 Inspect：只重算 current，不选匹配/不滚动/不 focus_first。
+                // 先推进 scan_epoch（在单飞复位/代际守卫之后、新扫描快照之前）丢弃 finish
+                // 内 find_edit_invalidate 排的 200ms 防抖，再起扫；不再在尾部 ++ 作废新扫描。
+                this.find.land_intent = FindLandIntent::Inspect;
+                this.find.pending_land = None;
+                this.find.pending_nav = None;
                 this.find.scan_epoch = this.find.scan_epoch.wrapping_add(1);
+                this.find_scan_land(cx);
                 cx.notify();
             });
         })
         .detach();
     }
 
-    /// find 卡片按钮悬停：进入登记悬停钮 + 排一单「延迟显示提示」（到点仍悬停该钮
-    /// 才 `shown`；换钮/移出后旧单到点自检丢弃）；移出立即清 hover + 隐藏提示。
+    /// find 卡片按钮悬停入口（走通用目标 hover 状态机）。
     pub(super) fn find_btn_hover(&mut self, cx: &mut Context<Self>, btn: FindBtn, hovered: bool) {
+        self.find_tip_hover(cx, FindTipTarget::Btn(btn), hovered);
+    }
+
+    /// find 卡片内嵌开关 chip 悬停入口（走通用目标 hover 状态机）。
+    pub(super) fn find_toggle_hover(
+        &mut self,
+        cx: &mut Context<Self>,
+        toggle: FindToggle,
+        hovered: bool,
+    ) {
+        self.find_tip_hover(cx, FindTipTarget::Toggle(toggle), hovered);
+    }
+
+    /// find 卡片悬停：进入登记悬停目标 + 排一单「延迟显示提示」（到点仍悬停该目标
+    /// 才 `shown`；换目标/移出后旧单到点自检丢弃）；移出立即清 hover + 隐藏提示。
+    fn find_tip_hover(&mut self, cx: &mut Context<Self>, target: FindTipTarget, hovered: bool) {
         if hovered {
-            if self.find_tip.hover != Some(btn) {
-                self.find_tip.hover = Some(btn);
+            if self.find_tip.hover != Some(target) {
+                self.find_tip.hover = Some(target);
                 self.find_tip.shown = false;
                 cx.spawn(async move |this, cx| {
                     cx.background_executor()
                         .timer(Duration::from_millis(FIND_TIP_DELAY_MS))
                         .await;
                     let _ = this.update(cx, |ed, cx| {
-                        if ed.find_tip.hover == Some(btn) {
+                        if ed.find_tip.hover == Some(target) {
                             ed.find_tip.shown = true;
                             cx.notify();
                         }
@@ -1395,19 +2162,11 @@ impl CodeEditor {
                 })
                 .detach();
             }
-        } else if self.find_tip.hover == Some(btn) {
+        } else if self.find_tip.hover == Some(target) {
             self.find_tip.hover = None;
             self.find_tip.shown = false;
         }
         cx.notify();
-    }
-
-    /// 当前命中所处行滚进可视区（纵向；当前命中必在当前环境可见）。
-    fn reveal_current_find(&mut self) {
-        if let Some(r) = self.find.current.and_then(|i| self.find.matches.get(i)) {
-            let row = self.buffer.line_of_offset(r.start);
-            self.reveal_row(row);
-        }
     }
 
     /// 某逻辑行的查找高亮样式段（行本地字节区间 + 底色：当前命中用强调色、其余普通色）。
@@ -1432,6 +2191,24 @@ impl CodeEditor {
     // —— 测试探针 ——
     // cfg(test) 探针面：拆 editor crate 后被 shell 测试跨 crate 消费，转无条件 pub。
 
+    /// 替换行展开态（测试探针：Ctrl+F 折叠/Ctrl+H 展开/关闭复位断言）。
+    #[cfg(test)]
+    pub(crate) fn test_find_replace_revealed(&self) -> bool {
+        self.find.replace_revealed()
+    }
+
+    /// 替换行实际渲染态（展开 ∧ 非只读）测试探针。
+    #[cfg(test)]
+    pub(crate) fn test_find_replace_row_visible(&self) -> bool {
+        self.find_replace_row_visible()
+    }
+
+    /// 计数无匹配错误态（与 render 同谓词）测试探针。
+    #[cfg(test)]
+    pub(crate) fn test_find_no_match_error(&self) -> bool {
+        self.find.is_no_match(self.buffer.version())
+    }
+
     /// 查找状态快照 `(打开, 可见, 匹配数, 当前下标, 查询词)`（测试探针）。
     pub fn test_find_state(&self) -> (bool, bool, usize, Option<usize>, String) {
         (
@@ -1446,6 +2223,12 @@ impl CodeEditor {
     /// 计数文案（测试探针：行为表断言「i/N / 无匹配 / i/N+ / 扫描中…」，按当前版本守卫）。
     pub fn test_find_status(&self) -> String {
         self.find.status(self.buffer.version())
+    }
+
+    /// 查找起点锚（测试探针：替换/选区对齐 `start_position` 语义断言）。
+    #[cfg(test)]
+    pub(crate) fn test_find_start_position(&self) -> Option<usize> {
+        self.find.start_position()
     }
 
     /// 匹配表（全文字节区间；测试探针：「高亮全部匹配」断言用）。
@@ -1479,8 +2262,26 @@ impl CodeEditor {
     }
 
     /// find 卡片按钮悬停提示快照 `(悬停按钮, 是否已显示)`（测试探针：hover 显隐断言）。
+    /// 悬停目标为 toggle 时返回 `None`（保持既有按钮探针兼容）。
     pub(crate) fn test_find_tip_state(&self) -> Option<(FindBtn, bool)> {
-        self.find_tip.hover.map(|b| (b, self.find_tip.shown))
+        match self.find_tip.hover {
+            Some(FindTipTarget::Btn(btn)) => Some((btn, self.find_tip.shown)),
+            _ => None,
+        }
+    }
+
+    /// find 卡片开关 chip 悬停提示快照（测试探针：悬停该 toggle 时返回 `Some(shown)`）。
+    pub(crate) fn test_find_toggle_tip_state(&self, toggle: FindToggle) -> Option<bool> {
+        if self.find_tip.hover == Some(FindTipTarget::Toggle(toggle)) {
+            Some(self.find_tip.shown)
+        } else {
+            None
+        }
+    }
+
+    /// 当前已显示提示的文案（测试探针：hover tip 文案断言；未显示/延迟未到返回 `None`）。
+    pub(crate) fn test_find_tip_label(&self) -> Option<&'static str> {
+        self.find_tip.shown_target().map(|t| t.tip_label())
     }
 
     /// 同步走一次「防抖到期重扫」落地（测试探针：fake 执行器不轮询定时 spawn，
@@ -1528,6 +2329,12 @@ impl CodeEditor {
     /// 替换串快照（测试探针：输入框文本经订阅落地后断言）。
     pub(crate) fn test_find_replace_text(&self) -> String {
         self.find_replace_text.clone()
+    }
+
+    /// 测试探针：直接改写替换串（不触发事件/重扫；用于后台全部替换期间替换串变化守卫）。
+    #[cfg(test)]
+    pub(crate) fn test_set_find_replace_text(&mut self, text: String) {
+        self.find_replace_text = text;
     }
 
     /// 最近一次大档「全部替换」后台化的**主线程提交墙钟**（ms；测试探针）：判别式
@@ -1677,6 +2484,7 @@ impl CodeEditor {
                 let col0 = t.col1 - 1;
                 let offset = self.offset_for_line_col(row0, col0);
                 self.scroll_to_line(row0);
+                // set_selection_range 已统一收口同步查找锚点（goto 属显式跳转，非 find 自身选中）。
                 self.set_selection_range(offset..offset, cx);
                 // 用**真实落点**（含「列超行宽」被 offset_for_line_col 静默钳制的最终列）
                 // 刷新提示；「已钳制」指示沿用解析结论（行/列 < 1 / 超行数）。

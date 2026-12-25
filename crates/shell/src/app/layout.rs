@@ -753,6 +753,12 @@ impl EditorApp {
                     this.find_in_active_tab(window, cx);
                 }),
             )
+            // Ctrl+H：展开替换（镜像 Find 的活动文本选项卡分派；Wy/非文本分支同 toast）。
+            .on_action(
+                cx.listener(|this: &mut EditorApp, _: &FindReplace, window, cx| {
+                    this.find_replace_in_active_tab(window, cx);
+                }),
+            )
             .on_action(
                 cx.listener(|this: &mut EditorApp, _: &FindNext, window, cx| {
                     this.find_step_in_active_tab(window, cx, true);

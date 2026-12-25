@@ -4260,3 +4260,1034 @@ fn after() {
         );
     }
 }
+
+#[cfg(test)]
+mod seeded_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0
+        }
+        fn below(&mut self, n: usize) -> usize {
+            (self.next() >> 33) as usize % n
+        }
+    }
+
+    fn fold_at_oracle(ranges: &[(usize, usize)], line: usize) -> Option<(usize, usize)> {
+        ranges
+            .iter()
+            .copied()
+            .find(|&(start, end)| start <= line && line < end)
+    }
+
+    fn visible_lines(ranges: &[(usize, usize)], total: usize) -> Vec<usize> {
+        (0..total)
+            .filter(|&line| !ranges.iter().any(|&(s, e)| s < line && line < e))
+            .collect()
+    }
+
+    fn hidden_before(ranges: &[(usize, usize)], logical: usize) -> usize {
+        ranges
+            .iter()
+            .filter(|&&(_, end)| end <= logical)
+            .map(|&(start, end)| end - start - 1)
+            .sum()
+    }
+
+    fn expected_visual_row(
+        ranges: &[(usize, usize)],
+        visible: &[usize],
+        logical: usize,
+    ) -> usize {
+        if let Some((start, _)) = ranges
+            .iter()
+            .copied()
+            .find(|&(s, e)| s < logical && logical < e)
+        {
+            visible
+                .iter()
+                .position(|&x| x == start)
+                .expect("oracle: 折叠首行必须可见")
+        } else {
+            logical - hidden_before(ranges, logical)
+        }
+    }
+
+    fn check(
+        map: &FoldMap,
+        total: usize,
+        ranges: &[(usize, usize)],
+        seed: u64,
+        step: usize,
+        op: &str,
+        trace: &[String],
+    ) {
+        let ctx = || {
+            format!(
+                "seed=0x{seed:016X} step={step} op={op}\n最近轨迹:\n{}",
+                trace.join("\n")
+            )
+        };
+        assert_eq!(map.total(), total, "total 不符\n{}", ctx());
+        let expected_folds: Vec<Fold> = ranges
+            .iter()
+            .map(|&(start, end)| Fold { start, end })
+            .collect();
+        assert_eq!(map.folds(), expected_folds.as_slice(), "folds 不符\n{}", ctx());
+        for (i, f) in map.folds().iter().enumerate() {
+            assert!(f.start < f.end, "折叠非法 start<end: {f:?}\n{}", ctx());
+            assert!(f.end <= map.total(), "折叠越界 end<=total: {f:?}\n{}", ctx());
+            assert!(f.start < map.total(), "折叠越界 start<total: {f:?}\n{}", ctx());
+            assert!(f.end > f.start + 1, "退化折叠: {f:?}\n{}", ctx());
+            if i > 0 {
+                let prev = map.folds()[i - 1];
+                assert!(
+                    prev.start < f.start,
+                    "未按 start 严格升序: {prev:?} -> {f:?}\n{}",
+                    ctx()
+                );
+                assert!(
+                    prev.end <= f.start,
+                    "折叠重叠: {prev:?} -> {f:?}\n{}",
+                    ctx()
+                );
+            }
+        }
+        let visible = visible_lines(ranges, total);
+        assert_eq!(
+            map.visual_line_count(),
+            visible.len(),
+            "visual_line_count 不符\n{}",
+            ctx()
+        );
+        for (v, &logical) in visible.iter().enumerate() {
+            assert_eq!(
+                map.logical_row(v),
+                logical,
+                "logical_row({v}) 不符\n{}",
+                ctx()
+            );
+        }
+        for logical in 0..=total + 2 {
+            let expected = expected_visual_row(ranges, &visible, logical);
+            assert_eq!(
+                map.visual_row(logical),
+                expected,
+                "visual_row({logical}) 不符\n{}",
+                ctx()
+            );
+        }
+        for line in 0..=total + 2 {
+            let expected_at = fold_at_oracle(ranges, line)
+                .map(|(start, end)| Fold { start, end });
+            assert_eq!(
+                map.fold_at(line).copied(),
+                expected_at,
+                "fold_at({line}) 不符\n{}",
+                ctx()
+            );
+            let expected_start = ranges
+                .iter()
+                .copied()
+                .find(|&(s, e)| s == line && line < e)
+                .map(|(start, end)| Fold { start, end });
+            assert_eq!(
+                map.fold_starting_at(line).copied(),
+                expected_start,
+                "fold_starting_at({line}) 不符\n{}",
+                ctx()
+            );
+            let expected_hidden = ranges
+                .iter()
+                .copied()
+                .find(|&(s, e)| s < line && line < e)
+                .map(|(start, end)| Fold { start, end });
+            assert_eq!(
+                map.hidden_containing(line).copied(),
+                expected_hidden,
+                "hidden_containing({line}) 不符\n{}",
+                ctx()
+            );
+        }
+        for &logical in &visible {
+            let v = expected_visual_row(ranges, &visible, logical);
+            assert_eq!(
+                map.visual_row(logical),
+                v,
+                "可见行 visual_row({logical}) 不符\n{}",
+                ctx()
+            );
+            assert_eq!(
+                map.logical_row(map.visual_row(logical)),
+                logical,
+                "logical_row(visual_row({logical})) 往返不符\n{}",
+                ctx()
+            );
+        }
+        for v in 0..map.visual_line_count() {
+            let logical = map.logical_row(v);
+            assert_eq!(
+                map.visual_row(logical),
+                v,
+                "visual_row(logical_row({v})) 往返不符\n{}",
+                ctx()
+            );
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum DirectedFoldOp {
+        Toggle(usize, usize),
+        ExpandAt(usize),
+    }
+
+    struct DirectedFoldCase {
+        name: &'static str,
+        total: usize,
+        base: &'static [(usize, usize)],
+        op: DirectedFoldOp,
+        expected_total: usize,
+        expected_folds: &'static [(usize, usize)],
+        expected_visual_count: usize,
+        probe_logical: usize,
+        probe_visual: usize,
+    }
+
+    #[test]
+    fn seeded_toggle_and_mapping_match_independent_oracle() {
+        const SEEDS: [u64; 6] = [
+            0x9E37_79B9_7F4A_7C15,
+            0x1234_5678_9ABC_DEF1,
+            0xDEAD_BEEF_CAFE_F00D,
+            0x0BAD_F00D_DEAD_BEEF,
+            0xAAAA_5555_CCCC_3333,
+            0x0123_4567_89AB_CDEF,
+        ];
+
+        for &seed in &SEEDS {
+            let mut rng = Lcg(seed);
+            let mut map = FoldMap::new();
+            let mut oracle = OracleState::new(0);
+            let mut trace: Vec<String> = Vec::new();
+            for step in 0..64 {
+                let kind = rng.below(3);
+                let op = match kind {
+                    0 => {
+                        let n = rng.below(33);
+                        map.set_total(n);
+                        oracle.set_total(n);
+                        format!("set_total({n})")
+                    }
+                    1 => {
+                        let start = rng.below(oracle.total + 3);
+                        let end = rng.below(oracle.total + 3);
+                        map.toggle(start, end);
+                        oracle.toggle(start, end);
+                        format!("toggle(start={start}, end={end})")
+                    }
+                    _ => {
+                        let line = rng.below(oracle.total + 3);
+                        map.expand_at(line);
+                        oracle.expand_at(line);
+                        format!("expand_at(line={line})")
+                    }
+                };
+                let expected_ranges = oracle.snapshot();
+                trace.push(format!(
+                    "step={step} {op} -> total={} ranges={expected_ranges:?}",
+                    oracle.total
+                ));
+                if trace.len() > 12 {
+                    trace.remove(0);
+                }
+                check(&map, oracle.total, &expected_ranges, seed, step, &op, &trace);
+            }
+        }
+
+        const DIRECTED_CASES: [DirectedFoldCase; 20] = [
+            DirectedFoldCase {
+                name: "toggle_same_start_expands_with_wider_end",
+                total: 12,
+                base: &[(2, 8)],
+                op: DirectedFoldOp::Toggle(2, 11),
+                expected_total: 12,
+                expected_folds: &[],
+                expected_visual_count: 12,
+                probe_logical: 5,
+                probe_visual: 5,
+            },
+            DirectedFoldCase {
+                name: "toggle_same_start_expands_with_shorter_end",
+                total: 12,
+                base: &[(2, 8)],
+                op: DirectedFoldOp::Toggle(2, 4),
+                expected_total: 12,
+                expected_folds: &[],
+                expected_visual_count: 12,
+                probe_logical: 5,
+                probe_visual: 5,
+            },
+            DirectedFoldCase {
+                name: "toggle_same_start_degenerate_end_still_expands",
+                total: 12,
+                base: &[(2, 8)],
+                op: DirectedFoldOp::Toggle(2, 3),
+                expected_total: 12,
+                expected_folds: &[],
+                expected_visual_count: 12,
+                probe_logical: 5,
+                probe_visual: 5,
+            },
+            DirectedFoldCase {
+                name: "toggle_same_start_leaves_other_folds",
+                total: 16,
+                base: &[(2, 8), (10, 14)],
+                op: DirectedFoldOp::Toggle(2, 12),
+                expected_total: 16,
+                expected_folds: &[(10, 14)],
+                expected_visual_count: 13,
+                probe_logical: 11,
+                probe_visual: 10,
+            },
+            DirectedFoldCase {
+                name: "toggle_overlap_replaces_intersecting_folds",
+                total: 16,
+                base: &[(2, 8), (10, 14)],
+                op: DirectedFoldOp::Toggle(5, 12),
+                expected_total: 16,
+                expected_folds: &[(5, 12)],
+                expected_visual_count: 10,
+                probe_logical: 10,
+                probe_visual: 5,
+            },
+            DirectedFoldCase {
+                name: "toggle_new_fold_contains_existing_fold",
+                total: 14,
+                base: &[(4, 6)],
+                op: DirectedFoldOp::Toggle(2, 10),
+                expected_total: 14,
+                expected_folds: &[(2, 10)],
+                expected_visual_count: 7,
+                probe_logical: 5,
+                probe_visual: 2,
+            },
+            DirectedFoldCase {
+                name: "toggle_fold_inside_existing_replaces_existing",
+                total: 14,
+                base: &[(2, 10)],
+                op: DirectedFoldOp::Toggle(4, 6),
+                expected_total: 14,
+                expected_folds: &[(4, 6)],
+                expected_visual_count: 13,
+                probe_logical: 5,
+                probe_visual: 4,
+            },
+            DirectedFoldCase {
+                name: "toggle_adjacent_fold_coexists",
+                total: 14,
+                base: &[(2, 8)],
+                op: DirectedFoldOp::Toggle(8, 12),
+                expected_total: 14,
+                expected_folds: &[(2, 8), (8, 12)],
+                expected_visual_count: 6,
+                probe_logical: 10,
+                probe_visual: 3,
+            },
+            DirectedFoldCase {
+                name: "toggle_degenerate_range_noop",
+                total: 12,
+                base: &[(2, 8)],
+                op: DirectedFoldOp::Toggle(4, 5),
+                expected_total: 12,
+                expected_folds: &[(2, 8)],
+                expected_visual_count: 7,
+                probe_logical: 5,
+                probe_visual: 2,
+            },
+            DirectedFoldCase {
+                name: "toggle_reversed_range_noop",
+                total: 12,
+                base: &[(2, 8)],
+                op: DirectedFoldOp::Toggle(6, 4),
+                expected_total: 12,
+                expected_folds: &[(2, 8)],
+                expected_visual_count: 7,
+                probe_logical: 5,
+                probe_visual: 2,
+            },
+            DirectedFoldCase {
+                name: "toggle_clamps_end_to_total",
+                total: 10,
+                base: &[],
+                op: DirectedFoldOp::Toggle(7, 99),
+                expected_total: 10,
+                expected_folds: &[(7, 10)],
+                expected_visual_count: 8,
+                probe_logical: 8,
+                probe_visual: 7,
+            },
+            DirectedFoldCase {
+                name: "toggle_start_beyond_total_clamps_to_noop",
+                total: 10,
+                base: &[],
+                op: DirectedFoldOp::Toggle(20, 30),
+                expected_total: 10,
+                expected_folds: &[],
+                expected_visual_count: 10,
+                probe_logical: 9,
+                probe_visual: 9,
+            },
+            DirectedFoldCase {
+                name: "toggle_on_empty_map_total_zero_sets_total_one",
+                total: 0,
+                base: &[],
+                op: DirectedFoldOp::Toggle(0, 4),
+                expected_total: 1,
+                expected_folds: &[],
+                expected_visual_count: 1,
+                probe_logical: 0,
+                probe_visual: 0,
+            },
+            DirectedFoldCase {
+                name: "toggle_on_empty_map_total_zero_any_range_sets_total_one",
+                total: 0,
+                base: &[],
+                op: DirectedFoldOp::Toggle(5, 7),
+                expected_total: 1,
+                expected_folds: &[],
+                expected_visual_count: 1,
+                probe_logical: 0,
+                probe_visual: 0,
+            },
+            DirectedFoldCase {
+                name: "expand_at_fold_start_deletes_covering_fold",
+                total: 16,
+                base: &[(2, 8), (10, 14)],
+                op: DirectedFoldOp::ExpandAt(2),
+                expected_total: 16,
+                expected_folds: &[(10, 14)],
+                expected_visual_count: 13,
+                probe_logical: 11,
+                probe_visual: 10,
+            },
+            DirectedFoldCase {
+                name: "expand_at_hidden_body_deletes_covering_fold",
+                total: 16,
+                base: &[(2, 8), (10, 14)],
+                op: DirectedFoldOp::ExpandAt(5),
+                expected_total: 16,
+                expected_folds: &[(10, 14)],
+                expected_visual_count: 13,
+                probe_logical: 5,
+                probe_visual: 5,
+            },
+            DirectedFoldCase {
+                name: "expand_at_fold_end_row_keeps_fold",
+                total: 16,
+                base: &[(2, 8), (10, 14)],
+                op: DirectedFoldOp::ExpandAt(8),
+                expected_total: 16,
+                expected_folds: &[(2, 8), (10, 14)],
+                expected_visual_count: 8,
+                probe_logical: 5,
+                probe_visual: 2,
+            },
+            DirectedFoldCase {
+                name: "expand_at_uncovered_line_before_folds_noop",
+                total: 16,
+                base: &[(2, 8), (10, 14)],
+                op: DirectedFoldOp::ExpandAt(0),
+                expected_total: 16,
+                expected_folds: &[(2, 8), (10, 14)],
+                expected_visual_count: 8,
+                probe_logical: 5,
+                probe_visual: 2,
+            },
+            DirectedFoldCase {
+                name: "expand_at_out_of_range_line_noop",
+                total: 16,
+                base: &[(2, 8), (10, 14)],
+                op: DirectedFoldOp::ExpandAt(100),
+                expected_total: 16,
+                expected_folds: &[(2, 8), (10, 14)],
+                expected_visual_count: 8,
+                probe_logical: 5,
+                probe_visual: 2,
+            },
+            DirectedFoldCase {
+                name: "expand_at_adjacent_fold_start_deletes_only_second",
+                total: 14,
+                base: &[(2, 8), (8, 12)],
+                op: DirectedFoldOp::ExpandAt(8),
+                expected_total: 14,
+                expected_folds: &[(2, 8)],
+                expected_visual_count: 9,
+                probe_logical: 10,
+                probe_visual: 5,
+            },
+        ];
+
+        for (idx, case) in DIRECTED_CASES.iter().enumerate() {
+            let ctx = format!(
+                "定向用例 {name}: total={} base={:?} op={:?}",
+                case.total, case.base, case.op, name = case.name
+            );
+            let mut map = FoldMap::new();
+            if case.total > 0 {
+                map.set_total(case.total);
+            }
+            for &(start, end) in case.base {
+                map.toggle(start, end);
+            }
+            let mut oracle = OracleState::new(case.total);
+            for &(start, end) in case.base {
+                oracle.toggle(start, end);
+            }
+            assert_eq!(map.total(), case.total, "前置 total 不符: {ctx}");
+            assert_eq!(oracle.total, case.total, "oracle 前置 total 不符: {ctx}");
+            let base_expected: Vec<Fold> = case
+                .base
+                .iter()
+                .map(|&(start, end)| Fold { start, end })
+                .collect();
+            assert_eq!(
+                map.folds(),
+                base_expected.as_slice(),
+                "前置 folds 不符: {ctx}"
+            );
+            let base_snapshot = oracle.snapshot();
+            assert_eq!(
+                base_snapshot.as_slice(),
+                case.base,
+                "oracle 前置 folds 不符: {ctx}"
+            );
+
+            match case.op {
+                DirectedFoldOp::Toggle(start, end) => {
+                    map.toggle(start, end);
+                    oracle.toggle(start, end);
+                }
+                DirectedFoldOp::ExpandAt(line) => {
+                    map.expand_at(line);
+                    oracle.expand_at(line);
+                }
+            }
+
+            let expected: Vec<Fold> = case
+                .expected_folds
+                .iter()
+                .map(|&(start, end)| Fold { start, end })
+                .collect();
+            assert_eq!(map.total(), case.expected_total, "total 不符: {ctx}");
+            assert_eq!(map.folds(), expected.as_slice(), "folds 不符: {ctx}");
+            assert_eq!(
+                map.visual_line_count(),
+                case.expected_visual_count,
+                "visual_line_count 不符: {ctx}"
+            );
+            assert_eq!(oracle.total, case.expected_total, "oracle total 不符: {ctx}");
+            let oracle_snapshot = oracle.snapshot();
+            assert_eq!(
+                oracle_snapshot.as_slice(),
+                case.expected_folds,
+                "独立 oracle 与手写期望不一致: {ctx}"
+            );
+            assert_eq!(
+                map.visual_row(case.probe_logical),
+                case.probe_visual,
+                "关键映射 visual_row({}) 不符: {ctx}",
+                case.probe_logical
+            );
+            let trace = vec![ctx.clone()];
+            check(
+                &map,
+                oracle.total,
+                &oracle_snapshot,
+                0,
+                idx,
+                case.name,
+                &trace,
+            );
+        }
+    }
+
+    /// 独立于生产 `FoldMap` 的折叠状态：有序映射 `start -> end`，
+    /// 由语义规则直接增删/平移，不复用生产的 `rebuild`/`hidden_prefix`。
+    struct OracleState {
+        total: usize,
+        folds: BTreeMap<usize, usize>,
+    }
+
+    enum FoldEdit {
+        Remove,
+        Keep,
+        Shift,
+    }
+
+    fn clamp_to_total(folds: &mut BTreeMap<usize, usize>, total: usize) {
+        let total = total.max(1);
+        folds.retain(|&start, end| {
+            if start >= total {
+                return false;
+            }
+            if *end > total {
+                *end = total;
+            }
+            *end > start + 1
+        });
+    }
+
+    fn classify_edit(start: usize, end: usize, line_a: usize, line_b: usize) -> FoldEdit {
+        // 隐藏体 (start,end) 与编辑跨度 [line_a,line_b] 有公共行
+        // ⟺ start < line_b && end > line_a。
+        let hidden_line_touched = start < line_b && end > line_a;
+        let start_line_touched = line_a <= start && start <= line_b;
+        if hidden_line_touched || start_line_touched {
+            FoldEdit::Remove
+        } else if end <= line_a {
+            FoldEdit::Keep
+        } else {
+            debug_assert!(start > line_b);
+            FoldEdit::Shift
+        }
+    }
+
+    impl OracleState {
+        fn new(total: usize) -> Self {
+            Self {
+                total,
+                folds: BTreeMap::new(),
+            }
+        }
+
+        fn with_folds(total: usize, folds: &[(usize, usize)]) -> Self {
+            let mut state = Self::new(total.max(1));
+            for &(start, end) in folds {
+                state.folds.insert(start, end);
+            }
+            clamp_to_total(&mut state.folds, state.total);
+            state
+        }
+
+        fn set_total(&mut self, total: usize) {
+            self.total = total.max(1);
+            clamp_to_total(&mut self.folds, self.total);
+        }
+
+        fn snapshot(&self) -> Vec<(usize, usize)> {
+            self.folds.iter().map(|(&start, &end)| (start, end)).collect()
+        }
+
+        fn toggle(&mut self, start: usize, end: usize) {
+            if self.total == 0 {
+                self.total = 1;
+            }
+            // 精确命中已有折叠首行：只展开该折叠，不再合并新请求。
+            if self.folds.remove(&start).is_some() {
+                return;
+            }
+            if end <= start + 1 {
+                return;
+            }
+            let target_start = start.min(self.total.saturating_sub(1));
+            let target_end = end.min(self.total);
+            if target_end <= target_start + 1 {
+                return;
+            }
+            let intersecting: Vec<usize> = self
+                .folds
+                .iter()
+                .filter(|&(&s, &e)| s < target_end && e > target_start)
+                .map(|(&s, _)| s)
+                .collect();
+            for s in intersecting {
+                self.folds.remove(&s);
+            }
+            self.folds.insert(target_start, target_end);
+        }
+
+        fn expand_at(&mut self, line: usize) {
+            let covering_start = self
+                .folds
+                .iter()
+                .find(|&(&s, &e)| s <= line && line < e)
+                .map(|(&s, _)| s);
+            if let Some(start) = covering_start {
+                self.folds.remove(&start);
+            }
+        }
+
+        fn sync_edit_lines(
+            &mut self,
+            line_a: usize,
+            line_b: usize,
+            insert_lines: usize,
+            new_total: usize,
+        ) {
+            let new_total = new_total.max(1);
+            let removed_lines = line_b.saturating_sub(line_a);
+            let delta = insert_lines as isize - removed_lines as isize;
+            let old = std::mem::take(&mut self.folds);
+            let mut next = BTreeMap::new();
+            for (start, end) in old {
+                match classify_edit(start, end, line_a, line_b) {
+                    FoldEdit::Remove => {}
+                    FoldEdit::Keep => {
+                        next.insert(start, end);
+                    }
+                    FoldEdit::Shift => {
+                        let shifted_start = (start as isize + delta).max(0) as usize;
+                        let shifted_end = (end as isize + delta).max(0) as usize;
+                        let shifted_end = shifted_end.min(new_total);
+                        if shifted_start < new_total && shifted_end > shifted_start + 1 {
+                            next.insert(shifted_start, shifted_end);
+                        }
+                    }
+                }
+            }
+            self.folds = next;
+            self.total = new_total;
+            clamp_to_total(&mut self.folds, self.total);
+        }
+    }
+
+    #[test]
+    fn seeded_sync_edit_matches_independent_oracle() {
+        const SEEDS: [u64; 6] = [
+            0x9E37_79B9_7F4A_7C15,
+            0x1234_5678_9ABC_DEF1,
+            0xDEAD_BEEF_CAFE_F00D,
+            0x0BAD_F00D_DEAD_BEEF,
+            0xAAAA_5555_CCCC_3333,
+            0x0123_4567_89AB_CDEF,
+        ];
+
+        for &seed in &SEEDS {
+            let mut rng = Lcg(seed);
+            let mut map = FoldMap::new();
+            let init_total = 1 + rng.below(24);
+            map.set_total(init_total);
+            let mut oracle = OracleState::new(init_total);
+            let mut trace: Vec<String> = Vec::new();
+            for step in 0..64 {
+                let mut subops: Vec<String> = Vec::new();
+                let sub_count = rng.below(3);
+                for _ in 0..sub_count {
+                    if rng.below(2) == 0 {
+                        let start = rng.below(oracle.total + 2);
+                        let end = start + 2 + rng.below(6);
+                        map.toggle(start, end);
+                        oracle.toggle(start, end);
+                        subops.push(format!("toggle(start={start}, end={end})"));
+                    } else {
+                        let line = rng.below(oracle.total + 3);
+                        map.expand_at(line);
+                        oracle.expand_at(line);
+                        subops.push(format!("expand_at(line={line})"));
+                    }
+                }
+                let old_total = oracle.total;
+                let line_a = rng.below(old_total);
+                let line_b = line_a + rng.below(old_total - line_a);
+                let insert_lines = rng.below(4);
+                let new_total = (old_total - (line_b - line_a) + insert_lines).max(1);
+                map.sync_edit_lines(line_a, line_b, insert_lines, new_total);
+                oracle.sync_edit_lines(line_a, line_b, insert_lines, new_total);
+                let op = format!(
+                    "subops=[{}] sync_edit_lines(line_a={line_a}, line_b={line_b}, insert_lines={insert_lines}, new_total={new_total})",
+                    subops.join(", ")
+                );
+                let expected_ranges = oracle.snapshot();
+                trace.push(format!(
+                    "seed=0x{seed:016X} step={step} {op} -> total={} ranges={expected_ranges:?}",
+                    oracle.total
+                ));
+                if trace.len() > 12 {
+                    trace.remove(0);
+                }
+                check(
+                    &map,
+                    oracle.total,
+                    &expected_ranges,
+                    seed,
+                    step,
+                    &op,
+                    &trace,
+                );
+            }
+        }
+
+        const BASE_TOTAL: usize = 12;
+        const BASE_FOLDS: [(usize, usize); 2] = [(0, 4), (5, 11)];
+        let mut base_map = FoldMap::new();
+        base_map.set_total(BASE_TOTAL);
+        for &(start, end) in &BASE_FOLDS {
+            base_map.toggle(start, end);
+        }
+        let base_expected = [Fold { start: 0, end: 4 }, Fold { start: 5, end: 11 }];
+        assert_eq!(base_map.total(), BASE_TOTAL, "directed base total");
+        assert_eq!(
+            base_map.folds(),
+            base_expected.as_slice(),
+            "directed base folds"
+        );
+
+        type DirectedCase = (
+            &'static str,
+            usize,
+            usize,
+            usize,
+            usize,
+            &'static [(usize, usize)],
+            usize,
+        );
+        const CASES: [DirectedCase; 19] = [
+            ("edit_fold_start_first_line", 0, 0, 0, 12, &[(5, 11)], 12),
+            ("edit_fold_start_second", 5, 5, 0, 12, &[(0, 4)], 12),
+            ("edit_hidden_body_first", 2, 2, 0, 12, &[(5, 11)], 12),
+            ("edit_hidden_body_second", 8, 8, 0, 12, &[(0, 4)], 12),
+            (
+                "edit_fold_end_first",
+                4,
+                4,
+                0,
+                12,
+                &[(0, 4), (5, 11)],
+                12,
+            ),
+            (
+                "edit_fold_end_last_line",
+                11,
+                11,
+                0,
+                12,
+                &[(0, 4), (5, 11)],
+                12,
+            ),
+            (
+                "edit_first_line_insert_positive_delta",
+                0,
+                0,
+                3,
+                15,
+                &[(8, 14)],
+                15,
+            ),
+            (
+                "edit_last_line_insert_positive_delta",
+                11,
+                11,
+                1,
+                13,
+                &[(0, 4), (5, 11)],
+                13,
+            ),
+            (
+                "insert_between_folds_positive_delta",
+                4,
+                4,
+                2,
+                14,
+                &[(0, 4), (7, 13)],
+                14,
+            ),
+            (
+                "delete_before_second_fold_negative_delta",
+                0,
+                1,
+                0,
+                11,
+                &[(4, 10)],
+                11,
+            ),
+            (
+                "replace_same_line_count_zero_delta",
+                4,
+                5,
+                1,
+                12,
+                &[(0, 4)],
+                12,
+            ),
+            (
+                "delete_span_covering_second_fold_start_and_body",
+                4,
+                6,
+                0,
+                10,
+                &[(0, 4)],
+                10,
+            ),
+            (
+                "delete_multi_span_hits_both_folds",
+                3,
+                5,
+                0,
+                10,
+                &[],
+                10,
+            ),
+            (
+                "delete_prefix_before_fold_shift",
+                0,
+                4,
+                0,
+                8,
+                &[(1, 7)],
+                8,
+            ),
+            (
+                "small_new_total_clips_kept_fold",
+                10,
+                11,
+                0,
+                3,
+                &[(0, 3)],
+                3,
+            ),
+            ("new_total_zero_clamps_to_one", 10, 11, 0, 0, &[], 1),
+            ("delete_entire_document_span", 0, 11, 0, 1, &[], 1),
+            (
+                "shifted_fold_clipped_by_new_total",
+                1,
+                1,
+                2,
+                9,
+                &[(7, 9)],
+                9,
+            ),
+            (
+                "shifted_fold_dropped_when_new_total_too_small",
+                1,
+                1,
+                2,
+                8,
+                &[],
+                8,
+            ),
+        ];
+
+        for (idx, &(name, line_a, line_b, insert_lines, new_total, expected_folds, expected_total)) in
+            CASES.iter().enumerate()
+        {
+            let mut map_lines = base_map.clone();
+            let mut map_text = base_map.clone();
+            let mut oracle = OracleState::with_folds(BASE_TOTAL, &BASE_FOLDS);
+            map_lines.sync_edit_lines(line_a, line_b, insert_lines, new_total);
+            oracle.sync_edit_lines(line_a, line_b, insert_lines, new_total);
+            map_text.sync_edit(line_a, line_b, &"\n".repeat(insert_lines), new_total);
+
+            let expected: Vec<Fold> = expected_folds
+                .iter()
+                .map(|&(start, end)| Fold { start, end })
+                .collect();
+            let ctx = format!(
+                "directed case={name} line_a={line_a} line_b={line_b} insert_lines={insert_lines} new_total={new_total}"
+            );
+            assert_eq!(map_lines.total(), expected_total, "total 不符: {ctx}");
+            assert_eq!(map_lines.folds(), expected.as_slice(), "folds 不符: {ctx}");
+            assert_eq!(
+                map_text.total(),
+                expected_total,
+                "sync_edit total 不符: {ctx}"
+            );
+            assert_eq!(
+                map_text.folds(),
+                expected.as_slice(),
+                "sync_edit folds 不符: {ctx}"
+            );
+            assert_eq!(
+                map_lines.folds(),
+                map_text.folds(),
+                "sync_edit 与 sync_edit_lines folds 不一致: {ctx}"
+            );
+            assert_eq!(
+                map_lines.visual_line_count(),
+                map_text.visual_line_count(),
+                "sync_edit 与 sync_edit_lines visual_line_count 不一致: {ctx}"
+            );
+
+            let oracle_snapshot = oracle.snapshot();
+            assert_eq!(
+                oracle_snapshot.as_slice(),
+                expected_folds,
+                "独立 oracle 与手写期望不一致: {ctx}"
+            );
+            let trace = vec![ctx.clone()];
+            check(
+                &map_lines,
+                oracle.total,
+                &oracle_snapshot,
+                0,
+                idx,
+                &format!("{name}_lines"),
+                &trace,
+            );
+            check(
+                &map_text,
+                oracle.total,
+                &oracle_snapshot,
+                0,
+                idx,
+                &format!("{name}_text"),
+                &trace,
+            );
+        }
+
+        let mut empty_lines = FoldMap::new();
+        empty_lines.set_total(8);
+        let mut empty_text = FoldMap::new();
+        empty_text.set_total(8);
+        let mut empty_oracle = OracleState::new(8);
+        empty_lines.sync_edit_lines(0, 0, 2, 10);
+        empty_oracle.sync_edit_lines(0, 0, 2, 10);
+        empty_text.sync_edit(0, 0, &"\n\n", 10);
+        assert_eq!(empty_lines.total(), 10);
+        assert!(
+            empty_lines.folds().is_empty(),
+            "无折叠 base 插入不应产生折叠"
+        );
+        assert_eq!(empty_text.folds(), empty_lines.folds());
+        check(
+            &empty_lines,
+            10,
+            &empty_oracle.snapshot(),
+            0,
+            100,
+            "no_folds_insert",
+            &["无折叠 base 插入".to_string()],
+        );
+
+        let mut delete_lines = FoldMap::new();
+        delete_lines.set_total(8);
+        let mut delete_text = FoldMap::new();
+        delete_text.set_total(8);
+        let mut delete_oracle = OracleState::new(8);
+        delete_lines.sync_edit_lines(0, 8, 0, 0);
+        delete_oracle.sync_edit_lines(0, 8, 0, 0);
+        delete_text.sync_edit(0, 8, "", 0);
+        assert_eq!(delete_lines.total(), 1);
+        assert!(
+            delete_lines.folds().is_empty(),
+            "无折叠 base 全删除仍无折叠"
+        );
+        assert_eq!(delete_text.total(), delete_lines.total());
+        assert_eq!(delete_text.folds(), delete_lines.folds());
+        check(
+            &delete_lines,
+            1,
+            &delete_oracle.snapshot(),
+            0,
+            101,
+            "no_folds_delete_all",
+            &["无折叠 base 全删除".to_string()],
+        );
+    }
+}

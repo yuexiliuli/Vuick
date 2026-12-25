@@ -2,7 +2,7 @@
 // 编辑区内查找（Ctrl+F / F3）——行为表 + 错误映射的 `#[gpui::test]` 交互断言
 // ---------------------------------------------------------------------------
 
-use gpui::Hsla;
+use gpui::{Hsla, ParentElement as _, Styled as _};
 use std::ops::Range;
 
 /// 取编辑器实体句柄（`host.read` 须经 `cx.update` 内部，见既有 helper 姿势）。
@@ -18,6 +18,180 @@ fn open_find(host: &Entity<Host>, cx: &mut VisualTestContext) -> Entity<ui::inpu
     });
     settle(cx);
     cx.update(|_, cx| ed.read(cx).test_find_input().cloned().unwrap())
+}
+
+/// 触发 Ctrl+H 行为核心（模拟 S2 键位分发后的落点）并返回 `(find 输入, replace 输入)`。
+fn open_find_replace(
+    host: &Entity<Host>,
+    cx: &mut VisualTestContext,
+) -> (Entity<ui::input::InputState>, Entity<ui::input::InputState>) {
+    let ed = ed_of(host, cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.open_find_replace(window, ecx));
+    });
+    settle(cx);
+    cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_input().cloned().unwrap(),
+            e.test_find_replace_input().cloned().unwrap(),
+        )
+    })
+}
+
+/// 以 Ctrl+H 语义打开查找并强制展开替换行（返回 find 输入框；替换行控件可点）。
+/// 依赖替换行可见/点击的测试统一用它；语义断言与旧 `open_find` 完全一致（聚焦 find、
+/// 不 seed 空选区、不重锚）。
+fn open_replace(host: &Entity<Host>, cx: &mut VisualTestContext) -> Entity<ui::input::InputState> {
+    let (find, _) = open_find_replace(host, cx);
+    find
+}
+
+// ---------------------------------------------------------------------------
+// find tip 锚定按钮测试专用宿主：编辑器下移 120px（模拟 shell 标题栏/标签栏），
+// 给卡片上方留出窗口内空间以验证「tip 底边 = 按钮上缘 − FIND_TIP_GAP_PX」原始锚点
+// （默认 Host 编辑器贴窗口顶 y=0，tip 原始位置会越出窗口上沿并被 6px snap 夹回）。
+// ---------------------------------------------------------------------------
+struct OffsetHost {
+    ed: Entity<CodeEditor>,
+}
+impl Render for OffsetHost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::div().size_full().relative().child(
+            gpui::div()
+                .absolute()
+                .top(px(120.))
+                .left(px(0.))
+                .right(px(0.))
+                .bottom(px(0.))
+                .child(self.ed.clone()),
+        )
+    }
+}
+
+fn open_top_offset<'a>(
+    cx: &'a mut TestAppContext,
+    text: &str,
+) -> (Entity<OffsetHost>, &'a mut VisualTestContext) {
+    cx.update(crate::test_support::bind_local_keymaps);
+    let (host, cx) = cx.add_window_view(|_window, cx| {
+        let ed = cx.new(|cx| CodeEditor::new(cx));
+        ed.update(cx, |ed, _| ed.set_text(text));
+        OffsetHost { ed }
+    });
+    let cx: &mut VisualTestContext = cx;
+    settle(cx);
+    (host, cx)
+}
+
+fn ed_of_offset(host: &Entity<OffsetHost>, cx: &mut VisualTestContext) -> Entity<CodeEditor> {
+    cx.update(|_, cx| host.read(cx).ed.clone())
+}
+
+fn focus_offset(host: &Entity<OffsetHost>, cx: &mut VisualTestContext) {
+    let ed = ed_of_offset(host, cx);
+    cx.update(|window, cx| {
+        let fh = ed.read(cx).focus_handle();
+        window.focus(&fh, cx);
+    });
+    settle(cx);
+}
+
+fn open_find_offset(
+    host: &Entity<OffsetHost>,
+    cx: &mut VisualTestContext,
+) -> Entity<ui::input::InputState> {
+    let ed = ed_of_offset(host, cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.open_find(window, ecx));
+    });
+    settle(cx);
+    cx.update(|_, cx| ed.read(cx).test_find_input().cloned().unwrap())
+}
+
+fn open_replace_offset(
+    host: &Entity<OffsetHost>,
+    cx: &mut VisualTestContext,
+) -> Entity<ui::input::InputState> {
+    let ed = ed_of_offset(host, cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.open_find_replace(window, ecx));
+    });
+    settle(cx);
+    cx.update(|_, cx| ed.read(cx).test_find_input().cloned().unwrap())
+}
+
+fn type_query_offset(
+    host: &Entity<OffsetHost>,
+    cx: &mut VisualTestContext,
+    q: &str,
+    input: &Entity<ui::input::InputState>,
+) {
+    let ed = ed_of_offset(host, cx);
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value(q, window, scx));
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+    settle(cx);
+}
+
+/// 悬停元素 id 中心并推进时钟 ≥400ms 使 tip 显示，返回 (按钮盒, tip 盒)。
+fn hover_and_wait_tip(cx: &mut VisualTestContext, id: &'static str) -> (Bounds, Bounds) {
+    let b = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} 应渲染"));
+    let p = point(px(b.center().x.as_f32()), px(b.center().y.as_f32()));
+    cx.simulate_mouse_move(p, MouseButton::Left, Modifiers::default());
+    settle(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(450));
+    settle(cx);
+    let tip = cx.debug_bounds("find-tip").expect("find-tip 浮层应渲染");
+    (b, tip)
+}
+
+/// 断言 tip 锚在按钮盒正上方：底边 = 按钮上缘 − FIND_TIP_GAP_PX，水平中心 ≈ 按钮中心
+/// （`viewport_w = Some(w)` 时允许窗口右缘 6px snap 造成的横向偏移，并断言 tip 仍在
+/// 窗口 6px 边距内；纵向仍须原始锚点）。
+fn assert_tip_above_btn(tip: &Bounds, btn: &Bounds, label: &str, viewport_w: Option<f32>) {
+    let gap = bounds_top(btn) - bounds_bottom(tip);
+    assert!(
+        (gap - crate::view::FIND_TIP_GAP_PX).abs() <= 1.5,
+        "{label}: tip 底边应在按钮上缘上方 {}px：gap={gap:.1} tip={tip:?} btn={btn:?}",
+        crate::view::FIND_TIP_GAP_PX
+    );
+    assert!(
+        bounds_top(tip) < bounds_top(btn),
+        "{label}: tip 应位于按钮上方：tip={tip:?} btn={btn:?}"
+    );
+    let tip_mid = tip.origin.x.as_f32() + tip.size.width.as_f32() * 0.5;
+    let btn_mid = btn.origin.x.as_f32() + btn.size.width.as_f32() * 0.5;
+    let dx = (tip_mid - btn_mid).abs();
+    match viewport_w {
+        None => assert!(
+            dx <= 1.5,
+            "{label}: tip 中心 x 应横贴按钮中心：dx={dx:.1} tip={tip:?} btn={btn:?}"
+        ),
+        Some(w) => {
+            assert!(
+                bounds_left(tip) >= 6.0 - 1.5 && bounds_right(tip) <= w - 6.0 + 1.5,
+                "{label}: tip 应留在窗口 6px 边距内：tip={tip:?} viewport_w={w:.1}"
+            );
+            assert!(
+                dx <= 1.5 || bounds_right(tip) >= w - 6.0 - 2.0,
+                "{label}: 中心偏移只能由右缘 6px window snap 解释：dx={dx:.1} tip={tip:?} w={w:.1}"
+            );
+        }
+    }
+}
+
+/// 某个 find/replace 输入框是否持当前窗口焦点。
+fn input_has_focus(input: &Entity<ui::input::InputState>, cx: &mut VisualTestContext) -> bool {
+    cx.update(|window, cx| {
+        let fh = input.read(cx).focus_handle(cx);
+        window.focused(cx) == Some(fh)
+    })
 }
 
 /// 驱动输入框文本变化（等同用户打字 → 订阅置脏 + 防抖），并同步走一次重扫落地。
@@ -98,7 +272,8 @@ fn find_open_focuses_input_and_recalls_query(cx: &mut TestAppContext) {
     assert_eq!(shown, "aa", "输入框文本应回显最近查询");
 }
 
-/// 输入词 → 防抖后：高亮全部匹配 + 首个为当前命中 + 状态「i/N」。
+/// 输入词 → 防抖后：高亮全部匹配 + 首个为当前命中 + 状态「i/N」；
+/// 静默选中整匹配，目标已在视口内 → 不滚动。
 #[gpui::test]
 fn find_input_highlights_all_and_first_as_current(cx: &mut TestAppContext) {
     let text = "hello world hello\nHELLO hi hello\n别处";
@@ -106,6 +281,7 @@ fn find_input_highlights_all_and_first_as_current(cx: &mut TestAppContext) {
     let ed = ed_of(&host, cx);
     focus(&host, cx);
     let input = open_find(&host, cx);
+    let scroll_before = cx.update(|_, cx| ed.read(cx).test_text_scroll_top());
 
     type_query(&host, cx, "hello", &input);
 
@@ -118,6 +294,12 @@ fn find_input_highlights_all_and_first_as_current(cx: &mut TestAppContext) {
     assert_eq!(cur, Some(0), "首个匹配为当前命中");
     assert_eq!(q, "hello");
     assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_status()), "1/4");
+    let (sel_range, scroll_after) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.selection().range(), e.test_text_scroll_top())
+    });
+    assert_eq!(sel_range, 0..5, "输入落地静默选中完整匹配（0..5）");
+    assert_eq!(scroll_after, scroll_before, "目标已在视口内 → 视口不滚");
 
     // 渲染层：行 0 消费段含两段查找底色、当前（0..5）与非当前（12..17）底色不同。
     let row0 = cx.update(|window, cx| {
@@ -139,7 +321,8 @@ fn find_input_highlights_all_and_first_as_current(cx: &mut TestAppContext) {
     assert_eq!(segs[1].1, want_other, "其余匹配用普通底色");
 }
 
-/// Enter=下一个、Shift+Enter（`find_prev`）上一个；跨循环回绕；滚动使当前命中可见。
+/// Enter=下一个、Shift+Enter（`find_prev`）上一个：以当前 selection 为锚、选中完整匹配；
+/// 视口内不滚，回绕/远端目标才滚动；跨循环回绕。
 #[gpui::test]
 fn find_next_prev_wrap_and_reveal(cx: &mut TestAppContext) {
     let lines: Vec<String> = (0..80).map(|i| format!("needle-{i}")).collect();
@@ -152,35 +335,64 @@ fn find_next_prev_wrap_and_reveal(cx: &mut TestAppContext) {
     let ls1 = cx.update(|_, cx| ed.read(cx).offset_for_line_col(1, 0));
     let ls79 = cx.update(|_, cx| ed.read(cx).offset_for_line_col(79, 0));
 
-    // 当前 = 首个（行 0）。
-    let rng = cx.update(|_, cx| ed.read(cx).test_find_current_range());
-    assert_eq!(rng, Some(0..6), "「needle」在行 0 起点");
-
-    // Enter：0 → 1（行 1）。
-    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
-    let (cur, pos) = cx.update(|_, cx| {
+    // 当前 = 首个（行 0），整匹配已被选中。
+    let (rng, sel, scroll0) = cx.update(|_, cx| {
         let e = ed.read(cx);
-        (e.test_find_current_range(), e.cursor_position())
+        (
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_text_scroll_top(),
+        )
+    });
+    assert_eq!(rng, Some(0..6), "「needle」在行 0 起点");
+    assert_eq!(sel, 0..6, "输入落地选中完整匹配");
+
+    // Enter：selection.end(6) 为锚 → 下一个匹配（行 1）；整匹配选中，head 在匹配尾。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+    let (cur, sel, pos, scroll1) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.cursor_position(),
+            e.test_text_scroll_top(),
+        )
     });
     assert_eq!(cur, Some(ls1..ls1 + 6), "第二个匹配在行 1");
-    assert_eq!(pos, (1, 0), "光标移动到命中行首列");
+    assert_eq!(sel, ls1..ls1 + 6, "Enter 选中完整匹配（行 1）");
+    assert_eq!(pos, (1, 6), "光标 head 在匹配尾（行 1 列 6）");
+    assert_eq!(scroll1, scroll0, "目标已在视口内 → 不滚动");
 
-    // 滚动可见：命中行在视口内。
-    let top = cx.update(|_, cx| ed.read(cx).viewport_top_line());
-    assert!(
-        top <= 1 && 1 < top + 60,
-        "命中行应滚进可视区：viewport_top={top}"
-    );
-
-    // Shift+Enter（find_prev）：1 → 0。
+    // Shift+Enter（find_prev）：selection.start 为锚 → 上一个回到行 0；视口内不滚。
     cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_prev(ecx)));
-    let cur = cx.update(|_, cx| ed.read(cx).test_find_current_range());
+    let (cur, sel, scroll2) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_text_scroll_top(),
+        )
+    });
     assert_eq!(cur, Some(0..6), "上一个回到行 0");
+    assert_eq!(sel, 0..6, "Prev 选中完整匹配（行 0）");
+    assert_eq!(scroll2, scroll0, "目标已在视口内 → Prev 不滚动");
 
-    // 回绕：从行 0 上一个 → 末尾（行 79）。
+    // 回绕：从行 0 上一个 → 末尾（行 79）；目标在视口外 → 滚动并整匹配选中。
     cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_prev(ecx)));
-    let cur = cx.update(|_, cx| ed.read(cx).test_find_current_range());
+    let (cur, sel, top) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.viewport_top_line(),
+        )
+    });
     assert_eq!(cur, Some(ls79..ls79 + 6), "开头回绕到末尾（行 79）");
+    assert_eq!(sel, ls79..ls79 + 6, "回绕目标选中整匹配");
+    assert!(
+        top > 0 && top <= 79 && 79 < top + 60,
+        "视口外目标回绕后应滚进可视区：viewport_top={top}"
+    );
     let _ = input;
 }
 
@@ -245,23 +457,29 @@ fn find_f3_reuses_last_query_when_closed(cx: &mut TestAppContext) {
     });
     settle(cx);
 
-    // F3（关条）：复用上次查询 → 重新高亮 + 从首个走下一个（匹配 1）。
+    // F3（关条）：复用上次查询 → 重新高亮 + 按当前 selection 锚（首匹配尾 3）走下一个（匹配 1）。
     cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
-    let (vis, n, cur) = cx.update(|_, cx| {
+    let (vis, n, cur, sel) = cx.update(|_, cx| {
         let e = ed.read(cx);
         (
             e.test_find_state().1,
             e.test_find_state().2,
             e.test_find_current_range(),
+            e.selection().range(),
         )
     });
     assert!(vis && n == 3, "F3 应重新拉起高亮");
-    assert_eq!(cur, Some(4..7), "F3 复用「foo」从首个走到下一个");
+    assert_eq!(cur, Some(4..7), "F3 复用「foo」按 selection 锚走到下一个");
+    assert_eq!(sel, 4..7, "F3 选中完整匹配");
 
-    // Shift+F3：上一个 → 0。
+    // Shift+F3：上一个 → 0（按 selection.start=4 回退）。
     cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_prev(ecx)));
-    let cur = cx.update(|_, cx| ed.read(cx).test_find_current_range());
+    let (cur, sel) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_current_range(), e.selection().range())
+    });
     assert_eq!(cur, Some(0..3), "Shift+F3 回到首个");
+    assert_eq!(sel, 0..3, "Shift+F3 选中完整匹配");
     let _ = input;
 }
 
@@ -397,12 +615,14 @@ fn find_invalidates_after_edit(cx: &mut TestAppContext) {
         "初始 2 个匹配"
     );
 
-    // 在文末插入一个 foo → 3 个匹配。
+    // 输入落地现在选中整匹配（0..3）；编辑前先把光标塌缩到 0，避免编辑替换选区。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_caret_to(0)));
+    // 在偏前位置插入一个 foo → 3 个匹配。
     cx.update(|_, cx| {
         ed.update(cx, |e, ecx| e.insert_text(" foo", ecx));
     });
     settle(cx);
-    // 编辑置脏后 F3/Enter 导航触发重扫 → 当前重定位到首个、随后走到下一个（4..7）。
+    // 编辑置脏后 F3/Enter 导航触发重扫（Inspect 不选匹配），再从当前 selection 走下一个（4..7）。
     cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
     let (n, cur) = cx.update(|_, cx| {
         let e = ed.read(cx);
@@ -527,8 +747,61 @@ fn click_element(cx: &mut VisualTestContext, id: &'static str) {
     settle(cx);
 }
 
-/// 卡片为编辑区右上角内缘的紧凑浮层：贴顶 ~8px、右缘避让滚动条 ~8px、整卡宽 < 编辑区
-/// 1/3；计数 + 三按钮齐备（几何断言：取代旧顶部通栏 FIND_BAR_H 整行偏移）。
+// ---------------------------------------------------------------------------
+// find 卡片几何 / 响应式断言 helper
+// ---------------------------------------------------------------------------
+
+type Bounds = gpui::Bounds<gpui::Pixels>;
+
+fn bounds_left(b: &Bounds) -> f32 {
+    b.origin.x.as_f32()
+}
+fn bounds_top(b: &Bounds) -> f32 {
+    b.origin.y.as_f32()
+}
+fn bounds_right(b: &Bounds) -> f32 {
+    (b.origin.x + b.size.width).as_f32()
+}
+fn bounds_bottom(b: &Bounds) -> f32 {
+    (b.origin.y + b.size.height).as_f32()
+}
+
+/// `inner` 必须（含容差 1px）落在 `outer` 内。
+fn assert_inside(inner: &Bounds, outer: &Bounds, what: &str) {
+    assert!(
+        bounds_left(inner) >= bounds_left(outer) - 1.0
+            && bounds_top(inner) >= bounds_top(outer) - 1.0
+            && bounds_right(inner) <= bounds_right(outer) + 1.0
+            && bounds_bottom(inner) <= bounds_bottom(outer) + 1.0,
+        "{what} 应落在容器内：inner={inner:?} outer={outer:?}"
+    );
+}
+
+/// 两矩形不得重叠（容差 0.5px）。
+fn assert_no_overlap(a: &Bounds, b: &Bounds, what: &str) {
+    let sep = bounds_right(a) <= bounds_left(b) + 0.5
+        || bounds_right(b) <= bounds_left(a) + 0.5
+        || bounds_bottom(a) <= bounds_top(b) + 0.5
+        || bounds_bottom(b) <= bounds_top(a) + 0.5;
+    assert!(sep, "{what} 不得重叠：a={a:?} b={b:?}");
+}
+
+/// 输入 host（Input 元素代理 bounds）必须完整落在 wrapper 内且高度=24（Regular Input 不被裁）。
+fn assert_input_host_fits(host_bounds: &Bounds, wrap: &Bounds, what: &str) {
+    assert_inside(host_bounds, wrap, what);
+    assert!(
+        (host_bounds.size.height.as_f32() - 24.0).abs() <= 0.5,
+        "{what} 的 Input host 高应为 24（Regular Input 原高）：{host_bounds:?}"
+    );
+    assert!(
+        host_bounds.size.width.as_f32() > 0.0,
+        "{what} 的 Input host 宽应 >0：{host_bounds:?}"
+    );
+}
+
+/// 卡片为编辑区右上角内缘的 VSCode 风格浮层（折叠态）：目标宽 419、贴顶 8、右缘让出
+/// 滚动条+8、折叠高 33；左折叠箭头 18 / 右关闭 22×22 绝对定位、计数 69 居中、nav 22×22；
+/// 折叠态替换行/按钮无 bounds；控件互不重叠且全部在卡内。
 #[gpui::test]
 fn find_card_compact_at_top_right(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "aa bb aa");
@@ -538,30 +811,694 @@ fn find_card_compact_at_top_right(cx: &mut TestAppContext) {
 
     let card = cx.debug_bounds("find-bar").expect("find 卡片应渲染");
     let ed = cx.debug_bounds("code-editor").expect("编辑区应渲染");
-    // 顶部小边距（~8px）：卡片上缘 ≈ 编辑区上缘 + 8。
+    let layout = crate::view::find_card_layout(ed.size.width.as_f32());
     assert!(
-        (card.origin.y - ed.origin.y).as_f32().abs() < 12.,
-        "卡片应贴编辑区顶部内缘（~8px）：card={card:?}"
+        (layout.card_w - 419.0).abs() < 0.01,
+        "宽窗下卡片目标宽应 =419：layout={layout:?} ed_w={}",
+        ed.size.width.as_f32()
     );
-    // 右缘避开滚动条（~8px 空隙）：不遮右侧滚动条命中区。
-    let expect_right = ed.origin.x + ed.size.width - ui::scrollbar::scrollbar_width() - px(8.);
-    let card_right = card.origin.x + card.size.width;
     assert!(
-        (card_right - expect_right).as_f32().abs() < 2.,
-        "卡片右缘应让出滚动条（card_right={card_right:?} expect={expect_right:?}）"
+        (card.size.width.as_f32() - layout.card_w).abs() < 1.5,
+        "卡片实际宽应 ≈ 布局目标宽（{:.0} vs {:.0}）：{card:?}",
+        card.size.width.as_f32(),
+        layout.card_w
     );
-    // 紧凑：整卡宽 < 编辑区宽 1/3。
+    // 顶部小边距 8；右缘让出滚动条宽 + 8。
     assert!(
-        card.size.width < ed.size.width / 3.,
-        "卡片应紧凑（宽 {:.0}px）：{card:?}",
-        card.size.width.as_f32()
+        (bounds_top(&card) - bounds_top(&ed) - 8.0).abs() < 1.5,
+        "卡片应贴编辑区顶部内缘（8px）：card={card:?} ed={ed:?}"
     );
-    // 计数 + 上一项/下一项/关闭按钮齐备。
-    assert!(cx.debug_bounds("find-count").is_some(), "find-count 应渲染");
-    for id in ["find-prev-btn", "find-next-btn", "find-close-btn"] {
-        assert!(cx.debug_bounds(id).is_some(), "{id} 应渲染");
+    let expect_right =
+        bounds_right(&ed) - ui::scrollbar::scrollbar_width().as_f32() - 8.0;
+    assert!(
+        (bounds_right(&card) - expect_right).abs() < 1.5,
+        "卡片右缘应让出滚动条（card_right={:.1} expect={expect_right:.1}）",
+        bounds_right(&card)
+    );
+    // 折叠高 ≈ 33（3 + 26 + 4，border-box；容差 1.5）。
+    assert!(
+        (card.size.height.as_f32() - layout.collapsed_h).abs() < 1.5,
+        "折叠态卡高应 ≈{}（实际 {:.1}）：{card:?}",
+        layout.collapsed_h,
+        card.size.height.as_f32()
+    );
+
+    // 折叠箭头：18 宽、贴卡片左缘、高=卡高；close：top5/right4 的 22×22。
+    let toggle = cx
+        .debug_bounds("find-toggle-replace-btn")
+        .expect("折叠箭头应渲染");
+    assert!(
+        (toggle.size.width.as_f32() - 18.0).abs() < 0.6,
+        "折叠箭头槽宽应 18：{toggle:?}"
+    );
+    assert!(
+        (bounds_left(&toggle) - bounds_left(&card) - 1.0).abs() < 0.8,
+        "折叠箭头应贴卡片左缘（border 内缩 1）：toggle={toggle:?} card={card:?}"
+    );
+    let close = cx.debug_bounds("find-close-btn").expect("关闭按钮应渲染");
+    let prev = cx.debug_bounds("find-prev-btn").expect("上一项按钮应渲染");
+    let next = cx.debug_bounds("find-next-btn").expect("下一项按钮应渲染");
+    for (id, b) in [("prev", &prev), ("next", &next), ("close", &close)] {
+        assert!(
+            (b.size.width.as_f32() - 22.0).abs() < 0.6
+                && (b.size.height.as_f32() - 22.0).abs() < 0.6,
+            "{id} 应 22×22：{b:?}"
+        );
+    }
+    assert!(
+        (bounds_top(&close) - bounds_top(&card) - 6.0).abs() < 0.8,
+        "close 应 top5（border 内缩 1 → 卡顶+6）：{close:?} card={card:?}"
+    );
+    assert!(
+        (bounds_right(&card) - bounds_right(&close) - 5.0).abs() < 0.8,
+        "close 应 right4（border 内缩 1 → 卡右-5）：{close:?} card={card:?}"
+    );
+
+    // 计数固定 69 居中；输入 wrapper 宽 = layout.input_w（两行同宽同 x 见展开态测试）。
+    let count = cx.debug_bounds("find-count").expect("find-count 应渲染");
+    assert!(
+        (count.size.width.as_f32() - 69.0).abs() < 0.6,
+        "计数区固定宽应 69：{count:?}"
+    );
+    let wrap = cx
+        .debug_bounds("find-bar-input-wrap")
+        .expect("find 输入 wrapper 应渲染");
+    let host_bounds = cx
+        .debug_bounds("find-bar-input-host")
+        .expect("find 输入 host 应渲染");
+    assert!(
+        (wrap.size.width.as_f32() - layout.input_w).abs() < 1.5,
+        "输入 wrapper 宽应 = layout.input_w（{:.1} vs {:.1}）：{wrap:?}",
+        wrap.size.width.as_f32(),
+        layout.input_w
+    );
+    assert_input_host_fits(&host_bounds, &wrap, "folded find input");
+    // 行左缘 = 卡左 + border1 + pl9 + ml17 = 27（容差 0.8）。
+    assert!(
+        (bounds_left(&wrap) - bounds_left(&card) - 27.0).abs() < 0.8,
+        "输入 wrapper 左缘应 = 卡左+27：wrap={wrap:?} card={card:?}"
+    );
+
+    // chips：Aa→ab→.* 顺序、各 20×20、都在 wrapper 内且位于 Input host 右侧。
+    let case = cx.debug_bounds("find-case-toggle").expect("Aa chip 应渲染");
+    let whole = cx
+        .debug_bounds("find-whole-word-toggle")
+        .expect("ab chip 应渲染");
+    let regex = cx.debug_bounds("find-regex-toggle").expect(".* chip 应渲染");
+    for (id, b) in [("Aa", &case), ("ab", &whole), (".*", &regex)] {
+        assert!(
+            (b.size.width.as_f32() - 20.0).abs() < 0.6
+                && (b.size.height.as_f32() - 20.0).abs() < 0.6,
+            "{id} chip 应 20×20：{b:?}"
+        );
+        assert_inside(b, &wrap, &format!("{id} chip"));
+    }
+    assert!(
+        bounds_right(&host_bounds) <= bounds_left(&case) + 0.5
+            && bounds_left(&case) < bounds_left(&whole)
+            && bounds_left(&whole) < bounds_left(&regex),
+        "chip 顺序应为 Input host → Aa → ab → .*：host={host_bounds:?} case={case:?} whole={whole:?} regex={regex:?}"
+    );
+
+    // 关键控件互不重叠 + 全部在卡内。
+    for (id, b) in [
+        ("toggle", &toggle),
+        ("wrap", &wrap),
+        ("count", &count),
+        ("prev", &prev),
+        ("next", &next),
+        ("close", &close),
+    ] {
+        assert_inside(b, &card, id);
+    }
+    assert_no_overlap(&toggle, &wrap, "折叠箭头 vs 输入框");
+    assert_no_overlap(&wrap, &count, "输入框 vs 计数");
+    assert_no_overlap(&count, &prev, "计数 vs 上一项");
+    assert_no_overlap(&prev, &next, "上一项 vs 下一项");
+    assert_no_overlap(&next, &close, "下一项 vs 关闭");
+
+    // 折叠态：替换行/输入/按钮全部无 bounds（条件渲染）。
+    for id in [
+        "find-replace-row",
+        "find-replace-input-wrap",
+        "find-replace-btn",
+        "find-replace-all-btn",
+    ] {
+        assert!(
+            cx.debug_bounds(id).is_none(),
+            "折叠态 {id} 不应渲染（无 bounds）"
+        );
     }
     let _ = input;
+}
+
+/// 纯函数布局门槛：宽窗 419 全显示；窄窗按阈值隐藏 count（<334）、替换动作（<310）、
+/// prev/next（<257），且任何宽度下两行输入同宽、非负、不越行宽。
+#[test]
+fn find_card_layout_responsive_thresholds() {
+    let wide = crate::view::find_card_layout(1920.);
+    assert!((wide.card_w - 419.0).abs() < 0.01, "宽窗卡宽 419：{wide:?}");
+    assert!(wide.show_count && wide.show_nav && wide.show_replace_actions);
+    // 行宽 = 419 - 2(border) - 9 - 4 - 17 - 25 = 362；右固定 122；输入 = 240（两行同宽）。
+    assert!((wide.row_w - 362.0).abs() < 0.01, "行宽 362：{wide:?}");
+    assert!((wide.input_w - 240.0).abs() < 0.01, "输入宽 240：{wide:?}");
+    assert_eq!(wide.collapsed_h, 33.0, "折叠高 1+2+26+3+1=33");
+    assert_eq!(wide.expanded_h, 62.0, "展开高 1+2+26+3+26+3+1=62");
+
+    // 可用宽 360 → 卡宽 328（<334 隐藏 count；>=310 替换动作仍在；>=257 nav 在）。
+    let compact = crate::view::find_card_layout(360.);
+    assert!((compact.card_w - 328.0).abs() < 0.01, "{compact:?}");
+    assert!(!compact.show_count && compact.show_nav && compact.show_replace_actions);
+    assert!(compact.input_w > 0.0 && compact.input_w <= compact.row_w + 0.01);
+
+    // 可用宽 300 → 卡宽 268（<310 隐藏替换动作；>=257 nav 仍在）。
+    let narrow = crate::view::find_card_layout(300.);
+    assert!((narrow.card_w - 268.0).abs() < 0.01, "{narrow:?}");
+    assert!(!narrow.show_count && narrow.show_nav && !narrow.show_replace_actions);
+
+    // 可用宽 240 → 卡宽 208（<257 隐藏 prev/next，替换动作也隐藏）。
+    let tiny = crate::view::find_card_layout(240.);
+    assert!((tiny.card_w - 208.0).abs() < 0.01, "{tiny:?}");
+    assert!(!tiny.show_count && !tiny.show_nav && !tiny.show_replace_actions);
+    assert!((tiny.input_w - tiny.row_w).abs() < 0.01, "nav/actions 隐藏后输入占满行宽");
+
+    for w in [1000.0f32, 500.0, 360.0, 300.0, 240.0, 160.0, 80.0] {
+        let l = crate::view::find_card_layout(w);
+        assert!(l.card_w >= 0.0 && l.row_w >= 0.0 && l.input_w >= 0.0, "{w}: {l:?}");
+        assert!(l.input_w <= l.row_w + 0.01, "{w}: 输入不得越行宽 {l:?}");
+        assert!(l.collapsed_h <= l.expanded_h);
+    }
+}
+
+/// 展开态几何：卡高 62、两行输入 wrapper 同宽同 x（= layout.input_w）、控件全在卡内且
+/// 互不重叠；replace wrapper 内无 chips（chips 仅在 find wrapper 内）。
+#[gpui::test]
+fn find_card_expanded_geometry_two_rows_same_input_and_no_overlap(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "aa bb aa");
+    focus(&host, cx);
+    let input = open_replace(&host, cx);
+    type_query(&host, cx, "aa", &input);
+
+    let card = cx.debug_bounds("find-bar").expect("卡片应渲染");
+    let ed = cx.debug_bounds("code-editor").expect("编辑区应渲染");
+    let layout = crate::view::find_card_layout(ed.size.width.as_f32());
+    assert!(
+        (card.size.height.as_f32() - layout.expanded_h).abs() < 1.5,
+        "展开态卡高应 ≈{}（实际 {:.1}）：{card:?}",
+        layout.expanded_h,
+        card.size.height.as_f32()
+    );
+    assert!(
+        (card.size.width.as_f32() - layout.card_w).abs() < 1.5,
+        "展开态卡宽仍应 ≈{}：{card:?}",
+        layout.card_w
+    );
+
+    let row2 = cx
+        .debug_bounds("find-replace-row")
+        .expect("替换行应渲染");
+    let wrap1 = cx
+        .debug_bounds("find-bar-input-wrap")
+        .expect("find 输入 wrapper 应渲染");
+    let wrap2 = cx
+        .debug_bounds("find-replace-input-wrap")
+        .expect("replace 输入 wrapper 应渲染");
+    let host1 = cx
+        .debug_bounds("find-bar-input-host")
+        .expect("find 输入 host 应渲染");
+    let host2 = cx
+        .debug_bounds("find-replace-input-host")
+        .expect("replace 输入 host 应渲染");
+    let toggle = cx
+        .debug_bounds("find-toggle-replace-btn")
+        .expect("折叠箭头应渲染");
+    let close = cx.debug_bounds("find-close-btn").expect("关闭按钮应渲染");
+    let prev = cx.debug_bounds("find-prev-btn").expect("上一项按钮应渲染");
+    let next = cx.debug_bounds("find-next-btn").expect("下一项按钮应渲染");
+    let count = cx.debug_bounds("find-count").expect("计数应渲染");
+    let btn = cx
+        .debug_bounds("find-replace-btn")
+        .expect("替换按钮应渲染");
+    let all = cx
+        .debug_bounds("find-replace-all-btn")
+        .expect("全部替换按钮应渲染");
+
+    // 两行输入 wrapper 同宽同 x，且宽 = layout.input_w。
+    assert!(
+        (bounds_left(&wrap1) - bounds_left(&wrap2)).abs() < 0.6,
+        "两行输入 wrapper 应同 x：row1={wrap1:?} row2={wrap2:?}"
+    );
+    assert!(
+        (wrap1.size.width.as_f32() - wrap2.size.width.as_f32()).abs() < 0.6,
+        "两行输入 wrapper 应同宽：row1={wrap1:?} row2={wrap2:?}"
+    );
+    assert!(
+        (wrap1.size.width.as_f32() - layout.input_w).abs() < 1.5,
+        "输入 wrapper 宽应 = layout.input_w（{:.1} vs {:.1}）",
+        wrap1.size.width.as_f32(),
+        layout.input_w
+    );
+    assert_input_host_fits(&host1, &wrap1, "expanded find input");
+    assert_input_host_fits(&host2, &wrap2, "expanded replace input");
+
+    // 所有控件在卡/行内 + 无重叠。
+    for (id, b) in [
+        ("row2", &row2),
+        ("toggle", &toggle),
+        ("close", &close),
+        ("wrap1", &wrap1),
+        ("wrap2", &wrap2),
+        ("prev", &prev),
+        ("next", &next),
+        ("count", &count),
+        ("replace", &btn),
+        ("replace_all", &all),
+    ] {
+        assert_inside(b, &card, id);
+    }
+    assert_no_overlap(&toggle, &wrap1, "折叠箭头 vs row1 输入");
+    assert_no_overlap(&toggle, &wrap2, "折叠箭头 vs row2 输入");
+    assert_no_overlap(&wrap1, &wrap2, "row1 输入 vs row2 输入");
+    assert_no_overlap(&wrap1, &count, "输入 vs 计数");
+    assert_no_overlap(&count, &prev, "计数 vs 上一项");
+    assert_no_overlap(&prev, &next, "上一项 vs 下一项");
+    assert_no_overlap(&next, &close, "下一项 vs 关闭");
+    assert_no_overlap(&wrap2, &btn, "row2 输入 vs 替换");
+    assert_no_overlap(&btn, &all, "替换 vs 全部替换");
+    assert_no_overlap(&btn, &close, "替换 vs 关闭");
+    assert_no_overlap(&all, &close, "全部替换 vs 关闭");
+    // 按钮 22 高（文本按钮）与图标 16 级 nav 22×22。
+    assert!(
+        (btn.size.height.as_f32() - 22.0).abs() < 0.6
+            && (all.size.height.as_f32() - 22.0).abs() < 0.6,
+        "替换/全部替换按钮应 h22：btn={btn:?} all={all:?}"
+    );
+    assert!(
+        (btn.size.width.as_f32() - 46.0).abs() < 0.6
+            && (all.size.width.as_f32() - 70.0).abs() < 0.6,
+        "替换/全部替换固定宽 46/70（行尾不留溢出）：btn={btn:?} all={all:?}"
+    );
+    // chips 只在 find wrapper 内，不在 replace wrapper 内（replace wrapper 内无 chip 子元素）。
+    let case = cx.debug_bounds("find-case-toggle").expect("Aa chip 应渲染");
+    let whole = cx
+        .debug_bounds("find-whole-word-toggle")
+        .expect("ab chip 应渲染");
+    let regex = cx.debug_bounds("find-regex-toggle").expect(".* chip 应渲染");
+    for b in [&case, &whole, &regex] {
+        assert_inside(b, &wrap1, "find chip");
+    }
+    assert!(
+        bounds_bottom(&regex) <= bounds_top(&wrap2) + 0.5,
+        "chips 属于 row1，不应落入 replace wrapper：regex={regex:?} wrap2={wrap2:?}"
+    );
+}
+
+/// 窄窗响应式：300 宽（卡 268）隐藏 count 与替换动作、保留 nav；240 宽（卡 208）再隐藏
+/// prev/next；两档均无溢出、输入仍可用（host 宽 >0 且不被裁）、关闭可点。
+#[gpui::test]
+fn find_card_narrow_responsive_hides_count_actions_nav_without_overflow(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "aa bb aa");
+    focus(&host, cx);
+
+    // —— 300 宽档：card 268（<334 隐藏 count；<310 隐藏替换动作；>=257 保留 nav）——
+    cx.simulate_resize(size(px(300.), px(600.)));
+    settle(cx);
+    let input = open_replace(&host, cx);
+    type_query(&host, cx, "aa", &input);
+    let card = cx.debug_bounds("find-bar").expect("卡片应渲染");
+    let ed = cx.debug_bounds("code-editor").expect("编辑区应渲染");
+    let layout = crate::view::find_card_layout(ed.size.width.as_f32());
+    assert!(
+        layout.card_w < 334.0 && layout.card_w >= 257.0,
+        "300 宽档应落 compact 区间：{layout:?} ed_w={}",
+        ed.size.width.as_f32()
+    );
+    assert!(
+        !layout.show_count && layout.show_nav && !layout.show_replace_actions,
+        "300 宽档应隐藏 count/替换动作、保留 nav：{layout:?}"
+    );
+    assert!(
+        (card.size.width.as_f32() - layout.card_w).abs() < 1.5,
+        "卡片实际宽应随可用宽收缩：card={card:?} layout={layout:?}"
+    );
+    assert_inside(&card, &ed, "窄窗卡片");
+    assert!(
+        cx.debug_bounds("find-count").is_none(),
+        "300 宽档 <334 应隐藏 count"
+    );
+    let prev = cx.debug_bounds("find-prev-btn").expect("300 宽档应保留 prev");
+    let next = cx.debug_bounds("find-next-btn").expect("300 宽档应保留 next");
+    let toggle = cx
+        .debug_bounds("find-toggle-replace-btn")
+        .expect("300 宽档折叠箭头应渲染");
+    let close = cx.debug_bounds("find-close-btn").expect("关闭按钮应渲染");
+    let wrap1 = cx
+        .debug_bounds("find-bar-input-wrap")
+        .expect("300 宽档 find 输入 wrapper 应渲染");
+    let host1 = cx
+        .debug_bounds("find-bar-input-host")
+        .expect("300 宽档 find 输入 host 应渲染");
+    let wrap2 = cx
+        .debug_bounds("find-replace-input-wrap")
+        .expect("300 宽档 replace 输入 wrapper 应渲染");
+    let host2 = cx
+        .debug_bounds("find-replace-input-host")
+        .expect("300 宽档 replace 输入 host 应渲染");
+    assert!(
+        cx.debug_bounds("find-replace-row").is_some(),
+        "300 宽档替换行仍应渲染"
+    );
+    assert!(
+        cx.debug_bounds("find-replace-btn").is_none()
+            && cx.debug_bounds("find-replace-all-btn").is_none(),
+        "300 宽档 <310 应隐藏替换动作按钮"
+    );
+    assert!(
+        (bounds_left(&wrap1) - bounds_left(&wrap2)).abs() < 0.6
+            && (wrap1.size.width.as_f32() - wrap2.size.width.as_f32()).abs() < 0.6,
+        "窄窗两行输入仍应同宽同 x：row1={wrap1:?} row2={wrap2:?}"
+    );
+    assert_input_host_fits(&host1, &wrap1, "300 宽 find input");
+    assert_input_host_fits(&host2, &wrap2, "300 宽 replace input");
+    assert!(
+        host1.size.width.as_f32() >= 40.0,
+        "300 宽档输入仍可用（host 宽 {:.1}）：{host1:?}",
+        host1.size.width.as_f32()
+    );
+    for (id, b) in [
+        ("toggle", &toggle),
+        ("close", &close),
+        ("wrap1", &wrap1),
+        ("wrap2", &wrap2),
+        ("prev", &prev),
+        ("next", &next),
+    ] {
+        assert_inside(b, &card, id);
+    }
+    assert_no_overlap(&toggle, &wrap1, "窄窗 折叠箭头 vs 输入");
+    assert_no_overlap(&wrap1, &prev, "窄窗 输入 vs prev");
+    assert_no_overlap(&prev, &next, "窄窗 prev vs next");
+    assert_no_overlap(&next, &close, "窄窗 next vs close");
+    assert_no_overlap(&wrap1, &wrap2, "窄窗 row1 vs row2 输入");
+    // 关闭仍可点。
+    click_element(cx, "find-close-btn");
+    let ed_handle = ed_of(&host, cx);
+    assert!(
+        !cx.update(|_, cx| ed_handle.read(cx).test_find_state().0),
+        "窄窗关闭按钮应可点并关闭卡片"
+    );
+
+    // —— 240 宽档：card 208（<257 隐藏 prev/next + 替换动作；仅输入 + 箭头 + 关闭）——
+    cx.simulate_resize(size(px(240.), px(600.)));
+    settle(cx);
+    let input2 = open_replace(&host, cx);
+    type_query(&host, cx, "aa", &input2);
+    let card = cx.debug_bounds("find-bar").expect("240 宽档卡片应渲染");
+    let ed = cx.debug_bounds("code-editor").expect("编辑区应渲染");
+    let layout = crate::view::find_card_layout(ed.size.width.as_f32());
+    assert!(
+        layout.card_w < 257.0,
+        "240 宽档应落 tiny 区间：{layout:?} ed_w={}",
+        ed.size.width.as_f32()
+    );
+    assert!(
+        !layout.show_count && !layout.show_nav && !layout.show_replace_actions,
+        "240 宽档应隐藏 count/nav/替换动作：{layout:?}"
+    );
+    assert_inside(&card, &ed, "240 宽档卡片");
+    for id in [
+        "find-count",
+        "find-prev-btn",
+        "find-next-btn",
+        "find-replace-btn",
+        "find-replace-all-btn",
+    ] {
+        assert!(cx.debug_bounds(id).is_none(), "240 宽档应隐藏 {id}");
+    }
+    let toggle = cx
+        .debug_bounds("find-toggle-replace-btn")
+        .expect("240 宽档折叠箭头应渲染");
+    let close = cx.debug_bounds("find-close-btn").expect("240 宽档关闭应渲染");
+    let wrap1 = cx
+        .debug_bounds("find-bar-input-wrap")
+        .expect("240 宽档 find 输入 wrapper 应渲染");
+    let host1 = cx
+        .debug_bounds("find-bar-input-host")
+        .expect("240 宽档 find 输入 host 应渲染");
+    let wrap2 = cx
+        .debug_bounds("find-replace-input-wrap")
+        .expect("240 宽档 replace 输入 wrapper 应渲染");
+    let host2 = cx
+        .debug_bounds("find-replace-input-host")
+        .expect("240 宽档 replace 输入 host 应渲染");
+    assert_input_host_fits(&host1, &wrap1, "240 宽 find input");
+    assert_input_host_fits(&host2, &wrap2, "240 宽 replace input");
+    assert!(
+        host1.size.width.as_f32() >= 40.0,
+        "240 宽档输入仍可用（host 宽 {:.1}）：{host1:?}",
+        host1.size.width.as_f32()
+    );
+    assert!(
+        (bounds_left(&wrap1) - bounds_left(&wrap2)).abs() < 0.6
+            && (wrap1.size.width.as_f32() - wrap2.size.width.as_f32()).abs() < 0.6,
+        "240 宽档两行输入仍同宽同 x"
+    );
+    for (id, b) in [
+        ("toggle", &toggle),
+        ("close", &close),
+        ("wrap1", &wrap1),
+        ("wrap2", &wrap2),
+    ] {
+        assert_inside(b, &card, id);
+    }
+    assert_no_overlap(&toggle, &wrap1, "240 宽档 折叠箭头 vs 输入");
+    assert_no_overlap(&wrap1, &close, "240 宽档 输入 vs 关闭");
+    assert_no_overlap(&wrap1, &wrap2, "240 宽档 row1 vs row2 输入");
+    click_element(cx, "find-close-btn");
+    assert!(
+        !cx.update(|_, cx| ed_handle.read(cx).test_find_state().0),
+        "240 宽档关闭仍可点"
+    );
+}
+
+/// S3 交互：Ctrl+F 首开折叠（替换行/输入/按钮无 bounds）→ Ctrl+H 展开 + 焦点 replace →
+/// 已开 Ctrl+F 保持展开且焦点 find → 关闭重开 Ctrl+F 复位折叠。
+#[gpui::test]
+fn find_ctrl_f_h_lifecycle_ui_bounds_and_focus(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "alpha beta alpha");
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_caret_to(0)));
+    settle(cx);
+
+    // Ctrl+F 首开：折叠，替换行/输入/按钮全部无 bounds，折叠箭头存在。
+    let find_input = open_find(&host, cx);
+    assert!(!cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()));
+    assert!(
+        cx.debug_bounds("find-bar").is_some()
+            && cx.debug_bounds("find-toggle-replace-btn").is_some()
+            && cx.debug_bounds("find-replace-row").is_none()
+            && cx.debug_bounds("find-replace-input-wrap").is_none()
+            && cx.debug_bounds("find-replace-btn").is_none()
+            && cx.debug_bounds("find-replace-all-btn").is_none(),
+        "Ctrl+F 首开折叠：替换行全部无 bounds"
+    );
+    assert!(input_has_focus(&find_input, cx), "Ctrl+F 聚焦 find");
+
+    // 已开 Ctrl+H（find 聚焦）→ 展开 + 切 replace + 替换行 bounds 出现。
+    let (_find2, replace_input) = open_find_replace(&host, cx);
+    assert!(cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()));
+    assert!(
+        cx.debug_bounds("find-replace-row").is_some()
+            && cx.debug_bounds("find-replace-input-wrap").is_some()
+            && cx.debug_bounds("find-replace-btn").is_some()
+            && cx.debug_bounds("find-replace-all-btn").is_some(),
+        "Ctrl+H 展开后替换行全部有 bounds"
+    );
+    assert!(input_has_focus(&replace_input, cx), "find 聚焦 Ctrl+H → replace 聚焦");
+
+    // 已开 Ctrl+F：保留展开态 + 替换行 bounds 仍在 + 聚焦 find。
+    let _ = open_find(&host, cx);
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "已开 Ctrl+F 保留展开态"
+    );
+    assert!(
+        cx.debug_bounds("find-replace-row").is_some(),
+        "已开 Ctrl+F 后替换行 bounds 仍在"
+    );
+    assert!(input_has_focus(&find_input, cx), "已开 Ctrl+F 聚焦 find");
+
+    // 关闭（×）→ 重开 Ctrl+F：复位折叠、替换行无 bounds。
+    click_element(cx, "find-close-btn");
+    assert!(!cx.update(|_, cx| ed.read(cx).test_find_state().0));
+    let _ = open_find(&host, cx);
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "关闭后 Ctrl+F 重开复位折叠"
+    );
+    assert!(
+        cx.debug_bounds("find-replace-row").is_none(),
+        "重开折叠态替换行无 bounds"
+    );
+}
+
+/// S3 交互：折叠箭头点击展开；replace 聚焦时点击收起回焦 find；再点展开。
+#[gpui::test]
+fn find_toggle_arrow_expands_collapses_and_refocuses_find(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "aa bb aa");
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    let find_input = open_find(&host, cx);
+    type_query(&host, cx, "aa", &find_input);
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_replace_row_visible()),
+        "前置：折叠"
+    );
+
+    // 点击箭头 → 展开（替换行出现）。
+    click_element(cx, "find-toggle-replace-btn");
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "点击折叠箭头应展开替换行"
+    );
+    assert!(
+        cx.debug_bounds("find-replace-row").is_some(),
+        "展开后替换行应有 bounds"
+    );
+
+    // 聚焦 replace 输入框 → 点击箭头收起 → 焦点回 find。
+    let replace_input = cx.update(|_, cx| {
+        ed.read(cx)
+            .test_find_replace_input()
+            .cloned()
+            .expect("replace 输入实体已创建")
+    });
+    cx.update(|window, cx| {
+        let fh = replace_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+    });
+    settle(cx);
+    assert!(input_has_focus(&replace_input, cx), "前置：replace 聚焦");
+    click_element(cx, "find-toggle-replace-btn");
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "点击折叠箭头应收起替换行"
+    );
+    assert!(
+        cx.debug_bounds("find-replace-row").is_none(),
+        "收起后替换行无 bounds"
+    );
+    assert!(
+        input_has_focus(&find_input, cx),
+        "从 replace 聚焦点击收起 → 焦点回 find"
+    );
+    assert!(!input_has_focus(&replace_input, cx));
+
+    // 再点击箭头 → 重新展开。
+    click_element(cx, "find-toggle-replace-btn");
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_find_replace_revealed())
+            && cx.debug_bounds("find-replace-row").is_some(),
+        "再次点击箭头应重新展开"
+    );
+}
+
+/// 开关 chip / 替换按钮状态色纯函数：亮暗双主题下 active（accent 18% 底/60% 边/fg）、
+/// 常态透明/弱化、hover（selected_bg）、pressed（pressed_bg）、按钮 disabled 置灰可区分。
+#[test]
+fn find_toggle_and_replace_button_colors_states_both_themes() {
+    for colors in [
+        ui::theme::Theme::light().colors,
+        ui::theme::Theme::dark().colors,
+    ] {
+        let accent: Hsla = colors.accent.into();
+        let active = crate::view::find_toggle_colors(true, false, false, &colors);
+        let active_hover = crate::view::find_toggle_colors(true, true, false, &colors);
+        let active_press = crate::view::find_toggle_colors(true, false, true, &colors);
+        let off = crate::view::find_toggle_colors(false, false, false, &colors);
+        let off_hover = crate::view::find_toggle_colors(false, true, false, &colors);
+        let off_press = crate::view::find_toggle_colors(false, false, true, &colors);
+
+        assert_eq!(active.fg, colors.fg.into(), "active 用前景色");
+        assert_eq!(active.border, accent.opacity(0.60), "active 边 = accent 60%");
+        assert!((active.bg.a - 0.18).abs() < 0.005, "active 底 = accent 18%：{:?}", active.bg);
+        assert!(active_hover.bg.a > active.bg.a, "active hover 加深");
+        assert!(active_press.bg.a > active_hover.bg.a, "active pressed 更深");
+        assert_eq!(off.bg, gpui::transparent_black(), "off 常态透明底");
+        assert_eq!(off.border, gpui::transparent_black(), "off 常态透明边");
+        assert_eq!(off.fg, colors.fg_muted.into(), "off 用弱化前景");
+        assert_eq!(off_hover.bg, colors.selected_bg.into(), "off hover = selected_bg");
+        assert_eq!(off_press.bg, colors.pressed_bg.into(), "off pressed = pressed_bg");
+        assert_ne!(active.bg, off.bg, "active/off 底可区分");
+        assert_ne!(active.fg, off.fg, "active/off 前景可区分");
+
+        let btn = crate::view::find_replace_button_colors(true, false, false, &colors);
+        let btn_hover = crate::view::find_replace_button_colors(true, true, false, &colors);
+        let btn_press = crate::view::find_replace_button_colors(true, false, true, &colors);
+        let btn_off = crate::view::find_replace_button_colors(false, false, false, &colors);
+        let btn_off_hover =
+            crate::view::find_replace_button_colors(false, true, false, &colors);
+        assert_eq!(btn.bg, colors.selected_bg.into(), "按钮常态 = selected_bg");
+        assert_eq!(btn.fg, colors.fg.into());
+        assert!((btn_hover.bg.a - 0.18).abs() < 0.005, "按钮 hover = accent 18%");
+        assert!((btn_press.bg.a - 0.28).abs() < 0.005, "按钮 pressed = accent 28%");
+        assert_eq!(btn_off.bg, gpui::transparent_black(), "禁用透明底");
+        assert_eq!(btn_off.fg, colors.fg_disabled.into(), "禁用置灰");
+        assert_eq!(btn_off_hover.bg, btn_off.bg, "禁用 hover 不变（不误给强调）");
+    }
+}
+
+/// 计数无匹配错误谓词接到视图：空查询不红；0 匹配「无匹配」红；有匹配不红；文案不变。
+#[gpui::test]
+fn find_no_match_error_flag_tracks_predicate(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "aa bb aa");
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_no_match_error()),
+        "空查询不判无匹配错误"
+    );
+    type_query(&host, cx, "zzz", &input);
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_find_no_match_error()),
+        "稳定 0 匹配应判无匹配错误"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        "无匹配",
+        "文案保持「无匹配」"
+    );
+    type_query(&host, cx, "aa", &input);
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_no_match_error()),
+        "有匹配不判错误"
+    );
+}
+
+/// 展开态 tooltip 位置：统一锚在悬停按钮（下一项）上方居中，不随展开卡高变化。
+#[gpui::test]
+fn find_tip_position_above_next_button_in_expanded_card(cx: &mut TestAppContext) {
+    let (host, cx) = open_top_offset(cx, "aa bb aa");
+    let ed = ed_of_offset(&host, cx);
+    focus_offset(&host, cx);
+    let input = open_replace_offset(&host, cx);
+    type_query_offset(&host, cx, "aa", &input);
+    let b = cx.debug_bounds("find-next-btn").expect("下一项按钮应渲染");
+    let p = point(px(b.center().x.as_f32()), px(b.center().y.as_f32()));
+    cx.simulate_mouse_move(p, MouseButton::Left, Modifiers::default());
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_tip_state()),
+        Some((crate::view::FindBtn::Next, false)),
+        "悬停进入 → 延迟未到"
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(450));
+    settle(cx);
+    let tip = cx.debug_bounds("find-tip").expect("提示浮层应渲染");
+    assert_tip_above_btn(&tip, &b, "展开态 Next", None);
 }
 
 /// P2-UI 回归（用户实测「显示文字不同时输入框文本左右弹」）：`find-count` 状态区必须
@@ -710,11 +1647,11 @@ fn find_buttons_disabled_on_no_match_noop(cx: &mut TestAppContext) {
 /// 时钟推进到点仍悬停 → 显示中文提示小浮层；移出 → 立即消失。
 #[gpui::test]
 fn find_button_hover_tooltip_shows_after_delay_and_hides(cx: &mut TestAppContext) {
-    let (host, cx) = open(cx, "aa bb aa");
-    let ed = ed_of(&host, cx);
-    focus(&host, cx);
-    let input = open_find(&host, cx);
-    type_query(&host, cx, "aa", &input);
+    let (host, cx) = open_top_offset(cx, "aa bb aa");
+    let ed = ed_of_offset(&host, cx);
+    focus_offset(&host, cx);
+    let input = open_find_offset(&host, cx);
+    type_query_offset(&host, cx, "aa", &input);
     assert_eq!(
         cx.update(|_, cx| ed.read(cx).test_find_tip_state()),
         None,
@@ -745,7 +1682,21 @@ fn find_button_hover_tooltip_shows_after_delay_and_hides(cx: &mut TestAppContext
         Some((crate::view::FindBtn::Next, true)),
         "延迟到点仍悬停 → 显示提示"
     );
-    assert!(cx.debug_bounds("find-tip").is_some(), "提示小浮层应渲染");
+    let tip = cx.debug_bounds("find-tip").expect("提示小浮层应渲染");
+    assert_tip_above_btn(&tip, &b, "折叠态 Next", None);
+
+    // 按钮内移动（不换钮/不离开）→ 浮层位置不变（锚定按钮盒，不随光标漂移）。
+    let moved = point(px(b.origin.x.as_f32() + 4.0), px(b.center().y.as_f32()));
+    cx.simulate_mouse_move(moved, MouseButton::Left, Modifiers::default());
+    settle(cx);
+    let tip_moved = cx.debug_bounds("find-tip").expect("提示小浮层应仍在");
+    assert!(
+        (tip_moved.origin.x.as_f32() - tip.origin.x.as_f32()).abs() < 1.0
+            && (tip_moved.origin.y.as_f32() - tip.origin.y.as_f32()).abs() < 1.0,
+        "光标在按钮内移动后 tip 应固定不动：p0={:?} p1={:?}",
+        tip.origin,
+        tip_moved.origin
+    );
 
     // 移出按钮（到编辑区空白）→ 提示立即消失。
     cx.simulate_mouse_move(
@@ -761,6 +1712,282 @@ fn find_button_hover_tooltip_shows_after_delay_and_hides(cx: &mut TestAppContext
     );
     assert!(cx.debug_bounds("find-tip").is_none(), "移出 → 提示浮层移除");
     let _ = input;
+}
+
+/// 开关 chip（Aa / ab / .*）悬停提示：与按钮共用同一套 400ms 延迟 / 移出即隐 /
+/// 换目标旧 timer 不串台；文案为对应中文提示，浮层沿用 `find-tip` 且不改焦点/开关态。
+#[gpui::test]
+fn find_toggle_hover_tooltip_delay_hide_and_switch_targets(cx: &mut TestAppContext) {
+    use crate::view::FindToggle;
+    let (host, cx) = open_top_offset(cx, "aa bb aa");
+    let ed = ed_of_offset(&host, cx);
+    focus_offset(&host, cx);
+    let input = open_find_offset(&host, cx);
+    type_query_offset(&host, cx, "aa", &input);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_tip_label()),
+        None,
+        "初始无提示文案"
+    );
+
+    let hover_center = |cx: &mut VisualTestContext, id: &'static str| {
+        let b = cx.debug_bounds(id).unwrap_or_else(|| panic!("{id} 应渲染"));
+        let p = point(px(b.center().x.as_f32()), px(b.center().y.as_f32()));
+        cx.simulate_mouse_move(p, MouseButton::Left, Modifiers::default());
+        settle(cx);
+    };
+
+    // Aa：进入未到 400ms 不显示；到点显示「区分大小写」+ find-tip 浮层。
+    hover_center(cx, "find-case-toggle");
+    assert_eq!(
+        cx.update(|_, cx| ed
+            .read(cx)
+            .test_find_toggle_tip_state(FindToggle::Case)),
+        Some(false),
+        "进入 Aa → 登记、延迟未到"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_tip_label()),
+        None,
+        "延迟未到无提示文案"
+    );
+    assert!(cx.debug_bounds("find-tip").is_none(), "延迟未到浮层不渲染");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(350));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed
+            .read(cx)
+            .test_find_toggle_tip_state(FindToggle::Case)),
+        Some(false),
+        "350ms < 400ms 仍不显示"
+    );
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed
+            .read(cx)
+            .test_find_toggle_tip_state(FindToggle::Case)),
+        Some(true),
+        "到点仍悬停 Aa → 显示"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_tip_label()),
+        Some("区分大小写"),
+        "Aa 提示文案"
+    );
+    let tip = cx.debug_bounds("find-tip").expect("find-tip 浮层应渲染");
+    let case_btn = cx.debug_bounds("find-case-toggle").expect("Aa chip 应渲染");
+    assert_tip_above_btn(&tip, &case_btn, "折叠态 Aa", None);
+    assert!(
+        input_has_focus(&input, cx),
+        "hover toggle 不应改变输入框焦点"
+    );
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_case_sensitive()),
+        "hover 不应翻转开关"
+    );
+
+    // 移出按钮（到编辑区空白）→ 提示立即消失。
+    cx.simulate_mouse_move(
+        point(px(10.), px(10.)),
+        MouseButton::Left,
+        Modifiers::default(),
+    );
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed
+            .read(cx)
+            .test_find_toggle_tip_state(FindToggle::Case)),
+        None,
+        "移出 → 悬停立即清空"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_tip_label()),
+        None,
+        "移出 → 提示文案立即隐藏"
+    );
+    assert!(cx.debug_bounds("find-tip").is_none(), "移出 → 提示浮层移除");
+
+    // 直接 Aa → ab：旧 Aa timer 到点不得误显/残留；ab 自身到点后显示「全字匹配」。
+    hover_center(cx, "find-case-toggle");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed
+            .read(cx)
+            .test_find_toggle_tip_state(FindToggle::Case)),
+        Some(false),
+        "Aa 200ms 未显示"
+    );
+    hover_center(cx, "find-whole-word-toggle");
+    assert_eq!(
+        cx.update(|_, cx| ed
+            .read(cx)
+            .test_find_toggle_tip_state(FindToggle::WholeWord)),
+        Some(false),
+        "换到 ab → 登记新目标、延迟未到"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed
+            .read(cx)
+            .test_find_toggle_tip_state(FindToggle::Case)),
+        None,
+        "旧 Aa 悬停已清"
+    );
+    // 推进 250ms（200+250=450 > Aa 旧 timer 的 400ms 到点时刻）：旧 timer 不得误显。
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(250));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed
+            .read(cx)
+            .test_find_toggle_tip_state(FindToggle::WholeWord)),
+        Some(false),
+        "旧 timer 到点不得误显新目标"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_tip_label()),
+        None,
+        "旧 timer 不得触发提示文案"
+    );
+    assert!(cx.debug_bounds("find-tip").is_none(), "旧 timer 不得渲染浮层");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(200));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed
+            .read(cx)
+            .test_find_toggle_tip_state(FindToggle::WholeWord)),
+        Some(true),
+        "ab 自身 400ms 到点显示"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_tip_label()),
+        Some("全字匹配"),
+        "ab 提示文案"
+    );
+    let tip_ab = cx.debug_bounds("find-tip").expect("ab tip 浮层应渲染");
+    let ab_btn = cx
+        .debug_bounds("find-whole-word-toggle")
+        .expect("ab chip 应渲染");
+    assert_tip_above_btn(&tip_ab, &ab_btn, "ab", None);
+    assert!(
+        (tip_ab.origin.x.as_f32() - tip.origin.x.as_f32()).abs() > 1.0,
+        "从 Aa 切到 ab 后 tip 水平位置应跟随新按钮移动：tip_aa={:?} tip_ab={:?}",
+        tip.origin,
+        tip_ab.origin
+    );
+
+    // 直接 ab → .*（已显示态换目标）：立即隐藏旧文案、重新计时后显示「使用正则表达式」。
+    hover_center(cx, "find-regex-toggle");
+    assert_eq!(
+        cx.update(|_, cx| ed
+            .read(cx)
+            .test_find_toggle_tip_state(FindToggle::Regex)),
+        Some(false),
+        "换到 .* → 登记、立即清 shown"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_tip_label()),
+        None,
+        "换目标立即隐藏旧文案"
+    );
+    assert!(cx.debug_bounds("find-tip").is_none(), "换目标浮层移除");
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(450));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed
+            .read(cx)
+            .test_find_toggle_tip_state(FindToggle::Regex)),
+        Some(true),
+        ".* 到点显示"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_tip_label()),
+        Some("使用正则表达式"),
+        ".* 提示文案"
+    );
+    let tip_regex = cx.debug_bounds("find-tip").expect(".* tip 浮层应渲染");
+    let regex_btn = cx
+        .debug_bounds("find-regex-toggle")
+        .expect(".* chip 应渲染");
+    assert_tip_above_btn(&tip_regex, &regex_btn, ".*", None);
+    assert!(
+        (tip_regex.origin.x.as_f32() - tip_ab.origin.x.as_f32()).abs() > 1.0,
+        "从 ab 切到 .* 后 tip 水平位置应跟随新按钮移动：ab={:?} regex={:?}",
+        tip_ab.origin,
+        tip_regex.origin
+    );
+    let _ = input;
+}
+
+/// 展开态 toggle tip 位置：锚在悬停按钮（Aa）上方居中，不随展开卡高变化。
+#[gpui::test]
+fn find_toggle_hover_tip_above_case_toggle_in_expanded_card(cx: &mut TestAppContext) {
+    use crate::view::FindToggle;
+    let (host, cx) = open_top_offset(cx, "aa bb aa");
+    let ed = ed_of_offset(&host, cx);
+    focus_offset(&host, cx);
+    let input = open_replace_offset(&host, cx);
+    type_query_offset(&host, cx, "aa", &input);
+    let b = cx.debug_bounds("find-case-toggle").expect("Aa chip 应渲染");
+    let p = point(px(b.center().x.as_f32()), px(b.center().y.as_f32()));
+    cx.simulate_mouse_move(p, MouseButton::Left, Modifiers::default());
+    settle(cx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(450));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed
+            .read(cx)
+            .test_find_toggle_tip_state(FindToggle::Case)),
+        Some(true),
+        "展开态 Aa 到点显示"
+    );
+    let tip = cx.debug_bounds("find-tip").expect("提示浮层应渲染");
+    assert_tip_above_btn(&tip, &b, "展开态 Aa", None);
+    let _ = input;
+}
+
+/// 全目标覆盖：Prev/Next/Close/Aa/ab/.* 的 tip 均锚在各自按钮上方居中；Close 靠窗口
+/// 右缘时 tip 不越出窗口（6px snap 边距内）且仍在按钮上方。
+#[gpui::test]
+fn find_tip_anchors_above_every_target_and_close_stays_in_window(cx: &mut TestAppContext) {
+    let (host, cx) = open_top_offset(cx, "aa bb aa");
+    focus_offset(&host, cx);
+    let input = open_find_offset(&host, cx);
+    type_query_offset(&host, cx, "aa", &input);
+    let viewport_w = cx.update(|window, _| window.viewport_size().width.as_f32());
+
+    for id in ["find-prev-btn", "find-next-btn"] {
+        let (btn, tip) = hover_and_wait_tip(cx, id);
+        assert_tip_above_btn(&tip, &btn, id, None);
+    }
+    // Close 贴窗口右缘：允许横向 6px window snap，tip 必须留在窗口内且仍在按钮上方。
+    let (close_btn, close_tip) = hover_and_wait_tip(cx, "find-close-btn");
+    assert_tip_above_btn(&close_tip, &close_btn, "find-close-btn", Some(viewport_w));
+    for id in [
+        "find-case-toggle",
+        "find-whole-word-toggle",
+        "find-regex-toggle",
+    ] {
+        let (btn, tip) = hover_and_wait_tip(cx, id);
+        assert_tip_above_btn(&tip, &btn, id, None);
+    }
+    let _ = input;
+}
+
+/// 三条 toggle 提示文案纯断言（不改既有按钮文案）。
+#[test]
+fn find_toggle_tip_labels_match_expected_copy() {
+    use crate::view::FindToggle;
+    assert_eq!(FindToggle::Case.tip_label(), "区分大小写");
+    assert_eq!(FindToggle::WholeWord.tip_label(), "全字匹配");
+    assert_eq!(FindToggle::Regex.tip_label(), "使用正则表达式");
 }
 
 /// Esc 关条后残留防抖任务（200ms 未到期的 `schedule_find_debounce`）到期**不得复活
@@ -1009,7 +2236,7 @@ fn find_whole_word_toggle_button_wires_ui(cx: &mut TestAppContext) {
 fn find_reduce_whole_word_applies_to_replace_all(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "foo fooBar foo");
     focus(&host, cx);
-    let input = open_find(&host, cx);
+    let input = open_replace(&host, cx);
     type_query(&host, cx, "foo", &input);
     let ed = ed_of(&host, cx);
     // 切整词 + 全部替换 → 只替换两处独立 foo（fooBar 内嵌 4..7 不动）。
@@ -1031,7 +2258,7 @@ fn find_reduce_whole_word_applies_to_replace_all(cx: &mut TestAppContext) {
 fn find_card_toggles_and_replace_buttons_wire_ui(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "abc ABC");
     focus(&host, cx);
-    let input = open_find(&host, cx);
+    let input = open_replace(&host, cx);
     type_query(&host, cx, "abc", &input);
     let ed = ed_of(&host, cx);
 
@@ -1042,6 +2269,10 @@ fn find_card_toggles_and_replace_buttons_wire_ui(cx: &mut TestAppContext) {
         (e.test_find_state().2, e.test_find_current_range())
     });
     assert_eq!((n, cur), (1, Some(0..3)), "点击大小写开关 → 只命中「abc」");
+    assert!(
+        input_has_focus(&input, cx),
+        "点击内嵌 chip 后应回焦 find 输入框（不丢输入/IME）"
+    );
 
     // 点击「替换」按钮：单处替换当前命中（0..3 "abc" → "x"），前进到下一匹配。
     type_replace(&host, cx, "x");
@@ -1055,12 +2286,42 @@ fn find_card_toggles_and_replace_buttons_wire_ui(cx: &mut TestAppContext) {
     let _ = input;
 }
 
+/// 判别式·内嵌 `.*` 正则 chip 的真实 UI 点击：点击翻转 + 立即重扫 + 回焦 find 输入框。
+#[gpui::test]
+fn find_regex_chip_click_wires_ui_and_keeps_find_focus(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "abc abc");
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "a.c", &input);
+    let ed = ed_of(&host, cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_state().2),
+        0,
+        "字面 a.c 不命中 abc"
+    );
+    assert!(
+        cx.debug_bounds("find-regex-toggle").is_some(),
+        ".* 正则 chip 应渲染"
+    );
+    click_element(cx, "find-regex-toggle");
+    let (n, re) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_state().2, e.test_find_regex())
+    });
+    assert!(re, "点击 .* chip 应打开正则开关");
+    assert_eq!(n, 2, "正则 a.c 命中两处 abc");
+    assert!(
+        input_has_focus(&input, cx),
+        "点击 .* chip 后应保持/恢复 find 输入焦点"
+    );
+}
+
 /// 单处替换：只改当前命中一处、替换后前进到下一匹配、undo 恢复原文。
 #[gpui::test]
 fn find_replace_current_single_advance_and_undo(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "aa aa aa");
     focus(&host, cx);
-    let input = open_find(&host, cx);
+    let input = open_replace(&host, cx);
     type_query(&host, cx, "aa", &input);
     type_replace(&host, cx, "b");
 
@@ -1089,6 +2350,62 @@ fn find_replace_current_single_advance_and_undo(cx: &mut TestAppContext) {
     let _ = input;
 }
 
+/// P2-1 判别式·单处替换 after-last 回绕（对齐 VSCode `findModel.replace` →
+/// `_getNextMatch` / `model.findNextMatch` 在搜索范围末后回绕首匹配）：
+/// selection 在末匹配之后点替换 → 仅选中首匹配、不改文本；再点才替换并前进。
+/// 判别红：撤回 `move_after(..., false)` → 首次点击 no-op（选区不发/文本不动）→ 首断言红。
+#[gpui::test]
+fn find_replace_current_after_last_wraps_to_first_match(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "aa aa aa");
+    focus(&host, cx);
+    let input = open_replace(&host, cx);
+    type_query(&host, cx, "aa", &input);
+    type_replace(&host, cx, "b");
+    let ed = ed_of(&host, cx);
+    // 光标放在末匹配（5..7）之后（文档尾 8..8）。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_caret_to(8)));
+    settle(cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).selection().range()),
+        8..8,
+        "前置：selection 在末匹配之后"
+    );
+
+    click_element(cx, "find-replace-btn");
+    let (text1, sel1, cur1, n1) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.text_string(),
+            e.selection().range(),
+            e.test_find_current_range(),
+            e.test_find_state().2,
+        )
+    });
+    assert_eq!(
+        text1, "aa aa aa",
+        "selection 在末匹配之后 → 首次点击只选中首匹配，不改文本"
+    );
+    assert_eq!(sel1, 0..2, "回绕选中首匹配 0..2");
+    assert_eq!(cur1, Some(0..2), "current = 首匹配");
+    assert_eq!(n1, 3, "匹配未变");
+
+    click_element(cx, "find-replace-btn");
+    let (text2, sel2, cur2, n2) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.text_string(),
+            e.selection().range(),
+            e.test_find_current_range(),
+            e.test_find_state().2,
+        )
+    });
+    assert_eq!(text2, "b aa aa", "第二次点击才替换首匹配");
+    assert_eq!(cur2, Some(2..4), "替换后前进到下一匹配 2..4");
+    assert_eq!(sel2, 2..4, "选区 = 下一匹配");
+    assert_eq!(n2, 2, "剩余 2 处匹配");
+    let _ = input;
+}
+
 /// 全部替换（判别式：不受 FIND_MATCH_CAP=200 上限）+ 一次 undo 全恢复 + 计数归 0。
 /// 构造 300 处匹配；撤掉 cap=None 改回 200 → 只替换前 200 处 → 文本残留 'a' → 红。
 #[gpui::test]
@@ -1096,7 +2413,7 @@ fn find_replace_all_ignores_cap_and_undo_restores(cx: &mut TestAppContext) {
     let orig = "ab".repeat(300);
     let (host, cx) = open(cx, &orig);
     focus(&host, cx);
-    let input = open_find(&host, cx);
+    let input = open_replace(&host, cx);
     type_query(&host, cx, "ab", &input);
     type_replace(&host, cx, "z");
 
@@ -1132,7 +2449,7 @@ fn find_replace_all_ignores_cap_and_undo_restores(cx: &mut TestAppContext) {
 fn find_replace_empty_string_deletes_matches(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "aa bb aa");
     focus(&host, cx);
-    let input = open_find(&host, cx);
+    let input = open_replace(&host, cx);
     type_query(&host, cx, "aa", &input);
     type_replace(&host, cx, "");
     let ed = ed_of(&host, cx);
@@ -1162,7 +2479,7 @@ fn find_replace_empty_string_deletes_matches(cx: &mut TestAppContext) {
 fn find_replace_zero_matches_noop(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "abc def");
     focus(&host, cx);
-    let input = open_find(&host, cx);
+    let input = open_replace(&host, cx);
     type_query(&host, cx, "zzz", &input);
     let ed = ed_of(&host, cx);
     assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_status()), "无匹配");
@@ -1177,28 +2494,77 @@ fn find_replace_zero_matches_noop(cx: &mut TestAppContext) {
     let _ = input;
 }
 
-/// 只读文档：替换按钮禁用（`find_replace_allowed` 为 false）+ 单处/全部替换均 no-op。
+/// 只读文档（S3 新行为）：Ctrl+F 仍打开折叠 find（替换行/折叠箭头均隐藏，不是只禁用）；
+/// Ctrl+H 不展开/无替换行/无 toggle；`find_replace_allowed` false；程序化单处/全部替换
+/// 均 no-op（文本不变）。
 #[gpui::test]
 fn find_replace_readonly_disabled_and_noop(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "aa aa");
     focus(&host, cx);
-    let input = open_find(&host, cx);
-    type_query(&host, cx, "aa", &input);
-    type_replace(&host, cx, "b");
     let ed = ed_of(&host, cx);
     cx.update(|_, cx| ed.update(cx, |e, _| e.set_readonly(true)));
+    settle(cx);
+
+    // 只读 Ctrl+F：仍打开 find、折叠态、无替换行/按钮/折叠箭头。
+    let input = open_find(&host, cx);
+    assert!(
+        cx.debug_bounds("find-bar").is_some(),
+        "只读 Ctrl+F 仍应打开 find 卡片"
+    );
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "只读 Ctrl+F 折叠替换行"
+    );
+    for id in [
+        "find-toggle-replace-btn",
+        "find-replace-row",
+        "find-replace-input-wrap",
+        "find-replace-btn",
+        "find-replace-all-btn",
+    ] {
+        assert!(
+            cx.debug_bounds(id).is_none(),
+            "只读态 {id} 应隐藏（无 bounds，而不是只禁用）"
+        );
+    }
+
+    // 只读 Ctrl+H：不展开、无替换行/箭头、仍聚焦 find。
+    let (find_input, replace_input) = open_find_replace(&host, cx);
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "只读 Ctrl+H 不展开替换行"
+    );
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_replace_row_visible()),
+        "只读替换行渲染谓词为 false"
+    );
+    assert!(
+        cx.debug_bounds("find-toggle-replace-btn").is_none()
+            && cx.debug_bounds("find-replace-row").is_none(),
+        "只读 Ctrl+H 后仍无折叠箭头与替换行"
+    );
+    assert!(input_has_focus(&find_input, cx), "只读 Ctrl+H 聚焦 find");
+    assert!(!input_has_focus(&replace_input, cx));
+
+    // 查询有匹配后：替换允许谓词仍 false，程序化单处/全部替换均 no-op。
+    type_query(&host, cx, "aa", &input);
+    type_replace(&host, cx, "b");
     assert!(
         !cx.update(|_, cx| ed.read(cx).test_find_replace_allowed()),
-        "只读 → 替换按钮应禁用"
+        "只读 → 替换按钮应禁用（find_replace_allowed=false）"
     );
-    click_element(cx, "find-replace-btn");
-    click_element(cx, "find-replace-all-btn");
+    cx.update(|_, cx| {
+        ed.update(cx, |e, ecx| {
+            e.test_find_replace_current(ecx);
+            e.test_find_replace_all(ecx);
+        });
+    });
+    settle(cx);
     assert_eq!(
         editor_text(&host, cx),
         "aa aa",
         "只读 → 单处/全部替换均不得落编辑"
     );
-    let _ = input;
 }
 
 /// Ctrl+Shift+H = 全部替换：find 条打开时对该文档有效；关条后 no-op（防误伤当前文档）。
@@ -1206,7 +2572,20 @@ fn find_replace_readonly_disabled_and_noop(cx: &mut TestAppContext) {
 fn find_ctrl_shift_h_replace_all_when_open(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "aa aa aa");
     focus(&host, cx);
+    let ed = ed_of(&host, cx);
     let input = open_find(&host, cx);
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "前置：Ctrl+F 折叠替换行（行2 实体仍可全部替换）"
+    );
+    // 折叠态：替换行/输入/按钮均无 bounds，替换文本经实体直接设入也不影响折叠态快捷键。
+    assert!(
+        cx.debug_bounds("find-replace-row").is_none()
+            && cx.debug_bounds("find-replace-input-wrap").is_none()
+            && cx.debug_bounds("find-replace-btn").is_none()
+            && cx.debug_bounds("find-replace-all-btn").is_none(),
+        "折叠态替换行全部无 bounds"
+    );
     type_query(&host, cx, "aa", &input);
     type_replace(&host, cx, "b");
     // 输入框持焦：Ctrl+Shift+H 冒泡到编辑区 on_key_down → 全部替换。
@@ -1216,7 +2595,6 @@ fn find_ctrl_shift_h_replace_all_when_open(cx: &mut TestAppContext) {
     assert_eq!(editor_text(&host, cx), "b b b", "Ctrl+Shift+H 应全部替换");
 
     // 关条后 Ctrl+Shift+H → no-op（不误伤）。
-    let ed = ed_of(&host, cx);
     cx.update(|window, cx| {
         ed.update(cx, |e, ecx| e.close_find(window, ecx));
     });
@@ -1241,7 +2619,7 @@ fn find_ctrl_shift_h_replace_all_when_open(cx: &mut TestAppContext) {
 fn find_replace_all_preserves_between_match_content(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "aa bb aa cc aa");
     focus(&host, cx);
-    let input = open_find(&host, cx);
+    let input = open_replace(&host, cx);
     type_query(&host, cx, "aa", &input);
     type_replace(&host, cx, "xx");
     click_element(cx, "find-replace-all-btn");
@@ -1276,7 +2654,7 @@ fn find_replace_all_preserves_between_match_content(cx: &mut TestAppContext) {
 fn find_replace_all_honors_regex_toggle(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "abc abc abc");
     focus(&host, cx);
-    let input = open_find(&host, cx);
+    let input = open_replace(&host, cx);
     type_query(&host, cx, "a.c", &input);
     // 切正则：字面 "a.c" 不命中（0 匹配），切正则后命中 3。
     let ed0 = ed_of(&host, cx);
@@ -1294,20 +2672,19 @@ fn find_replace_all_honors_regex_toggle(cx: &mut TestAppContext) {
 }
 
 /// 判别式·替换后残留防抖被 `scan_epoch` 推进丢弃：`insert_edit` 内部 `find_edit_invalidate`
-/// 会排一单 200ms 防抖重扫（`focus_first=true` 会把 current 拉回首个）。本测试替换**非首个**
-/// 匹配（current 落 4..6，其前仍有 0..2 残留匹配）：推进时钟让残留防抖到期 → current 必须
-/// 保持 4..6，不得回退到首个 0..2。撤掉 `find_replace_current` 尾部的 `scan_epoch` 推进 →
-/// 防抖到期 `find_scan_land` 以 focus_first=true 落地 → current 被拉回 0..2 → 红。
+/// 会排一单 200ms Inspect 防抖重扫。替换**非首个**匹配（anchor 后落下一匹配 5..7）后，
+/// 推进时钟让防抖到期 → current/selection/status 必须保持 5..7（不回退首个 0..2）。
+/// 撤掉起扫前的 `scan_epoch` 推进 → 防抖到期旧代号路径重算/落地 → current 被拉回 → 红。
 #[gpui::test]
 fn find_replace_debounce_does_not_re_drag_current(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "aa aa aa");
     focus(&host, cx);
-    let input = open_find(&host, cx);
+    let input = open_replace(&host, cx);
     type_query(&host, cx, "aa", &input);
     type_replace(&host, cx, "b");
     let ed = ed_of(&host, cx);
     // 导航到第二个匹配（3..5）再替换：替换后文本 "aa b aa"（7B），剩 [0..2, 5..7]，
-    // current 应落在 5..7（首个残留 0..2 在替换点之前，正确定位按「>= anchor=3」取 5..7）。
+    // nextMatch（start>=3）→ 5..7；selection/current 均落 5..7、status 2/2。
     cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
     settle(cx);
     assert_eq!(
@@ -1316,38 +2693,57 @@ fn find_replace_debounce_does_not_re_drag_current(cx: &mut TestAppContext) {
         "导航后当前 = 第二个匹配 3..5"
     );
     click_element(cx, "find-replace-btn");
-    let cur_before = cx.update(|_, cx| ed.read(cx).test_find_current_range());
+    let (n_before, cur_before, sel_before, status_before) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_state().2,
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_find_status(),
+        )
+    });
+    assert_eq!(n_before, 2, "替换一处后剩 2 个匹配");
     assert_eq!(
         cur_before,
         Some(5..7),
         "替换 3..5 后当前应停在下一匹配 5..7"
     );
+    assert_eq!(sel_before, 5..7, "selection = 下一完整匹配 5..7");
+    assert_eq!(status_before, "2/2", "status 为文档序绝对序号 2/2");
     // 推进时钟 250ms > 200ms 防抖 → insert_edit 排的残留重扫到期。
     cx.executor()
         .advance_clock(std::time::Duration::from_millis(250));
     settle(cx);
-    let (n, cur_after) = cx.update(|_, cx| {
+    let (n, cur_after, sel_after, status_after) = cx.update(|_, cx| {
         let e = ed.read(cx);
-        (e.test_find_state().2, e.test_find_current_range())
+        (
+            e.test_find_state().2,
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_find_status(),
+        )
     });
+    assert_eq!(n, 2, "匹配数不变");
     assert_eq!(
         cur_after,
         Some(5..7),
         "防抖到期不得把 current 拉回首个（cur_after={cur_after:?} n={n}）"
     );
+    assert_eq!(sel_after, 5..7, "防抖到期后 selection 仍为整匹配 5..7");
+    assert_eq!(status_after, "2/2", "防抖到期后 status 仍 2/2");
     let _ = input;
 }
 
-/// 判别式·替换最后一处后「当前命中」必须收拢为 None：导航到最后一处匹配并替换 →
-/// 替换点之后无匹配（else 分支）。`find_scan_land` 的 focus_first=true 会把 current 落在
-/// 首个残留匹配上，else 分支必须显式清为 None——否则高亮停在首个残留，与「无下一匹配」
-/// 语义矛盾。撤掉该重置（让 focus_first 落地 current=Some(0)）→ 返回 Some(残留) → 红。
-/// 且 undo 仍一次恢复原文。
+/// 判别式·替换最后一处后按 VSCode `replace()` 语义 loop 回绕首匹配（完整/settled 无候选
+/// → wrap 首匹配并整匹配选中；不是收拢为 None）：导航到最后一处匹配并替换 → 文本
+/// "aa aa b"，匹配表 [0..2, 3..5]，同一 state 的 rescan 后 MoveAfter 锚回绕到 0..2。
+/// 撤掉回绕/把锚写成 selection.start 之外或残留 focus_first=None → current/selection
+/// 非 Some(0..2)/status 非 1/2 → 红。且 undo 仍一次恢复原文。
 #[gpui::test]
-fn find_replace_last_current_resets_to_none(cx: &mut TestAppContext) {
+fn find_replace_last_current_wraps_to_first(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "aa aa aa");
     focus(&host, cx);
-    let input = open_find(&host, cx);
+    let input = open_replace(&host, cx);
     type_query(&host, cx, "aa", &input);
     type_replace(&host, cx, "b");
     let ed = ed_of(&host, cx);
@@ -1360,24 +2756,27 @@ fn find_replace_last_current_resets_to_none(cx: &mut TestAppContext) {
         Some(6..8),
         "导航后当前 = 最后一处匹配 6..8"
     );
-    // 替换最后一处 → 文本 "aa aa b"，匹配表 [0..2, 3..5]，替换点(6)之后无匹配。
+    // 替换最后一处 → 文本 "aa aa b"，匹配表 [0..2, 3..5]；替换尾锚在其后无候选 → 回绕首匹配。
     click_element(cx, "find-replace-btn");
-    let (text, cur, n) = cx.update(|_, cx| {
+    let (text, cur, sel, n, status) = cx.update(|_, cx| {
         let e = ed.read(cx);
         (
             e.text_string(),
             e.test_find_current_range(),
+            e.selection().range(),
             e.test_find_state().2,
+            e.test_find_status(),
         )
     });
     assert_eq!(text, "aa aa b", "单处替换最后一处");
     assert_eq!(n, 2, "剩余两处残留匹配");
     assert_eq!(
-        cur, None,
-        "替换点之后无匹配 → 当前命中必须为 None（否则高亮停在首个残留 0..2）"
+        cur,
+        Some(0..2),
+        "末匹配替换后 VSCode loop 回绕首匹配（current=Some(0..2)）"
     );
-    // 首个残留匹配（0..2）不得被标记为当前（普通底色），断言 current_range 非 Some(0..2)。
-    assert_ne!(cur, Some(0..2), "残留首个不得成为当前命中");
+    assert_eq!(sel, 0..2, "回绕目标整匹配选中（selection=0..2）");
+    assert_eq!(status, "1/2", "回绕后 status 为文档序 1/2");
     // undo 仍一次恢复原文。
     focus(&host, cx);
     let w = window_handle(cx);
@@ -1395,7 +2794,7 @@ fn find_replace_last_current_resets_to_none(cx: &mut TestAppContext) {
 fn find_replace_all_regex_zero_length_no_insert(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "bbb");
     focus(&host, cx);
-    let input = open_find(&host, cx);
+    let input = open_replace(&host, cx);
     type_query(&host, cx, "a*", &input);
     let ed = ed_of(&host, cx);
     // 切正则 → 重扫：零长匹配被引擎过滤 → 0 匹配（"bbb" 无 a）。
@@ -1417,6 +2816,720 @@ fn find_replace_all_regex_zero_length_no_insert(cx: &mut TestAppContext) {
     assert!(
         after == "bbb",
         "零长匹配不可替换插入（after={after:?}）；撤掉引擎零长跳过 → 全替换在边界插 z → 红"
+    );
+    let _ = input;
+}
+
+// ---------------------------------------------------------------------------
+// F2：单处/全部替换对齐 VSCode（不跳顶、前进/保持选区与视口）
+// ---------------------------------------------------------------------------
+
+/// 判别式·单处替换「selection 范围 ≠ nextMatch 只选中不替换」（VSCode replace()）：
+/// 非匹配/部分选区点击替换 → 文本不变、只静默选中 nextMatch、start_position=原选区 head；
+/// 再点（selection==nextMatch）才替换并前进到锚后匹配。撤掉 selection==nextMatch 条件 →
+/// 首点直接改文本 → 红。
+#[gpui::test]
+fn find_replace_current_selection_mismatch_only_selects(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "foo bar foo bar foo");
+    focus(&host, cx);
+    let input = open_replace(&host, cx);
+    type_query(&host, cx, "foo", &input);
+    type_replace(&host, cx, "X");
+    let ed = ed_of(&host, cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_matches()),
+        vec![0..3, 8..11, 16..19],
+        "三处 foo 匹配"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).selection().range()),
+        0..3,
+        "前置：输入落地选中首个完整匹配"
+    );
+    // 非匹配选区（4..5 = "b"）：nextMatch = 首个 start>=4 → 8..11。
+    cx.update(|_, cx| {
+        ed.update(cx, |e, ecx| e.set_selection_range(4..5, ecx));
+    });
+    settle(cx);
+    click_element(cx, "find-replace-btn");
+    let (text1, sel1, cur1, status1, start1) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.text_string(),
+            e.selection().range(),
+            e.test_find_current_range(),
+            e.test_find_status(),
+            e.test_find_start_position(),
+        )
+    });
+    assert_eq!(text1, "foo bar foo bar foo", "非匹配选区：不改文本");
+    assert_eq!(sel1, 8..11, "只静默选中 nextMatch（8..11 整匹配）");
+    assert_eq!(cur1, Some(8..11), "current 同步落到 nextMatch");
+    assert_eq!(status1, "2/3", "status 为文档序绝对序号 2/3");
+    assert_eq!(
+        start1,
+        Some(5),
+        "start_position 更新为原选区 head（VSCode line 501）"
+    );
+    // 部分选区（8..10，截断在匹配内）：nextMatch = 8..11，范围不等 → 仍只选中。
+    cx.update(|_, cx| {
+        ed.update(cx, |e, ecx| e.set_selection_range(8..10, ecx));
+    });
+    settle(cx);
+    click_element(cx, "find-replace-btn");
+    let (text2, sel2, start2) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.text_string(),
+            e.selection().range(),
+            e.test_find_start_position(),
+        )
+    });
+    assert_eq!(text2, "foo bar foo bar foo", "部分选区：不改文本");
+    assert_eq!(sel2, 8..11, "只静默选中完整 nextMatch 8..11");
+    assert_eq!(start2, Some(10), "start_position = 原选区 head=10");
+    // 再点一次：selection（8..11）== nextMatch → 替换并推进到锚（8+1=9）后匹配 14..17。
+    click_element(cx, "find-replace-btn");
+    let (text3, sel3, cur3, n3, status3) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.text_string(),
+            e.selection().range(),
+            e.test_find_current_range(),
+            e.test_find_state().2,
+            e.test_find_status(),
+        )
+    });
+    assert_eq!(text3, "foo bar X bar foo", "第二次点击才替换该匹配");
+    assert_eq!(n3, 2, "剩余 2 个匹配");
+    assert_eq!(cur3, Some(14..17), "推进到替换尾锚之后的下一匹配");
+    assert_eq!(sel3, 14..17, "selection = 下一完整匹配 14..17");
+    assert_eq!(status3, "2/2", "status 为文档序 2/2");
+    let _ = input;
+}
+
+/// 判别式·中部长文档单处替换：可见匹配替换后前进到锚（替换尾）后匹配、整匹配选中、
+/// status 绝对序号、视口不动（无跳顶）。撤掉锚/恢复视口/旧 focus_first → 选区或视口红。
+#[gpui::test]
+fn find_replace_current_mid_doc_advances_without_top_jump(cx: &mut TestAppContext) {
+    let rows = 1000usize;
+    let lines: Vec<String> = (0..rows)
+        .map(|i| {
+            if i % 10 == 0 {
+                format!("line {i} update value")
+            } else {
+                format!("line {i} plain value")
+            }
+        })
+        .collect();
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    let anchor = cx.update(|_, cx| ed.read(cx).offset_for_line_col(501, 0));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.set_caret_to(anchor);
+            e.scroll_to_line(495);
+        });
+    });
+    settle(cx);
+    let (scroll_before, top_before) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_text_scroll_top(), e.viewport_top_line())
+    });
+    assert!(top_before > 100, "前置：视口在中部（top={top_before}）");
+    let input = open_replace(&host, cx);
+    type_query(&host, cx, "update", &input);
+    let (old_matches, old_cur, old_sel, old_status) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_find_status(),
+        )
+    });
+    assert_eq!(old_matches.len(), 100, "1000 行每 10 行一处 update");
+    assert_eq!(
+        old_cur,
+        Some(old_matches[51].clone()),
+        "当前 = 锚后行 510（idx 51）"
+    );
+    assert_eq!(old_sel, old_matches[51], "selection 为完整匹配");
+    assert_eq!(old_status, "52/100");
+    type_replace(&host, cx, "changed");
+    click_element(cx, "find-replace-btn");
+    let (after_text, matches, cur, sel, status, scroll_after, top_after) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.text_string(),
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_find_status(),
+            e.test_text_scroll_top(),
+            e.viewport_top_line(),
+        )
+    });
+    let old_range = old_matches[51].clone();
+    let mut expected_text = text.clone();
+    expected_text.replace_range(old_range.clone(), "changed");
+    assert_eq!(after_text, expected_text, "只替换当前匹配一处");
+    assert_eq!(matches.len(), 99, "替换后剩 99 处匹配");
+    let old_next = old_matches[52].clone();
+    let delta = "changed".len() as isize - old_range.len() as isize;
+    let expected_next = (old_next.start as isize + delta) as usize
+        ..(old_next.end as isize + delta) as usize;
+    assert_eq!(
+        cur,
+        Some(expected_next.clone()),
+        "current = 锚后下一匹配（原行 520 位移 {delta}）"
+    );
+    assert_eq!(sel, expected_next, "selection = 锚后完整匹配");
+    let idx = matches
+        .iter()
+        .position(|m| *m == expected_next)
+        .expect("新匹配表应含锚后匹配");
+    assert_eq!(
+        status,
+        format!("{}/{}", idx + 1, matches.len()),
+        "status 为文档序绝对序号"
+    );
+    assert_eq!(scroll_after, scroll_before, "目标在视口内 → 视口不滚动");
+    assert_eq!(top_after, top_before, "视口顶不变（无跳顶）");
+    let _ = input;
+}
+
+/// 判别式·大档（>FIND_ASYNC_MAX_LINES）单处替换：替换后不读旧 matches、不跳顶；
+/// 异步阶段 A 无锚后候选挂 pending，阶段 B 完整落地后 MoveAfter 前进到锚后匹配。
+/// 撤掉 MoveAfter/旧 matches 残留 → current/selection/status/视口红。
+#[gpui::test]
+fn find_replace_current_big_doc_no_stale_jump(cx: &mut TestAppContext) {
+    let rows = 100_010usize;
+    assert!(
+        rows > config::limits::FIND_ASYNC_MAX_LINES,
+        "100,010 行必须超过大档异步门限"
+    );
+    let text = big_doc_text(rows, 10);
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    let anchor = cx.update(|_, cx| ed.read(cx).offset_for_line_col(50_003, 0));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.set_caret_to(anchor);
+            e.scroll_to_line(50_000);
+        });
+    });
+    settle(cx);
+    let (scroll_before, top_before) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_text_scroll_top(), e.viewport_top_line())
+    });
+    assert!(top_before > 1000, "前置：视口在中部（top={top_before}）");
+    let input = open_replace(&host, cx);
+    type_query(&host, cx, "test", &input);
+    assert!(
+        tick_until_status(cx, &ed, "5002/10001", 6000),
+        "大档异步扫应落地并锚到行 50_010（当前 status={}）",
+        cx.update(|_, cx| ed.read(cx).test_find_status())
+    );
+    let next_line_start = cx.update(|_, cx| ed.read(cx).offset_for_line_col(50_010, 5));
+    let (cur_before, sel_before, matches_before, total_before, scroll_mid, top_mid) =
+        cx.update(|_, cx| {
+            let e = ed.read(cx);
+            (
+                e.test_find_current_range(),
+                e.selection().range(),
+                e.test_find_matches(),
+                e.test_find_total(),
+                e.test_text_scroll_top(),
+                e.viewport_top_line(),
+            )
+        });
+    assert_eq!(matches_before.len(), 10001, "100,010 行每 10 行一处 test");
+    assert_eq!(total_before, Some(10001));
+    assert_eq!(
+        cur_before,
+        Some(next_line_start..next_line_start + 4),
+        "首次异步落地 current = 锚后匹配行 50_010"
+    );
+    assert_eq!(
+        sel_before,
+        next_line_start..next_line_start + 4,
+        "着陆选中完整匹配"
+    );
+    assert_eq!(scroll_mid, scroll_before, "目标在视口内 → 首次扫不滚动");
+    assert_eq!(top_mid, top_before);
+    type_replace(&host, cx, "Z");
+    click_element(cx, "find-replace-btn");
+    assert!(
+        tick_until_status(cx, &ed, "5002/10000", 8000),
+        "大档单替后异步重扫应落地并前进到锚后匹配（当前 status={}）",
+        cx.update(|_, cx| ed.read(cx).test_find_status())
+    );
+    let (after_text, matches, cur, sel, status, scroll_after, top_after) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.text_string(),
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_find_status(),
+            e.test_text_scroll_top(),
+            e.viewport_top_line(),
+        )
+    });
+    assert_eq!(
+        after_text.len(),
+        text.len() - 3,
+        "只替换一处 test(4B)→Z(1B)"
+    );
+    assert_eq!(
+        after_text.lines().nth(50_010),
+        Some("xxxx Z"),
+        "行 50_010 已替换且无其它行变化"
+    );
+    assert_eq!(matches.len(), 10000, "替换后剩 10000 处匹配");
+    let expected_next_start = cx.update(|_, cx| ed.read(cx).offset_for_line_col(50_020, 5));
+    assert_eq!(
+        cur,
+        Some(expected_next_start..expected_next_start + 4),
+        "current 前进到锚后下一匹配行 50_020"
+    );
+    assert_eq!(
+        sel,
+        expected_next_start..expected_next_start + 4,
+        "selection = 锚后完整匹配（非旧匹配/非塌缩）"
+    );
+    assert_eq!(status, "5002/10000", "status 为文档序绝对序号（无跳首）");
+    assert_eq!(scroll_after, scroll_before, "目标在视口内 → 视口不滚动");
+    assert_eq!(top_after, top_before, "视口顶不变（不跳顶）");
+    let _ = input;
+}
+
+/// 判别式·小档全部替换保持映射后的选区（方向保持）+ 原视口 + Inspect 重算：
+/// 中/顶部均有匹配，选区反选+滚动中部 → ReplaceAll 后文本逐字正确、选区按替换映射、
+/// 视口不变、current=None。撤掉选区/视口恢复或 reveal 顶部/末 → 红。
+#[gpui::test]
+fn find_replace_all_preserves_selection_viewport_small(cx: &mut TestAppContext) {
+    let rows = 600usize;
+    let lines: Vec<String> = (0..rows)
+        .map(|i| {
+            if i % 10 == 0 {
+                format!("line {i} foo tail {i}")
+            } else {
+                format!("line {i} plain text {i}")
+            }
+        })
+        .collect();
+    let text = lines.join("\n");
+    let expected = text.replace("foo", "QUUX");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    let input = open_replace(&host, cx);
+    type_query(&host, cx, "foo", &input);
+    type_replace(&host, cx, "QUUX");
+    // 行 310 = "line 310 foo tail 310"；foo 在列 9..12；反选 5..15（anchor=15, head=5）。
+    let head_off = cx.update(|_, cx| ed.read(cx).offset_for_line_col(310, 5));
+    let anchor_off = cx.update(|_, cx| ed.read(cx).offset_for_line_col(310, 15));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.restore_view_and_selection(Some(300), anchor_off, head_off);
+        });
+    });
+    settle(cx);
+    let (sel_before, scroll_before, top_before) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.selection(),
+            e.test_text_scroll_top(),
+            e.viewport_top_line(),
+        )
+    });
+    assert!(sel_before.reversed(), "前置：反向选区（anchor=15 > head=5）");
+    assert_eq!(sel_before.anchor, anchor_off);
+    assert_eq!(sel_before.head, head_off);
+    assert_eq!(top_before, 300, "前置：视口在中部行 300");
+    // 行 310 前 31 处 foo（行 0..300 每 10 行）+ 行 310 自身 1 处各 +1B：
+    // head（在匹配前）+31，anchor（在匹配后）+32。
+    let expect_head = head_off + 31;
+    let expect_anchor = anchor_off + 32;
+    click_element(cx, "find-replace-all-btn");
+    let (after_text, matches, cur, status, sel_after, scroll_after, top_after) =
+        cx.update(|_, cx| {
+            let e = ed.read(cx);
+            (
+                e.text_string(),
+                e.test_find_matches(),
+                e.test_find_current_range(),
+                e.test_find_status(),
+                e.selection(),
+                e.test_text_scroll_top(),
+                e.viewport_top_line(),
+            )
+        });
+    assert_eq!(after_text, expected, "全部替换文本逐字正确");
+    assert_eq!(matches.len(), 0, "替换后无残留 foo 匹配");
+    assert_eq!(cur, None, "Inspect 重算：无残留 current=None");
+    assert_eq!(status, "无匹配");
+    assert_eq!(
+        sel_after,
+        Selection::from_range(expect_anchor, expect_head),
+        "映射后的反向选区保持（anchor +32 / head +31，方向不变）"
+    );
+    assert!(sel_after.reversed(), "选区方向保持 reverse");
+    assert_eq!(scroll_after, scroll_before, "视口 px 不变（不跳顶/不跳末）");
+    assert_eq!(top_after, top_before, "视口顶行不变（top=300）");
+    let _ = input;
+}
+
+/// 判别式·大档后台全部替换（>REPLACE_ALL_ASYNC_MIN_LINES）：
+/// - 选区/视口必须在 commit 时（swap 前）捕获：派发后、后台期间用户移动选区/滚动
+///   （行 10_000 → 行 15_000 / top 9990 → 14990），commit 后须保持「移动后」映射态；
+/// - 不 `selection.place(head)` / 不 reveal_caret：视口顶保持 14990、方向保持、无跳顶；
+/// - 重扫 Inspect：匹配清除、current=None。撤 commit 捕获/映射/视口恢复任一 → 红。
+#[gpui::test]
+fn find_replace_all_preserves_viewport_big_doc(cx: &mut TestAppContext) {
+    let rows = 20_005usize;
+    assert!(
+        rows > config::limits::REPLACE_ALL_ASYNC_MIN_LINES,
+        "20,005 行必须走大档后台 replace-all（阈值 20k）"
+    );
+    let text = replace_probe_doc(rows);
+    let expected = text.replace("line", "row");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "line", &input);
+    assert!(
+        tick_until_status(cx, &ed, "1/20005", 4000),
+        "前置：20,005 行 query line 落精确 total（当前 status={}）",
+        cx.update(|_, cx| ed.read(cx).test_find_status())
+    );
+    type_replace(&host, cx, "row");
+    // 派发时选区/视口（若实现错误地在派发时捕获，会保留这份 → 红）。
+    let old_anchor = cx.update(|_, cx| ed.read(cx).offset_for_line_col(10_000, 12));
+    let old_head = cx.update(|_, cx| ed.read(cx).offset_for_line_col(10_000, 6));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.restore_view_and_selection(Some(9_990), old_anchor, old_head);
+        });
+    });
+    settle(cx);
+    let v_before = cx.update(|_, cx| ed.read(cx).version());
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
+    // 后台期间移动选区/视口到另一位置：commit 必须捕获「此刻」这一份。
+    let anchor_off = cx.update(|_, cx| ed.read(cx).offset_for_line_col(15_000, 12));
+    let head_off = cx.update(|_, cx| ed.read(cx).offset_for_line_col(15_000, 6));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.restore_view_and_selection(Some(14_990), anchor_off, head_off);
+        });
+    });
+    settle(cx);
+    let (scroll_before, top_before) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_text_scroll_top(), e.viewport_top_line())
+    });
+    assert!(top_before > 1000, "前置：视口在中部（top={top_before}）");
+    let mut pumps = 0u32;
+    loop {
+        let v = cx.update(|_, cx| ed.read(cx).version());
+        if v > v_before {
+            break;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        let _ = cx.refresh();
+        pumps += 1;
+        if pumps > 6000 {
+            panic!("大档全部替换后台提交超时");
+        }
+    }
+    settle(cx);
+    let (after_text, matches, cur, status, sel_after, scroll_after, top_after) =
+        cx.update(|_, cx| {
+            let e = ed.read(cx);
+            (
+                e.text_string(),
+                e.test_find_matches(),
+                e.test_find_current_range(),
+                e.test_find_status(),
+                e.selection(),
+                e.test_text_scroll_top(),
+                e.viewport_top_line(),
+            )
+        });
+    assert_eq!(after_text, expected, "后台全部替换文本逐字正确");
+    assert_eq!(matches.len(), 0, "替换后 line→row 无残留匹配");
+    assert_eq!(cur, None, "重扫 Inspect：current=None");
+    assert_eq!(status, "无匹配");
+    // 行 15_000 前 15,000 处 + 行 15_000 自身 1 处各 -1B → 两端均 -15,001。
+    let expect_anchor = anchor_off - 15_001;
+    let expect_head = head_off - 15_001;
+    assert_eq!(
+        sel_after,
+        Selection::from_range(expect_anchor, expect_head),
+        "commit 时映射的选区保持（取后台期间移动到 15_000 行的选区）"
+    );
+    assert!(sel_after.reversed(), "选区方向保持 reverse");
+    assert_eq!(scroll_after, scroll_before, "视口 px 保持（不跳顶）");
+    assert_eq!(top_after, top_before, "视口顶行保持（top=14990）");
+    assert!(top_after > 1000, "未跳回顶部");
+    let _ = input;
+}
+
+/// P1 判别式·单处替换跨折叠展开 + wrap：视口顶是逻辑行/段/偏移内容锚，替换命中
+/// 视口上方折叠隐藏体 → insert_edit 自动展开折叠 + wrap 段表按新可视行重建；旧 px
+/// 会把视口顶从 400 带到 341（折叠隐藏 59 行折算的旧视觉行），新锚经替换映射 + 新表
+/// 回到 400。判别红：恢复旧 `scroll_top_px`/`scroll_to_px(saved)` → top_after=341 → 红。
+#[gpui::test]
+fn find_replace_current_wrap_fold_expand_preserves_top_anchor(cx: &mut TestAppContext) {
+    let rows = 600usize;
+    let tail = "word ".repeat(60);
+    let lines: Vec<String> = (0..rows)
+        .map(|i| {
+            if i == 130 {
+                format!("line{i} needle {tail}")
+            } else {
+                format!("line{i} {tail}")
+            }
+        })
+        .collect();
+    let text = lines.join("\n");
+    let expected = text.replace("needle", "ZZZZ");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    toggle_wrap_on(&host, cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_set_fold(100, 160)));
+    settle(cx);
+    let input = open_replace(&host, cx);
+    type_query(&host, cx, "needle", &input);
+    let match_range = cx
+        .update(|_, cx| ed.read(cx).test_find_current_range())
+        .expect("前置：唯一 needle 命中");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).selection().range()),
+        match_range,
+        "前置：selection 为完整匹配（位于折叠隐藏体行 130）"
+    );
+    cx.update(|_, cx| ed.update(cx, |e, _| e.scroll_to_line(400)));
+    settle(cx);
+    let (top_before, vis_before, wrap_total, folds_before) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.viewport_top_line(),
+            e.test_folds().visual_line_count(),
+            e.test_wrap_total_rows(),
+            e.test_folds().folds().to_vec(),
+        )
+    });
+    assert_eq!(top_before, 400, "前置：视口顶逻辑行 400");
+    assert_eq!(folds_before.len(), 1, "前置：折叠 [100,160)");
+    assert_eq!(vis_before, rows - 59, "前置：折叠隐藏 59 行");
+    assert!(
+        wrap_total > vis_before,
+        "前置：长行真折行（段总数 {wrap_total} > 可视行 {vis_before}）"
+    );
+
+    type_replace(&host, cx, "ZZZZ");
+    click_element(cx, "find-replace-btn");
+    let (after_text, matches, top_after, folds_after) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.text_string(),
+            e.test_find_matches(),
+            e.viewport_top_line(),
+            e.test_folds().folds().to_vec(),
+        )
+    });
+    assert_eq!(after_text, expected, "单处替换文本正确（只改 line 130）");
+    assert_eq!(matches.len(), 0, "替换后无残留 needle 匹配");
+    assert!(folds_after.is_empty(), "命中折叠隐藏体 → 折叠自动展开（判别前提）");
+    assert_eq!(
+        top_after, top_before,
+        "替换后视口顶保持逻辑行 400（旧 px 恢复会落在 341 → 红）"
+    );
+    let _ = input;
+}
+
+/// P1 判别式·小档全部替换跨折叠展开 + wrap：替换前捕获视口顶内容锚，替换后按新
+/// fold/wrap 表恢复；旧 px 在折叠展开 + 段表重建后指向折叠前视觉行对应的逻辑行 341。
+/// 判别红：恢复旧 `scroll_top_px`/`scroll_to_px(saved)` → top_after=341 ≠ 400 → 红。
+#[gpui::test]
+fn find_replace_all_small_wrap_fold_expand_preserves_top_anchor(cx: &mut TestAppContext) {
+    let rows = 600usize;
+    let tail = "word ".repeat(60);
+    let lines: Vec<String> = (0..rows)
+        .map(|i| {
+            if i == 0 || i == 400 {
+                format!("line{i} test {tail}")
+            } else {
+                format!("line{i} {tail}")
+            }
+        })
+        .collect();
+    let text = lines.join("\n");
+    let expected = text.replace("test", "ZZZZ");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    toggle_wrap_on(&host, cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_set_fold(100, 160)));
+    settle(cx);
+    let input = open_replace(&host, cx);
+    type_query(&host, cx, "test", &input);
+    let head_off = cx.update(|_, cx| ed.read(cx).offset_for_line_col(400, 15));
+    let anchor_off = cx.update(|_, cx| ed.read(cx).offset_for_line_col(400, 22));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.restore_view_and_selection(Some(400), anchor_off, head_off);
+        });
+    });
+    settle(cx);
+    let (top_before, vis_before, wrap_total, folds_before, sel_before) =
+        cx.update(|_, cx| {
+            let e = ed.read(cx);
+            (
+                e.viewport_top_line(),
+                e.test_folds().visual_line_count(),
+                e.test_wrap_total_rows(),
+                e.test_folds().folds().to_vec(),
+                e.selection(),
+            )
+        });
+    assert_eq!(top_before, 400, "前置：视口顶逻辑行 400");
+    assert_eq!(folds_before.len(), 1, "前置：折叠 [100,160)");
+    assert_eq!(vis_before, rows - 59, "前置：折叠隐藏 59 行");
+    assert!(
+        wrap_total > vis_before,
+        "前置：长行真折行（段总数 {wrap_total} > 可视行 {vis_before}）"
+    );
+
+    type_replace(&host, cx, "ZZZZ");
+    click_element(cx, "find-replace-all-btn");
+    let (after_text, matches, top_after, folds_after, sel_after) =
+        cx.update(|_, cx| {
+            let e = ed.read(cx);
+            (
+                e.text_string(),
+                e.test_find_matches(),
+                e.viewport_top_line(),
+                e.test_folds().folds().to_vec(),
+                e.selection(),
+            )
+        });
+    assert_eq!(after_text, expected, "小档全部替换文本正确");
+    assert_eq!(matches.len(), 0, "替换后无残留 test 匹配");
+    assert!(folds_after.is_empty(), "跨折叠替换包络 → 折叠自动展开（判别前提）");
+    assert_eq!(sel_after, sel_before, "同长度替换映射选区保持");
+    assert_eq!(
+        top_after, top_before,
+        "替换后视口顶保持逻辑行 400（旧 px 恢复会落在 341 → 红）"
+    );
+    let _ = input;
+}
+
+/// P1 判别式·大档后台全部替换（>20k 行 → FastIdentity 段表重置为 1 段/行）+ wrap +
+/// 折叠展开：提交前捕获视口顶内容锚、swap 的 fold/wrap 同步后按新表恢复；旧 px 在
+/// 旧段表（~2 段/行 + 折叠隐藏）下约 29802 段，新恒等表总量 20001 段 → 夹到底。
+/// 判别红：恢复旧 `scroll_top_px`/`scroll_to_px(saved)` → top_after≈19960 ≠ 15000 → 红。
+#[gpui::test]
+fn find_replace_all_big_wrap_fold_expand_preserves_top_anchor(cx: &mut TestAppContext) {
+    let rows = 20_001usize;
+    assert!(
+        rows > config::limits::REPLACE_ALL_ASYNC_MIN_LINES,
+        "20,001 行必须走大档后台 replace-all（阈值 20k）"
+    );
+    let tail = "word ".repeat(60);
+    let lines: Vec<String> = (0..rows)
+        .map(|i| {
+            if i == 0 || i == 15_000 {
+                format!("line{i} test {tail}")
+            } else {
+                format!("line{i} {tail}")
+            }
+        })
+        .collect();
+    let text = lines.join("\n");
+    let expected = text.replace("test", "ZZZZ");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    toggle_wrap_on(&host, cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.test_set_fold(100, 200)));
+    settle(cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "test", &input);
+    let head_off = cx.update(|_, cx| ed.read(cx).offset_for_line_col(15_000, 15));
+    let anchor_off = cx.update(|_, cx| ed.read(cx).offset_for_line_col(15_000, 22));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.restore_view_and_selection(Some(15_000), anchor_off, head_off);
+        });
+    });
+    settle(cx);
+    let (top_before, vis_before, wrap_total, folds_before, sel_before) =
+        cx.update(|_, cx| {
+            let e = ed.read(cx);
+            (
+                e.viewport_top_line(),
+                e.test_folds().visual_line_count(),
+                e.test_wrap_total_rows(),
+                e.test_folds().folds().to_vec(),
+                e.selection(),
+            )
+        });
+    assert_eq!(top_before, 15_000, "前置：视口顶逻辑行 15,000");
+    assert_eq!(folds_before.len(), 1, "前置：折叠 [100,200)");
+    assert_eq!(vis_before, rows - 99, "前置：折叠隐藏 99 行");
+    assert!(
+        wrap_total > vis_before,
+        "前置：长行真折行（段总数 {wrap_total} > 可视行 {vis_before}）"
+    );
+
+    type_replace(&host, cx, "ZZZZ");
+    let v_before = cx.update(|_, cx| ed.read(cx).version());
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
+    let mut pumps = 0u32;
+    loop {
+        let v = cx.update(|_, cx| ed.read(cx).version());
+        if v > v_before {
+            break;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        pumps += 1;
+        if pumps > 6000 {
+            panic!("大档全部替换后台提交超时");
+        }
+    }
+    settle(cx);
+    let (after_text, matches, top_after, folds_after, sel_after) =
+        cx.update(|_, cx| {
+            let e = ed.read(cx);
+            (
+                e.text_string(),
+                e.test_find_matches(),
+                e.viewport_top_line(),
+                e.test_folds().folds().to_vec(),
+                e.selection(),
+            )
+        });
+    assert_eq!(after_text, expected, "后台全部替换文本正确");
+    assert_eq!(matches.len(), 0, "替换后无残留 test 匹配");
+    assert!(folds_after.is_empty(), "跨折叠替换包络 → 折叠自动展开（判别前提）");
+    assert_eq!(sel_after, sel_before, "同长度替换映射选区保持（方向不变）");
+    assert_eq!(
+        top_after, 15_000,
+        "替换后视口顶保持逻辑行 15,000（旧 px 恢复在恒等段表下夹到底 → 红）"
     );
     let _ = input;
 }
@@ -1792,8 +3905,12 @@ fn find_replace_all_big_doc_stale_discards_on_edit(cx: &mut TestAppContext) {
         "replace-all 后台任务应可推进一 tick（快照取后即等待后台扫描）"
     );
     // 用户介入编辑：版本 + scan_epoch 双变 → 后台完成时代际守卫须判 stale 丢弃。
+    // 输入落地后整匹配处于选中态，先塌缩光标到文首再插入，保证文本 == "XX"+原文。
     cx.update(|_, cx| {
-        ed.update(cx, |e, ecx| e.insert_text("XX", ecx));
+        ed.update(cx, |e, ecx| {
+            e.set_caret_to(0);
+            e.insert_text("XX", ecx);
+        });
     });
     // 泵后台到完成：代际守卫 → 不应用（不做任何替换；防抖重扫另起，不影响文本）。
     cx.run_until_parked();
@@ -1809,6 +3926,50 @@ fn find_replace_all_big_doc_stale_discards_on_edit(cx: &mut TestAppContext) {
         format!("XX{text}"),
         "编辑后的文本 = 原文+插入（needle 未被替换）"
     );
+    let _ = input;
+}
+
+/// P2-2 判别式：大档后台全部替换期间**替换串被改写** → 派发时快照的旧替换串不再
+/// 是用户当前意图 → 提交前守卫丢弃（不落盘旧替换、不启 undo 事务、复位单飞）。
+/// 判别红：撤 `find_replace_text != repl` 守卫 → 旧替换落盘（文本出现 ZZZZ）→ 红。
+#[gpui::test]
+fn find_replace_all_big_doc_stale_discards_on_repl_change(cx: &mut TestAppContext) {
+    let rows = 20_001usize;
+    assert!(rows > config::limits::REPLACE_ALL_ASYNC_MIN_LINES);
+    let lines: Vec<String> = (0..rows)
+        .map(|i| {
+            if i == 0 || i == 15_000 {
+                format!("line{i} test")
+            } else {
+                format!("line{i}")
+            }
+        })
+        .collect();
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "test", &input);
+    type_replace(&host, cx, "ZZZZ");
+    let ed = ed_of(&host, cx);
+    let w = window_handle(cx);
+    cx.dispatch_keystroke(w, gpui::Keystroke::parse("ctrl-shift-h").unwrap());
+    // 后台期间替换串被改写（同步改状态，不等事件刷新，确定性落在扫描与提交之间）。
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| e.test_set_find_replace_text("YYYY".to_string()));
+    });
+    cx.run_until_parked();
+    cx.run_until_parked();
+    cx.run_until_parked();
+    let (after, inflight) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.text_string(), e.test_find_replace_all_inflight())
+    });
+    assert_eq!(
+        after, text,
+        "后台期间替换串变化 → 旧替换串结果不得落盘（文本保持原文）"
+    );
+    assert!(!inflight, "丢弃后单飞必须复位（按钮不滞留替换中）");
     let _ = input;
 }
 
@@ -3026,4 +5187,1601 @@ fn find_159k_doc_async_rare_s_word_nonblocking_and_cancel_closes_cleanly(
     assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_total()), None);
     let _ = input;
     drop(text);
+}
+
+// ---------------------------------------------------------------------------
+// F1b1：查找起点 = 当前光标/选区（对齐 VSCode）；打开/回忆不移动不滚；
+// 输入锚后下一匹配；selection 驱动导航；视口内 reveal no-op；大档 pending。
+// ---------------------------------------------------------------------------
+
+/// 中部长文档：光标+滚动在中部（视口内），输入词 → current = 锚后匹配（非顶部首匹配），
+/// status 为文档序 1-based 绝对序号，selection 为完整匹配，视口/滚动不变。
+#[gpui::test]
+fn find_type_mid_doc_anchors_after_cursor_no_jump(cx: &mut TestAppContext) {
+    let rows = 1000usize;
+    let lines: Vec<String> = (0..rows)
+        .map(|i| {
+            if i % 10 == 0 {
+                format!("line {i} update value")
+            } else {
+                format!("line {i} plain value")
+            }
+        })
+        .collect();
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+
+    let anchor = cx.update(|_, cx| ed.read(cx).offset_for_line_col(501, 0));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.set_caret_to(anchor);
+            e.scroll_to_line(495);
+        });
+    });
+    settle(cx);
+    let (scroll_before, top_before) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_text_scroll_top(), e.viewport_top_line())
+    });
+    assert!(top_before > 100, "前置：视口应在文档中部（top={top_before}）");
+
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "update", &input);
+
+    let (matches, cur_range, sel, status, scroll_after, top_after) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_find_status(),
+            e.test_text_scroll_top(),
+            e.viewport_top_line(),
+        )
+    });
+    assert_eq!(matches.len(), 100, "1000 行每 10 行一处 update → 100 匹配");
+    let expect_idx = matches
+        .iter()
+        .position(|m| m.start >= anchor)
+        .expect("锚后应有匹配");
+    assert_eq!(expect_idx, 51, "锚在行 501 → 下一匹配在行 510（idx 51）");
+    assert_eq!(
+        cur_range,
+        Some(matches[expect_idx].clone()),
+        "current = 锚后匹配（不是顶部首匹配）"
+    );
+    assert_eq!(sel, matches[expect_idx], "selection 为完整匹配区间");
+    assert_eq!(
+        status,
+        format!("{}/{}", expect_idx + 1, matches.len()),
+        "status 为文档序 1-based 绝对序号"
+    );
+    assert_eq!(scroll_after, scroll_before, "目标已在视口内 → 滚动不变");
+    assert_eq!(top_after, top_before, "目标已在视口内 → 视口顶不变");
+}
+
+/// 关条后移光标（匹配内部）并滚动到中部，再 Ctrl+F 回忆旧词：按 Inspect 设 current
+/// （相交匹配）、不移动 selection、不滚动。
+#[gpui::test]
+fn find_open_old_query_keeps_selection_and_viewport(cx: &mut TestAppContext) {
+    let rows = 400usize;
+    let lines: Vec<String> = (0..rows)
+        .map(|i| {
+            if i % 10 == 0 {
+                format!("line {i} update value")
+            } else {
+                format!("line {i} plain value")
+            }
+        })
+        .collect();
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "update", &input);
+
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.close_find(window, ecx));
+    });
+    settle(cx);
+    // 行 150 = "line 150 update value"；字符列 12 落在 "update" 内部（9..15）。
+    let caret = cx.update(|_, cx| ed.read(cx).offset_for_line_col(150, 12));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.set_caret_to(caret);
+            e.scroll_to_line(145);
+        });
+    });
+    settle(cx);
+    let (sel_before, scroll_before, top_before) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.selection().range(),
+            e.test_text_scroll_top(),
+            e.viewport_top_line(),
+        )
+    });
+    assert_eq!(sel_before, caret..caret, "前置：光标塌缩在行 150 匹配内部");
+    assert!(top_before > 100, "前置：视口在中部");
+
+    let _input2 = open_find(&host, cx);
+    let (matches, cur_range, sel_after, scroll_after, status) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_text_scroll_top(),
+            e.test_find_status(),
+        )
+    });
+    assert_eq!(matches.len(), 40, "400 行每 10 行一处 update → 40 匹配");
+    assert_eq!(
+        cur_range,
+        Some(matches[15].clone()),
+        "Inspect：current = 与选区相交的匹配（行 150）"
+    );
+    assert_eq!(sel_after, sel_before, "打开回忆不移动 selection");
+    assert_eq!(scroll_after, scroll_before, "打开回忆不滚动");
+    assert_eq!(status, "16/40", "current 用文档序 1-based 绝对序号");
+}
+
+/// 光标在末匹配之后，full settled 输入 → 无锚后候选则回绕首匹配并 reveal（视口外）。
+#[gpui::test]
+fn find_type_no_match_after_anchor_wraps_full(cx: &mut TestAppContext) {
+    let lines: Vec<String> = (0..80).map(|i| format!("needle-{i}")).collect();
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.set_caret_to(text.len());
+            e.test_scroll_to_bottom();
+        });
+    });
+    settle(cx);
+    let top_before = cx.update(|_, cx| ed.read(cx).viewport_top_line());
+    assert!(top_before > 0, "前置：视口在底部（top={top_before}）");
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "needle", &input);
+    let (cur, sel, status, top_after) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_find_status(),
+            e.viewport_top_line(),
+        )
+    });
+    assert_eq!(
+        cur,
+        Some(0..6),
+        "锚在末匹配之后 → full settled 回绕首匹配"
+    );
+    assert_eq!(sel, 0..6, "回绕目标选中完整匹配");
+    assert_eq!(status, "1/80");
+    assert_eq!(top_after, 0, "首匹配在视口外 → reveal 滚回顶部可见");
+}
+
+/// Enter/Prev 以 selection 为锚：视口内不滚、完整匹配选中；远端目标（视口外）才滚动。
+#[gpui::test]
+fn find_enter_prev_selection_driven(cx: &mut TestAppContext) {
+    let lines: Vec<String> = (0..80)
+        .map(|i| {
+            if i % 10 == 0 {
+                format!("row {i} needle")
+            } else {
+                format!("row {i} plain")
+            }
+        })
+        .collect();
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    // 光标放在行 20 匹配内部（严格 MoveAfter 跳过当前匹配 → 落行 30）。
+    let mid_match = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        e.offset_for_line_col(20, 9)
+    });
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.set_caret_to(mid_match);
+            e.scroll_to_line(15);
+        });
+    });
+    settle(cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "needle", &input);
+    let (matches, top0) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_matches(), e.viewport_top_line())
+    });
+    assert_eq!(matches.len(), 8, "8 处 needle（行 0/10/…/70）");
+    let (cur, sel) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_current_range(), e.selection().range())
+    });
+    assert_eq!(
+        cur,
+        Some(matches[3].clone()),
+        "光标在行 20 匹配内部 → MoveAfter 落下一匹配（行 30，idx 3）"
+    );
+    assert_eq!(sel, matches[3], "输入落地选中完整匹配");
+    assert_eq!(top0, 15, "目标行 30 在视口内 → 不滚");
+
+    // Enter（下一）：行 30 → 行 40（idx 4）；视口内不滚。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+    let (cur, sel, top1) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.viewport_top_line(),
+        )
+    });
+    assert_eq!(cur, Some(matches[4].clone()), "Enter 按 selection.end 走下一个");
+    assert_eq!(sel, matches[4], "Enter 选中完整匹配");
+    assert_eq!(top1, top0, "目标在视口内 → Enter 不滚动");
+
+    // Prev：行 40 → 行 30（idx 3）；视口内不滚。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_prev(ecx)));
+    let (cur, sel, top2) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.viewport_top_line(),
+        )
+    });
+    assert_eq!(cur, Some(matches[3].clone()), "Prev 按 selection.start 退回上一个");
+    assert_eq!(sel, matches[3], "Prev 选中完整匹配");
+    assert_eq!(top2, top0, "目标在视口内 → Prev 不滚动");
+
+    // Prev：行 30 → 行 20（idx 2，仍在视口内 top=15）→ 不滚。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_prev(ecx)));
+    let top3 = cx.update(|_, cx| ed.read(cx).viewport_top_line());
+    assert_eq!(top3, top0, "行 20 仍在视口内 → 不滚");
+    // Prev：行 20 → 行 10（idx 1，视口外）→ 滚动使其可见。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_prev(ecx)));
+    let (cur, sel, top4) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.viewport_top_line(),
+        )
+    });
+    assert_eq!(cur, Some(matches[1].clone()), "Prev 到行 10");
+    assert_eq!(sel, matches[1], "远端目标选中完整匹配");
+    assert!(
+        top4 <= 10 && 10 < top4 + 60,
+        "视口外目标应滚入可见区（variant top={top4}，原 top={top0}）"
+    );
+    let _ = input;
+}
+
+/// 闭条后光标在中间，F3 → 按当前位置 selection 锚找下一匹配（非跳首匹配）。
+#[gpui::test]
+fn find_f3_closed_from_cursor_uses_selection_anchor(cx: &mut TestAppContext) {
+    let lines: Vec<String> = (0..80)
+        .map(|i| {
+            if i % 10 == 0 {
+                format!("row {i} needle")
+            } else {
+                format!("row {i} plain")
+            }
+        })
+        .collect();
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "needle", &input);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.close_find(window, ecx));
+    });
+    settle(cx);
+
+    // 光标移到行 15（行 10 匹配之后、行 20 匹配之前）并滚到中部。
+    let caret = cx.update(|_, cx| ed.read(cx).offset_for_line_col(15, 0));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.set_caret_to(caret);
+            e.scroll_to_line(10);
+        });
+    });
+    settle(cx);
+    let scroll_before = cx.update(|_, cx| ed.read(cx).test_text_scroll_top());
+
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+    let (matches, cur, sel, status, scroll_after) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_find_status(),
+            e.test_text_scroll_top(),
+        )
+    });
+    assert_eq!(matches.len(), 8, "8 处 needle");
+    assert_eq!(
+        cur,
+        Some(matches[2].clone()),
+        "闭条 F3：按 selection 锚走下一匹配（行 20，idx 2），不跳首匹配"
+    );
+    assert_eq!(sel, matches[2], "F3 选中完整匹配");
+    assert_eq!(status, "3/8", "status 为文档序绝对序号");
+    assert_eq!(scroll_after, scroll_before, "目标行 20 在视口内 → 不滚");
+    let _ = input;
+}
+
+/// 大档异步：阶段 A 前缀 200 个全在锚前 → A 无锚后候选 → current=None、不选不滚、
+/// status `?/200+`；阶段 B 完整落地后解析锚后匹配并给精确 total。
+#[gpui::test]
+fn find_big_doc_phase_a_pending_anchor_waits_b(cx: &mut TestAppContext) {
+    let rows = 160_000usize;
+    assert!(
+        rows > config::limits::FIND_ASYNC_MAX_LINES,
+        "必须超过大档门限（走后台两阶段）"
+    );
+    let text = big_doc_text(rows, 7); // 每 7 行一处 test；前 200 个仅在行 0..1393
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+
+    // 光标/视口放中部（行 100000，远在前 200 命中之后；目标行 100002 在视口内）。
+    let anchor = cx.update(|_, cx| ed.read(cx).offset_for_line_col(100_000, 0));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.set_caret_to(anchor);
+            e.scroll_to_line(99_999);
+        });
+    });
+    settle(cx);
+    let (sel_before, scroll_before) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.selection().range(), e.test_text_scroll_top())
+    });
+    let input = open_find(&host, cx);
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("test", window, scx));
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+
+    let pending_status = format!("?/{}+", crate::editor::find::FIND_MATCH_CAP);
+    assert!(
+        tick_until_status(cx, &ed, &pending_status, 3000),
+        "阶段 A 应有前缀但锚后无候选 → status「?/200+」"
+    );
+    let (cur_a, sel_a, scroll_a, status_a) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_text_scroll_top(),
+            e.test_find_status(),
+        )
+    });
+    assert_eq!(cur_a, None, "A 无锚后候选 → current=None");
+    assert_eq!(sel_a, sel_before, "A 不选匹配（selection 不变）");
+    assert_eq!(scroll_a, scroll_before, "A 不滚动（视口不变）");
+    assert_eq!(status_a, pending_status, "A 显示 ?/200+");
+
+    // 泵阶段 B 到精确 total 落地。
+    let mut landed = false;
+    for _ in 0..3000 {
+        if cx.update(|_, cx| ed.read(cx).test_find_total().is_some()) {
+            landed = true;
+            break;
+        }
+        cx.executor().advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        let _ = cx.refresh();
+    }
+    assert!(landed, "阶段 B 应落地精确 total");
+    let total = cx
+        .update(|_, cx| ed.read(cx).test_find_total())
+        .expect("B 精确 total");
+    assert!(total > 200, "大档 total 应远大于前缀 cap");
+    let (matches, cur_b, sel_b, scroll_b, status_b) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_text_scroll_top(),
+            e.test_find_status(),
+        )
+    });
+    let expect_idx = matches
+        .iter()
+        .position(|m| m.start >= anchor)
+        .expect("完整匹配表应有锚后匹配");
+    assert_eq!(
+        cur_b,
+        Some(matches[expect_idx].clone()),
+        "B 完整后解析锚后匹配（非回绕首匹配）"
+    );
+    assert_eq!(sel_b, matches[expect_idx], "B 选中完整匹配");
+    assert_eq!(
+        status_b,
+        format!("{}/{}", expect_idx + 1, total),
+        "B status 用精确 total 与绝对序号"
+    );
+    assert_eq!(scroll_b, scroll_before, "B 目标在视口内 → 仍不滚动");
+    let _ = input;
+    drop(text);
+}
+
+// ---------------------------------------------------------------------------
+// F1b2：显式光标/选区变化同步查找锚点（VSCode `_startPosition`）；find 自身选中不更新锚。
+// ---------------------------------------------------------------------------
+
+/// 查找栏打开后键盘显式移动光标 → 锚点跟随新光标；连续输入（find 自身选中匹配改变
+/// selection）不得反向污染锚点。
+#[gpui::test]
+fn find_anchor_follows_explicit_keyboard_cursor_move(cx: &mut TestAppContext) {
+    let rows = 30usize;
+    let lines: Vec<String> = (0..rows)
+        .map(|i| {
+            if i % 10 == 0 {
+                format!("line {i} xy value")
+            } else {
+                format!("line {i} plain value")
+            }
+        })
+        .collect();
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+
+    // 打开时锚在行 0；键盘下移 15 行到行 15（行 10 匹配之后、行 20 匹配之前）。
+    for _ in 0..15 {
+        cx.update(|window, cx| {
+            ed.update(cx, |e, ecx| e.test_arrow(false, 0, 1, window, ecx));
+        });
+    }
+    settle(cx);
+    let line15 = cx.update(|_, cx| ed.read(cx).offset_for_line_col(15, 0));
+    let sel_after_arrow = cx.update(|_, cx| ed.read(cx).selection().range());
+    assert_eq!(
+        sel_after_arrow,
+        line15..line15,
+        "前置：键盘下移后光标在行 15 行首"
+    );
+
+    // 输入单字「x」→ MoveAfter 新锚点（行 15）→ 当前命中行 20（idx 2，而非旧锚的行 0）。
+    type_query(&host, cx, "x", &input);
+    let (matches_x, cur_x, sel_x) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.selection().range(),
+        )
+    });
+    assert_eq!(matches_x.len(), 3, "3 处 x（行 0/10/20）");
+    assert_eq!(
+        cur_x,
+        Some(matches_x[2].clone()),
+        "锚点已随键盘移动更新到行 15 → 命中行 20"
+    );
+    assert_eq!(sel_x, matches_x[2], "find 选中完整匹配（只含单字 x）");
+
+    // 再输入「y」成「xy」：find 上一步选中使 selection.head 落在 x 匹配尾（x.start+1）；
+    // 若 find 自身选中污染锚点，MoveAfter 会跳过行 20 的 xy 并回绕行 0 首匹配。
+    type_query(&host, cx, "xy", &input);
+    let (matches_xy, cur_xy, sel_xy) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.selection().range(),
+        )
+    });
+    assert_eq!(matches_xy.len(), 3, "3 处 xy（行 0/10/20）");
+    assert_eq!(
+        cur_xy,
+        Some(matches_xy[2].clone()),
+        "find 自身选中未污染锚点：仍从行 15 锚命中行 20（不回绕行 0）"
+    );
+    assert_eq!(sel_xy, matches_xy[2], "当前命中仍为行 20 的 xy");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_status()),
+        "3/3",
+        "status 仍为文档序绝对序号 3/3"
+    );
+    let _ = input;
+}
+
+/// 查找栏打开后鼠标点击编辑器 → 锚点跟随点击位置（行 8）→ 输入查询命中其后首个匹配
+/// （行 10），而非打开时的旧锚（行 0）。
+#[gpui::test]
+fn find_anchor_follows_explicit_mouse_click(cx: &mut TestAppContext) {
+    let rows = 15usize;
+    let lines: Vec<String> = (0..rows)
+        .map(|i| {
+            if i % 5 == 0 {
+                format!("line {i} xy value")
+            } else {
+                format!("line {i} plain value")
+            }
+        })
+        .collect();
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let line8 = cx.update(|_, cx| ed.read(cx).offset_for_line_col(8, 0));
+    let x = cx.update(|window, cx| {
+        px(gutter + ed.read(cx).test_char_boundary_x(window, 8, 0))
+    });
+    let y = px(lh * 8.5);
+    simulate_multi_click(&mut *cx, point(x, y), 1);
+    settle(cx);
+    let sel_after_click = cx.update(|_, cx| ed.read(cx).selection().range());
+    assert_eq!(
+        sel_after_click,
+        line8..line8,
+        "前置：鼠标点击落点 = 行 8 行首"
+    );
+
+    type_query(&host, cx, "xy", &input);
+    let (matches, cur, sel) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.selection().range(),
+        )
+    });
+    assert_eq!(matches.len(), 3, "3 处 xy（行 0/5/10）");
+    assert_eq!(
+        cur,
+        Some(matches[2].clone()),
+        "鼠标点击更新锚点到行 8 → 命中行 10 匹配"
+    );
+    assert_eq!(sel, matches[2], "当前命中选中完整匹配");
+    let _ = input;
+}
+
+// ---------------------------------------------------------------------------
+// 2026-12-25 评审整改：P1-1 扫描在途 Enter/Shift+Enter 单步；P2-1 锚点过期；
+// P2-2 跨文档缓存；P2-3 set_selection_range 统一收口；P1-2 软折长行 reveal 段映射。
+// ---------------------------------------------------------------------------
+
+/// P1-1 判别式（Enter·阶段 A 落地）：查询防抖起后台扫描但阶段 A 尚未落地时按 Enter
+/// （pending_nav=Some(true)）→ A 落地入口见 pending_nav 须跳过 MoveAfter 选区，直接从
+/// 原 selection 单步落锚后首个匹配 i（idx 0）。撤入口 pending_nav 分支 → 先选 i 再
+/// pending_nav 从 i 步进到 i+1（cur/selection=matches[1]，status「2/200+」）→ 红。
+#[gpui::test]
+fn find_async_enter_pending_nav_lands_single_step_on_a(cx: &mut TestAppContext) {
+    let rows = 120_000usize;
+    assert!(
+        rows > config::limits::FIND_ASYNC_MAX_LINES,
+        "必须超过大档门限（走后台两阶段）"
+    );
+    let text = big_doc_text(rows, 7); // 行 0 起每 7 行一处 test
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("test", window, scx));
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx)); // 起后台（MoveAfter，A 未落地）
+    });
+    // A 未落地前按 Enter：matches 尚空 → pending_nav=Some(true)。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+
+    let be = cx.update(|_, app| app.background_executor().clone());
+    let mut a_seen = false;
+    for _ in 0..3000 {
+        if cx.update(|_, cx| ed.read(cx).test_find_status()).ends_with("200+") {
+            a_seen = true;
+            break;
+        }
+        if !be.tick() {
+            break;
+        }
+    }
+    assert!(a_seen, "阶段 A 应落地「i/200+」");
+    let (matches, cur, sel, status) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_find_status(),
+        )
+    });
+    assert!(matches.len() >= 2, "A 前缀应有 ≥2 匹配");
+    assert_eq!(
+        cur,
+        Some(matches[0].clone()),
+        "在途 Enter → 单步落锚后首个匹配 i（不得多走一格到 i+1）"
+    );
+    assert_eq!(sel, matches[0], "selection 选中 i 整匹配（非 i+1）");
+    assert_eq!(status, "1/200+", "status 为 1/200+（撤修复为 2/200+）");
+    let _ = input;
+    drop(text);
+}
+
+/// P1-1 判别式（Prev·阶段 A 落地）：A 未落地时按 Shift+Enter（pending_nav=Some(false)）→
+/// A 落地入口见 pending_nav 跳过 MoveAfter 选区，selection 保持原折叠光标（不选任意匹配，
+/// 尤其不得选回匹配自身），current=None、status「?/200+」，pending_nav 留待 B 回绕。
+/// 撤修复 → MoveAfter 先选中首个匹配（current=Some(0)/status「1/200+」/选回自身）→ 红。
+#[gpui::test]
+fn find_async_prev_pending_nav_does_not_select_match_on_a(cx: &mut TestAppContext) {
+    let rows = 120_000usize;
+    assert!(
+        rows > config::limits::FIND_ASYNC_MAX_LINES,
+        "必须超过大档门限（走后台两阶段）"
+    );
+    let text = big_doc_text(rows, 7);
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+    let input = open_find(&host, cx);
+    let sel_before = cx.update(|_, cx| ed.read(cx).selection().range());
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("test", window, scx));
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_prev(ecx)));
+
+    let be = cx.update(|_, app| app.background_executor().clone());
+    let mut a_seen = false;
+    for _ in 0..3000 {
+        if cx.update(|_, cx| ed.read(cx).test_find_status()).ends_with("200+") {
+            a_seen = true;
+            break;
+        }
+        if !be.tick() {
+            break;
+        }
+    }
+    assert!(a_seen, "阶段 A 应落地「i/200+」");
+    let (cur, sel, status) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_find_status(),
+        )
+    });
+    assert_eq!(cur, None, "在途 Prev → A 不得先选中锚后匹配");
+    assert_eq!(sel, sel_before, "selection 保持原折叠光标（不选回匹配自身）");
+    assert_eq!(status, "?/200+", "status 为 ?/200+（撤修复为 1/200+）");
+    let _ = input;
+    drop(text);
+}
+
+/// P2-1 判别式·锚点防抖期过期：输入查询后（land_intent 快照旧锚=行 0）在防抖/扫描
+/// 落地前显式移动光标（真实键盘 hook 更新 start_position 到行 12）→ 落地按**当前**
+/// start_position 选行 15 匹配（idx 3），而非旧锚行 0 首匹配（idx 0）。撤「读当前
+/// start_position」→ 落 idx 0 → 红。
+#[gpui::test]
+fn find_move_after_uses_latest_cursor_anchor_after_debounce_move(cx: &mut TestAppContext) {
+    let rows = 30usize;
+    let lines: Vec<String> = (0..rows)
+        .map(|i| {
+            if i % 5 == 0 {
+                format!("line {i} needle value")
+            } else {
+                format!("line {i} plain value")
+            }
+        })
+        .collect();
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+
+    // 输入查询：换词 → find_begin_user_query 快照 MoveAfter 锚 = 当前 start_position（行 0）。
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("needle", window, scx));
+    });
+    settle(cx);
+    // 防抖未到期/扫描未落地前显式下移 12 行（apply_move → sync_find_anchor_from_selection）。
+    for _ in 0..12 {
+        cx.update(|window, cx| {
+            ed.update(cx, |e, ecx| e.test_arrow(false, 0, 1, window, ecx));
+        });
+    }
+    settle(cx);
+    let line12 = cx.update(|_, cx| ed.read(cx).offset_for_line_col(12, 0));
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_start_position()),
+        Some(line12),
+        "前置：显式键盘移动已把 start_position 更新到行 12"
+    );
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+    settle(cx);
+    let (matches, cur, sel) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.selection().range(),
+        )
+    });
+    assert_eq!(matches.len(), 6, "6 处 needle（行 0/5/10/15/20/25）");
+    assert_eq!(
+        cur,
+        Some(matches[3].clone()),
+        "落地按当前锚（行 12）→ 命中行 15 匹配 idx 3（撤修复落旧锚 idx 0）"
+    );
+    assert_eq!(sel, matches[3], "选中完整匹配");
+    let _ = input;
+}
+
+/// P2-2 判别式·跨文档缓存：文档 A 搜索 foo（3 匹配）关条 → `set_text` 换文档 B（同 query、
+/// 新 Buffer version 归零）重开查找 → 拒绝恢复 A 的 matches/current，重新扫描 B 得 1 匹配。
+/// 撤 CachedFindResult.doc_id 校验 → restore_cached(0) 命中 A 的 3 匹配 → 红。
+#[gpui::test]
+fn find_cache_does_not_restore_across_document_swap(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "foo foo foo");
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "foo", &input);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_matches()),
+        vec![0..3, 4..7, 8..11],
+        "前置：文档 A 缓存 3 匹配"
+    );
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.close_find(window, ecx));
+    });
+    settle(cx);
+    // 换文档 B：新 Buffer id、version 归零、同 query「foo」只剩 1 匹配。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_text("foo bar")));
+    settle(cx);
+    let _ = open_find(&host, cx); // find.query 保留 "foo" → 重开即 scan_land
+    settle(cx);
+    let (matches, cur, status) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.test_find_status(),
+        )
+    });
+    assert_eq!(
+        matches,
+        vec![0..3],
+        "换文档 B 必须重新扫描得 1 匹配（不得恢复 A 的 3 匹配）"
+    );
+    assert_eq!(cur, Some(0..3), "current 为 B 文档当前匹配（非 A 下标）");
+    assert_eq!(status, "1/1", "status 反映 B 文档重新扫描结果");
+}
+
+/// P2-3 判别式·set_selection_range 统一收口：侧栏搜索「先 set_caret_to(行首) 再
+/// set_selection_range(匹配)」后，查找锚 = 最终选区 head（匹配尾=10），不是中间点
+/// （行首 0）或匹配首 6。撤 set_selection_range 内 sync → 锚停在 set_caret_to 的 0 → 红。
+#[gpui::test]
+fn find_anchor_unified_from_set_selection_range_head(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "alpha beta gamma");
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    let _input = open_find(&host, cx);
+    cx.update(|_, cx| {
+        ed.update(cx, |e, ecx| {
+            e.set_caret_to(0);
+            e.set_selection_range(6..10, ecx);
+        });
+    });
+    settle(cx);
+    let (start_pos, sel) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_start_position(), e.selection().range())
+    });
+    assert_eq!(sel, 6..10, "前置：最终选区为 beta（6..10）");
+    assert_eq!(
+        start_pos,
+        Some(10),
+        "统一收口后查找锚 = selection.head（匹配尾 10），非旧行首 0 / 匹配首 6"
+    );
+}
+
+/// P1-2 判别式·软折长行 reveal 按匹配实际段映射：
+/// ① 匹配在长折行后段（视口外）→ 输入查询 reveal 后目标段可见（旧逻辑用行首段=0
+///    视为已可见 no-op → 目标仍在视口外，红）；
+/// ② 滚到目标段可见（行首段在视口上方）→ 再导航选中同一匹配，视口不得向上滚走
+///    （旧逻辑用行首段 0 < cur_top 滚回顶部 → 红）。
+#[gpui::test]
+fn find_wrapped_long_line_reveal_uses_match_segment(cx: &mut TestAppContext) {
+    // 单行 ≤ 16384B（非 Extreme 横向策略），后段放唯一 needle。
+    let prefix = grow_long_line(13_000);
+    let suffix = grow_long_line(1_200);
+    let long = format!("{prefix} needle {suffix}");
+    let text = format!("{long}\nshort");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    toggle_wrap_on(&host, cx);
+    let needle_off = prefix.len() + 1;
+    let (ranges, base, rows_visible) = cx.update(|window, cx| {
+        let e = ed.read(cx);
+        let ranges = e.test_wrap_ranges(window, 0);
+        let base = e.test_wrap_segment_of_visual(0);
+        let lh = e.test_metrics().1.max(1.);
+        let view = e.test_viewport_h();
+        let scrollbar = ui::scrollbar::scrollbar_width().as_f32();
+        let rows_visible = ((view - scrollbar) / lh).floor().max(1.) as usize;
+        (ranges, base, rows_visible)
+    });
+    let local_seg = ranges
+        .iter()
+        .position(|r| needle_off >= r.start && needle_off < r.end)
+        .expect("needle 应落在某 wrap 段");
+    let target_seg = base + local_seg;
+    assert!(
+        target_seg >= rows_visible + 2,
+        "前置：目标段 {target_seg} 应在首屏可见行带（{rows_visible} 行）之外：ranges={}",
+        ranges.len()
+    );
+
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "needle", &input);
+    settle(cx);
+    let (cur, (top_seg, _)) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_current_range(), e.test_text_scroll_top())
+    });
+    assert_eq!(
+        cur,
+        Some(needle_off..needle_off + 6),
+        "前置：查询命中后段 needle"
+    );
+    assert!(
+        top_seg > 0 && top_seg <= target_seg && target_seg < top_seg + rows_visible,
+        "① 视口外后段匹配应被 reveal 到可见：top_seg={top_seg} target={target_seg} rows={rows_visible}"
+    );
+
+    // ② 目标已可见、行首段在视口上方：清光标后 find_next 重新选中同一匹配，不得滚走。
+    let scroll_before = top_seg;
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_caret_to(0)));
+    settle(cx);
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_next(ecx)));
+    settle(cx);
+    let (cur2, scroll_after) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_current_range(), e.test_text_scroll_top().0)
+    });
+    assert_eq!(cur2, Some(needle_off..needle_off + 6), "导航仍选中该匹配");
+    assert_eq!(
+        scroll_after, scroll_before,
+        "② 可见目标不得被向上滚走（撤段映射修复滚回顶部 0 → 红）"
+    );
+}
+
+/// 泵阶段 B 后台扫描直到精确 total 落地（逐 tick 驱动共享调度器，不持 App 借用）。
+fn pump_find_phase_b_total(
+    cx: &mut VisualTestContext,
+    ed: &Entity<CodeEditor>,
+) -> Option<usize> {
+    for _ in 0..3000 {
+        if let Some(total) = cx.update(|_, cx| ed.read(cx).test_find_total()) {
+            return Some(total);
+        }
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(16));
+        cx.run_until_parked();
+        let _ = cx.refresh();
+    }
+    None
+}
+
+/// 判别式·阶段 A 前缀已落地且选区在前缀末之后时按 Prev：
+/// ① 不得直接 `prev_before` 错误回跳前缀末匹配，须挂 pending_nav 等 B（selection 保持、
+///    current=None、status 仍 ?/200+；撤安全门 → cur=前缀末/status 200/200+ 红）；
+/// ② B 完整落地必须从**原 selection** 解出光标前最近匹配，不得被旧 pending_land=MoveAfter
+///    覆盖成锚后下一匹配（撤 pending_land 清理 → 落锚后匹配 red）。
+#[gpui::test]
+fn find_async_partial_prev_after_prefix_waits_b_and_ignores_stale_pending_land(
+    cx: &mut TestAppContext,
+) {
+    let rows = 160_000usize;
+    assert!(
+        rows > config::limits::FIND_ASYNC_MAX_LINES,
+        "必须超过大档门限（走后台两阶段）"
+    );
+    let text = big_doc_text(rows, 7); // 每 7 行一处 test；前 200 个仅在行 0..1393
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+
+    // 光标放中部（行 100000，远在前 200 命中之后）→ A 无锚后候选、挂旧 pending_land=MoveAfter。
+    let anchor = cx.update(|_, cx| ed.read(cx).offset_for_line_col(100_000, 0));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.set_caret_to(anchor);
+            e.scroll_to_line(99_999);
+        });
+    });
+    settle(cx);
+    let sel_before = cx.update(|_, cx| ed.read(cx).selection().range());
+    let input = open_find(&host, cx);
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("test", window, scx));
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+
+    let cap = crate::editor::find::FIND_MATCH_CAP;
+    let pending_status = format!("?/{cap}+");
+    assert!(
+        tick_until_status(cx, &ed, &pending_status, 3000),
+        "阶段 A 应落地前缀并挂起锚后待 B（status ?/200+）"
+    );
+    let (matches_a, sel_a, cur_a, status_a) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_matches(),
+            e.selection().range(),
+            e.test_find_current_range(),
+            e.test_find_status(),
+        )
+    });
+    assert_eq!(matches_a.len(), cap, "前置：阶段 A 匹配表为前 200 前缀");
+    assert_eq!(cur_a, None, "前置：A 无锚后候选 → current=None");
+    assert_eq!(sel_a, sel_before, "前置：A 不移动 selection");
+    assert_eq!(status_a, pending_status, "前置：A 显示 ?/200+");
+    assert!(
+        sel_a.start > matches_a.last().unwrap().end,
+        "前置：选区起点应在前缀末匹配之后（旧行为会错误回跳前缀末）"
+    );
+
+    // B 仍在途时按 Prev：安全门应挂起 pending_nav（不选前缀末），并清旧 pending_land。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_prev(ecx)));
+    let (cur_mid, sel_mid, status_mid) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_find_status(),
+        )
+    });
+    assert_eq!(cur_mid, None, "Partial Prev 不得选中前缀末匹配（错误远跳）");
+    assert_eq!(sel_mid, sel_before, "selection 应保持原位等待 B");
+    assert_eq!(status_mid, pending_status, "挂起 pending_nav 后仍显示 ?/200+");
+
+    // 泵阶段 B 完整落地：从原 selection 解出光标前最近匹配，不得被旧 pending_land 覆盖。
+    let total = pump_find_phase_b_total(cx, &ed).expect("阶段 B 应落地精确 total");
+    assert!(total > cap, "大档 total 应远大于前缀 cap");
+    let (matches, cur_b, sel_b, status_b) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_find_status(),
+        )
+    });
+    let expect_idx = matches
+        .partition_point(|m| m.end <= sel_before.start)
+        .checked_sub(1)
+        .expect("原 selection 之前应有匹配");
+    assert!(expect_idx > 0 && expect_idx + 1 < matches.len(), "期望匹配应为中间项");
+    assert_eq!(
+        cur_b,
+        Some(matches[expect_idx].clone()),
+        "B 落地应从原 selection 解出光标前最近匹配"
+    );
+    assert_eq!(sel_b, matches[expect_idx], "B 选中光标前最近匹配（非前缀末/锚后）");
+    assert_eq!(
+        status_b,
+        format!("{}/{}", expect_idx + 1, total),
+        "B 后 status 为绝对序号/精确 total"
+    );
+    let _ = input;
+    drop(text);
+}
+
+/// 判别式·阶段 A 前缀覆盖范围内 Prev 成功时清掉滞留的旧 pending_land：
+/// A 落地挂 pending_land=MoveAfter 后显式把光标移进前缀（旧 pending_land 仍滞留）→
+/// Prev 安全单步选光标前匹配并清 pending_land → B 落地保持该匹配，不得用旧 MoveAfter
+/// 按新锚选锚后下一匹配覆盖（撤 pending_land 清理 → B 后 current/selection 变锚后匹配 red）。
+#[gpui::test]
+fn find_async_partial_prev_clears_stale_pending_land_on_success(cx: &mut TestAppContext) {
+    let rows = 160_000usize;
+    assert!(
+        rows > config::limits::FIND_ASYNC_MAX_LINES,
+        "必须超过大档门限（走后台两阶段）"
+    );
+    let text = big_doc_text(rows, 7);
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    let ed = ed_of(&host, cx);
+
+    let anchor = cx.update(|_, cx| ed.read(cx).offset_for_line_col(100_000, 0));
+    cx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.set_caret_to(anchor);
+            e.scroll_to_line(99_999);
+        });
+    });
+    settle(cx);
+    let input = open_find(&host, cx);
+    cx.update(|window, cx| {
+        input.update(cx, |s, scx| s.set_value("test", window, scx));
+    });
+    settle(cx);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.test_find_scan_now(window, ecx));
+    });
+
+    let cap = crate::editor::find::FIND_MATCH_CAP;
+    let pending_status = format!("?/{cap}+");
+    assert!(
+        tick_until_status(cx, &ed, &pending_status, 3000),
+        "阶段 A 应落地前缀并挂起旧 pending_land=MoveAfter"
+    );
+
+    // 显式把光标移进前缀覆盖范围（行 700 行首）；旧 pending_land 仍滞留。
+    let caret_inside = cx.update(|_, cx| ed.read(cx).offset_for_line_col(700, 0));
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_caret_to(caret_inside)));
+    let (matches_a, sel_inside) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_matches(), e.selection().range())
+    });
+    assert_eq!(matches_a.len(), cap, "前置：阶段 A 前缀 200");
+    assert_eq!(sel_inside, caret_inside..caret_inside, "前置：光标在行 700 行首");
+    assert!(
+        sel_inside.start <= matches_a.last().unwrap().end,
+        "前置：选区在前缀覆盖范围内（Prev 安全单步）"
+    );
+
+    // 按 Prev：安全单步选中光标前匹配（行 693）并清旧 pending_land。
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.find_prev(ecx)));
+    let expect_idx = matches_a
+        .partition_point(|m| m.end <= caret_inside)
+        .checked_sub(1)
+        .expect("前缀内光标前应有匹配");
+    let (cur_mid, sel_mid) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.test_find_current_range(), e.selection().range())
+    });
+    assert_eq!(
+        cur_mid,
+        Some(matches_a[expect_idx].clone()),
+        "前缀内 Prev 安全单步选中光标前最近匹配"
+    );
+    assert_eq!(sel_mid, matches_a[expect_idx], "selection 选中上一匹配");
+
+    // 泵阶段 B 完整落地：旧 pending_land 已清 → 保持 Prev 结果，不得用 MoveAfter 覆盖。
+    let total = pump_find_phase_b_total(cx, &ed).expect("阶段 B 应落地精确 total");
+    assert!(total > cap);
+    let (matches, cur_after, sel_after, status) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.test_find_matches(),
+            e.test_find_current_range(),
+            e.selection().range(),
+            e.test_find_status(),
+        )
+    });
+    assert_eq!(
+        cur_after,
+        Some(matches[expect_idx].clone()),
+        "B 落地不得用旧 pending_land MoveAfter 覆盖 Prev 结果（应保持 idx {expect_idx}，非锚后匹配）"
+    );
+    assert_eq!(
+        sel_after, matches[expect_idx],
+        "B 后 selection 保持 Prev 选中的上一匹配"
+    );
+    assert_eq!(
+        status,
+        format!("{}/{}", expect_idx + 1, total),
+        "B 后 status 保持 Prev 序号并升级精确 total"
+    );
+    let _ = input;
+    drop(text);
+}
+
+// ---------------------------------------------------------------------------
+// S1：Ctrl+F 折叠/已开保留展开；Ctrl+H 展开/焦点矩阵/选区 seed/只读语义
+// ---------------------------------------------------------------------------
+
+/// Ctrl+F 首开折叠；重复 Ctrl+F 不改锚/保持折叠；已开 Ctrl+H 展开且切 replace；
+/// 已开 Ctrl+F 保留展开态并聚焦 find；关闭复位折叠、重开 Ctrl+F 仍折叠。
+#[gpui::test]
+fn find_ctrl_f_reveal_lifecycle_and_open_keeps_reveal(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "alpha beta alpha\nbeta");
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_caret_to(0)));
+    settle(cx);
+
+    let find_input = open_find(&host, cx);
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "Ctrl+F 首次打开替换行折叠"
+    );
+    let anchor0 = cx.update(|_, cx| ed.read(cx).test_find_start_position());
+    // 重复 Ctrl+F：不改 start_position、保持折叠、聚焦 find。
+    let _ = open_find(&host, cx);
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_start_position()),
+        anchor0,
+        "重复 Ctrl+F 不改 start_position"
+    );
+    assert!(!cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()));
+    assert!(input_has_focus(&find_input, cx), "重复 Ctrl+F 聚焦 find");
+
+    // 已开 Ctrl+H（find 聚焦）→ 展开 + 切 replace + 不重锚/不改查询。
+    let (_, replace_input) = open_find_replace(&host, cx);
+    assert!(cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()));
+    assert!(
+        input_has_focus(&replace_input, cx),
+        "find 聚焦 Ctrl+H → replace 聚焦"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_start_position()),
+        anchor0,
+        "已开 Ctrl+H 不重锚"
+    );
+    assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_state().4), "");
+
+    // 展开态下重复 Ctrl+F：无论焦点在哪都聚焦 find，且保留展开态。
+    let _ = open_find(&host, cx);
+    assert!(input_has_focus(&find_input, cx), "Ctrl+F 聚焦 find");
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "已开 Ctrl+F 保留当前展开态"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_start_position()),
+        anchor0,
+        "已开 Ctrl+F 不改 start_position"
+    );
+
+    // 关闭复位折叠；重开 Ctrl+F 保持折叠。
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.close_find(window, ecx));
+    });
+    settle(cx);
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "关闭复位折叠"
+    );
+    let _ = open_find(&host, cx);
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "关闭后 Ctrl+F 重开复位折叠"
+    );
+}
+
+/// 关闭态 Ctrl+H：无选区 → 展开替换行 + 聚焦 find；有旧 query 无选区仍聚焦 find
+/// 且旧 query 按 Inspect 重扫落地。
+#[gpui::test]
+fn find_ctrl_h_closed_no_selection_reveals_and_focuses_find(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "alpha beta alpha\ngamma alpha");
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_caret_to(0)));
+    settle(cx);
+
+    let (find_input, replace_input) = open_find_replace(&host, cx);
+    let (open_state, _, n, _, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert!(open_state, "关闭态 Ctrl+H 应打开 find 条");
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "关闭态 Ctrl+H 非只读强制展开"
+    );
+    assert!(q.is_empty() && n == 0, "无查询/无选区保持空");
+    assert!(input_has_focus(&find_input, cx), "无选区 Ctrl+H 聚焦 find");
+    assert!(!input_has_focus(&replace_input, cx), "无选区不聚焦 replace");
+
+    // 用旧查询（关闭后仍保留）+ 无选区 → Ctrl+H 回显并扫描，但焦点仍 find。
+    type_query(&host, cx, "alpha", &find_input);
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.close_find(window, ecx));
+    });
+    settle(cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_caret_to(0)));
+    settle(cx);
+    let (find_input2, replace_input2) = open_find_replace(&host, cx);
+    let (open_state, vis, n, _, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert!(open_state && vis, "旧查询打开应可见");
+    assert_eq!(q, "alpha", "旧查询回显");
+    assert_eq!(n, 3, "旧查询 Inspect 重扫落地 3 匹配");
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "Ctrl+H 仍展开"
+    );
+    assert!(
+        input_has_focus(&find_input2, cx),
+        "有旧 query 无选区仍聚焦 find"
+    );
+    assert!(!input_has_focus(&replace_input2, cx));
+}
+
+/// 关闭态 Ctrl+H + 单行选区：seed 查询并 Inspect 落地 matches，焦点 replace，
+/// 保留原选区/不滚动/start_position = 打开时值。
+#[gpui::test]
+fn find_ctrl_h_closed_single_line_selection_seeds_and_focuses_replace(cx: &mut TestAppContext) {
+    let rows = 120usize;
+    let lines: Vec<String> = (0..rows).map(|i| format!("line {i} value")).collect();
+    let text = lines.join("\n");
+    let (host, cx) = open(cx, &text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+
+    let line = 50usize;
+    let col = lines[line].find("value").expect("夹具含 value");
+    let sel_start = cx.update(|_, cx| ed.read(cx).offset_for_line_col(line, col));
+    let sel_end = sel_start + "value".len();
+    cx.update(|_, cx| ed.update(cx, |e, _| e.scroll_to_line(40)));
+    settle(cx);
+    cx.update(|_, cx| {
+        ed.update(cx, |e, ecx| e.set_selection_range(sel_start..sel_end, ecx));
+    });
+    settle(cx);
+    let (sel_before, scroll_before) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.selection().range(), e.test_text_scroll_top())
+    });
+    assert_eq!(sel_before, sel_start..sel_end, "前置：单行选区覆盖 value");
+
+    let (find_input, replace_input) = open_find_replace(&host, cx);
+    let (open_state, vis, n, _, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert!(open_state && vis, "Ctrl+H 打开并展示匹配");
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "Ctrl+H 展开替换行"
+    );
+    assert_eq!(q, "value", "选区 seed 为查询词");
+    assert_eq!(n, rows, "seed 后 matches 真正落地（每行一个 value）");
+    let shown = cx.update(|_, cx| find_input.read(cx).value().to_string());
+    assert_eq!(shown, "value", "查找输入框回显 seed");
+    assert!(input_has_focus(&replace_input, cx), "seed 后聚焦 replace");
+    assert!(!input_has_focus(&find_input, cx));
+    let (sel_after, scroll_after, anchor_after, cur_after) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.selection().range(),
+            e.test_text_scroll_top(),
+            e.test_find_start_position(),
+            e.test_find_current_range(),
+        )
+    });
+    assert_eq!(sel_after, sel_before, "seed 后保留原选区");
+    assert_eq!(scroll_after, scroll_before, "seed 后不滚动");
+    assert_eq!(
+        anchor_after,
+        Some(sel_end),
+        "start_position = 打开时值（selection.head）"
+    );
+    assert_eq!(
+        cur_after,
+        Some(sel_start..sel_end),
+        "Inspect current = 与选区相交匹配"
+    );
+    // UI bounds 证据：Ctrl+H 展开后替换行/输入可见且焦点 replace 输入不被裁（host 在
+    // wrapper 内、高 24）；折叠箭头存在。
+    let card = cx.debug_bounds("find-bar").expect("find 卡片应渲染");
+    let row2 = cx
+        .debug_bounds("find-replace-row")
+        .expect("Ctrl+H seed 后替换行应有 bounds");
+    assert_inside(&row2, &card, "seed 后替换行");
+    assert!(
+        cx.debug_bounds("find-toggle-replace-btn").is_some(),
+        "seed 后折叠箭头应渲染"
+    );
+    let find_wrap = cx
+        .debug_bounds("find-bar-input-wrap")
+        .expect("find 输入 wrapper 应渲染");
+    let find_host = cx
+        .debug_bounds("find-bar-input-host")
+        .expect("find 输入 host 应渲染");
+    assert_input_host_fits(&find_host, &find_wrap, "seed 后 find input");
+    let replace_wrap = cx
+        .debug_bounds("find-replace-input-wrap")
+        .expect("replace 输入 wrapper 应渲染");
+    let replace_host = cx
+        .debug_bounds("find-replace-input-host")
+        .expect("replace 输入 host 应渲染");
+    assert_input_host_fits(&replace_host, &replace_wrap, "seed 后 replace input");
+    assert_inside(&replace_wrap, &card, "seed 后 replace wrapper");
+}
+
+/// 已开 Ctrl+H 焦点切换（find↔replace）；编辑器聚焦 + 单行选区 → seed+replace，
+/// 保留选区/滚动/锚（不重锚）。
+#[gpui::test]
+fn find_ctrl_h_repeat_toggles_focus_and_editor_selection_seeds(cx: &mut TestAppContext) {
+    let text = "alpha beta alpha\ngamma beta\nalpha beta";
+    let (host, cx) = open(cx, text);
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_caret_to(0)));
+    settle(cx);
+
+    let find_input = open_find(&host, cx);
+    let anchor0 = cx.update(|_, cx| ed.read(cx).test_find_start_position());
+    assert_eq!(anchor0, Some(0), "前置：打开锚在光标 0");
+
+    // find 聚焦 → replace；不重锚/不扫/不改 query。
+    let (_, replace_input) = open_find_replace(&host, cx);
+    assert!(cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()));
+    assert!(input_has_focus(&replace_input, cx));
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_start_position()),
+        anchor0
+    );
+
+    // replace 聚焦 → find（展开态保持 true）。
+    let _ = open_find_replace(&host, cx);
+    assert!(
+        input_has_focus(&find_input, cx),
+        "replace 聚焦 Ctrl+H → find 聚焦"
+    );
+    assert!(cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()));
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_start_position()),
+        anchor0
+    );
+    assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_state().4), "");
+
+    // 编辑器聚焦 + 单行选区 → seed+replace，保留选区/滚动/锚。
+    focus(&host, cx);
+    cx.update(|_, cx| {
+        ed.update(cx, |e, ecx| e.set_selection_range(6..10, ecx));
+    });
+    settle(cx);
+    let (sel_before, scroll_before, anchor_before) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.selection().range(),
+            e.test_text_scroll_top(),
+            e.test_find_start_position(),
+        )
+    });
+    assert_eq!(sel_before, 6..10, "前置：选区 = 首行 beta");
+    assert_eq!(
+        anchor_before,
+        Some(10),
+        "前置：显式选区变化同步锚 = head 10"
+    );
+    let (_, replace_input2) = open_find_replace(&host, cx);
+    let (_, _, n, cur, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert_eq!(q, "beta", "编辑器聚焦选区 Ctrl+H seed");
+    assert_eq!(n, 3, "beta 出现 3 处");
+    assert_eq!(
+        cur,
+        Some(0),
+        "Inspect current = 与选区相交的首个匹配（idx 0）"
+    );
+    assert!(input_has_focus(&replace_input2, cx), "seed 后聚焦 replace");
+    assert!(cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()));
+    let (sel_after, scroll_after, anchor_after) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (
+            e.selection().range(),
+            e.test_text_scroll_top(),
+            e.test_find_start_position(),
+        )
+    });
+    assert_eq!(sel_after, sel_before, "已开 seed 保留选区");
+    assert_eq!(scroll_after, scroll_before, "已开 seed 不滚动");
+    assert_eq!(
+        anchor_after, anchor_before,
+        "已开 seed 不重锚 start_position"
+    );
+
+    // 再 Ctrl+H（replace 聚焦）→ find，保持 query/matches/选区/锚。
+    let _ = open_find_replace(&host, cx);
+    assert!(input_has_focus(&find_input, cx));
+    let (_, _, n2, _, q2) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert_eq!((q2.as_str(), n2), ("beta", 3), "焦点切换不重扫/不改 query");
+    let (sel_final, anchor_final) = cx.update(|_, cx| {
+        let e = ed.read(cx);
+        (e.selection().range(), e.test_find_start_position())
+    });
+    assert_eq!(sel_final, sel_before);
+    assert_eq!(anchor_final, anchor_before);
+}
+
+/// 多行/空选区不 seed（关闭态与已开态均验证）；不 seed 时聚焦 find。
+#[gpui::test]
+fn find_ctrl_h_does_not_seed_multiline_or_empty_selection(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "alpha\nbeta\ngamma\nalpha");
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    cx.update(|_, cx| {
+        ed.update(cx, |e, ecx| e.set_selection_range(0..10, ecx));
+    });
+    settle(cx);
+    let sel_before = cx.update(|_, cx| ed.read(cx).selection().range());
+    assert_eq!(sel_before, 0..10, "前置：选区跨行 0..10");
+    let (find_input, replace_input) = open_find_replace(&host, cx);
+    let (_, _, n, _, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert!(q.is_empty() && n == 0, "多行选区不 seed");
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "Ctrl+H 仍展开"
+    );
+    assert!(
+        input_has_focus(&find_input, cx),
+        "多行选区不 seed → 聚焦 find"
+    );
+    assert!(!input_has_focus(&replace_input, cx));
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).selection().range()),
+        sel_before
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_start_position()),
+        Some(10),
+        "打开锚点仍取 selection.head"
+    );
+
+    // 关闭重开、写旧 query、编辑器聚焦多行选区 → 已开 Ctrl+H 也不 seed、不改 query。
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.close_find(window, ecx));
+    });
+    settle(cx);
+    let input = open_find(&host, cx);
+    type_query(&host, cx, "alpha", &input);
+    focus(&host, cx);
+    cx.update(|_, cx| {
+        ed.update(cx, |e, ecx| e.set_selection_range(0..10, ecx));
+    });
+    settle(cx);
+    let q_before = cx.update(|_, cx| ed.read(cx).test_find_state().4);
+    let matches_before = cx.update(|_, cx| ed.read(cx).test_find_matches());
+    let (_, replace_input2) = open_find_replace(&host, cx);
+    let (_, _, n, _, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert_eq!(q, q_before, "已开多行选区不 seed（query 不变）");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_matches()),
+        matches_before,
+        "已开多行选区不 seed（matches 不变）"
+    );
+    assert_eq!(n, matches_before.len());
+    assert!(input_has_focus(&find_input, cx), "已开无 seed → 聚焦 find");
+    assert!(!input_has_focus(&replace_input2, cx));
+}
+
+/// 只读 Ctrl+H：关闭态只打开折叠 find（聚焦 find）；已开折叠态不展开；已展开旧态
+/// 保持展开（现有禁用逻辑）；全程不 seed。
+#[gpui::test]
+fn find_ctrl_h_readonly_does_not_reveal_or_seed(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "alpha beta alpha\ngamma beta");
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    cx.update(|_, cx| {
+        ed.update(cx, |e, ecx| {
+            e.set_selection_range(6..10, ecx);
+            e.set_readonly(true);
+        });
+    });
+    settle(cx);
+    let sel_before = cx.update(|_, cx| ed.read(cx).selection().range());
+
+    let (find_input, replace_input) = open_find_replace(&host, cx);
+    let (open_state, _, n, _, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert!(open_state, "只读 Ctrl+H 仍打开 find");
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "只读 Ctrl+H 不展开替换行"
+    );
+    assert!(q.is_empty() && n == 0, "只读不 seed 查询");
+    assert!(input_has_focus(&find_input, cx), "只读聚焦 find");
+    assert!(!input_has_focus(&replace_input, cx));
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).selection().range()),
+        sel_before
+    );
+
+    // 关闭后只读 Ctrl+F 折叠打开；已开只读 Ctrl+H 仍不展开/不 seed。
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.close_find(window, ecx));
+    });
+    settle(cx);
+    let _ = open_find(&host, cx);
+    let _ = open_find_replace(&host, cx);
+    assert!(
+        !cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "已开折叠态只读 Ctrl+H 不展开"
+    );
+    assert_eq!(cx.update(|_, cx| ed.read(cx).test_find_state().4), "");
+    assert!(input_has_focus(&find_input, cx));
+
+    // 非只读已展开旧态 → 置只读 → Ctrl+H 不折叠旧态、不改查询、不 seed。
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_readonly(false)));
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.close_find(window, ecx));
+    });
+    settle(cx);
+    let _ = open_find(&host, cx);
+    let _ = open_find_replace(&host, cx);
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "前置：非只读已展开"
+    );
+    cx.update(|_, cx| ed.update(cx, |e, _| e.set_readonly(true)));
+    let q_before = cx.update(|_, cx| ed.read(cx).test_find_state().4);
+    let _ = open_find_replace(&host, cx);
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()),
+        "只读已展开旧态保持展开（不折叠）"
+    );
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_find_state().4),
+        q_before,
+        "只读已展开态不 seed/不改 query"
+    );
+    assert!(input_has_focus(&find_input, cx), "只读 Ctrl+H 聚焦 find");
+}
+
+/// 正则开时选区 seed 按字面转义（避免 `(`/`)` 当正则炸掉/误命中），seed 后 matches 正确。
+#[gpui::test]
+fn find_ctrl_h_seed_escapes_regex_when_regex_enabled(cx: &mut TestAppContext) {
+    let (host, cx) = open(cx, "foo(bar) foo(bar) foobar");
+    let ed = ed_of(&host, cx);
+    focus(&host, cx);
+    let input = open_find(&host, cx);
+    cx.update(|_, cx| ed.update(cx, |e, ecx| e.test_find_toggle_regex(ecx)));
+    settle(cx);
+    assert!(
+        cx.update(|_, cx| ed.read(cx).test_find_regex()),
+        "前置：正则开"
+    );
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.close_find(window, ecx));
+    });
+    settle(cx);
+    // 选区 = 首处字面 "foo(bar)"（8 字节，单行）。
+    cx.update(|_, cx| {
+        ed.update(cx, |e, ecx| e.set_selection_range(0..8, ecx));
+    });
+    settle(cx);
+    let sel_before = cx.update(|_, cx| ed.read(cx).selection().range());
+    let (find_input, replace_input) = open_find_replace(&host, cx);
+    let (_, _, n, _, q) = cx.update(|_, cx| ed.read(cx).test_find_state());
+    assert!(cx.update(|_, cx| ed.read(cx).test_find_regex()), "正则仍开");
+    assert_eq!(q, r"foo\(bar\)", "正则开时 seed 按字面转义");
+    assert_eq!(n, 2, "转义后命中两处字面 foo(bar)");
+    let matches = cx.update(|_, cx| ed.read(cx).test_find_matches());
+    assert_eq!(matches, vec![0..8, 9..17], "不误命中 foobar");
+    assert_eq!(
+        cx.update(|_, cx| find_input.read(cx).value().to_string()),
+        r"foo\(bar\)",
+        "查找输入框回显转义后 seed"
+    );
+    assert!(cx.update(|_, cx| ed.read(cx).test_find_replace_revealed()));
+    assert!(input_has_focus(&replace_input, cx), "seed 聚焦 replace");
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).selection().range()),
+        sel_before
+    );
+    let _ = input;
 }

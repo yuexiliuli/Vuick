@@ -177,6 +177,57 @@ impl EditorApp {
         }
     }
 
+    /// Ctrl+H：展开替换。活动面分派完全镜像 [`Self::find_in_active_tab`]——仅可编辑
+    /// 源码面调用 `ed.open_find_replace`（S1 内部处理只读/展开/焦点/选区 seed）；Wy 面、
+    /// MediaReader、只读预览、音乐整窗沿用现有「不支持查找」toast；零选项卡/冻结/占位
+    /// no-op。
+    pub(super) fn find_replace_in_active_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (surface, readonly_preview) = {
+            let active = self.model.borrow().active_tab;
+            let model = self.model.borrow();
+            let Some(tab) = model.tabs.get(active) else {
+                return; // 零选项卡欢迎页 → 静默
+            };
+            (tab.active_text_surface(cx), tab.payload.readonly_preview)
+        };
+        if self.model.borrow().music_mode {
+            self.find_toast("当前选项卡不支持查找", cx);
+            cx.notify();
+            return;
+        }
+        match surface {
+            shell_core::model::ActiveTextSurface::SourceEditor {
+                entity,
+                editable: true,
+                frozen: false,
+            } => {
+                entity.update(cx, |ed, cx| ed.open_find_replace(window, cx));
+                cx.notify();
+            }
+            shell_core::model::ActiveTextSurface::WyEditor(_) => {
+                self.find_toast("当前 WYSIWYG 模式暂不支持查找", cx);
+                cx.notify();
+            }
+            shell_core::model::ActiveTextSurface::MediaReader => {
+                self.find_toast("当前选项卡不支持查找", cx);
+                cx.notify();
+            }
+            shell_core::model::ActiveTextSurface::SourceEditor {
+                editable: false,
+                frozen: false,
+                ..
+            } if readonly_preview => {
+                self.find_toast("当前选项卡不支持查找", cx);
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
     /// F3 / Shift+F3：按 `active_text_surface` 分派——仅可编辑源码面复用上次查询
     /// → 下一个 / 上一个；Wy 面/非文本/冻结/占位静默（不得对隐藏源码步进）。
     pub(super) fn find_step_in_active_tab(

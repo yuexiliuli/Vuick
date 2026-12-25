@@ -59,6 +59,8 @@ impl ImeTextHost for CodeEditor {
 
     fn set_selection_bytes(&mut self, range: Range<usize>) {
         self.selection = Selection::from_range(range.start, range.end);
+        // IME/平台显式改选区 → 同步查找锚点。
+        self.sync_find_anchor_from_selection();
         self.caret.kick();
     }
 

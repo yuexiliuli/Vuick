@@ -518,6 +518,30 @@ impl UndoManager {
     pub fn test_undo_stack_cloned(&self) -> Vec<Transaction> {
         self.undo_stack.iter().cloned().collect()
     }
+
+    /// 测试/诊断用（非生产路径）：把一条编辑追加到当前 pending 事务（不合并/不刷新），
+    /// 供构造含多条物理 `Edit` 的单一撤销事务（生产入口当前不会产生多 edit 事务）。
+    /// 无 pending 时以 Atomic 开启（before=(0,0)）。
+    pub fn test_push_edit_into_pending(&mut self, edit: Edit) {
+        if self.pending.is_none() {
+            self.redo_stack.clear();
+            self.pending = Some(PendingTx {
+                intent: EditIntent::Atomic,
+                edits: Vec::new(),
+                before: (0, 0),
+                revert_text: None,
+                redo_text: None,
+                replace_meta: None,
+                replace_matches: None,
+                replace_orig: None,
+                replace_repl: None,
+            });
+        }
+        if let Some(p) = self.pending.as_mut() {
+            p.edits.push(edit);
+        }
+        self.last_edit_at = Some(Instant::now());
+    }
 }
 
 #[cfg(test)]

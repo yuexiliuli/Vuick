@@ -14,7 +14,7 @@ use common::*;
 // 编辑区内查找（Ctrl+F / F3）——shell 层分发集成测试
 // ---------------------------------------------------------------------------
 
-use shell::actions::{Find, FindNext, FindPrev};
+use shell::actions::{Find, FindNext, FindPrev, FindReplace};
 
 /// 把 `VUICK_CONFIG` 指向空配置的临时文件，隔离真实 `%APPDATA%\vuick\
 /// config.json` 泄漏（K8）；返回路径，测试收尾恢复并删除。
@@ -126,6 +126,139 @@ async fn find_dispatch_opens_bar_types_and_navigates(cx: &mut TestAppContext) {
 
     find_config_restore(&cfg);
     let _ = std::fs::remove_file(&p);
+}
+
+/// Ctrl+H（FindReplace 动作分发到活动文本选项卡）：走 `CodeEditor::open_find_replace`
+/// ——单行选区 seed 查询（Ctrl+F 对同选区不 seed，证明两条路径确实分叉且 Ctrl+F 不变）。
+#[gpui::test]
+async fn find_replace_dispatch_seeds_selection_and_keeps_find_separate(cx: &mut TestAppContext) {
+    let cfg = find_config_isolate();
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let p = std::env::temp_dir().join(format!("gpui-find-replace-tab-{}.txt", std::process::id()));
+    std::fs::write(&p, "foo foo bar\nfoo baz").unwrap();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_file(p.to_str().unwrap(), window, cx));
+    });
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let ed = cx.update(|_, cx| {
+        let a = app.read(cx);
+        a.model.borrow().tabs[a.model.borrow().active_tab].payload.editor.clone()
+    });
+    cx.update(|window, cx| {
+        let f = app.read(cx).editor_focus_handle(cx);
+        window.focus(&f, cx);
+        ed.update(cx, |e, ecx| e.set_selection_range(0..3, ecx));
+    });
+    cx.run_until_parked();
+
+    // Ctrl+F（Find）：同选区不 seed（旧行为不变）。
+    cx.dispatch_action(Find);
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let (open, query) = cx.update(|_, cx| {
+        let s = ed.read(cx).test_find_state();
+        (s.0, s.4)
+    });
+    assert!(open, "Ctrl+F 应打开 find 条");
+    assert_eq!(query, "", "Ctrl+F 不 seed 选区（保持旧行为）");
+
+    // 关条后 Ctrl+H（FindReplace）：打开并按单行选区 seed 查询。
+    cx.update(|window, cx| {
+        ed.update(cx, |e, ecx| e.close_find(window, ecx));
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(FindReplace);
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let (open2, query2) = cx.update(|_, cx| {
+        let s = ed.read(cx).test_find_state();
+        (s.0, s.4)
+    });
+    assert!(open2, "文本选项卡 Ctrl+H 应打开 find 条");
+    assert_eq!(query2, "foo", "Ctrl+H 应走 open_find_replace（单行选区 seed）");
+
+    find_config_restore(&cfg);
+    let _ = std::fs::remove_file(&p);
+}
+
+/// 非文本选项卡（图片查看器）Ctrl+H：镜像 Ctrl+F，toast「当前选项卡不支持查找」，不开条、不崩。
+#[gpui::test]
+async fn find_replace_non_text_tab_toasts_not_opens(cx: &mut TestAppContext) {
+    let cfg = find_config_isolate();
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    cx.update(|_w, cx| {
+        app.update(cx, |app, cx| {
+            let viewer = cx.new(|cx| {
+                image_viewer::ImageViewer::new(std::path::PathBuf::from("___"), cx)
+            });
+            let idx = app.model.borrow().active_tab;
+            app.model.borrow_mut().tabs[idx].payload.reader = MediaReader::Image(viewer);
+        });
+    });
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    cx.update(|window, cx| {
+        let f = app.read(cx).editor_focus_handle(cx);
+        window.focus(&f, cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(FindReplace);
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let (open, toast) = cx.update(|_w, cx| {
+        let a = app.read(cx);
+        let ed = a.model.borrow().tabs[a.model.borrow().active_tab].payload.editor.read(cx);
+        (
+            ed.test_find_state().0,
+            a.notifications
+                .iter()
+                .any(|n| n.message_str().contains("不支持查找")),
+        )
+    });
+    assert!(!open, "非文本选项卡 Ctrl+H 不应打开 find 条（不崩）");
+    assert!(toast, "非文本 Ctrl+H 应 toast「当前选项卡不支持查找」");
+    find_config_restore(&cfg);
+}
+
+/// 零选项卡欢迎页：FindReplace / Find 分发静默 no-op，不 panic。
+#[gpui::test]
+async fn find_replace_zero_tabs_is_silent_noop(cx: &mut TestAppContext) {
+    let cfg = find_config_isolate();
+    init_test(cx);
+    let (app, cx) = add_app_zero_tabs(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    cx.update(|window, cx| {
+        let f = app.read(cx).editor_focus_handle(cx);
+        window.focus(&f, cx);
+    });
+    cx.run_until_parked();
+    cx.dispatch_action(FindReplace);
+    cx.dispatch_action(Find);
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let tabs = cx.update(|_, cx| app.read(cx).model.borrow().tabs.len());
+    assert_eq!(tabs, 0, "零选项卡仍保持零 tab（no panic）");
+    find_config_restore(&cfg);
 }
 
 /// 非文本选项卡（图片查看器）Ctrl+F：toast「当前选项卡不支持查找」，不开条、不崩。

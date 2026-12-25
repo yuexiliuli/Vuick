@@ -26,6 +26,8 @@ pub enum IconName {
     File,
     ChevronRight,
     ChevronDown,
+    /// 向上（查找卡「上一项」图标）。
+    ChevronUp,
     /// 文件夹（文件树 / 打开文件夹空态 / 活动栏「文件」按钮）。
     Folder,
     /// 展开状态的文件夹（文件树中展开的目录行）。
@@ -153,6 +155,7 @@ impl IconName {
             }
             IconName::ChevronRight => "<path d=\"m9 18 6-6-6-6\"/>",
             IconName::ChevronDown => "<path d=\"m6 9 6 6 6-6\"/>",
+            IconName::ChevronUp => "<path d=\"m18 15-6-6-6 6\"/>",
             // 文件夹：licide 线性描边（顶部拉手带斜角），展开态多一条「开口 + 纸面」折线。
             IconName::Folder => {
                 "<path d=\"M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z\"/>"
@@ -415,6 +418,7 @@ mod tests {
             IconName::File,
             IconName::ChevronRight,
             IconName::ChevronDown,
+            IconName::ChevronUp,
             IconName::Folder,
             IconName::FolderOpen,
             IconName::Home,
@@ -537,6 +541,7 @@ mod tests {
             IconName::File,
             IconName::ChevronRight,
             IconName::ChevronDown,
+            IconName::ChevronUp,
         ];
         // 剥掉属性名（x1=/y2=/width=/d=…），只留数值与路径命令字母，避免属性名的
         // 数字（如 x1 里的 1）被当成坐标。

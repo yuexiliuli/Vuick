@@ -129,6 +129,9 @@ impl WrapIndex {
     /// - 缩短：截断前缀。
     /// 行数变化 = 文本/折叠结构变化，置 `dirty`；`width_px` 由视图层单独维护。
     pub fn set_total(&mut self, total: usize) {
+        if self.seg_prefix.is_empty() {
+            self.seg_prefix.push(0);
+        }
         let want = total.max(1).saturating_add(1);
         let have = self.seg_prefix.len();
         if have < want {
@@ -227,16 +230,22 @@ impl WrapIndex {
         self.converge_next >= self.seg_prefix.len().saturating_sub(1)
     }
 
-    /// 可视行 `vis` 的段数（O(1)；越界 → 占位 1）。
+    /// 可视行 `vis` 的段数（O(1)；越界夹到末行；空表 → 1）。
     pub fn segment_count(&self, vis: usize) -> usize {
+        if self.seg_prefix.len() < 2 {
+            return 1;
+        }
         let last = self.seg_prefix.len().saturating_sub(2);
         let vis = vis.min(last);
         self.seg_prefix[vis + 1].saturating_sub(self.seg_prefix[vis]) as usize
     }
 
     /// 可视行 `vis` 的**首段**全局段下标（正向映射；`line_of_seg` 的逆）。
-    /// 越界 → 夹到末尾。
+    /// 越界夹到末行；空表 → 0。
     pub fn segment_of_visual(&self, vis: usize) -> usize {
+        if self.seg_prefix.len() < 2 {
+            return 0;
+        }
         let vis = vis.min(self.seg_prefix.len().saturating_sub(2));
         self.seg_prefix[vis] as usize
     }
@@ -371,6 +380,664 @@ mod tests {
         // 恒等窗口（delta=0）不破坏前缀：再设同值 → total 不变。
         b2.set_segment_counts_range(2, 3, |_| 4);
         assert_eq!(b2.total_rows(), 8, "恒等批量零净变");
+    }
+
+    #[test]
+    fn set_total_from_new_seeds_zero_prefix_and_roundtrips() {
+        let mut idx = WrapIndex::new();
+        idx.set_total(4);
+        assert_eq!(idx.total_rows(), 4, "4 行 × 1 段");
+        assert_eq!(idx.segment_of_visual(0), 0, "首段全局下标为 0");
+        assert_eq!(idx.line_of_seg(0), (0, 0), "段 0 落在行 0 / 段内 0");
+        for v in 0..4 {
+            assert_eq!(idx.segment_of_visual(v), v, "行 {v} 首段");
+            assert_eq!(idx.segment_count(v), 1, "行 {v} 占位 1 段");
+            let base = idx.segment_of_visual(v);
+            for i in 0..idx.segment_count(v) {
+                assert_eq!(idx.line_of_seg(base + i), (v, i), "段 {base} 的 roundtrip");
+            }
+        }
+        // 扩展既有表：前缀保持正确。
+        idx.set_total(2);
+        assert_eq!(idx.total_rows(), 2);
+        idx.set_total(4);
+        assert_eq!(idx.total_rows(), 4);
+        assert_eq!(idx.segment_of_visual(3), 3);
+    }
+
+    #[test]
+    fn set_total_zero_clamps_to_one_row() {
+        let mut idx = WrapIndex::new();
+        idx.set_total(0);
+        assert_eq!(idx.total_rows(), 1, "0 行夹到 1 行");
+        assert_eq!(idx.segment_count(0), 1);
+        assert_eq!(idx.segment_of_visual(0), 0);
+        assert_eq!(idx.line_of_seg(0), (0, 0));
+    }
+
+    #[test]
+    fn empty_table_queries_are_safe() {
+        let idx = WrapIndex::new();
+        assert_eq!(idx.total_rows(), 0);
+        assert_eq!(idx.segment_count(0), 1);
+        assert_eq!(idx.segment_count(9), 1);
+        assert_eq!(idx.segment_of_visual(0), 0);
+        assert_eq!(idx.segment_of_visual(9), 0);
+
+        let mut rebuilt = WrapIndex::new();
+        rebuilt.rebuild_estimate(&[]);
+        assert_eq!(rebuilt.total_rows(), 0, "空估计重建仍为 0 段");
+        assert_eq!(rebuilt.segment_count(0), 1);
+        assert_eq!(rebuilt.segment_of_visual(0), 0);
+
+        // 非空越界行为不变：夹到末行。
+        let mut idx = WrapIndex::new();
+        idx.set_total(3);
+        idx.set_segment_count(2, 2);
+        assert_eq!(idx.segment_count(99), 2, "越界夹到末行段数");
+        // 前缀 [0,1,2,4]：末行（行 2）首段 = 2。
+        assert_eq!(idx.segment_of_visual(99), 2, "越界夹到末行首段");
+    }
+
+    #[test]
+    fn seeded_core_mapping_matches_independent_counts_oracle() {
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next() >> 33) as usize % n
+            }
+        }
+
+        fn check(
+            idx: &WrapIndex,
+            counts: &[usize],
+            seed: u64,
+            step: usize,
+            op: &str,
+            trace: &[String],
+        ) {
+            let rows = counts.len();
+            let total: usize = counts.iter().sum();
+            let ctx = || {
+                format!(
+                    "seed=0x{seed:016X} step={step} op={op}\n最近轨迹:\n{}",
+                    trace.join("\n")
+                )
+            };
+            assert_eq!(idx.total_rows(), total, "total_rows 不符\n{}", ctx());
+            for v in 0..=rows + 2 {
+                if rows == 0 {
+                    assert_eq!(idx.segment_count(v), 1, "空表 segment_count({v})\n{}", ctx());
+                    assert_eq!(
+                        idx.segment_of_visual(v),
+                        0,
+                        "空表 segment_of_visual({v})\n{}",
+                        ctx()
+                    );
+                } else {
+                    let cv = v.min(rows - 1);
+                    let expected_count = counts[cv];
+                    let expected_start: usize = counts[..cv].iter().sum();
+                    assert_eq!(
+                        idx.segment_count(v),
+                        expected_count,
+                        "segment_count({v}) 不符\n{}",
+                        ctx()
+                    );
+                    assert_eq!(
+                        idx.segment_of_visual(v),
+                        expected_start,
+                        "segment_of_visual({v}) 不符\n{}",
+                        ctx()
+                    );
+                }
+            }
+            for seg in 0..=total + 2 {
+                let expected = if rows == 0 || total == 0 {
+                    (0, 0)
+                } else {
+                    let clamped = seg.min(total - 1);
+                    let mut acc = 0usize;
+                    let mut found = None;
+                    for (v, &c) in counts.iter().enumerate() {
+                        if clamped < acc + c {
+                            found = Some((v, clamped - acc));
+                            break;
+                        }
+                        acc += c;
+                    }
+                    found.expect("oracle: clamped seg 必落入某行")
+                };
+                assert_eq!(
+                    idx.line_of_seg(seg),
+                    expected,
+                    "line_of_seg({seg}) 不符\n{}",
+                    ctx()
+                );
+            }
+        }
+
+        const SEEDS: [u64; 6] = [
+            0x9E37_79B9_7F4A_7C15,
+            0x1234_5678_9ABC_DEF1,
+            0xDEAD_BEEF_CAFE_F00D,
+            0x0BAD_F00D_DEAD_BEEF,
+            0xAAAA_5555_CCCC_3333,
+            0x0123_4567_89AB_CDEF,
+        ];
+
+        for &seed in &SEEDS {
+            let mut rng = Lcg(seed);
+            let mut idx = WrapIndex::new();
+            let mut counts: Vec<usize> = Vec::new();
+            let mut trace: Vec<String> = Vec::new();
+            for step in 0..64 {
+                let kind = rng.below(3);
+                let op = match kind {
+                    0 => {
+                        let n = rng.below(33); // 0..=32 行
+                        let mut estimates = Vec::with_capacity(n);
+                        for _ in 0..n {
+                            estimates.push(rng.below(7)); // 0..=6（含 0 测夹 1）
+                        }
+                        idx.rebuild_estimate(&estimates);
+                        counts = estimates.iter().map(|&e| e.max(1)).collect();
+                        format!("rebuild_estimate(len={n}, est={estimates:?})")
+                    }
+                    1 => {
+                        let vis = rng.below(counts.len() + 3); // 含越界 no-op
+                        let new_count = rng.below(7); // 0..=6（含 0 测夹 1）
+                        idx.set_segment_count(vis, new_count);
+                        if vis < counts.len() {
+                            counts[vis] = new_count.max(1);
+                        }
+                        format!("set_segment_count(vis={vis}, n={new_count})")
+                    }
+                    _ => {
+                        let total = rng.below(33); // 0..=32（含 0 测夹 1）
+                        idx.set_total(total);
+                        let want = total.max(1);
+                        if counts.len() < want {
+                            counts.resize(want, 1);
+                        } else {
+                            counts.truncate(want);
+                        }
+                        format!("set_total({total})")
+                    }
+                };
+                trace.push(format!("step={step} {op} -> counts={counts:?}"));
+                if trace.len() > 12 {
+                    trace.remove(0);
+                }
+                check(&idx, &counts, seed, step, &op, &trace);
+            }
+        }
+    }
+
+    #[test]
+    fn seeded_range_batch_matches_iterative_and_rebuild() {
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next() >> 33) as usize % n
+            }
+        }
+
+        fn check(
+            a: &WrapIndex,
+            b: &WrapIndex,
+            c: &WrapIndex,
+            oracle_counts: &[usize],
+            seed: u64,
+            step: usize,
+            start: usize,
+            end: usize,
+            op: &str,
+            trace: &[String],
+        ) {
+            let rows = oracle_counts.len();
+            let total: usize = oracle_counts.iter().sum();
+            let ctx = || {
+                format!(
+                    "seed=0x{seed:016X} step={step} start={start} end={end} op={op}\n最近轨迹:\n{}",
+                    trace.join("\n")
+                )
+            };
+            assert_eq!(a.total_rows(), total, "A total_rows 不符\n{}", ctx());
+            assert_eq!(b.total_rows(), a.total_rows(), "B total_rows 不符\n{}", ctx());
+            assert_eq!(c.total_rows(), a.total_rows(), "C total_rows 不符\n{}", ctx());
+            for v in 0..=rows + 2 {
+                let cv = v.min(rows - 1);
+                let expected_count = oracle_counts[cv];
+                let expected_start: usize = oracle_counts[..cv].iter().sum();
+                for (name, idx) in [("A", a), ("B", b), ("C", c)] {
+                    assert_eq!(
+                        idx.segment_count(v),
+                        expected_count,
+                        "{name} segment_count({v}) 不符\n{}",
+                        ctx()
+                    );
+                    assert_eq!(
+                        idx.segment_of_visual(v),
+                        expected_start,
+                        "{name} segment_of_visual({v}) 不符\n{}",
+                        ctx()
+                    );
+                }
+                assert_eq!(
+                    a.segment_count(v),
+                    b.segment_count(v),
+                    "A/B segment_count({v}) 不一致\n{}",
+                    ctx()
+                );
+                assert_eq!(
+                    a.segment_count(v),
+                    c.segment_count(v),
+                    "A/C segment_count({v}) 不一致\n{}",
+                    ctx()
+                );
+                assert_eq!(
+                    a.segment_of_visual(v),
+                    b.segment_of_visual(v),
+                    "A/B segment_of_visual({v}) 不一致\n{}",
+                    ctx()
+                );
+                assert_eq!(
+                    a.segment_of_visual(v),
+                    c.segment_of_visual(v),
+                    "A/C segment_of_visual({v}) 不一致\n{}",
+                    ctx()
+                );
+            }
+            for seg in 0..total {
+                let expected = {
+                    let mut acc = 0usize;
+                    let mut found = None;
+                    for (v, &cnt) in oracle_counts.iter().enumerate() {
+                        if seg < acc + cnt {
+                            found = Some((v, seg - acc));
+                            break;
+                        }
+                        acc += cnt;
+                    }
+                    found.expect("oracle: seg 必落入某行")
+                };
+                for (name, idx) in [("A", a), ("B", b), ("C", c)] {
+                    assert_eq!(
+                        idx.line_of_seg(seg),
+                        expected,
+                        "{name} line_of_seg({seg}) 不符\n{}",
+                        ctx()
+                    );
+                }
+                assert_eq!(
+                    a.line_of_seg(seg),
+                    b.line_of_seg(seg),
+                    "A/B line_of_seg({seg}) 不一致\n{}",
+                    ctx()
+                );
+                assert_eq!(
+                    a.line_of_seg(seg),
+                    c.line_of_seg(seg),
+                    "A/C line_of_seg({seg}) 不一致\n{}",
+                    ctx()
+                );
+            }
+        }
+
+        const SEEDS: [u64; 6] = [
+            0x9E37_79B9_7F4A_7C15,
+            0x1234_5678_9ABC_DEF1,
+            0xDEAD_BEEF_CAFE_F00D,
+            0x0BAD_F00D_DEAD_BEEF,
+            0xAAAA_5555_CCCC_3333,
+            0x0123_4567_89AB_CDEF,
+        ];
+
+        for &seed in &SEEDS {
+            let mut rng = Lcg(seed);
+            let rows = rng.below(24) + 1; // 1..=24
+            let mut initial_counts = Vec::with_capacity(rows);
+            for _ in 0..rows {
+                initial_counts.push(rng.below(6) + 1); // 1..=6
+            }
+            let mut a = WrapIndex::new();
+            let mut b = WrapIndex::new();
+            let mut c = WrapIndex::new();
+            a.rebuild_estimate(&initial_counts);
+            b.rebuild_estimate(&initial_counts);
+            c.rebuild_estimate(&initial_counts);
+            let mut oracle_counts = initial_counts.clone();
+            let mut trace: Vec<String> = Vec::new();
+            for step in 0..64 {
+                let start = rng.below(rows + 2); // 0..=rows+1（含越界 start）
+                let end = rng.below(rows + 3); // 0..=rows+2（含空窗口/倒置/越界 end）
+                let mut new_counts = Vec::with_capacity(rows);
+                for _ in 0..rows {
+                    new_counts.push(rng.below(7)); // 0..=6（含 0 测夹 1）
+                }
+                // oracle 按 set_segment_counts_range 实际语义：越界 start / 倒置 / 空窗口
+                // no-op；有效窗口 [start, min(end, rows))，逐行 max(1) 夹下限。
+                let oracle_delta = if start >= rows || end <= start {
+                    0i64
+                } else {
+                    let eff_end = end.min(rows);
+                    let mut d = 0i64;
+                    for v in start..eff_end {
+                        let new = new_counts[v].max(1);
+                        d += new as i64 - oracle_counts[v] as i64;
+                        oracle_counts[v] = new;
+                    }
+                    d
+                };
+                let a_delta = a.set_segment_counts_range(start, end, |vis| new_counts[vis]);
+                for v in start..end.min(rows) {
+                    b.set_segment_count(v, new_counts[v]);
+                }
+                c.rebuild_estimate(&oracle_counts);
+                let op = format!(
+                    "set_segment_counts_range(start={start}, end={end}, new={new_counts:?})"
+                );
+                trace.push(format!(
+                    "step={step} {op} -> a_delta={a_delta} oracle_delta={oracle_delta} oracle_counts={oracle_counts:?}"
+                ));
+                if trace.len() > 12 {
+                    trace.remove(0);
+                }
+                let ctx = || {
+                    format!(
+                        "seed=0x{seed:016X} step={step} start={start} end={end} op={op}\n最近轨迹:\n{}",
+                        trace.join("\n")
+                    )
+                };
+                assert_eq!(a_delta, oracle_delta, "净 delta 不符\n{}", ctx());
+                check(
+                    &a,
+                    &b,
+                    &c,
+                    &oracle_counts,
+                    seed,
+                    step,
+                    start,
+                    end,
+                    &op,
+                    &trace,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn seeded_width_and_converge_controls_match_model() {
+        // ---- 确定性边界：set_width 0.5px 阈值 / mark_edit / 收敛前沿越界 ----
+        let mut empty = WrapIndex::new();
+        assert!(
+            (empty.width_px() - 0.0).abs() <= 1e-6,
+            "新表初始宽度 0.0，实得 {}",
+            empty.width_px()
+        );
+        assert!(!empty.is_dirty(), "新表 fresh 不脏");
+        // 空表：无行可收敛，推进/回缩/换宽不恐慌且恒已收敛。
+        empty.advance_converge(5);
+        assert_eq!(empty.converge_next(), 0, "空表推进被夹到 0");
+        assert!(empty.is_converged(), "空表视作已收敛");
+        empty.rewind_converge(0);
+        assert_eq!(empty.converge_next(), 0, "空表回缩仍 0");
+        assert!(empty.set_width(10.0), "空表换宽 >0.5px 返回 true");
+        assert!(
+            (empty.width_px() - 10.0).abs() <= 1e-6,
+            "空表换宽仍更新宽度"
+        );
+        assert_eq!(empty.total_rows(), 0, "mark_edit 对空表保持空表");
+        assert!(empty.is_converged(), "空表换宽后仍已收敛");
+
+        // 非恒等段数表：差恰 0.5px 不触发 mark_edit（返回 false、段数/前沿不变、
+        // 宽度仍更新）。
+        let mut idx = WrapIndex::new();
+        idx.rebuild_estimate(&[2, 3, 1, 4]);
+        idx.advance_converge(2);
+        assert_eq!(idx.converge_next(), 2, "重建后推进到 2");
+        assert!(!idx.set_width(0.5), "|0.5−0| 恰为 0.5 不触发 mark_edit");
+        assert!(
+            (idx.width_px() - 0.5).abs() <= 1e-6,
+            "未触发 mark_edit 也更新宽度"
+        );
+        for (v, &c) in [2usize, 3, 1, 4].iter().enumerate() {
+            assert_eq!(idx.segment_count(v), c, "未触发 mark_edit：行 {v} 段数不变");
+        }
+        assert_eq!(idx.total_rows(), 10, "段数总和不变");
+        assert_eq!(idx.segment_of_visual(3), 6, "行 3 首段不变");
+        assert_eq!(idx.line_of_seg(2), (1, 0), "段 2 映射不变");
+        assert_eq!(idx.converge_next(), 2, "前沿不变");
+        // 再差恰 0.5px（0.5→1.0）同样不触发。
+        assert!(!idx.set_width(1.0));
+        assert!((idx.width_px() - 1.0).abs() <= 1e-6);
+        assert_eq!(idx.segment_count(1), 3, "差 0.5px 仍有段数不变");
+        // 差 >0.5px：触发 mark_edit → 所有行段数重置为 1、前沿归零、宽度更新。
+        assert!(idx.set_width(1.75), "|1.75−1.0| = 0.75 > 0.5 触发 mark_edit");
+        assert!(
+            (idx.width_px() - 1.75).abs() <= 1e-6,
+            "触发 mark_edit 也更新宽度"
+        );
+        assert_eq!(idx.total_rows(), 4, "4 行 × 1 段");
+        for v in 0..4 {
+            assert_eq!(idx.segment_count(v), 1, "mark_edit 后行 {v} 重置 1 段");
+            assert_eq!(idx.segment_of_visual(v), v, "恒等首段");
+            assert_eq!(idx.line_of_seg(v), (v, 0), "恒等段映射");
+        }
+        assert_eq!(idx.converge_next(), 0, "mark_edit 前沿归零");
+        assert!(!idx.is_converged(), "4 行前沿 0 未收敛");
+
+        // advance_converge / rewind_converge 越界与 is_converged（含恰好到末尾）。
+        idx.advance_converge(0);
+        assert_eq!(idx.converge_next(), 0);
+        assert!(!idx.is_converged(), "前沿 0 < 4 未收敛");
+        idx.advance_converge(3);
+        assert_eq!(idx.converge_next(), 3, "前沿 3 未越界");
+        assert!(!idx.is_converged(), "前沿 3 < 4 未收敛");
+        idx.advance_converge(4);
+        assert_eq!(idx.converge_next(), 4, "前沿恰到末尾 4");
+        assert!(idx.is_converged(), "前沿 == 行数即收敛");
+        idx.advance_converge(99);
+        assert_eq!(idx.converge_next(), 4, "越界推进夹到行数");
+        assert!(idx.is_converged(), "越界推进后已收敛");
+        idx.rewind_converge(2);
+        assert_eq!(idx.converge_next(), 2, "回缩到 2");
+        assert!(!idx.is_converged(), "回缩后未收敛");
+        idx.rewind_converge(2);
+        assert_eq!(idx.converge_next(), 2, "回缩幂等");
+        idx.rewind_converge(99);
+        assert_eq!(idx.converge_next(), 2, "回缩到更大值不回退前沿");
+        idx.advance_converge(4);
+        idx.rewind_converge(4);
+        assert_eq!(idx.converge_next(), 4, "回缩到末尾保持收敛");
+        assert!(idx.is_converged(), "回缩到末尾仍收敛");
+
+        // ---- 随机模型对拍：6 seed × 64 步，独立 oracle 维护 counts/width/converge ----
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                self.0
+            }
+            fn below(&mut self, n: usize) -> usize {
+                (self.next() >> 33) as usize % n
+            }
+        }
+
+        fn check(
+            idx: &WrapIndex,
+            rows: usize,
+            counts: &[usize],
+            width: f32,
+            cn: usize,
+            seed: u64,
+            step: usize,
+            op: &str,
+            trace: &[String],
+        ) {
+            let ctx = || {
+                format!(
+                    "seed=0x{seed:016X} step={step} op={op}\n最近轨迹:\n{}",
+                    trace.join("\n")
+                )
+            };
+            assert!(
+                (idx.width_px() - width).abs() <= 1e-6,
+                "width_px 不符：got {} oracle {}\n{}",
+                idx.width_px(),
+                width,
+                ctx()
+            );
+            let total: usize = counts.iter().sum();
+            assert_eq!(idx.total_rows(), total, "total_rows 不符\n{}", ctx());
+            for v in 0..=rows + 2 {
+                let cv = v.min(rows - 1);
+                let expected_count = counts[cv];
+                let expected_start: usize = counts[..cv].iter().sum();
+                assert_eq!(
+                    idx.segment_count(v),
+                    expected_count,
+                    "segment_count({v}) 不符\n{}",
+                    ctx()
+                );
+                assert_eq!(
+                    idx.segment_of_visual(v),
+                    expected_start,
+                    "segment_of_visual({v}) 不符\n{}",
+                    ctx()
+                );
+            }
+            for seg in 0..=total + 2 {
+                let clamped = seg.min(total - 1);
+                let expected = {
+                    let mut acc = 0usize;
+                    let mut found = None;
+                    for (v, &c) in counts.iter().enumerate() {
+                        if clamped < acc + c {
+                            found = Some((v, clamped - acc));
+                            break;
+                        }
+                        acc += c;
+                    }
+                    found.expect("oracle: clamped seg 必落入某行")
+                };
+                assert_eq!(
+                    idx.line_of_seg(seg),
+                    expected,
+                    "line_of_seg({seg}) 不符\n{}",
+                    ctx()
+                );
+            }
+            assert_eq!(
+                idx.converge_next(),
+                cn.min(rows),
+                "converge_next 不符\n{}",
+                ctx()
+            );
+            assert_eq!(
+                idx.is_converged(),
+                cn >= rows,
+                "is_converged 不符\n{}",
+                ctx()
+            );
+        }
+
+        const SEEDS: [u64; 6] = [
+            0x9E37_79B9_7F4A_7C15,
+            0x1234_5678_9ABC_DEF1,
+            0xDEAD_BEEF_CAFE_F00D,
+            0x0BAD_F00D_DEAD_BEEF,
+            0xAAAA_5555_CCCC_3333,
+            0x0123_4567_89AB_CDEF,
+        ];
+        // 全部为 0.25 的整数倍：f32 精确表示，使 0.5px 阈值判定无舍入歧义。
+        const WIDTH_DELTAS: [f32; 8] =
+            [-1.5, -0.5, -0.25, 0.0, 0.25, 0.5, 1.5, 2.0];
+
+        for &seed in &SEEDS {
+            let mut rng = Lcg(seed);
+            let rows = rng.below(24) + 1; // 1..=24
+            let mut counts = Vec::with_capacity(rows);
+            for _ in 0..rows {
+                counts.push(rng.below(6) + 1); // 1..=6
+            }
+            let mut idx = WrapIndex::new();
+            idx.rebuild_estimate(&counts);
+            let mut width = 0.0f32;
+            let mut cn = 0usize;
+            let mut trace: Vec<String> = Vec::new();
+            for step in 0..64 {
+                let kind = rng.below(8);
+                let op = match kind {
+                    0..=2 => {
+                        let old_w = width;
+                        let delta = WIDTH_DELTAS[rng.below(WIDTH_DELTAS.len())];
+                        let new_w = old_w + delta;
+                        let expected_changed = (new_w - old_w).abs() > 0.5;
+                        let got = idx.set_width(new_w);
+                        assert_eq!(
+                            got,
+                            expected_changed,
+                            "set_width 返回值不符：old={old_w} new={new_w} delta={delta}\n最近轨迹:\n{}",
+                            trace.join("\n")
+                        );
+                        width = new_w;
+                        if expected_changed {
+                            counts.fill(1);
+                            cn = 0;
+                        }
+                        format!("set_width(old={old_w}, new={new_w}, delta={delta})")
+                    }
+                    3 | 4 => {
+                        let upto = rng.below(rows + 4); // 含 >rows 越界
+                        idx.advance_converge(upto);
+                        cn = upto.min(rows);
+                        format!("advance_converge({upto})")
+                    }
+                    5 | 6 => {
+                        let to = rng.below(rows + 4); // 含 >rows 越界
+                        idx.rewind_converge(to);
+                        cn = cn.min(to);
+                        format!("rewind_converge({to})")
+                    }
+                    _ => {
+                        let mut estimates = Vec::with_capacity(rows);
+                        for _ in 0..rows {
+                            estimates.push(rng.below(6) + 1); // 1..=6
+                        }
+                        idx.rebuild_estimate(&estimates);
+                        counts = estimates;
+                        cn = 0;
+                        format!("rebuild_estimate({counts:?})")
+                    }
+                };
+                trace.push(format!(
+                    "step={step} {op} -> width={width} cn={cn} counts={counts:?}"
+                ));
+                if trace.len() > 12 {
+                    trace.remove(0);
+                }
+                check(&idx, rows, &counts, width, cn, seed, step, &op, &trace);
+            }
+        }
     }
 }
 

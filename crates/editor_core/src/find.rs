@@ -87,6 +87,34 @@ impl Default for FindOptions {
     }
 }
 
+/// 匹配集合的**显式完成态**（与 `capped`/`total` 正交，避免调用方靠单一公式猜测）：
+/// - `Idle`：无有效结果（默认 / `close_bar` / `invalidate` 之后）；
+/// - `Partial`：阶段 A 部分结果已落地、等待阶段 B 续扫（非终态，`is_settled() == false`）；
+/// - `Complete`：扫描已到终态且 `matches` 即本次查询的完整匹配表（小档同步 cap 截断
+///   路径的 `land(capped=true)` 亦属此类：该路径自身即终态，后续后台升级会覆写）；
+/// - `Degraded`：全档扫描已到 EOF、`total` 精确，但 `matches` 因收集护栏被截断为前
+///   cap 个（稳定终态，**不得**当作等待 `Complete` 的 pending）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FindMatchState {
+    #[default]
+    Idle,
+    Partial,
+    Complete,
+    Degraded,
+}
+
+/// 扫描落地时对当前命中/选区/滚动的意图（视图层每轮扫描前置，落地时消费）：
+/// - `Keep`：保留当前命中/选区/滚动，只更新 matches/total（阶段 B、阶段 A 已选定后）；
+/// - `Inspect`：只按当前选区重算 current，不选匹配、不滚动（打开回忆 / 编辑后重扫 / F3 预热）；
+/// - `MoveAfter { anchor }`：按查找起点锚向后找匹配并选中整匹配（仅视口外滚动）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FindLandIntent {
+    #[default]
+    Keep,
+    Inspect,
+    MoveAfter { anchor: usize },
+}
+
 /// 编辑区查找状态机（per-`CodeEditor` 一份；CodeEditor 本身 per-tab → find 状态随 tab
 /// 实体独立释放，切换/关闭 tab 无残留高亮/句柄）。
 #[derive(Default)]
@@ -95,6 +123,9 @@ pub struct FindOverlay {
     pub open: bool,
     /// 是否绘制高亮（Esc 关条 → false；F3 复用导航会重新拉起）。
     pub visible: bool,
+    /// 替换行是否展开（Ctrl+H 强制展开 `true`；Ctrl+F 首次打开/关闭条复位折叠 `false`）。
+    /// 仅表示展开态，不影响替换输入实体/全部替换能力（替换实体与 `Ctrl+Shift+H` 恒可用）。
+    pub replace_revealed: bool,
     /// 当前查询词（与输入框文本同步；Esc 关条后保留供 F3 复用）。
     pub query: String,
     /// 最近一次查询（每次成功收集后更新；F3 无此则不动）。
@@ -110,8 +141,24 @@ pub struct FindOverlay {
     pub matches: Vec<Range<usize>>,
     /// 当前命中在 `matches` 的下标。
     pub current: Option<usize>,
+    /// 查找起点（编辑器光标/选区的字节偏移锚；VSCode `_startPosition` 语义）。
+    /// 由视图层在打开查找/选区变化时写入；`invalidate`/查询变化**不清除**，
+    /// `close_bar` 清除（本模块只存值，不改 `current`）。
+    pub start_position: Option<usize>,
     /// 是否因达到上限而截断（状态显示截断版「i/N+」）。
     pub capped: bool,
+    /// 匹配集合完成态（显式状态；见 [`FindMatchState`]）。
+    pub match_state: FindMatchState,
+    /// 本轮扫描落地意图（见 [`FindLandIntent`]）；落地后消费为 `Keep`。
+    pub land_intent: FindLandIntent,
+    /// 阶段 A 未解决、待阶段 B 完整落地后补做的落地意图（仅 `MoveAfter`/`Inspect`）。
+    pub pending_land: Option<FindLandIntent>,
+    /// 阶段 A 前缀内无候选、待完整落地后补做的导航方向（`Some(true)` = 下一个）。
+    /// 多次/多向按键只保留最后一次方向。
+    pub pending_nav: Option<bool>,
+    /// 输入框回显 guard：`open_find` 调 `input.replace(old_query)` 时记下期望文本，
+    /// 对应 `Change` 回调被分类为 `Inspect` 而非用户输入（`MoveAfter`）。
+    pub pending_echo: Option<String>,
     /// 匹配表对应的 buffer 版本（文本插删/撤销重做后失效重算）。
     pub matches_version: u64,
     /// 匹配表对应的查询词（与 `query` 一致性判别，防「同版本不同词」命中旧表）。
@@ -141,17 +188,25 @@ pub struct FindOverlay {
     /// 桶画像覆盖的文档行数（全文行数；供桶中心行 → 轨道占比 t 换算）。0 = 无画像。
     pub bucket_lines: usize,
     /// 最近一次成功落地的**完整结果缓存**（匹配表 + 精确 total + 桶画像 + 对应
-    /// `(版本, 词, 开关)` 快照）。`close_bar` 清空展示字段但**保留本缓存**：同词重开/
+    /// `(版本, 词, 开关, 文档 id)` 快照）。`close_bar` 清空展示字段但**保留本缓存**：同词重开/
     /// F3 时 `restore_cached` 零扫描恢复（免重扫、不出「扫描中」）；变词/编辑/开关变化
-    /// 按快照不匹配自然失效（缓存键 = `CachedFindResult` 的 (版本, 词, 开关) 字段）。
+    /// 按快照不匹配自然失效（缓存键 = `CachedFindResult` 的 (doc_id, 版本, 词, 开关) 字段）。
     pub cached_result: Option<CachedFindResult>,
+    /// 当前文档身份（`Buffer::id`；视图层在扫描/恢复前写入当前 buffer id）。缓存条目与
+    /// 匹配表快照都记录所属文档 id，换文档后 version 归零也不会误恢复/误判新鲜。
+    /// 核心单测默认 0（同一实例内 land/restore 同为 0，语义不变）。
+    pub doc_id: u64,
+    /// 当前 `matches*` 快照所属的文档 id（`land` 时写入）。
+    pub matches_doc_id: u64,
 }
 
 /// [`FindOverlay::cached_result`] 的缓存条目：一次成功落地的完整结果 + 其对应的快照键。
-/// `restore_cached` 仅在 `(buffer_version, query, 开关)` 全部一致时才恢复——任何失效源
-/// （编辑/改词/开关翻转）变化即拒绝，保证恢复结果与当前输入严格同源。
+/// `restore_cached` 仅在 `(doc_id, buffer_version, query, 开关)` 全部一致时才恢复——任何失效源
+/// （换文档/编辑/改词/开关翻转）变化即拒绝，保证恢复结果与当前输入严格同源。
 #[derive(Debug, Clone)]
 pub struct CachedFindResult {
+    /// 结果对应的文档身份（失效键之一：换文档后 version 归零也不恢复旧文档 matches）。
+    pub doc_id: u64,
     /// 结果对应的 buffer 版本（失效键之一：文本插删后拒绝恢复）。
     pub buffer_version: u64,
     /// 结果对应的查询词（失效键之一：改词后拒绝恢复）。
@@ -172,6 +227,8 @@ pub struct CachedFindResult {
     pub buckets: Vec<u32>,
     /// 桶画像覆盖的文档行数。
     pub bucket_lines: usize,
+    /// 该缓存的完成态（`Partial` = 尚未扫完、重开后需续扫；`Degraded` = 终态截断）。
+    pub match_state: FindMatchState,
 }
 
 impl FindOverlay {
@@ -180,16 +237,85 @@ impl FindOverlay {
         self.visible && !self.matches.is_empty() && self.matches_current(buffer_version)
     }
 
-    /// 计数文案（紧凑卡片版）：`i/N` / `无匹配` / `i/N+`（`N+` = 达到
-    /// [`FIND_MATCH_CAP`] 上限截断，总数为 N 而实为更多）/ `扫描中…`（大档后台
-    /// 扫描在途且尚无任何命中落地——防「搜什么都无匹配」的假象）。
+    /// 替换行展开态 getter（`true` = 展开；`false` = 折叠）。
+    pub fn replace_revealed(&self) -> bool {
+        self.replace_revealed
+    }
+
+    /// 设置替换行展开态（视图层 Ctrl+H / 折叠动作调用；不改查询/匹配/锚点）。
+    pub fn set_replace_revealed(&mut self, revealed: bool) {
+        self.replace_revealed = revealed;
+    }
+
+    /// 翻转替换行展开态并返回新值（S3 箭头/隐藏入口用；不改查询/匹配/锚点）。
+    pub fn toggle_replace_revealed(&mut self) -> bool {
+        self.replace_revealed = !self.replace_revealed;
+        self.replace_revealed
+    }
+
+    /// 查找起点 getter（字节偏移锚；`None` = 未设置）。
+    pub fn start_position(&self) -> Option<usize> {
+        self.start_position
+    }
+
+    /// 设置查找起点（视图层在打开查找 / 选区变化时调用）。
+    pub fn set_start_position(&mut self, offset: usize) {
+        self.start_position = Some(offset);
+    }
+
+    /// 清除查找起点（视图层复位用；`close_bar` 亦清）。
+    pub fn clear_start_position(&mut self) {
+        self.start_position = None;
+    }
+
+    /// 匹配集合是否已到达扫描终态（`Complete` 或 `Degraded`；两者均为最终结果，
+    /// 降级截断不得被当成等待中的 pending）。
+    pub fn is_complete(&self) -> bool {
+        matches!(
+            self.match_state,
+            FindMatchState::Complete | FindMatchState::Degraded
+        )
+    }
+
+    /// 是否已稳定落地（无在途/脏态且已完整或降级）。`Partial`/`Idle`/`dirty`/`scanning`
+    /// 均返回 false。
+    pub fn is_settled(&self) -> bool {
+        !self.dirty && !self.scanning && self.is_complete()
+    }
+
+    /// 是否处于「全扫已完成但匹配表被收集护栏截断」的降级终态。
+    pub fn is_degraded(&self) -> bool {
+        self.match_state == FindMatchState::Degraded
+    }
+
+    /// 无匹配错误态谓词（计数区「无匹配」错误红）：仅当查询非空、匹配表为空、结果
+    /// 对当前 `(文档, 版本, 查询词, 开关)` 新鲜且扫描已稳定完成（`Complete`）时成立。
+    /// 扫描中 / 部分前缀（`Partial`）/ 降级截断（`Degraded`）/ 旧结果 / 空查询均不误报。
+    pub fn is_no_match(&self, buffer_version: u64) -> bool {
+        !self.query.is_empty()
+            && self.matches.is_empty()
+            && self.matches_current(buffer_version)
+            && !self.dirty
+            && !self.scanning
+            && self.match_state == FindMatchState::Complete
+    }
+
+    /// 匹配表相对当前 `(版本, 查询词, 开关)` 是否已失效、需要重扫（只读判断；
+    /// 不区分 pending——`Partial` 仍有新鲜前缀，可由 `is_settled()` 区分）。
+    pub fn needs_rescan(&self, buffer_version: u64) -> bool {
+        self.dirty || !self.matches_current(buffer_version)
+    }
+
+    /// 计数文案（紧凑卡片版）：`i/N` / `?/N`（有匹配但无有效当前命中） / `无匹配`
+    /// / `i/N+`（`N+` = 达到 [`FIND_MATCH_CAP`] 上限截断，总数为 N 而实为更多）/
+    /// `扫描中…`（大档后台扫描在途且尚无任何命中落地——防「搜什么都无匹配」的假象）。
     pub fn status(&self, buffer_version: u64) -> String {
-        // 当前命中序（1 基）：`current` 越界（人工构造/陈旧）时退回 1，防显示越界序。
-        let i = self
-            .current
-            .filter(|c| *c < self.matches.len())
-            .map(|c| c + 1)
-            .unwrap_or(1);
+        // 当前命中序（1 基）：`current` 缺失或越界（陈旧/人工构造）时显示 `?`，
+        // 不再兜底显示 1（查找起点语义下可能尚未定位当前命中）。
+        let i = match self.current {
+            Some(c) if c < self.matches.len() => (c + 1).to_string(),
+            _ => "?".to_string(),
+        };
         // 匹配新鲜度守卫：matches 与当前 `(query, 版本, 开关)` 不一致（在途/已失效）
         // 且还有旧结果可显 → **不把旧 matches 冒充当前结果**，统一「扫描中…」。
         if !self.matches_current(buffer_version) && !self.matches.is_empty() {
@@ -220,21 +346,34 @@ impl FindOverlay {
     pub fn open_bar(&mut self) {
         self.open = true;
         self.visible = true;
+        self.replace_revealed = false;
         if self.query.is_empty() {
             self.query.clone_from(&self.last_query);
         }
         self.current = None;
         self.dirty = true;
+        self.pending_land = None;
+        self.pending_nav = None;
+        self.land_intent = FindLandIntent::Keep;
+        self.pending_echo = None;
     }
 
-    /// 关闭 find 条：移除全部高亮、清空匹配表，但**保留 `last_query`** 供 F3/Shift+F3 复用。
+    /// 关闭 find 条：移除全部高亮、清空匹配表与查找起点，但**保留 `last_query`** 供
+    /// F3/Shift+F3 复用。
     pub fn close_bar(&mut self) {
         self.open = false;
         self.visible = false;
+        self.replace_revealed = false;
         self.matches.clear();
         self.current = None;
+        self.start_position = None;
         self.capped = false;
+        self.match_state = FindMatchState::Idle;
         self.dirty = false;
+        self.land_intent = FindLandIntent::Keep;
+        self.pending_land = None;
+        self.pending_nav = None;
+        self.pending_echo = None;
         // 大档后台产物一并清空（关条后不得残留 total/桶画像；后台扫描落地另有
         // open/visible 守卫拒落，见 find_goto `start_find_background`）。
         self.total = None;
@@ -244,10 +383,15 @@ impl FindOverlay {
     }
 
     /// 输入词变化 / buffer 编辑失效：只置脏 + 起新代号（统一刷新路径重建匹配，
-    /// 一处脏标记，不散点直调重算）。
+    /// 一处脏标记，不散点直调重算）。**不清 `start_position`**（查找起点由视图层
+    /// 控制，输入/编辑不改变起点）。
     pub fn invalidate(&mut self) {
         self.dirty = true;
         self.current = None;
+        self.match_state = FindMatchState::Idle;
+        self.land_intent = FindLandIntent::Keep;
+        self.pending_land = None;
+        self.pending_nav = None;
         self.scan_epoch = self.scan_epoch.wrapping_add(1);
     }
 
@@ -279,7 +423,15 @@ impl FindOverlay {
         self.scanning = false; // 任一结果落地 → 结束「扫描中…」在途态
         self.matches = matches;
         self.capped = capped;
+        // 显式完成态：capped=true 为阶段 A 部分结果（等待阶段 B 升级）→ Partial；
+        // 未截断即扫描到终态 → Complete。
+        self.match_state = if capped {
+            FindMatchState::Partial
+        } else {
+            FindMatchState::Complete
+        };
         self.matches_version = buffer_version;
+        self.matches_doc_id = self.doc_id;
         self.matches_query.clone_from(&query);
         // 快照落地时的开关状态：此后任一开关变化 → `fresh_for` 判失效重算，防「旧开关命中新表」。
         self.matches_regex = self.regex;
@@ -332,15 +484,24 @@ impl FindOverlay {
         self.total = Some(total);
         self.buckets = buckets;
         self.bucket_lines = bucket_lines;
-        // 覆写 total/桶后再快照缓存（否则缓存只含 `land` 的清零态）。
+        // 显式终态：全扫到 EOF 后，若返回的匹配表短于精确 total（被收集护栏截断为前
+        // cap 个）→ Degraded（稳定终态）；否则 Complete（完整匹配表）。降级结果不得被
+        // 当作等待 Complete 的 pending。
+        self.match_state = if self.matches.len() < total {
+            FindMatchState::Degraded
+        } else {
+            FindMatchState::Complete
+        };
+        // 覆写 total/桶/状态后再快照缓存（否则缓存只含 `land` 的中间态）。
         self.cache_current();
     }
 
-    /// 匹配表与当前 `(query, 版本, 开关)` 是否一致（**不检查 dirty**：同词 A→B 后台
-    /// 升级 / 重开恢复期间肉眼可见的结果应保持展示，不加闪烁）。失效键 = 版本 / 词 /
+    /// 匹配表与当前 `(文档, query, 版本, 开关)` 是否一致（**不检查 dirty**：同词 A→B 后台
+    /// 升级 / 重开恢复期间肉眼可见的结果应保持展示，不加闪烁）。失效键 = 文档 id / 版本 / 词 /
     /// 正则 / 大小写 / 整词开关任一变化——任一变化即「旧结果」，不冒充当前结果。
-    fn matches_current(&self, buffer_version: u64) -> bool {
-        self.matches_version == buffer_version
+    pub fn matches_current(&self, buffer_version: u64) -> bool {
+        self.matches_doc_id == self.doc_id
+            && self.matches_version == buffer_version
             && self.matches_query == self.query
             && self.matches_regex == self.regex
             && self.matches_case_sensitive == self.case_sensitive
@@ -355,6 +516,7 @@ impl FindOverlay {
             return;
         }
         self.cached_result = Some(CachedFindResult {
+            doc_id: self.doc_id,
             buffer_version: self.matches_version,
             query: self.matches_query.clone(),
             regex: self.matches_regex,
@@ -365,19 +527,26 @@ impl FindOverlay {
             total: self.total,
             buckets: self.buckets.clone(),
             bucket_lines: self.bucket_lines,
+            match_state: self.match_state,
         });
     }
 
     /// 同词重开/关条后 F3：若缓存仍对应当前 `(版本, 词, 开关)` 且当前 matches 为空，
-    /// 从缓存**零扫描**恢复展示结果（匹配表 + 精确 total + 桶画像 + 定位首个），
+    /// 从缓存**零扫描**恢复展示结果（匹配表 + 精确 total + 桶画像 + 完成态），
     /// 避免重开同词触发整档重扫（大档原子扫秒级、「重开直接可交互」）。返回是否恢复。
+    ///
+    /// **不再强制定位首匹配**：`current` 保持原样（通常为 `None`，状态显示 `?/N`），
+    /// 由视图层按查找起点/选区（[`find_current_for_selection`] 等）决定当前命中。
+    /// 缓存完成态原样恢复：`Degraded` 是稳定终态（不误判为 pending），`Partial`
+    /// 仍标记为未稳定（调用方据 `is_settled()` 决定是否续扫）。
     pub fn restore_cached(&mut self, buffer_version: u64) -> bool {
         let Some(c) = self.cached_result.clone() else {
             return false;
         };
         // 缓存键与当前输入严格一致才恢复；任一失效源变化（编辑/改词/开关）→ 拒绝、
         // 走正常重扫。
-        if c.buffer_version != buffer_version
+        if c.doc_id != self.doc_id
+            || c.buffer_version != buffer_version
             || c.query != self.query
             || c.regex != self.regex
             || c.case_sensitive != self.case_sensitive
@@ -394,24 +563,24 @@ impl FindOverlay {
         self.buckets = c.buckets;
         self.bucket_lines = c.bucket_lines;
         self.matches_version = c.buffer_version;
+        self.matches_doc_id = c.doc_id;
         self.matches_query = c.query;
         self.matches_regex = c.regex;
         self.matches_case_sensitive = c.case_sensitive;
         self.matches_whole_word = c.whole_word;
+        self.match_state = c.match_state;
         self.scanning = false;
+        self.dirty = false;
         self.visible = true;
-        self.current = if self.matches.is_empty() {
-            None
-        } else {
-            Some(0)
-        };
+        // 不设 current（不强制 Some(0)）：由调用方按查找起点/选区定位。
         true
     }
 
-    /// 匹配表与给定 `(buffer 版本, 查询词)` 是否一致（失效判定）：版本 / 词 / 正则开关 /
-    /// 大小写开关任一变化（或置脏）都视为失效，需要重算。
+    /// 匹配表与给定 `(buffer 版本, 查询词)` 是否一致（失效判定）：文档 id / 版本 / 词 /
+    /// 正则开关 / 大小写开关 / 整词开关任一变化（或置脏）都视为失效，需要重算。
     pub fn fresh_for(&self, buffer_version: u64, query: &str) -> bool {
         !self.dirty
+            && self.matches_doc_id == self.doc_id
             && self.matches_version == buffer_version
             && self.matches_query == query
             && self.matches_regex == self.regex
@@ -468,6 +637,107 @@ impl FindOverlay {
         }
         out
     }
+}
+
+/// 把编辑器选区文本转为查找查询词（Ctrl+H seed）：
+/// - 空文本或含换行（`\n`/`\r`）→ `None`（查找输入框是单行，多行选区不 seed）；
+/// - `regex=true` → `regex::escape` 转义（选区按字面匹配，选区含 `(`/`[`/`*` 等
+///   不会当正则编译失败或误命中）；
+/// - `regex=false` → 原样返回（字面量引擎内部自行转义）。
+pub fn seed_query_from_selection(text: &str, regex: bool) -> Option<String> {
+    if text.is_empty() || text.contains(['\n', '\r']) {
+        return None;
+    }
+    let seed = if regex {
+        regex::escape(text)
+    } else {
+        text.to_string()
+    };
+    if seed.is_empty() { None } else { Some(seed) }
+}
+
+/// 给定有序匹配表与编辑器选区，求应作为当前命中的匹配下标（不回绕）：
+/// 1. 与 selection **相交**的首个匹配（空选区时 = 匹配包含该偏移
+///    `m.start <= p < m.end`；非空选区按半开区间 `m.start < sel.end && sel.start < m.end`）；
+/// 2. 若无相交匹配 → 首个 `start >= selection.start` 的匹配；
+/// 3. 仍无（selection 在末尾之后）→ `None`。
+///
+/// `matches` 需按 start 升序、非重叠（本模块匹配表恒满足）。纯函数，零视图依赖。
+pub fn find_current_for_selection(
+    matches: &[Range<usize>],
+    selection: Range<usize>,
+) -> Option<usize> {
+    let (sel_start, sel_end) = if selection.start <= selection.end {
+        (selection.start, selection.end)
+    } else {
+        (selection.end, selection.start)
+    };
+    let mut idx = matches.partition_point(|m| m.end <= sel_start);
+    while idx < matches.len() {
+        let m = &matches[idx];
+        let intersects = if sel_start == sel_end {
+            m.start <= sel_start && sel_start < m.end
+        } else {
+            m.start < sel_end && sel_start < m.end
+        };
+        if intersects || m.start >= sel_start {
+            return Some(idx);
+        }
+        idx += 1;
+    }
+    None
+}
+
+/// 从 `anchor` 起向后找首个 `start >= anchor` 的匹配下标（VSCode `_moveToNextMatch`
+/// / `matchAfterPosition` 语义；**严格 `>=`**：光标落在匹配内部也跳到下一匹配，
+/// 不做相交）。无后续时仅当 `wrap == true` 且存在匹配才回绕到 0（否则 `None`）。
+pub fn move_after(matches: &[Range<usize>], anchor: usize, wrap: bool) -> Option<usize> {
+    if matches.is_empty() {
+        return None;
+    }
+    let idx = matches.partition_point(|m| m.start < anchor);
+    if idx < matches.len() {
+        Some(idx)
+    } else if wrap {
+        Some(0)
+    } else {
+        None
+    }
+}
+
+/// 从 `anchor` 起向前找最后一个 `end <= anchor` 的匹配下标（供 Shift+Enter / Prev；
+/// 采用半开匹配区间口径：`anchor == m.end` 视为「已在该匹配之后」→ 命中该匹配；
+/// `anchor` 落在匹配内部 → 取再前一个）。无则 `None`；回绕策略由调用方决定。
+pub fn prev_before(matches: &[Range<usize>], anchor: usize) -> Option<usize> {
+    let idx = matches.partition_point(|m| m.end <= anchor);
+    idx.checked_sub(1)
+}
+
+/// 把**旧文本坐标**下的偏移映射到替换后的**新文本坐标**：`replacements` 为按旧区间
+/// 升序、非重叠的 `(旧匹配区间, 新文本长度)` 列表（替换文本内容不影响偏移，只看长度）。
+///
+/// 语义：
+/// - 在替换区间之前（`offset < range.start`）→ 加上此前所有替换的 delta；
+/// - 在替换区间内（`range.start <= offset < range.end`）→ 映射到替换区间内相对位置
+///   `offset - range.start`，并夹到 `new_len`（变长/变短/删除都安全）；
+/// - 在替换区间之后（`offset >= range.end`）→ 累加该替换的 `new_len - old_len` 后继续；
+///   恰在 `range.end`（尾）映射到新替换区间的末尾（与相邻下一匹配起点一致）。
+pub fn map_offset_through_replacements(
+    replacements: &[(Range<usize>, usize)],
+    offset: usize,
+) -> usize {
+    let mut delta: isize = 0;
+    for (range, new_len) in replacements {
+        if offset < range.start {
+            return (offset as isize + delta) as usize;
+        }
+        if offset < range.end {
+            let rel = (offset - range.start).min(*new_len);
+            return (range.start as isize + delta) as usize + rel;
+        }
+        delta += *new_len as isize - range.len() as isize;
+    }
+    (offset as isize + delta) as usize
 }
 
 /// 查询匹配策略（每次扫描构建一次，跨行复用）：
@@ -2474,13 +2744,23 @@ mod tests {
         let mut f = FindOverlay::default();
         assert_eq!(f.status(0), "无匹配");
         f.matches = vec![0..1, 2..3, 4..5];
+        assert_eq!(f.status(0), "?/3", "有匹配但 current=None → ?/N");
         f.current = Some(0);
         assert_eq!(f.status(0), "1/3");
         f.current = Some(2);
         assert_eq!(f.status(0), "3/3");
         f.matches = vec![0..1];
         f.capped = true;
+        // 越界 current（陈旧下标）不再兜底显示 1 → `?`（旧契约的兜底 1 已改）。
+        assert_eq!(f.status(0), format!("?/{}+", FIND_MATCH_CAP));
+        f.current = Some(0);
         assert_eq!(f.status(0), format!("1/{}+", FIND_MATCH_CAP));
+        // 精确 total 路径的 `?/total` 形式。
+        f.total = Some(42);
+        f.current = None;
+        assert_eq!(f.status(0), "?/42", "有匹配无当前 + 精确 total → ?/total");
+        f.current = Some(0);
+        assert_eq!(f.status(0), "1/42", "current=Some(i) 仍显示 i+1/total");
     }
 
     #[test]
@@ -2514,6 +2794,8 @@ mod tests {
         assert!(f.matches.is_empty());
         assert_eq!(f.last_query, "ab", "last_query 保留供 F3 复用");
         assert_eq!(f.query, "ab", "query 保留（F3 复用词源）");
+        assert_eq!(f.start_position, None, "关条清查找起点");
+        assert_eq!(f.match_state, FindMatchState::Idle, "关条回到 Idle");
         // 关条清空大档后台产物（total / 桶画像），防残留。
         let mut f2 = FindOverlay::default();
         f2.land_detailed(1, "ab".into(), vec![0..2], true, 500, vec![1, 2], 10, true);
@@ -2540,11 +2822,15 @@ mod tests {
             f.current, None,
             "关条清空展示当前命中（F3/重开再用 restore_cached 定位）"
         );
-        // 同词重开：恢复匹配表 + 精确 total，免重扫。
+        // 同词重开：恢复匹配表 + 精确 total，免重扫；不再强制定位首匹配。
         assert!(f.restore_cached(3), "同 (版本,词,开关) → 恢复");
         assert_eq!(f.matches, vec![0..2, 5..7]);
-        assert_eq!(f.current, Some(0), "恢复后定位首个");
+        assert_eq!(f.current, None, "恢复只还原结果，不再强制 current=Some(0)");
         assert!(f.visible, "恢复后重新可见（F3 拉高亮）");
+        assert_eq!(f.match_state, FindMatchState::Complete, "缓存完成态一并恢复");
+        assert!(f.is_complete() && f.is_settled() && !f.is_degraded());
+        assert!(!f.needs_rescan(3), "恢复后对当前版本不需要重扫");
+        assert!(f.needs_rescan(4), "版本变化即需要重扫");
 
         // 各失效键变化 → 拒绝恢复：
         let mut g = FindOverlay::default();
@@ -2572,6 +2858,34 @@ mod tests {
         j.land(3, "".into(), vec![], false, false);
         j.close_bar();
         assert!(!j.restore_cached(3), "空查询无缓存");
+    }
+
+    #[test]
+    fn restore_cached_rejects_other_document_even_when_version_zero() {
+        // 判别式：换文档（新 Buffer id）后 version 归零 + 同 query → 旧缓存不得恢复。
+        // 撤 doc_id 校验 → restore_cached(0) 命中旧文档 matches（3..5 越界/错位）→ 红。
+        let mut f = FindOverlay::default();
+        f.doc_id = 1;
+        f.query = "ab".to_string();
+        f.land(0, "ab".into(), vec![0..2, 5..7], false, true);
+        f.close_bar();
+        assert!(f.restore_cached(0), "同文档同 version → 可恢复（前置）");
+        f.close_bar();
+        // 换文档：新 buffer id，version 归零、同 query/开关。
+        f.doc_id = 2;
+        assert!(
+            !f.restore_cached(0),
+            "换文档（doc_id 变）同 version/同词 → 必须拒绝旧文档缓存"
+        );
+        assert!(f.matches.is_empty(), "拒绝后不得回填旧 matches");
+        assert!(!f.fresh_for(0, "ab"), "旧文档匹配表快照对新文档不新鲜");
+        assert!(!f.matches_current(0), "旧文档匹配表不得冒充当前文档结果");
+        // 新文档重新落地后恢复正常缓存/新鲜语义。
+        f.land(0, "ab".into(), vec![3..5], false, true);
+        assert_eq!(f.matches, vec![3..5]);
+        f.close_bar();
+        assert!(f.restore_cached(0), "新文档重新落地后的缓存可恢复");
+        assert_eq!(f.matches, vec![3..5]);
     }
 
     // -----------------------------------------------------------------
@@ -2712,12 +3026,17 @@ mod tests {
         assert_eq!(f.buckets, vec![1, 2]);
         assert_eq!(f.bucket_lines, 100);
         assert!(f.capped, "命中超上限仍截断");
+        // 匹配表（1 个）短于精确 total（42）→ 降级终态（稳定，非 pending）。
+        assert_eq!(f.match_state, FindMatchState::Degraded);
+        assert!(f.is_settled(), "降级是稳定终态");
         // 大档全扫精确：status 显示 i/精确N（需求「status 精确」），不再 "i/N+"。
         assert_eq!(f.status(3), "1/42");
         // `land`（小档同步路径）一律清空大档产物 → 复原既有「i/N+」语义。
         f.land(3, "ab".into(), vec![0..2], true, true);
         assert_eq!(f.total, None);
         assert!(f.buckets.is_empty());
+        assert_eq!(f.match_state, FindMatchState::Partial, "capped 前缀等待后台升级");
+        assert!(!f.is_settled());
         assert_eq!(f.status(3), format!("1/{}+", FIND_MATCH_CAP));
     }
 
@@ -2892,6 +3211,74 @@ mod tests {
         g.scanning = true;
         g.land_detailed(1, "ab".into(), vec![], false, 0, vec![0], 1, true);
         assert_eq!(g.status(1), "无匹配", "扫描完成精确 0 命中才显示「无匹配」");
+    }
+
+    /// 判别式·无匹配错误谓词 `is_no_match`：仅「非空查询 + 0 匹配 + 当前新鲜 +
+    /// 稳定 Complete」成立；空查询/有匹配/扫描中/脏/部分前缀/降级/旧版本/旧词/换文档
+    /// 均不得误报错误红（扫描中必须显示「扫描中…」而非错误）。
+    #[test]
+    fn is_no_match_predicate_conditions() {
+        // 空查询（find_scan_land 清空态落的也是空查询 Complete）→ 不红。
+        let mut f = FindOverlay::default();
+        f.land(0, String::new(), vec![], false, false);
+        assert!(!f.is_no_match(0), "空查询不算无匹配错误");
+        assert_eq!(f.status(0), "无匹配");
+
+        // 稳定完成 + 非空查询 + 0 匹配 → 红。
+        f.query = "zzz".into();
+        f.land(1, "zzz".into(), vec![], false, false);
+        assert!(f.is_no_match(1), "稳定完整 0 匹配应判无匹配错误");
+        assert_eq!(f.status(1), "无匹配", "文案仍为「无匹配」");
+
+        // 有匹配 → 不红。
+        f.matches = vec![0..1];
+        assert!(!f.is_no_match(1), "有匹配不算无匹配错误");
+
+        // 扫描中（空 matches + scanning）→ 不红（status = 扫描中…）。
+        f.matches.clear();
+        f.scanning = true;
+        assert!(!f.is_no_match(1), "扫描在途不得误报无匹配红");
+        assert_eq!(f.status(1), "扫描中…");
+        f.scanning = false;
+
+        // 脏标记（输入/编辑后待重算）→ 不红。
+        f.dirty = true;
+        assert!(!f.is_no_match(1), "脏表（待重扫）不得误报");
+        f.dirty = false;
+        assert!(f.is_no_match(1));
+
+        // 旧版本 / 旧词 / 开关变化 / 换文档（旧结果）→ 不红。
+        assert!(!f.is_no_match(2), "旧版本结果不得红");
+        f.query = "other".into();
+        assert!(!f.is_no_match(1), "旧查询词结果不得红");
+        f.query = "zzz".into();
+        f.regex = true;
+        assert!(!f.is_no_match(1), "开关变化后的旧结果不得红");
+        f.regex = false;
+        f.doc_id = 1;
+        f.land(1, "zzz".into(), vec![], false, false);
+        f.doc_id = 2;
+        assert!(!f.is_no_match(1), "旧文档结果不得红");
+
+        // 部分前缀（capped → Partial）→ 不红（即使 matches 为空）。
+        let mut p = FindOverlay::default();
+        p.query = "zzz".into();
+        p.land(1, "zzz".into(), vec![], true, false);
+        assert_eq!(p.match_state, FindMatchState::Partial);
+        assert!(!p.is_no_match(1), "Partial 前缀不得误报无匹配红");
+
+        // 降级终态（Degraded，matches 被截断；即使 matches 为空）→ 不红。
+        let mut d = FindOverlay::default();
+        d.query = "zzz".into();
+        d.land_detailed(1, "zzz".into(), vec![], true, 5, vec![0], 1, false);
+        assert_eq!(d.match_state, FindMatchState::Degraded);
+        assert!(!d.is_no_match(1), "Degraded 终态不得误报无匹配红");
+
+        // 精确总数 0 的完整落地（大档稀有词）→ 红。
+        let mut rare = FindOverlay::default();
+        rare.query = "rare".into();
+        rare.land_detailed(1, "rare".into(), vec![], false, 0, vec![0], 1, true);
+        assert!(rare.is_no_match(1), "大档完整精确 0 命中应判无匹配错误");
     }
 
     // -----------------------------------------------------------------
@@ -4617,5 +5004,368 @@ mod tests {
             f.should_focus_first(4, "ab"),
             "版本变（旧 matches 失效）→ 聚焦首个"
         );
+    }
+
+    // -----------------------------------------------------------------
+    // F1a：查找起点 / 显式完成态 / 纯 helper（selection·next·prev·replace 映射）
+    // -----------------------------------------------------------------
+
+    #[test]
+    fn start_position_set_get_clear_and_lifecycle() {
+        let mut f = FindOverlay::default();
+        assert_eq!(f.start_position(), None, "初始为 None");
+        f.set_start_position(123);
+        assert_eq!(f.start_position(), Some(123));
+        f.query = "ab".into();
+        f.invalidate();
+        assert_eq!(f.start_position, Some(123), "invalidate 不清查找起点");
+        f.query = "abc".into();
+        assert_eq!(f.start_position, Some(123), "查询变化不清查找起点");
+        f.open_bar();
+        assert_eq!(f.start_position, Some(123), "open_bar 不清（视图可写入）");
+        f.land(1, "abc".into(), vec![0..3], false, true);
+        assert_eq!(f.start_position, Some(123), "land 不清查找起点");
+        f.close_bar();
+        assert_eq!(f.start_position, None, "close_bar 清查找起点");
+        f.set_start_position(9);
+        f.clear_start_position();
+        assert_eq!(f.start_position, None, "显式 clear");
+    }
+
+    #[test]
+    fn replace_revealed_lifecycle_and_open_close_reset() {
+        let mut f = FindOverlay::default();
+        assert!(!f.replace_revealed(), "默认折叠");
+        f.set_replace_revealed(true);
+        assert!(f.replace_revealed());
+        assert!(!f.toggle_replace_revealed(), "toggle true → false");
+        assert!(f.toggle_replace_revealed(), "toggle false → true");
+
+        // 展开态读写不改查询/锚点/匹配/当前命中。
+        f.query = "ab".into();
+        f.set_start_position(42);
+        f.land(1, "ab".into(), vec![0..2, 4..6], false, true);
+        f.set_replace_revealed(true);
+        assert_eq!(f.start_position(), Some(42), "展开态不改查找起点");
+        assert_eq!(f.matches, vec![0..2, 4..6], "展开态不改匹配表");
+        assert_eq!(f.current, Some(0), "展开态不改当前命中");
+        assert_eq!(f.query, "ab", "展开态不改查询词");
+
+        // open_bar 复位折叠，但不清查找起点（视图层在 open_bar 前写入锚点）。
+        f.open_bar();
+        assert!(!f.replace_revealed(), "open_bar 复位折叠");
+        assert_eq!(f.start_position(), Some(42), "open_bar 不动 start_position");
+
+        // close_bar 复位折叠并保留 last_query。
+        f.set_replace_revealed(true);
+        f.close_bar();
+        assert!(!f.replace_revealed(), "close_bar 复位折叠");
+        assert_eq!(f.last_query, "ab", "close_bar 保留 last_query");
+        assert_eq!(f.start_position(), None, "close_bar 清查找起点");
+
+        // 关闭后再 open_bar：回显 last_query 但保持折叠。
+        f.open_bar();
+        assert!(!f.replace_revealed(), "重开仍折叠");
+        assert_eq!(f.query, "ab", "open_bar 回顾 last_query");
+    }
+
+    #[test]
+    fn seed_query_from_selection_handles_multiline_and_regex_escape() {
+        assert_eq!(seed_query_from_selection("", false), None);
+        assert_eq!(
+            seed_query_from_selection("a\nb", false),
+            None,
+            "多行不 seed"
+        );
+        assert_eq!(
+            seed_query_from_selection("a\rb", true),
+            None,
+            "含 CR 不 seed"
+        );
+        assert_eq!(
+            seed_query_from_selection("a+b", false),
+            Some("a+b".to_string()),
+            "字面量模式原样使用"
+        );
+        let escaped = seed_query_from_selection("foo(bar)", true).expect("单行可 seed");
+        assert_eq!(
+            escaped,
+            regex::escape("foo(bar)"),
+            "正则模式按字面转义选区文本"
+        );
+        let b = buf("foo(bar) foo(bar) foobar");
+        let (m, _) = compute_matches_with(
+            &b,
+            &escaped,
+            FindOptions {
+                regex: true,
+                case_sensitive: false,
+                whole_word: false,
+                cap: Some(FIND_MATCH_CAP),
+            },
+        );
+        assert_eq!(
+            m,
+            vec![0..8, 9..17],
+            "转义后按字面命中两处 foo(bar)，不误命中 foobar"
+        );
+    }
+
+    #[test]
+    fn match_state_tracks_partial_complete_and_degraded() {
+        let mut f = FindOverlay::default();
+        assert_eq!(f.match_state, FindMatchState::Idle);
+        f.query = "ab".into();
+        // 阶段 A：capped 前缀落地 → Partial（等待阶段 B）。
+        f.land(2, "ab".into(), vec![0..2], true, true);
+        assert_eq!(f.match_state, FindMatchState::Partial);
+        assert!(!f.is_complete() && !f.is_settled() && !f.is_degraded());
+        assert!(!f.needs_rescan(2), "前缀对当前版本仍新鲜");
+        assert!(f.needs_rescan(3), "版本变化需重扫");
+        // 阶段 B：全扫完成、匹配表 == total → Complete（稳定终态）。
+        f.land_detailed(
+            2,
+            "ab".into(),
+            vec![0..2, 3..5, 6..8],
+            true,
+            3,
+            vec![3],
+            1,
+            true,
+        );
+        assert_eq!(f.match_state, FindMatchState::Complete);
+        assert!(f.is_complete() && f.is_settled() && !f.is_degraded());
+        // 降级：matches=200、total>=500k → Degraded 稳定终态，不得永久 pending。
+        let mut d = FindOverlay::default();
+        d.query = "update".into();
+        let matches: Vec<Range<usize>> = (0..FIND_MATCH_CAP).map(|i| i * 2..i * 2 + 2).collect();
+        d.land_detailed(
+            5,
+            "update".into(),
+            matches,
+            true,
+            600_000,
+            vec![1, 2, 3, 4],
+            100,
+            true,
+        );
+        assert_eq!(d.match_state, FindMatchState::Degraded);
+        assert!(d.is_degraded());
+        assert!(d.is_complete(), "降级是全扫终态（非等待 complete）");
+        assert!(d.is_settled(), "降级稳定态不得永久 pending");
+        assert!(!d.needs_rescan(5));
+        assert_eq!(d.status(5), "1/600000");
+        // invalidate 后回到 Idle（旧结果不再宣称完成）。
+        d.invalidate();
+        assert_eq!(d.match_state, FindMatchState::Idle);
+        assert!(!d.is_settled() && !d.is_complete());
+        assert!(d.needs_rescan(5), "invalidate 后需重扫");
+    }
+
+    #[test]
+    fn restore_cached_preserves_degraded_and_partial_states() {
+        // 降级缓存：重开恢复为 Degraded 稳定态（不误判 pending、不重扫）。
+        let mut f = FindOverlay::default();
+        f.query = "up".into();
+        let matches: Vec<Range<usize>> = (0..FIND_MATCH_CAP).map(|i| i * 2..i * 2 + 2).collect();
+        f.land_detailed(
+            7,
+            "up".into(),
+            matches,
+            true,
+            600_000,
+            vec![2],
+            10,
+            true,
+        );
+        f.close_bar();
+        assert!(f.restore_cached(7));
+        assert_eq!(f.match_state, FindMatchState::Degraded);
+        assert_eq!(f.current, None, "恢复不再跳首匹配");
+        assert!(f.is_settled() && f.is_degraded());
+        assert_eq!(f.status(7), "?/600000", "有匹配无当前 → ?/total");
+
+        // 阶段 A 不完整缓存：恢复为 Partial（结果可复用不重扫，但不误判已稳定）。
+        let mut p = FindOverlay::default();
+        p.query = "ab".into();
+        p.land(3, "ab".into(), vec![0..2, 3..5], true, true);
+        p.close_bar();
+        assert!(p.restore_cached(3));
+        assert_eq!(p.match_state, FindMatchState::Partial);
+        assert_eq!(p.current, None);
+        assert_eq!(p.matches, vec![0..2, 3..5], "部分结果仍可复用");
+        assert!(!p.is_settled() && !p.is_complete(), "不得误判为完成");
+        assert_eq!(p.status(3), format!("?/{}+", FIND_MATCH_CAP));
+    }
+
+    #[test]
+    fn find_current_for_selection_cases() {
+        let m = [10..15, 20..25, 30..35];
+        // 空选区：匹配内 / 边界 / 间隙 / 末尾之后。
+        assert_eq!(find_current_for_selection(&m, 10..10), Some(0), "起点在匹配首");
+        assert_eq!(find_current_for_selection(&m, 12..12), Some(0), "空选区在匹配内");
+        assert_eq!(find_current_for_selection(&m, 14..14), Some(0), "匹配内末端");
+        assert_eq!(
+            find_current_for_selection(&m, 15..15),
+            Some(1),
+            "恰在匹配尾（end 归下一匹配）"
+        );
+        assert_eq!(find_current_for_selection(&m, 0..0), Some(0), "匹配前 → 首个");
+        assert_eq!(
+            find_current_for_selection(&m, 16..16),
+            Some(1),
+            "间隙 → 首个 start>=sel.start"
+        );
+        assert_eq!(find_current_for_selection(&m, 26..26), Some(2), "第二间隙");
+        assert_eq!(find_current_for_selection(&m, 35..35), None, "末尾之后 → None");
+        assert_eq!(find_current_for_selection(&m, 99..99), None, "远后 → None");
+        // 非空选区：相交 / 无相交回退 / 跨多个 / 末尾之后。
+        assert_eq!(
+            find_current_for_selection(&m, 12..22),
+            Some(0),
+            "跨匹配 0 与 1 → 首个相交"
+        );
+        assert_eq!(
+            find_current_for_selection(&m, 16..19),
+            Some(1),
+            "间隙内无相交 → 首个 start>=start"
+        );
+        assert_eq!(
+            find_current_for_selection(&m, 8..12),
+            Some(0),
+            "结束落在匹配内 → 相交"
+        );
+        assert_eq!(find_current_for_selection(&m, 28..33), Some(2), "相交末匹配");
+        assert_eq!(find_current_for_selection(&m, 36..40), None, "选区在末尾之后");
+        assert_eq!(find_current_for_selection(&[], 0..5), None, "空匹配表");
+    }
+
+    #[test]
+    fn move_after_cases() {
+        let m = [10..15, 20..25, 30..35];
+        assert_eq!(move_after(&m, 0, false), Some(0), "匹配前 → 首个");
+        assert_eq!(move_after(&m, 10, false), Some(0), "恰在匹配首 start>=anchor");
+        assert_eq!(
+            move_after(&m, 12, false),
+            Some(1),
+            "匹配内部 → 下一匹配（非相交）"
+        );
+        assert_eq!(move_after(&m, 15, false), Some(1), "匹配尾 → 下一匹配");
+        assert_eq!(move_after(&m, 20, false), Some(1));
+        assert_eq!(move_after(&m, 25, false), Some(2));
+        assert_eq!(move_after(&m, 30, false), Some(2));
+        assert_eq!(move_after(&m, 31, false), None, "末匹配内部无后续且 wrap=false");
+        assert_eq!(move_after(&m, 35, false), None, "末尾之后无后续");
+        assert_eq!(move_after(&m, 31, true), Some(0), "末匹配内部 wrap=true → 回绕 0");
+        assert_eq!(move_after(&m, 99, true), Some(0), "末尾之后 wrap → 0");
+        assert_eq!(move_after(&[], 0, false), None, "空表");
+        assert_eq!(move_after(&[], 0, true), None, "空表即使 wrap 也 None");
+    }
+
+    #[test]
+    fn prev_before_cases() {
+        let m = [10..15, 20..25, 30..35];
+        assert_eq!(prev_before(&m, 0), None, "开头前无匹配");
+        assert_eq!(prev_before(&m, 10), None, "匹配首前无 end<=anchor");
+        assert_eq!(prev_before(&m, 12), None, "匹配内部 → 再前一个（无）");
+        assert_eq!(prev_before(&m, 15), Some(0), "恰在匹配尾 end<=anchor");
+        assert_eq!(prev_before(&m, 16), Some(0), "匹配后间隙");
+        assert_eq!(
+            prev_before(&m, 20),
+            Some(0),
+            "下一匹配首（自身未结束）→ 前一个"
+        );
+        assert_eq!(prev_before(&m, 22), Some(0), "第二匹配内部 → 前一个");
+        assert_eq!(prev_before(&m, 25), Some(1), "第二匹配尾");
+        assert_eq!(prev_before(&m, 30), Some(1));
+        assert_eq!(prev_before(&m, 33), Some(1));
+        assert_eq!(prev_before(&m, 35), Some(2));
+        assert_eq!(prev_before(&m, 999), Some(2), "末尾之后 → 最后一个");
+        assert_eq!(prev_before(&[], 10), None, "空表");
+    }
+
+    #[test]
+    fn map_offset_through_replacements_cases() {
+        // 无替换：恒等。
+        assert_eq!(map_offset_through_replacements(&[], 0), 0);
+        assert_eq!(map_offset_through_replacements(&[], 37), 37);
+
+        // 单个变短：旧 10..15 → 新长 2（delta -3）。
+        let short = [(10..15, 2usize)];
+        assert_eq!(map_offset_through_replacements(&short, 9), 9, "替换前不变");
+        assert_eq!(map_offset_through_replacements(&short, 10), 10, "区间首 rel=0");
+        assert_eq!(map_offset_through_replacements(&short, 12), 12, "区间内 rel=2");
+        assert_eq!(
+            map_offset_through_replacements(&short, 14),
+            12,
+            "区间内 rel 夹到 new_len=2"
+        );
+        assert_eq!(
+            map_offset_through_replacements(&short, 15),
+            12,
+            "尾 == end → 新区间尾"
+        );
+        assert_eq!(map_offset_through_replacements(&short, 20), 17, "替换后累加 delta");
+
+        // 单个变长：旧 10..15 → 新长 8（delta +3）。
+        let long = [(10..15, 8usize)];
+        assert_eq!(map_offset_through_replacements(&long, 9), 9);
+        assert_eq!(
+            map_offset_through_replacements(&long, 12),
+            12,
+            "区间内相对位置保留"
+        );
+        assert_eq!(map_offset_through_replacements(&long, 14), 14);
+        assert_eq!(map_offset_through_replacements(&long, 15), 18, "尾 == end → 10+8");
+        assert_eq!(map_offset_through_replacements(&long, 20), 23, "之后 +3");
+
+        // 空替换（删除）：旧 10..15 → 新长 0。
+        let del = [(10..15, 0usize)];
+        assert_eq!(map_offset_through_replacements(&del, 9), 9);
+        assert_eq!(map_offset_through_replacements(&del, 10), 10);
+        assert_eq!(map_offset_through_replacements(&del, 12), 10, "区间内夹到 0");
+        assert_eq!(map_offset_through_replacements(&del, 14), 10);
+        assert_eq!(map_offset_through_replacements(&del, 15), 10, "尾落删除点");
+        assert_eq!(map_offset_through_replacements(&del, 20), 15, "之后 -5");
+
+        // 多匹配（变短/变长/删除混合）：
+        // 旧 10..15→2（delta -3）、20..25→4（delta -4）、30..31→0（delta -5）。
+        let multi = [(10..15, 2usize), (20..25, 4usize), (30..31, 0usize)];
+        assert_eq!(map_offset_through_replacements(&multi, 5), 5);
+        assert_eq!(map_offset_through_replacements(&multi, 10), 10);
+        assert_eq!(map_offset_through_replacements(&multi, 13), 12, "首匹配内夹到 2");
+        assert_eq!(map_offset_through_replacements(&multi, 15), 12, "首匹配尾");
+        assert_eq!(map_offset_through_replacements(&multi, 17), 14, "两匹配之间 -3");
+        assert_eq!(map_offset_through_replacements(&multi, 20), 17, "第二匹配首（-3）");
+        assert_eq!(map_offset_through_replacements(&multi, 22), 19, "第二匹配内 rel=2");
+        assert_eq!(
+            map_offset_through_replacements(&multi, 25),
+            21,
+            "第二匹配尾（累计 -4）"
+        );
+        assert_eq!(map_offset_through_replacements(&multi, 27), 23, "第二三之间 -4");
+        assert_eq!(map_offset_through_replacements(&multi, 30), 26, "第三匹配首（-4）");
+        assert_eq!(
+            map_offset_through_replacements(&multi, 31),
+            26,
+            "第三匹配尾（累计 -5，删除）"
+        );
+        assert_eq!(map_offset_through_replacements(&multi, 40), 35, "全部之后 -5");
+
+        // 相邻匹配边界：旧 0..2→1、2..4→3（中间无间隙）。
+        let adj = [(0..2, 1usize), (2..4, 3usize)];
+        assert_eq!(map_offset_through_replacements(&adj, 0), 0);
+        assert_eq!(map_offset_through_replacements(&adj, 1), 1);
+        assert_eq!(
+            map_offset_through_replacements(&adj, 2),
+            1,
+            "第一尾 == 第二首 → 新边界"
+        );
+        assert_eq!(
+            map_offset_through_replacements(&adj, 3),
+            2,
+            "第二匹配内 rel=1（start 新坐标 1 → 2）"
+        );
+        assert_eq!(map_offset_through_replacements(&adj, 4), 4, "末尾 delta 归零");
     }
 }

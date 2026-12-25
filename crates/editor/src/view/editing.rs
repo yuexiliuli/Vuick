@@ -9,7 +9,8 @@ use std::ops::Range;
 
 use gpui::{ClipboardItem, Context, KeyDownEvent, Window};
 
-use super::{CodeEditor, EditorEvent};
+use super::edit_delta::EditDelta;
+use super::{CodeEditor, EditorEvent, HlDirty};
 use crate::editor::Selection;
 use crate::editor::fold::{
     BracketPair, BracketPairLite, Fold, blank_guide_level, indent_guide_level, leading_indent,
@@ -151,6 +152,8 @@ impl CodeEditor {
         } else {
             self.selection.move_cursor(new_head, preferred);
         }
+        // 键盘移动/选区（所有方向/翻页/词/行/文首尾都汇入 apply_move）→ 同步查找锚点。
+        self.sync_find_anchor_from_selection();
         self.caret.kick();
         self.reveal_caret();
         // 方向键/Home/End/翻页等移动光标（宿主刷新状态栏光标行列等派生数据）。
@@ -175,7 +178,12 @@ impl CodeEditor {
     /// A1 WordWrap：滚动顶是**段**空间（`abs_scroll_top`），逻辑行→视觉行→
     /// `段首段 + 行内段序号`（按该行段数 clamp）后乘行高再加段内偏移 `off_px`；
     /// wrap=false 恒等（段=视觉行，忽略 seg_i）。
-    fn anchor_top_logical_after_fold(&mut self, top_logical: usize, seg_i: usize, off_px: f32) {
+    pub(super) fn anchor_top_logical_after_fold(
+        &mut self,
+        top_logical: usize,
+        seg_i: usize,
+        off_px: f32,
+    ) {
         let vis2 = self.folds.visual_row(top_logical);
         let seg = if self.wrap {
             let count = self.wrap_index.segment_count(vis2).max(1);
@@ -190,7 +198,7 @@ impl CodeEditor {
     /// 视口顶行的 `(逻辑行, 行内段序号, 段内像素偏移)`（折叠/整树换装前捕获用）。
     /// A1 WordWrap：`abs_scroll_top().0` 是段下标，先段→可视行 + 段内序号（`line_of_seg`），
     /// 再折叠映射回逻辑行；段序号与 `off` 原样保留供锚定恢复。wrap=false 恒等（seg_i=0）。
-    fn capture_top_logical(&self) -> (usize, usize, f32) {
+    pub(super) fn capture_top_logical(&self) -> (usize, usize, f32) {
         let (top_seg, off) = self.abs_scroll_top();
         if self.wrap {
             let (top_vis, seg_i) = self.wrap_index.line_of_seg(top_seg);
@@ -1658,6 +1666,8 @@ impl CodeEditor {
         self.selection.anchor = new_anchor.min(self.buffer.len());
         self.selection.head = new_head.min(self.buffer.len());
         self.selection.preferred_column = None;
+        // 缩进后还原选区 → 同步查找锚点（覆盖 find_edit_invalidate 按插入末写入的临时锚）。
+        self.sync_find_anchor_from_selection();
         self.caret.kick();
         cx.notify();
     }
@@ -1695,6 +1705,8 @@ impl CodeEditor {
     pub(super) fn select_all(&mut self, cx: &mut Context<Self>) {
         self.undo.set_cooperative(false);
         self.selection = Selection::from_range(0, self.buffer.len());
+        // 全选是显式选区变化 → 同步查找锚点。
+        self.sync_find_anchor_from_selection();
         self.caret.kick();
         cx.notify();
     }
@@ -1791,6 +1803,10 @@ impl CodeEditor {
             .saturating_add(1);
         self.mark_scan_dirty_incremental(line_a, min_stop, delta);
         self.selection = Selection::from_range(tx.before.0, tx.before.1);
+        // 整树回退不登记增量：高亮槽显式清空走整段 fallback（resync_list 不再代清）。
+        self.hl_dirty = None;
+        self.hl_top_fill_pending = None;
+        self.hl_top_fill_denied = None;
         self.resync_list(true);
         self.anchor_top_logical_after_fold(top.0, top.1, top.2);
         self.caret.kick();
@@ -1853,6 +1869,10 @@ impl CodeEditor {
             .saturating_add(1);
         self.mark_scan_dirty_incremental(line_a, min_stop, delta);
         self.selection = Selection::from_range(tx.after.0, tx.after.1);
+        // 整树重做不登记增量：高亮槽显式清空走整段 fallback（镜像 undo_whole_tree）。
+        self.hl_dirty = None;
+        self.hl_top_fill_pending = None;
+        self.hl_top_fill_denied = None;
         self.resync_list(true);
         self.anchor_top_logical_after_fold(top.0, top.1, top.2);
         self.caret.kick();
@@ -2017,19 +2037,23 @@ impl CodeEditor {
         self.mark_scan_dirty_incremental(line_a, min_stop, delta);
         self.selection = Selection::from_range(tx.before.0, tx.before.1);
         self.resync_list(true);
-        // 撤销后登记高亮保守增量边界（`resync_list` 会把 `hl_dirty` 清空，故在其后置位）：
+        // 撤销后登记高亮保守增量边界（`resync_list` 不再代清，单/多 edit 均在此显式置位）：
         // 旧实现撤销/重做不登记 → 下一帧无 dirty 落 full_reparse 整窗（真机 163/165ms）。
         // 仅单 edit 事务登记：`line_a`/`line_b` 为撤销前（新坐标）受影响行包络、`delta`
         // 为净行增量；撤销后恢复区行数 = 包络旧行数 + delta（至少 1 行），`tail_new` =
-        // 恢复区后首个不变行（当前坐标）。多 edit 事务版本跳变 >1 不登记（由 Highlighter
-        // 回落有界 full_reparse）；整树/惰性替换已在前面分流。
+        // 恢复区后首个不变行（当前坐标）并夹到当前行数。多 edit/0 edit 无条件清空
+        // （由 Highlighter 回落有界 full_reparse）；整树/惰性替换已在前面分流。
         if tx.edits.len() == 1 {
             let affected_pre_rows = line_b.saturating_sub(line_a) + 1;
             let restored_rows = (affected_pre_rows as i64 + delta).max(1) as usize;
-            let tail_new = line_a
-                .saturating_add(restored_rows)
-                .min(self.buffer.line_count());
-            self.hl_dirty = Some((line_a, tail_new, delta));
+            self.hl_dirty = EditDelta::new(line_a, line_b, restored_rows)
+                .to_hl_dirty()
+                .map(|d| HlDirty {
+                    tail_new: d.tail_new.min(self.buffer.line_count()),
+                    ..d
+                });
+        } else {
+            self.hl_dirty = None;
         }
         self.hl_top_fill_pending = None;
         self.hl_top_fill_denied = None;
@@ -2125,18 +2149,22 @@ impl CodeEditor {
         self.mark_scan_dirty_incremental(line_a, min_stop, delta);
         self.selection = Selection::from_range(tx.after.0, tx.after.1);
         self.resync_list(true);
-        // 重做后登记高亮保守增量边界（镜像 `undo`，须在 `resync_list` 清空之后置位）：
+        // 重做后登记高亮保守增量边界（镜像 `undo`，单/多 edit 均在此显式置位）：
         // 仅单 edit 事务登记；`line_a`/`line_b` 为重做前（旧坐标）受影响行包络、`delta`
         // 为净行增量；重做后新文本区行数 = 包络旧行数 + delta（至少 1 行），`tail_new`
-        // = 新文本区后首个不变行（当前坐标）。多 edit 事务版本跳变 >1 不登记（回落有界
-        // full_reparse）；整树/惰性替换已在前面分流走原有安全路径。
+        // = 新文本区后首个不变行（当前坐标）并夹到当前行数。多 edit/0 edit 无条件清空
+        // （回落有界 full_reparse）；整树/惰性替换已在前面分流走原有安全路径。
         if tx.edits.len() == 1 {
             let affected_pre_rows = line_b.saturating_sub(line_a) + 1;
             let inserted_rows = (affected_pre_rows as i64 + delta).max(1) as usize;
-            let tail_new = line_a
-                .saturating_add(inserted_rows)
-                .min(self.buffer.line_count());
-            self.hl_dirty = Some((line_a, tail_new, delta));
+            self.hl_dirty = EditDelta::new(line_a, line_b, inserted_rows)
+                .to_hl_dirty()
+                .map(|d| HlDirty {
+                    tail_new: d.tail_new.min(self.buffer.line_count()),
+                    ..d
+                });
+        } else {
+            self.hl_dirty = None;
         }
         self.hl_top_fill_pending = None;
         self.hl_top_fill_denied = None;
@@ -2147,5 +2175,31 @@ impl CodeEditor {
         self.find_edit_invalidate(cx);
         cx.emit(EditorEvent::Edited);
         cx.notify();
+    }
+
+    /// 测试用：注入一个含 ≥2 条物理 `Edit` 的单一原子撤销事务（生产入口当前不会
+    /// 产生多 edit 事务：`push_edit` 对不邻接编辑会各自成事务）。逐条经
+    /// `apply_edit_synced_core` 落地（行数/折叠同步），`publish_hl` 控制逐条是否发布
+    /// 高亮增量槽（为真时逐 edit 发布、末笔留存；为假则整批留空；供 undo 清空副作用的
+    /// 判别式夹具）。仅测试使用。
+    #[cfg(test)]
+    pub(crate) fn test_push_multi_edit_atomic_tx(
+        &mut self,
+        ops: &[(Range<usize>, &str)],
+        publish_hl: bool,
+    ) {
+        assert!(ops.len() >= 2, "多 edit 事务夹具需 ≥2 条物理编辑");
+        let before = (self.selection.anchor, self.selection.head);
+        self.undo
+            .start_tx(crate::editor::undo::EditIntent::Atomic, before);
+        let mut head = before.1;
+        for (range, text) in ops {
+            let (edit, _) = self.apply_edit_synced_core(range.clone(), text, publish_hl);
+            head = edit.inserted_range().end;
+            self.undo.test_push_edit_into_pending(edit);
+        }
+        self.selection = Selection::collapsed(head);
+        self.undo.commit((head, head));
+        self.undo.set_cooperative(false);
     }
 }

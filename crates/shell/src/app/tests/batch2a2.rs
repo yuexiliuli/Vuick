@@ -533,8 +533,9 @@ async fn wy_editor_find_goto_f3_toast_and_source_regression(cx: &mut TestAppCont
     });
     b2a_settle(cx, 1);
 
-    // live2 上 Ctrl+F / Ctrl+G：只 toast WYSIWYG 提示，不碰隐藏源码卡片。
+    // live2 上 Ctrl+F / Ctrl+H / Ctrl+G：只 toast WYSIWYG 提示，不碰隐藏源码卡片。
     cx.dispatch_action(Find);
+    cx.dispatch_action(crate::actions::FindReplace);
     b2a_settle(cx, 2);
     let (source_goto_open, toast_find, source_text1, source_ver1) = cx.update(|_w, cx| {
         let a = app.read(cx);
@@ -583,8 +584,9 @@ async fn wy_editor_find_goto_f3_toast_and_source_regression(cx: &mut TestAppCont
         hidden_find1, hidden_find0,
         "Wy 面 F3/Shift+F3 不得改动隐藏源码 find 状态"
     );
-    // 再次 Find/GoToLine 同样不碰隐藏源码既有状态。
+    // 再次 Find/FindReplace/GoToLine 同样不碰隐藏源码既有状态。
     cx.dispatch_action(Find);
+    cx.dispatch_action(crate::actions::FindReplace);
     cx.dispatch_action(GoToLine);
     b2a_settle(cx, 2);
     let hidden_after = cx.update(|_, cx| {
