@@ -646,6 +646,13 @@
             moved,
             "滚动后可视带应迁移：顶部条目出带、中部条目入带"
         );
+        // D2 Slice 0：虚拟带内 caret 仍与旧全量 levels 投影一致（偶数 h1 有子项，
+        // 奇数 h2 无子项）——验证去 Vec<usize> 投影后折叠箭头语义不漂移。
+        assert!(
+            cx.debug_bounds("sidebar-toc-caret-40").is_some()
+                && cx.debug_bounds("sidebar-toc-caret-41").is_none(),
+            "带内 h1(40) 应渲染 caret，h2(41) 不应渲染 caret"
+        );
 
         // 回到顶部：折叠第一章（有 ## 子节）→ 后代隐藏、可见性缓存重建；
         // 再展开 → 恢复。
@@ -3742,5 +3749,117 @@
             cx.update(|_w, cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(text)));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// D2 Slice 0：虚拟带中段/末段的折叠 caret 与旧全量 `levels` 投影逐项一致
+    /// （pattern `[1,2,2,4,3]` ×100 组 = 500 条 > 虚拟化阈值 200）。
+    #[gpui::test]
+    async fn sidebar_toc_caret_matches_legacy_projection_in_virtual_band(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let p = std::env::temp_dir().join(format!("gpui-toc-caret-{}.md", std::process::id()));
+        let mut doc = String::new();
+        for g in 0..100 {
+            for (j, level) in [1usize, 2, 2, 4, 3].iter().enumerate() {
+                let idx = g * 5 + j;
+                doc.push_str(&format!(
+                    "{} H{idx}\n正文 {idx}。\n\n",
+                    "#".repeat(*level)
+                ));
+            }
+        }
+        std::fs::write(&p, &doc).unwrap();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_file(p.to_str().unwrap(), window, cx));
+        });
+        for _ in 0..10 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.toggle_live_test(window, cx));
+        });
+        for _ in 0..8 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        cx.update(|_w, cx| {
+            app.update(
+                cx,
+                |app, cx| app.toggle_sidebar_view(crate::app::sidebar::SidebarView::Toc, cx),
+            );
+        });
+        for _ in 0..4 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        let vhand = cx.update(|_, cx| app.read(cx).sidebar.toc_vscroll.clone());
+        let wait_visible = |cx: &mut VisualTestContext, want: &[&'static str]| -> bool {
+            for _ in 0..20 {
+                cx.run_until_parked();
+                let _ = cx.cx.refresh();
+                cx.run_until_parked();
+                if want.iter().all(|id| cx.debug_bounds(id).is_some()) {
+                    return true;
+                }
+            }
+            false
+        };
+
+        // 中段：group 20 → 下标 100..104，pattern 下 caret = [有, 无, 有, 无, 无]。
+        cx.update(|_w, _cx| {
+            vhand.set_offset(gpui::point(gpui::px(0.), gpui::px(-3100.)));
+        });
+        const MID_IDS: [&str; 5] = [
+            "sidebar-toc-md-100",
+            "sidebar-toc-md-101",
+            "sidebar-toc-md-102",
+            "sidebar-toc-md-103",
+            "sidebar-toc-md-104",
+        ];
+        assert!(
+            wait_visible(cx, &MID_IDS),
+            "中段虚拟带应物化 md-100..104，实际缺项"
+        );
+        assert!(
+            MID_IDS.iter().all(|id| cx.debug_bounds(id).is_some()),
+            "中段带内目标 md-100..104 必须可见/渲染（防带外 is_none 假绿）"
+        );
+        assert!(cx.debug_bounds("sidebar-toc-caret-100").is_some(), "100: 1→2 有子项");
+        assert!(cx.debug_bounds("sidebar-toc-caret-101").is_none(), "101: 2→2 无子项");
+        assert!(cx.debug_bounds("sidebar-toc-caret-102").is_some(), "102: 2→4 有子项");
+        assert!(cx.debug_bounds("sidebar-toc-caret-103").is_none(), "103: 4→3 无子项");
+        assert!(cx.debug_bounds("sidebar-toc-caret-104").is_none(), "104: 3→1 无子项");
+
+        // 末段：group 99 → 下标 495..499，497(2→4) 有 caret、496/499 无。
+        cx.update(|_w, _cx| {
+            vhand.set_offset(gpui::point(gpui::px(0.), gpui::px(-15500.)));
+        });
+        const END_IDS: [&str; 3] = [
+            "sidebar-toc-md-496",
+            "sidebar-toc-md-497",
+            "sidebar-toc-md-499",
+        ];
+        assert!(
+            wait_visible(cx, &END_IDS),
+            "末段虚拟带应物化 md-496/497/499，实际缺项"
+        );
+        assert!(
+            END_IDS.iter().all(|id| cx.debug_bounds(id).is_some()),
+            "末段带内目标 md-496/497/499 必须可见/渲染（防带外 is_none 假绿）"
+        );
+        assert!(cx.debug_bounds("sidebar-toc-caret-497").is_some(), "497: 2→4 有子项");
+        assert!(cx.debug_bounds("sidebar-toc-caret-496").is_none(), "496: 4→4 无子项");
+        assert!(cx.debug_bounds("sidebar-toc-caret-499").is_none(), "499 末项无子项");
+        let _ = std::fs::remove_file(&p);
     }
 

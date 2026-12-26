@@ -14,6 +14,7 @@ mod common;
 use common::*;
 
 use shell::app::EditorAppRegistry;
+use markdown_wysiwyg::TocDiag;
 
     /// 基准：打开 16 万行大文档的逐阶段耗时（读文件 / 编辑器装配 / 预览扫描 / 首帧渲染）。
     /// 用与拖入完全相同的 `open_file` 同步路径，定位"拖入大文档卡顿几秒"到底卡在哪。
@@ -1526,5 +1527,190 @@ fn placeholder_audio(tag: &str) -> std::path::PathBuf {
     std::fs::write(&p, b"OggS placeholder").unwrap();
     p
 }
+
+    /// D2 探针（`#[ignore]`）：合成 10k 标题大档下的侧栏 TOC 稳定帧 vs 非标题编辑后
+    /// 冷重建刷新墙钟 + `TocDiag` 计数（不实现增量 TOC，仅产出数据）。
+    /// 注意：`edit_refresh` 是 debug 整窗「编辑 + refresh」墙钟，含 editor/layout 等成本，
+    /// **不可全归因 TOC**；本探针数字仅支持「10k 标题冷重建是否值得考虑增量 TOC」判断。
+    /// 运行：`cargo test -p shell --test bench bench_toc_sidebar_10k -- --ignored --nocapture --test-threads=1`
+    #[gpui::test]
+    #[ignore]
+    async fn bench_toc_sidebar_10k(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let p = std::env::temp_dir().join(format!("gpui-toc-bench-10k-{}.md", std::process::id()));
+        let mut doc = String::new();
+        for g in 0..2000 {
+            for (j, level) in [1usize, 2, 2, 4, 4].iter().enumerate() {
+                let idx = g * 5 + j;
+                doc.push_str(&format!(
+                    "{} 标题 {idx} 用于宽度测量的标题文本\n",
+                    "#".repeat(*level)
+                ));
+            }
+            for k in 0..5 {
+                doc.push_str(&format!(
+                    "普通段落 {g}-{k} 中英文 mixed content for layout measurement.\n"
+                ));
+            }
+        }
+        std::fs::write(&p, &doc).unwrap();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_file(p.to_str().unwrap(), window, cx));
+        });
+        let mut ready = false;
+        for _ in 0..600 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+            ready = cx.update(|_, cx| {
+                let a = app.read(cx);
+                let i = a.model.borrow().active_tab;
+                let m = a.model.borrow();
+                m.tabs
+                    .get(i)
+                    .and_then(|t| t.visible_wy_editor(cx))
+                    .is_some_and(|v| v.entity.read(cx).is_loaded())
+            });
+            if ready {
+                break;
+            }
+        }
+        assert!(ready, "可见 WyEditor 未就绪");
+        let wy = cx.update(|_, cx| {
+            let a = app.read(cx);
+            let i = a.model.borrow().active_tab;
+            let m = a.model.borrow();
+            m.tabs[i]
+                .visible_wy_editor(cx)
+                .expect("可见 WyEditor")
+                .entity
+        });
+        // 强制一次冷重建取块数基数（后续编辑不改块数），再复位诊断计数。
+        let (base_edit_at, cg_before, len_before, role, editable) = cx.update(|_, cx| {
+            let a = app.read(cx);
+            let i = a.model.borrow().active_tab;
+            let m = a.model.borrow();
+            let vis = m.tabs[i].visible_wy_editor(cx).expect("可见 WyEditor");
+            let text = vis.entity.read(cx).text();
+            let needle = "普通段落 0-0";
+            (
+                text.find(needle).expect("普通段落存在") + needle.len(),
+                vis.entity.read(cx).content_gen(),
+                vis.entity.read(cx).len(),
+                vis.role,
+                vis.editable,
+            )
+        });
+        wy.update(cx, |w, cx| w.replace_range(base_edit_at..base_edit_at, "x", cx));
+        let (cg_after, len_after) = cx.update(|_, cx| {
+            (wy.read(cx).content_gen(), wy.read(cx).len())
+        });
+        assert!(
+            cg_after > cg_before && len_after == len_before + 1,
+            "编辑必须生效: role={role:?} editable={editable} cg {cg_before}->{cg_after} len {len_before}->{len_after}"
+        );
+        wy.update(cx, |w, _| w.toc_diag_reset());
+        let entries = cx.update(|_, cx| wy.read(cx).toc_entries());
+        assert_eq!(entries.len(), 10_000, "合成档标题数");
+        let baseline = cx.update(|_, cx| wy.read(cx).toc_diag());
+        assert_eq!(baseline.calls, 1);
+        assert_eq!(baseline.rebuilds, 1);
+        assert_eq!(baseline.line_text_calls, 10_000);
+        assert_eq!(baseline.entry_count, 10_000);
+        let blocks = baseline.blocks_scanned;
+        assert!(blocks >= 20_000, "块数应 >= 20000，实际 {blocks}");
+
+        wy.update(cx, |w, _| w.toc_diag_reset());
+        cx.update(|_w, cx| {
+            app.update(cx, |app, cx| {
+                app.toggle_sidebar_view(shell::app::SidebarView::Toc, cx)
+            });
+        });
+        let mut toc_visible = false;
+        for _ in 0..200 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+            if cx.debug_bounds("sidebar-toc-md-0").is_some() {
+                toc_visible = true;
+                break;
+            }
+        }
+        assert!(toc_visible, "侧栏 TOC 应物化");
+
+        // 稳定帧：侧栏按 (实体, content_gen) 缓存，每帧都不应调 toc_entries。
+        let mut stable: Vec<f64> = Vec::new();
+        let mut stable_calls_last = 0;
+        for _ in 0..5 {
+            wy.update(cx, |w, _| w.toc_diag_reset());
+            let t = std::time::Instant::now();
+            cx.update(|_w, cx| app.update(cx, |_, cx| cx.notify()));
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+            stable.push(t.elapsed().as_secs_f64() * 1000.0);
+            let d = cx.update(|_, cx| wy.read(cx).toc_diag());
+            assert_eq!(d.calls, 0, "稳定帧不应调 toc_entries: {d:?}");
+            stable_calls_last = d.calls;
+        }
+
+        // 每轮：非标题段落内零宽插字符推进 content_gen → reset → 计时一次
+        // 「编辑 + 整窗 refresh」（含侧栏冷重建；该数字是 debug 整窗口径，不可全归因 TOC，
+        // 仅用于判断 10k 冷重建是否到值得投的门槛）。
+        let mut edit_refresh: Vec<f64> = Vec::new();
+        let mut last_diag = TocDiag::default();
+        for round in 0..14 {
+            wy.update(cx, |w, _| w.toc_diag_reset());
+            let t = std::time::Instant::now();
+            wy.update(cx, |w, cx| {
+                w.replace_range(base_edit_at..base_edit_at, "x", cx)
+            });
+            cx.update(|_w, cx| app.update(cx, |_, cx| cx.notify()));
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            let d = cx.update(|_, cx| wy.read(cx).toc_diag());
+            assert_eq!(d.rebuilds, 1, "round {round}: 恰好冷重建一次: {d:?}");
+            assert_eq!(
+                d.blocks_scanned, blocks,
+                "round {round}: 扫块数应等于基数"
+            );
+            assert_eq!(d.line_text_calls, 10_000, "round {round}: line_text_calls");
+            assert_eq!(d.entry_count, 10_000, "round {round}: entry_count");
+            assert_eq!(
+                d.calls,
+                d.cache_hits + d.rebuilds,
+                "round {round}: calls == hits + rebuilds"
+            );
+            assert!(d.calls >= 1, "round {round}: 应有至少一次 toc 调用");
+            if round >= 3 {
+                edit_refresh.push(ms);
+            }
+            last_diag = d;
+        }
+        let median = |mut v: Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        println!(
+            "TOC_PROBE case=sidebar_10k blocks={blocks} headings=10000 stable_median_ms={:.2} stable_toc_calls_last={} edit_refresh_debug_whole_window_median_ms={:.2} edit_refresh_note=debug_whole_window_edit_plus_refresh_not_toc_only edit_counters_last=calls:{} hits:{} rebuilds:{} blocks:{} line_text:{} entries:{}",
+            median(stable),
+            stable_calls_last,
+            median(edit_refresh),
+            last_diag.calls,
+            last_diag.cache_hits,
+            last_diag.rebuilds,
+            last_diag.blocks_scanned,
+            last_diag.line_text_calls,
+            last_diag.entry_count,
+        );
+        let _ = std::fs::remove_file(&p);
+    }
 
 

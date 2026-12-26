@@ -1727,3 +1727,107 @@ fn bench_rw_delete_realfile(cx: &mut TestAppContext) {
     crate::prof::dump("wy.delete.realfile.merge");
 }
 
+/// D2 探针（`#[ignore]`）：10k 标题大档下 `WyEditor::toc_entries` 的冷重建 vs 暖克隆
+/// 墙钟 + `TocDiag` 计数（不实现增量 TOC，仅产出是否值得投的数据）。
+/// 合成 2000 组 ×（h1,h2,h2,h4,h4 + 5 个中英普通段落）= 10000 标题 / 20000 块，
+/// 覆盖嵌套（1→2）、同 level（2→2、4→4）、跳跃（2→4）、末项（无下级）。每轮先在
+/// 非标题 ASCII 段尾零宽插字符推进 `content_gen`，再测冷扫 + 连续暖克隆。
+/// 运行：`cargo test -p markdown_wysiwyg --lib bench_toc_entries_10k -- --ignored --nocapture --test-threads=1`
+#[gpui::test]
+#[ignore]
+fn bench_toc_entries_10k(cx: &mut TestAppContext) {
+    use crate::markdown::wysiwyg::{TocDiag, WyEditor};
+    use gpui::App;
+    cx.update(crate::test_support::bind_local_keymaps);
+    let mut text = String::with_capacity(3_500_000);
+    for g in 0..2000usize {
+        text.push_str(&format!("# 一级标题 {g}\n"));
+        text.push_str(&format!("## 二级标题 {g}\n"));
+        text.push_str(&format!("## 同级二级标题 {g}\n"));
+        text.push_str(&format!("#### 跳跃四级标题 {g}\n"));
+        text.push_str(&format!("#### 同级四级标题 {g}\n"));
+        for p in 0..5 {
+            text.push_str(&format!(
+                "plain paragraph {g}-{p} 中英混合 repeated text with alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega extra padding words to grow file size\n"
+            ));
+        }
+    }
+    // ASCII 段尾、中文字符首字节之前 `edit_pos` 是合法 UTF-8 边界 → 零宽插入不割裂多字节字符，
+    // 且每轮仍推进 content_gen、块结构不变。
+    let edit_pos = text.find("plain paragraph 0-0").unwrap() + "plain paragraph 0-0 ".len();
+    let text_bytes = text.len();
+    let (host, vcx) = cx.add_window_view(|window, cx| {
+        let ed = cx.new(|cx| WyEditor::new(window, cx).with_text(&text));
+        WyHost { ed }
+    });
+    let vcx: &mut VisualTestContext = vcx;
+    vcx.update(|_window, cx: &mut App| {
+        let ed = host.read(cx).ed.clone();
+        let blocks = ed.read(cx).doc().block_count();
+        // 预热首次缓存，并校验规模。
+        let first = ed.read(cx).toc_entries();
+        assert_eq!(first.len(), 10_000, "应合成恰好 10k 标题");
+        assert_eq!(first[0].1, 1);
+        assert_eq!(first[1].1, 2);
+        let mut cold_ms: Vec<f64> = Vec::new();
+        let mut warm_ms: Vec<f64> = Vec::new();
+        let mut last_counters = TocDiag::default();
+        const WARMUP: usize = 3;
+        const ROUNDS: usize = 21;
+        const WARM_CALLS: usize = 10;
+        for round in 0..(WARMUP + ROUNDS) {
+            // 非标题纯文段编辑：内容代前进（块结构不变）。
+            ed.update(cx, |e, ecx| {
+                e.set_caret(edit_pos);
+                e.replace_range(edit_pos..edit_pos, "x", ecx);
+            });
+            ed.read(cx).toc_diag_reset();
+            let t0 = std::time::Instant::now();
+            let cold = ed.read(cx).toc_entries();
+            let cold_elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(cold.len(), 10_000);
+            let d = ed.read(cx).toc_diag();
+            assert_eq!(d.calls, 1, "cold calls");
+            assert_eq!(d.cache_hits, 0, "cold hits");
+            assert_eq!(d.rebuilds, 1, "cold rebuilds");
+            assert_eq!(
+                d.blocks_scanned, blocks as u64,
+                "cold blocks_scanned == block_count"
+            );
+            assert_eq!(d.line_text_calls, 10_000, "cold line_text_calls");
+            assert_eq!(d.entry_count, 10_000, "cold entry_count");
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..WARM_CALLS {
+                let warm = ed.read(cx).toc_entries();
+                assert_eq!(warm.len(), 10_000);
+            }
+            let warm_elapsed = t1.elapsed().as_secs_f64() * 1000.0;
+            let d = ed.read(cx).toc_diag();
+            assert_eq!(d.calls, 1 + WARM_CALLS as u64);
+            assert_eq!(d.cache_hits, WARM_CALLS as u64);
+            assert_eq!(d.rebuilds, 1, "warm 不应重建");
+            assert_eq!(d.blocks_scanned, blocks as u64, "warm 不应扫块");
+            assert_eq!(d.line_text_calls, 10_000, "warm 不应再调 line_text");
+            assert_eq!(d.entry_count, 10_000);
+            last_counters = d;
+            if round >= WARMUP {
+                cold_ms.push(cold_elapsed);
+                warm_ms.push(warm_elapsed / WARM_CALLS as f64);
+            }
+        }
+        let median = |v: &mut Vec<f64>| -> f64 {
+            v.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v[v.len() / 2]
+        };
+        let cold_median = median(&mut cold_ms);
+        let warm_median = median(&mut warm_ms);
+        let cold_disp: Vec<String> = cold_ms.iter().map(|v| format!("{v:.3}")).collect();
+        let warm_disp: Vec<String> = warm_ms.iter().map(|v| format!("{v:.4}")).collect();
+        println!(
+            "TOC_PROBE case=md_entries_10k bytes={text_bytes} blocks={blocks} headings=10000 cold_ms=[{}] cold_median_ms={cold_median:.3} warm_clone_ms=[{}] warm_clone_median_ms={warm_median:.4} counters={last_counters:?}",
+            cold_disp.join(","),
+            warm_disp.join(",")
+        );
+    });
+}

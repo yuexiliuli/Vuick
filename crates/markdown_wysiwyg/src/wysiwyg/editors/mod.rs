@@ -310,6 +310,9 @@ pub struct WyEditor {
     /// A4：目录缓存 `(content_gen, 条目)`——内容变更才重扫 Doc 块（侧边栏目录每帧
     /// 渲染消费，`toc_entries` 按此 O(1) 命中，避免大文档每帧 O(块数) 扫描）。
     toc_cache: RefCell<Option<TocCacheEntry>>,
+    /// D2：`toc_entries` 诊断计数（`Cell<TocDiag>` 纯整数、无分配、可 `&self` 更新；
+    /// 自 `new` 或最近一次 `toc_diag_reset` 起累计，生产无消费）。
+    toc_diag: Cell<TocDiag>,
     /// 鼠标左键拖选进行中（on_mouse_move 延伸选区）。
     dragging: bool,
     /// 预览独有能力「搜索跳转高亮」（自 [`MarkdownPreview::highlight_search`] 搬入）：

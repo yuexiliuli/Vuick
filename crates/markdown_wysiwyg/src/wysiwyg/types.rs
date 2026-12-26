@@ -19,6 +19,24 @@ pub(crate) use markdown_wysiwyg_engine::model::{
 pub(crate) type BlockLayoutRef = Rc<std::cell::RefCell<element::BlockLayout>>;
 /// A4：标题目录条目 `(源码行, 标题级别, 标题文本)` 容器（WyEditor 目录 / 侧边栏共用）。
 pub type TocEntries = Vec<(usize, u8, SharedString)>;
+/// D2：`WyEditor::toc_entries` 诊断计数（全整数 `Cell` 累计，无分配；自 `new` 或
+/// 最近一次 [`crate::wysiwyg::WyEditor::toc_diag_reset`] 起累计，`install_open` 不自动清零）。
+/// 仅诊断/探针/测试消费，生产不写耗时字段。
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct TocDiag {
+    /// `toc_entries` 调用总次数。
+    pub calls: u64,
+    /// 缓存命中次数（`content_gen` 一致，返回 Vec clone）。
+    pub cache_hits: u64,
+    /// 缓存未命中后的全量重建次数。
+    pub rebuilds: u64,
+    /// 重建时扫描的 Doc 块总数累计。
+    pub blocks_scanned: u64,
+    /// 重建时为标题调用 `line_text` 的次数累计。
+    pub line_text_calls: u64,
+    /// 最近一次重建产出的标题条目数。
+    pub entry_count: u64,
+}
 /// A4：目录缓存条目（`content_gen` + 条目；侧边栏目录每帧渲染消费用）。
 pub(crate) type TocCacheEntry = (u64, TocEntries);
 /// A2：阅读面 Sticky Scroll 的**派生索引**（标题章节区间表 + end 段树 + 行元数据），

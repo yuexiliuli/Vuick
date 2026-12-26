@@ -20,6 +20,7 @@ use std::sync::Arc;
 use gpui::{RenderImage, SharedString};
 
 use crate::cache::{NotdefRetry, RenderEpoch, RowShapeCache};
+use crate::image_retry::ImageRetryState;
 use crate::mermaid_cache::MermaidCache;
 use crate::prewarm::Prewarm;
 use crate::theme::WyTheme;
@@ -576,6 +577,16 @@ pub struct WyRenderModel {
     /// `None`(外层) = 尚未尝试加载；`Some(None)` = 加载失败（一直显示 alt 兜底）；
     /// `Some(Some(..))` = 已加载。供 shape（假布局尺寸）与 paint（占位）共用。
     pub image_sizes: RefCell<HashMap<SharedString, Option<(f32, f32)>>>,
+    /// 图片加载失败恢复状态机（D1）：按稳定 `src` 共享 failed_at / attempts /
+    /// next_retry / retry_inflight。换源 / 基准目录变化 / 内存图表更新 / 图片缓存
+    /// clear 时整表清空（旧失败记录不落新文档）。
+    pub image_retries: RefCell<ImageRetryState>,
+    /// 图片重试时钟测试覆盖：生产恒 `None`（真实墙钟）；测试注入假时钟避免 sleep/flaky。
+    pub image_retry_clock: Cell<Option<std::time::Instant>>,
+    /// （仅测试 / 诊断计数器）图片缓存失效（`RetainAllImageCache::remove`）累计次数。
+    pub image_retry_invalidations: Cell<u64>,
+    /// （仅测试 / 诊断计数器）图片缓存 `load` 调用累计次数（退避 Wait 不递增）。
+    pub image_retry_loads: Cell<u64>,
     /// 图片加载完成代数：任何图片从「占位尺寸」变成「真实尺寸」，或拖拽改宽，
     /// 自增——纳入帧缓存键，新图/新宽到达后必须重建整帧（旧总高/几何失效）。
     /// **不进基础布局代**（`height_epoch`）：图片行高的变更由 `pending_image_srcs` 收录、
@@ -809,6 +820,10 @@ impl WyRenderModel {
             prewarm_shapes: Cell::new(0),
             coolings: Cell::new(0),
             image_sizes: RefCell::new(HashMap::new()),
+            image_retries: RefCell::new(ImageRetryState::new()),
+            image_retry_clock: Cell::new(None),
+            image_retry_invalidations: Cell::new(0),
+            image_retry_loads: Cell::new(0),
             images_gen: Cell::new(0),
             image_widths: RefCell::new(HashMap::new()),
             image_src_blocks: RefCell::new(None),

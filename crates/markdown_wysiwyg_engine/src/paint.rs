@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::Instant;
 
 use gpui::{App, Bounds, Corners, Edges, Hsla, Point, Pixels, RenderImage, SharedString, TextAlign, TextRun, Window, fill, point, px, size};
 
@@ -20,7 +21,10 @@ use crate::element::geom::{
     first_band_center_y, text_align_offset_for_band_local, text_row_shift, text_y_off,
     wrapped_visual_count, wrapped_visual_width_at,
 };
-use crate::frame::{set_image_size, set_math_natural_w, set_math_pin};
+use crate::frame::{
+    apply_loaded_image_size, set_image_size, set_math_natural_w, set_math_pin,
+};
+use crate::image_retry::ImageRetryAction;
 use crate::hit::{
     code_hscroll_clamped, code_hscroll_geom_inner, image_box_local, image_edit_button_local,
     image_resize_handle_window, inline_image_box_local, inline_image_edit_button_local,
@@ -297,29 +301,94 @@ fn inline_image_placeholder_bounds(
     Bounds::new(point(origin.x + b.left(), origin.y + b.top()), b.size)
 }
 
-/// 图片 `image_sizes` 状态 → 是否**跳过**重新加载（直接画占位、不碰 cache）。
-///
-/// P1-9 修复前：`Some(None)`（一次加载已失败）被短路 → 失败「一次性、永不复测」。
-/// 修复后：**任何状态都不跳过**——失败标记只用于布局占位高（`image_row_height` 走
-/// 占位分支），paint 每帧都会重新走 `AnyImageCache::load`（成功图命中缓存重画、
-/// 失败图重试）。
-///
-/// **现状修正（2026-11-16 评审 K173 口径）**：「每帧重试」当下**不可达**——`load`
-/// 的失败结果被 gpui `CachedLoad`（vendor asset_cache.rs「只完成一次」的状态机）
-/// **永久缓存**，且 wysiwyg 侧无 `cache.remove`/`clear` 失效路径 → 失败后每帧 `load`
-/// 均同步返回缓存 Err、从不真正重取。本函数保留为将来「节流/重试」的策略集中点
-/// （要节流时在此返回 true 并画占位；失效路径打开后此处即成恢复探测开关）。
-fn image_should_skip_reload(_state: Option<Option<(f32, f32)>>) -> bool {
-    false
+/// 一次经 gpui 图片缓存加载的观察结果（供 paint 区分错误/仍在加载或退避）。
+enum ImageLoadOutcome {
+    /// 已就绪 `RenderImage`。
+    Loaded(Arc<RenderImage>),
+    /// `load` 返回 `Err`（失败记录已写入状态机；调用方可落失败占位尺寸）。
+    Failed,
+    /// 仍在加载 / 退避中 / 次数耗尽（不碰缓存、不画成功图）。
+    Unavailable,
+}
+
+/// 图片重试时钟：生产真实墙钟；测试可注入假时钟（`rd.image_retry_clock`）。
+fn image_retry_now(rd: &RefCell<WyRenderModel>) -> Instant {
+    rd.borrow()
+        .image_retry_clock
+        .get()
+        .unwrap_or_else(Instant::now)
+}
+
+/// 经 `AnyImageCache` 加载 `src`，并受 [`ImageRetryState`] 的 TTL/退避/次数上限约束：
+/// - 失败记录退避未到 / 次数耗尽 → `Wait`：不碰缓存、不发起加载，直接占位（无每帧风暴）；
+/// - 到期且未达上限 → `Retry`：**先登记 inflight/attempts++，再 `remove` 一次**（同 src
+///   多行共享记录，同帧后续行看到 `retry_inflight` 走 `Poll`，不重复失效缓存），随后 `load`
+///   启动新加载；
+/// - 在途 → `Poll`：只调 `load` 观察结果（缓存已有任务，不会新建任务/再次失效）；
+/// - 无失败记录 → `Load`：正常加载 / 命中缓存。
+/// 成功清失败记录；失败写回 `on_failure`（首次失败建记录，重试失败清 inflight 并退避）。
+/// `load_requests`/`invalidations` 计数器便于判别式测试断言派发有界。
+fn load_cached_image(
+    rd: &RefCell<WyRenderModel>,
+    host: &dyn WyRenderHost,
+    src: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> ImageLoadOutcome {
+    let now = image_retry_now(rd);
+    let action = {
+        let rdg = rd.borrow();
+        rdg.image_retries.borrow().action(src, now)
+    };
+    if action == ImageRetryAction::Wait {
+        return ImageLoadOutcome::Unavailable;
+    }
+    let resource = host.image_load_resource(src);
+    let cache = host.image_cache();
+    if action == ImageRetryAction::Retry {
+        // 先置状态（attempts+1 / inflight）再失效缓存，防同帧后续行重复 remove。
+        {
+            let rdg = rd.borrow();
+            rdg.image_retry_invalidations
+                .set(rdg.image_retry_invalidations.get().wrapping_add(1));
+            rdg.image_retries
+                .borrow_mut()
+                .on_retry_dispatched(src, now);
+        }
+        cache.update(cx, |c, cx| c.remove(&resource, window, cx));
+    }
+    {
+        let rdg = rd.borrow();
+        rdg.image_retry_loads
+            .set(rdg.image_retry_loads.get().wrapping_add(1));
+    }
+    let anycache: gpui::AnyImageCache = cache.into();
+    match anycache.load(&resource, window, cx) {
+        Some(Ok(data)) => {
+            {
+                let rdg = rd.borrow();
+                rdg.image_retries.borrow_mut().on_success(src);
+            }
+            ImageLoadOutcome::Loaded(data)
+        }
+        Some(Err(_)) => {
+            {
+                let rdg = rd.borrow();
+                rdg.image_retries.borrow_mut().on_failure(src, now);
+            }
+            ImageLoadOutcome::Failed
+        }
+        None => ImageLoadOutcome::Unavailable,
+    }
 }
 
 /// 画图片行：经 `AnyImageCache` 异步加载已就绪的 `RenderImage` 后画出；
-/// 加载中/失败画占位框。加载成功即把真实宽高比尺寸写回 `rd`（`images_gen` 自增 →
-/// 下帧重建帧以真实行高布局）。
+/// 加载中/失败/退避画占位框。加载成功即把真实宽高比尺寸写回 `rd`（`images_gen` 自增 →
+/// 下帧重建帧以真实行高布局）；失败占位 `Some(None)` 恢复成功同样写回（D1 尺寸自愈）。
 ///
-/// 失败路径现状（K173 口径）：`CachedLoad` 永久缓存 Err（见 [`image_should_skip_reload`]
-/// 文档），失败后每帧 `load` 同步返回缓存 Err，直接画占位、不真正重取；成功图每帧
-/// `load` 命中缓存重画，开销可忽略。
+/// 失败恢复（D1）：失败结果被 gpui `CachedLoad` 永久缓存，经 [`crate::image_retry::ImageRetryState`] 的
+/// TTL/退避/次数上限约束，到期才 `RetainAllImageCache::remove` 一次并重试，恢复成功
+/// 清记录 + 写回真实尺寸；退避中/次数耗尽不碰缓存、不每帧重试。
 #[allow(clippy::too_many_arguments)]
 pub fn paint_image_row(
     rd: &RefCell<WyRenderModel>,
@@ -336,55 +405,52 @@ pub fn paint_image_row(
     let x0 = f32::from(origin.x) + f32::from(f.padding) + ((content_w - img.w) / 2.).max(0.);
     let top0 = f32::from(origin.y) + f32::from(row.top);
     let bounds = Bounds::new(point(px(x0), px(top0)), size(px(img.w), px(img.h)));
-    let state = rd.borrow().image_sizes.borrow().get(img.src.as_ref()).copied();
-    if image_should_skip_reload(state) {
-        paint_image_fallback(theme, bounds, window);
-    } else {
-        let loaded: Option<std::sync::Arc<gpui::RenderImage>> = {
-            let mem = host.memory_image(img.src.as_ref());
-            match &mem {
-                Some(image) => image.clone().get_render_image(window, cx),
-                None => {
-                    let resource = host.image_load_resource(img.src.as_ref());
-                    let cache = host.image_cache();
-                    let anycache: gpui::AnyImageCache = cache.clone().into();
-                    match anycache.load(&resource, window, cx) {
-                        Some(Ok(data)) => Some(data),
-                        Some(Err(_)) => {
-                            set_image_size(rd, host.doc(), img.src.clone(), None);
-                            None
-                        }
-                        None => None,
-                    }
+    let state = {
+        let rdg = rd.borrow();
+        rdg.image_sizes.borrow().get(img.src.as_ref()).copied()
+    };
+    let loaded: Option<std::sync::Arc<gpui::RenderImage>> = {
+        let mem = host.memory_image(img.src.as_ref());
+        match &mem {
+            Some(image) => image.clone().get_render_image(window, cx),
+            None => match load_cached_image(rd, host, img.src.as_ref(), window, cx) {
+                ImageLoadOutcome::Loaded(data) => Some(data),
+                ImageLoadOutcome::Failed => {
+                    set_image_size(rd, host.doc(), img.src.clone(), None);
+                    None
                 }
-            }
-        };
-        match loaded {
-            Some(data) => {
-                let img_size = data.size(0);
-                let iw = img_size.width.0 as f32;
-                let ih = img_size.height.0 as f32;
-                if iw > 0. && ih > 0. {
-                    let w = img.w.max(1.);
-                    let h = (w * ih / iw).max(1.);
-                    // 仅在「从未写大小」时回写（`Some(None)` 失败标记/`Some(Some(..))`
-                    // 已知尺寸均跳过，防每帧重复写 `images_gen` 自增）。
-                    // ⚠️ 潜伏隐患留档：当且仅当未来失效路径打开、先前失败（`Some(None)`）
-                    // 的图恢复加载成功时，此处 `state.is_none()` 为 false → 不回写真实
-                    // 尺寸 → 行高滞留占位高/旧失败高（`gently` 下无自愈）。当前失败被
-                    // `CachedLoad` 永久缓存、不会恢复成功（见 [`image_should_skip_reload`]
-                    // 文档），故不实现恢复逻辑（K174 口径：实现前须先开失效路径 + 红测）。
-                    if state.is_none() {
-                        set_image_size(rd, host.doc(), img.src.clone(), Some((w, h)));
-                    }
-                    let b = Bounds::new(point(px(x0), px(top0)), size(px(w), px(h)));
-                    let _ = window.paint_image(b, b, gpui::Corners::all(px(4.)), data, 0, false);
-                } else {
-                    paint_image_fallback(theme, bounds, window);
-                }
-            }
-            None => paint_image_fallback(theme, bounds, window),
+                ImageLoadOutcome::Unavailable => None,
+            },
         }
+    };
+    match loaded {
+        Some(data) => {
+            // 成功即清失败记录（内存图路径也覆盖）。
+            {
+                let rdg = rd.borrow();
+                rdg.image_retries.borrow_mut().on_success(img.src.as_ref());
+            }
+            let img_size = data.size(0);
+            let iw = img_size.width.0 as f32;
+            let ih = img_size.height.0 as f32;
+            if iw > 0. && ih > 0. {
+                // 失败占位 `Some(None)` 恢复成功必须写回（D1）；已知成功尺寸保持去重。
+                let (w, h) = apply_loaded_image_size(
+                    rd,
+                    host.doc(),
+                    img.src.clone(),
+                    state,
+                    iw,
+                    ih,
+                    img.w,
+                );
+                let b = Bounds::new(point(px(x0), px(top0)), size(px(w), px(h)));
+                let _ = window.paint_image(b, b, gpui::Corners::all(px(4.)), data, 0, false);
+            } else {
+                paint_image_fallback(theme, bounds, window);
+            }
+        }
+        None => paint_image_fallback(theme, bounds, window),
     }
     let hovered_or_selected = host.hover_image() == Some(row.src_line)
         || host.selected_image() == Some(row.src_line);
@@ -1018,7 +1084,7 @@ pub fn paint_inline_maths(
 
 /// 行内 `![alt](src)`：在 alt 文本（显示区）上方画等比缩小的缩略图（B1）。
 pub fn paint_inline_images(
-    _rd: &RefCell<WyRenderModel>,
+    rd: &RefCell<WyRenderModel>,
     host: &dyn WyRenderHost,
     origin: Point<Pixels>,
     theme: &WyTheme,
@@ -1041,12 +1107,10 @@ pub fn paint_inline_images(
             let mem = host.memory_image(ii.src.as_ref());
             match &mem {
                 Some(image) => image.clone().get_render_image(window, cx),
-                None => {
-                    let resource = host.image_load_resource(ii.src.as_ref());
-                    let cache = host.image_cache();
-                    let anycache: gpui::AnyImageCache = cache.into();
-                    anycache.load(&resource, window, cx).and_then(|r| r.ok())
-                }
+                None => match load_cached_image(rd, host, ii.src.as_ref(), window, cx) {
+                    ImageLoadOutcome::Loaded(data) => Some(data),
+                    ImageLoadOutcome::Failed | ImageLoadOutcome::Unavailable => None,
+                },
             }
         };
         if let Some(data) = loaded {
@@ -1706,24 +1770,30 @@ pub fn paint_search_highlight(
 mod tests {
     use super::*;
 
-    /// P1-9 状态机红测：`image_should_skip_reload` 对**任何**状态（含失败标记 `Some(None)`）
-    /// 都必须返回 false——失败不再被 paint 短路跳过（每帧仍会走 `load`、画占位可重试）。
-    /// 修复前短路判断是 `matches!(state, Some(None))`（失败恒跳过、永不复测）。
-    /// 注：因 `CachedLoad` 永久缓存失败结果（见 `image_should_skip_reload` 文档），当前
-    /// 每帧 `load` 实际同步返回缓存 Err 不真正重取；本红测只锁「paint 不短路跳过」这层。
+    /// D1 策略：失败记录退避中 / 次数耗尽 → Wait（不碰缓存、不发起加载）；无记录 →
+    /// Load；到期且未超上限 → Retry；在途 → Poll。旧 P1-9「失败状态每帧恒不跳过」
+    /// 由 TTL/退避/次数上限状态机取代（防每帧同步 load 缓存 Err / 重试风暴）。
     #[test]
-    fn image_failed_state_never_skips_reload() {
-        let cases: [Option<Option<(f32, f32)>>; 3] = [
-            None,                     // 未知（未试 / 失败未写标记）
-            Some(None),               // 失败标记（P1-9 关键：不得被短路）
-            Some(Some((200., 150.))), // 已成功
-        ];
-        for s in cases {
-            assert!(
-                !image_should_skip_reload(s),
-                "状态 {s:?} 不应跳过重新加载（失败可重试）"
-            );
-        }
+    fn retry_action_waits_before_ttl_and_polls_while_inflight() {
+        use std::time::Duration;
+        let mut st = crate::image_retry::ImageRetryState::new();
+        let t0 = Instant::now();
+        assert_eq!(st.action("x.png", t0), ImageRetryAction::Load);
+        st.on_failure("x.png", t0);
+        assert_eq!(st.action("x.png", t0), ImageRetryAction::Wait);
+        assert_eq!(
+            st.action("x.png", t0 + Duration::from_millis(499)),
+            ImageRetryAction::Wait
+        );
+        assert_eq!(
+            st.action("x.png", t0 + Duration::from_millis(500)),
+            ImageRetryAction::Retry
+        );
+        st.on_retry_dispatched("x.png", t0 + Duration::from_millis(500));
+        assert_eq!(
+            st.action("x.png", t0 + Duration::from_secs(60)),
+            ImageRetryAction::Poll
+        );
     }
 
     /// P1-9 行内图占位几何：占位框 = 行内图显示盒 `b` 平移到窗口坐标、尺寸不变

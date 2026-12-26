@@ -2760,3 +2760,262 @@ fn resolve_image_src_keeps_normal_relative_inside_base(cx: &mut TestAppContext) 
     );
 }
 
+
+/// D1 集成判别式（真实 gpui 图片加载 + 可控假时钟，无 sleep/真实墙钟）：
+/// 缺失文件加载失败 → 失败记录 attempts=0 / 退避 500ms；退避内多帧不重新 load、不
+/// remove 缓存；到期失效缓存一次重试；重试仍失败 → 1000ms 退避；到期前写入真实 PNG →
+/// 再次到期失效缓存并加载成功 → 失败记录清除、`Some(None)` 失败占位恢复写回真实尺寸
+/// 并递增 `images_gen`（旧 `state.is_none()` bug 判别：修复前不回写、行高滞留占位高）。
+#[gpui::test]
+fn image_failure_retry_ttl_backoff_recovery_writes_size(cx: &mut TestAppContext) {
+    use crate::markdown::ir::IrKind;
+    use std::time::{Duration, Instant};
+    cx.update(crate::test_support::bind_local_keymaps);
+    let dir = std::env::temp_dir().join(format!("wy_img_retry_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let late = dir.join("late.png");
+    let _ = std::fs::remove_file(&late);
+    let src = late.to_string_lossy().replace('\\', "/");
+    let text = format!("![late]({src})\n");
+    let asset = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../ui/assets/app-icon-228x228.png");
+    assert!(asset.exists(), "缺少测试用 PNG 资源: {asset:?}");
+    let t0 = Instant::now();
+    let (host, vcx) = cx.add_window_view(|window, cx| {
+        let ed = cx.new(|cx| WyEditor::new(window, cx).with_text(&text));
+        ed.update(cx, |e, _| {
+            e.rd.borrow().image_retry_clock.set(Some(t0));
+        });
+        WyHost { ed }
+    });
+    let ed = host.read_with(vcx, |h, _| h.ed.clone());
+    let pump = |vcx: &mut VisualTestContext| {
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+        });
+    };
+
+    // ① 首次加载失败：落失败占位尺寸 + 记录 attempts=0 / next_retry=t0+500ms。
+    pump(vcx);
+    let (state, retry, inv, loads_after_fail) = vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let rd = e.rd.borrow();
+        let state = rd.image_sizes.borrow().get(src.as_str()).copied();
+        let retry = rd.image_retries.borrow().get(&src).cloned();
+        (
+            state,
+            retry,
+            rd.image_retry_invalidations.get(),
+            rd.image_retry_loads.get(),
+        )
+    });
+    assert_eq!(state, Some(None), "首次失败应落 Some(None) 占位尺寸");
+    let r = retry.expect("首次失败应建失败记录");
+    assert_eq!(r.attempts, 0, "初始失败尚未重试");
+    assert_eq!(r.failed_at, t0);
+    assert_eq!(r.next_retry, t0 + Duration::from_millis(500));
+    assert!(!r.retry_inflight, "初始失败不在重试在途态");
+    assert_eq!(inv, 0, "首次失败不得失效缓存");
+    assert!(loads_after_fail >= 1, "首帧应发起过加载");
+
+    // ② 退避未到（同刻 + 499ms）：多帧均 Wait，不碰缓存 / 不新增 load 调用。
+    pump(vcx);
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.rd
+                .borrow()
+                .image_retry_clock
+                .set(Some(t0 + Duration::from_millis(499)));
+        });
+    });
+    pump(vcx);
+    let (inv_wait, loads_wait) = vcx.update(|_, cx| {
+        let rd = ed.read(cx).rd.borrow();
+        (
+            rd.image_retry_invalidations.get(),
+            rd.image_retry_loads.get(),
+        )
+    });
+    assert_eq!(inv_wait, 0, "TTL 前不得失效缓存");
+    assert_eq!(
+        loads_wait, loads_after_fail,
+        "TTL 前不得每帧重试/重复 load（旧实现每帧 load 缓存 Err）"
+    );
+
+    // ③ 到期（t0+500ms）：失效缓存一次重试；仍失败 → attempts=1，下次退避 1000ms
+    //    （next_retry = t0+500+1000 = t0+1500）。
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.rd
+                .borrow()
+                .image_retry_clock
+                .set(Some(t0 + Duration::from_millis(500)));
+        });
+    });
+    pump(vcx);
+    let (r1, inv1, loads1) = vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let rd = e.rd.borrow();
+        let r1 = rd.image_retries.borrow().get(&src).cloned();
+        (r1, rd.image_retry_invalidations.get(), rd.image_retry_loads.get())
+    });
+    let r1 = r1.expect("重试失败后记录仍在");
+    assert_eq!(r1.attempts, 1, "到期重试派发一次");
+    assert_eq!(inv1, 1, "到期只失效缓存一次");
+    assert!(!r1.retry_inflight, "重试结果已观察（失败/在途清除）");
+    assert_eq!(r1.failed_at, t0 + Duration::from_millis(500));
+    assert_eq!(
+        r1.next_retry,
+        t0 + Duration::from_millis(1500),
+        "第 1 次重试失败后应退避 1000ms"
+    );
+    assert!(loads1 > loads_after_fail, "到期重试应重新发起 load");
+    // 同一时刻再画多帧：处于 1000ms 退避窗口 → 不再 load / remove。
+    pump(vcx);
+    let (inv1b, loads1b) = vcx.update(|_, cx| {
+        let rd = ed.read(cx).rd.borrow();
+        (
+            rd.image_retry_invalidations.get(),
+            rd.image_retry_loads.get(),
+        )
+    });
+    assert_eq!(inv1b, 1, "退避窗口内不得再次失效缓存");
+    assert_eq!(loads1b, loads1, "退避窗口内不得再次 load");
+
+    // ④ 下次到期（t0+1500ms）前写入真实 PNG（资源恢复）→ 到期重试成功：
+    //    失败记录清除、失败占位 Some(None) 恢复写回真实尺寸、images_gen 递增。
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.rd
+                .borrow()
+                .image_retry_clock
+                .set(Some(t0 + Duration::from_millis(1499)));
+        });
+    });
+    pump(vcx);
+    let (inv_pre, loads_pre) = vcx.update(|_, cx| {
+        let rd = ed.read(cx).rd.borrow();
+        (
+            rd.image_retry_invalidations.get(),
+            rd.image_retry_loads.get(),
+        )
+    });
+    assert_eq!(inv_pre, 1, "第 2 次退避未到不得失效");
+    assert_eq!(loads_pre, loads1, "第 2 次退避未到不得 load");
+    std::fs::copy(&asset, &late).expect("写入恢复后的真实 PNG");
+    let gen_before = vcx.update(|_, cx| ed.read(cx).rd.borrow().images_gen.get());
+    vcx.update(|_, cx| {
+        ed.update(cx, |e, _| {
+            e.rd
+                .borrow()
+                .image_retry_clock
+                .set(Some(t0 + Duration::from_millis(1500)));
+        });
+    });
+    pump(vcx);
+    let (retry_after, state_after, inv2, gen_after) = vcx.update(|_, cx| {
+        let e = ed.read(cx);
+        let rd = e.rd.borrow();
+        let retry = rd.image_retries.borrow().get(&src).cloned();
+        let state = rd.image_sizes.borrow().get(src.as_str()).copied();
+        (
+            retry,
+            state,
+            rd.image_retry_invalidations.get(),
+            rd.images_gen.get(),
+        )
+    });
+    assert!(retry_after.is_none(), "恢复成功后应清除失败记录");
+    assert_eq!(inv2, 2, "第 2 次到期再失效缓存一次（共 2 次）");
+    let Some(Some((out_w, out_h))) = state_after else {
+        panic!("恢复成功应写回真实尺寸，实际占位状态 {state_after:?}");
+    };
+    assert!(
+        (out_w - out_h).abs() < 0.5,
+        "228×228 1:1 图写回宽高应相等，实际 ({out_w},{out_h})"
+    );
+    assert!(
+        gen_after > gen_before,
+        "失败占位恢复写回必须递增 images_gen（旧 state.is_none() bug：写回被跳过）"
+    );
+
+    // ⑤ 真实重建帧：行高从占位高更新为真实 1:1 比例高（固定宽 900 → 可用 876 →
+    //    自然宽钳到 IMAGE_MAX_W=600 → 高 600）。
+    let (img_w, img_h) = vcx.update(|window, cx| {
+        let f = build_frame(ed.read(cx), window, px(900.), (0., 999_999.));
+        let img = f
+            .rows
+            .iter()
+            .find(|r| r.kind == IrKind::Image)
+            .expect("重建帧应含图片行");
+        let im = img.image.as_ref().expect("图片行应有 ShapedImage");
+        (im.w, im.h)
+    });
+    assert!(
+        (img_w - config::markdown::IMAGE_MAX_W).abs() < 0.5,
+        "固定宽 900 下自然宽应钳到 IMAGE_MAX_W={}，实际 {img_w}",
+        config::markdown::IMAGE_MAX_W
+    );
+    assert!(
+        (img_h - img_w).abs() < 0.5,
+        "1:1 恢复图行高应≈宽：w={img_w} h={img_h}"
+    );
+    assert!(
+        img_h > config::markdown::IMAGE_ROW_DEFAULT_H,
+        "恢复后行高应大于占位高 {}，实际 {img_h}",
+        config::markdown::IMAGE_ROW_DEFAULT_H
+    );
+
+    let _ = std::fs::remove_file(&late);
+    let _ = std::fs::remove_dir(&dir);
+}
+
+/// D1 换源/缓存 clear 清理：`install_open` 换源与 `flush_image_cache_drop`（缓存
+/// clear 消费）都清空失败记录，旧文档失败/退避状态不落新文档。
+#[gpui::test]
+fn install_open_and_cache_clear_drop_image_retry_records(cx: &mut TestAppContext) {
+    use std::time::Instant;
+    cx.update(crate::test_support::bind_local_keymaps);
+    let (host, vcx) = cx.add_window_view(|window, cx| {
+        let ed = cx.new(|cx| WyEditor::new(window, cx).with_text("![old](old.png)\n"));
+        WyHost { ed }
+    });
+    let ed = host.read_with(vcx, |h, _| h.ed.clone());
+    let t0 = Instant::now();
+    ed.update(vcx, |e, _| {
+        e.rd.borrow()
+            .image_retries
+            .borrow_mut()
+            .on_failure("old.png", t0);
+    });
+    assert!(
+        vcx.update(|_, cx| ed.read(cx).rd.borrow().image_retries.borrow().get("old.png").is_some()),
+        "前置：应有失败记录"
+    );
+    // 换源：install_open 清空失败记录（旧文档失败不落新文档）。
+    let r = WyEditor::open_from_str(gpui::SharedString::from("![new](new.png)\n"));
+    ed.update(vcx, |e, _| e.install_open(r));
+    assert!(
+        vcx.update(|_, cx| ed.read(cx).rd.borrow().image_retries.borrow().get("old.png").is_none()),
+        "install_open 换源应清空旧失败记录"
+    );
+    // 缓存 clear（flush_image_cache_drop 消费脏标记）同步清失败记录。
+    ed.update(vcx, |e, _| {
+        e.rd.borrow()
+            .image_retries
+            .borrow_mut()
+            .on_failure("stale.png", t0);
+        e.image_cache_dirty.set(true);
+    });
+    vcx.update(|window, cx| {
+        ed.update(cx, |e, cx| e.flush_image_cache_drop(window, cx));
+    });
+    assert!(
+        vcx.update(|_, cx| ed.read(cx).rd.borrow().image_retries.borrow().get("stale.png").is_none()),
+        "缓存 clear 后应清空失败记录（旧失败不残留）"
+    );
+}

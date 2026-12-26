@@ -73,6 +73,7 @@ impl WyEditor {
             sel_anchor: None,
             dragging: false,
             toc_cache: RefCell::new(None),
+            toc_diag: Cell::new(TocDiag::default()),
             highlight_search: None,
             highlight_seq: 0,
             block_regions: Vec::new(),
@@ -259,6 +260,7 @@ impl WyEditor {
     ) {
         self.memory_images = images;
         self.rd.borrow_mut().image_sizes.borrow_mut().clear();
+        self.rd.borrow().image_retries.borrow_mut().clear();
         self.rd.borrow().invalidate_images();
         // 内存图尺寸全量作废 → 基础布局里图片块高全部失效：强制整篇重建。
         *self.rd.borrow_mut().block_layout.borrow_mut() = None;
@@ -277,26 +279,47 @@ impl WyEditor {
     /// A4：目录条目 `(源码行, 标题级别, 标题文本)`——与 `MarkdownPreview::toc_entries`
     /// 同构，首字段语义 = **源码行**（统一组件宿主用 `scroll_to_line` 跳转）。遍历 Doc
     /// 块（O(块数)，按 `content_gen` 缓存，仅内容变更重扫；侧边栏目录渲染低频消费）。
+    /// D2：命中/未命中同步更新 [`TocDiag`] 整数计数（纯 `Cell`，无分配/无耗时字段）。
     pub fn toc_entries(&self) -> TocEntries {
+        let mut diag = self.toc_diag.get();
+        diag.calls += 1;
         if let Some((g, t)) = &*self.toc_cache.borrow()
             && *g == self.rd.borrow().content_gen.get()
         {
+            diag.cache_hits += 1;
+            self.toc_diag.set(diag);
             return t.clone();
         }
+        diag.rebuilds += 1;
         let n = self.doc.block_count();
+        diag.blocks_scanned += n as u64;
         let mut out = Vec::with_capacity(n.min(1024));
         for i in 0..n {
             let Some(m) = self.doc.block_meta(i) else {
                 continue;
             };
             if let crate::markdown::parse::RowKind::Heading(level) = m.kind {
+                diag.line_text_calls += 1;
                 let t = self.line_text(m.src_line as usize);
                 let clean = t.trim().trim_start_matches('#').trim_start();
                 out.push((m.src_line as usize, level, SharedString::from(clean)));
             }
         }
+        diag.entry_count = out.len() as u64;
+        self.toc_diag.set(diag);
         *self.toc_cache.borrow_mut() = Some((self.rd.borrow().content_gen.get(), out.clone()));
         out
+    }
+    /// D2：读取 `toc_entries` 诊断计数快照（累计自 `new` / 最近一次 `toc_diag_reset`；
+    /// `install_open` 不自动清零）。`#[doc(hidden)]`：跨 crate 测试/探针可读，非稳定 API。
+    #[doc(hidden)]
+    pub fn toc_diag(&self) -> TocDiag {
+        self.toc_diag.get()
+    }
+    /// D2：清零 `toc_entries` 诊断计数（探针在编辑后 `reset` 再分别测冷/暖）。
+    #[doc(hidden)]
+    pub fn toc_diag_reset(&self) {
+        self.toc_diag.set(TocDiag::default());
     }
     /// 设置初始内容。
     pub fn with_text(mut self, text: &str) -> Self {
@@ -545,6 +568,9 @@ impl WyEditor {
         // 图片行高收录随内容/拼图失效一并清空（重建路径 pass1 已按当前图片状态重估，
         // 残留 src 反打旧文幂等但无谓；见 `patch_pending_image_heights`）。
         self.rd.borrow_mut().pending_image_srcs.borrow_mut().clear();
+        // 换源：图片失败恢复记录整表清空（D1：旧文档的失败/退避/次数不落新文档；
+        // 下帧 `flush_image_cache_drop` 清旧缓存后新文档按自身 src 重新开始）。
+        self.rd.borrow().image_retries.borrow_mut().clear();
         // 换源：搜索高亮行号/内容作废（同预览换源清高亮）。
         self.clear_highlight();
         // 换源：注记悬浮/加亮作废（行号随源失效；引文索引缓存键 = content_gen，自动失效）。
@@ -643,8 +669,9 @@ impl WyEditor {
     pub fn set_base_dir(&mut self, dir: Option<std::path::PathBuf>) {
         self.base_dir = dir;
         // 基准目录变化 → 重新解析图片尺寸（此前按旧基准解析的作废；真实尺寸由图片行
-        // 首次进带惰性重读，见 `lazy_ensure_image_size`）。
+        // 首次进带惰性重读，见 `lazy_ensure_image_size`）。失败记录同步清空（旧解析源）。
         self.rd.borrow_mut().image_sizes.borrow_mut().clear();
+        self.rd.borrow().image_retries.borrow_mut().clear();
         self.rd.borrow().invalidate_images();
         *self.rd.borrow_mut().frame.borrow_mut() = None;
         self.rd.borrow().invalidate_shaping_caches();
@@ -1429,6 +1456,168 @@ mod tests {
                 NEW,
                 "RED: 旧 async 完成覆盖新文（旧回调把内容装回旧文档）"
             );
+        });
+    }
+
+    /// D2：`toc_diag` 暖命中计数（reset 后连续 `toc_entries` 只增 calls/cache_hits，
+    /// 不重建/不扫块/不调 `line_text`）。
+    #[gpui::test]
+    fn toc_diag_hits_without_rebuild_after_reset(cx: &mut gpui::TestAppContext) {
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let ed = cx.new(|cx| WyEditor::new(window, cx));
+            ReproHost { ed }
+        });
+        let vcx: &mut gpui::VisualTestContext = vcx;
+        vcx.update(|_window, cx: &mut gpui::App| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |w, _| w.set_source_text("# 标题一\n正文\n## 标题二\n正文二"));
+            let blocks = ed.read(cx).doc.block_count() as u64;
+            let first = ed.read(cx).toc_entries();
+            assert_eq!(first.len(), 2, "两标题");
+            let before = ed.read(cx).toc_diag();
+            assert_eq!(before.calls, 1);
+            assert_eq!(before.cache_hits, 0);
+            assert_eq!(before.rebuilds, 1);
+            assert_eq!(before.blocks_scanned, blocks);
+            assert_eq!(before.line_text_calls, 2);
+            assert_eq!(before.entry_count, 2);
+
+            ed.update(cx, |w, _| w.toc_diag_reset());
+            assert_eq!(ed.read(cx).toc_diag(), TocDiag::default());
+            let second = ed.read(cx).toc_entries();
+            assert_eq!(second.len(), 2, "命中返回同条目");
+            let after = ed.read(cx).toc_diag();
+            assert_eq!(after.calls, 1);
+            assert_eq!(after.cache_hits, 1);
+            assert_eq!(after.rebuilds, 0);
+            assert_eq!(after.blocks_scanned, 0);
+            assert_eq!(after.line_text_calls, 0);
+            assert_eq!(after.entry_count, 0, "命中不写 entry_count");
+        });
+    }
+
+    /// D2：非标题编辑推进 `content_gen` → 下次 `toc_entries` 必须重建（不误报命中）。
+    #[gpui::test]
+    fn toc_diag_non_heading_edit_rebuilds(cx: &mut gpui::TestAppContext) {
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let ed = cx.new(|cx| WyEditor::new(window, cx));
+            ReproHost { ed }
+        });
+        let vcx: &mut gpui::VisualTestContext = vcx;
+        vcx.update(|_window, cx: &mut gpui::App| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |w, _| w.set_source_text("# 标题一\n正文\n## 标题二\n正文二"));
+            let first = ed.read(cx).toc_entries();
+            assert_eq!(first.len(), 2);
+            ed.update(cx, |w, _| w.toc_diag_reset());
+
+            // 仅编辑末尾普通段落（非标题）：`replace_range` 推进 content_gen。
+            let mut blocks = 0;
+            ed.update(cx, |w, cx| {
+                let len = w.len();
+                w.replace_range(len..len, "\n追加段落", cx);
+                blocks = w.doc.block_count() as u64;
+            });
+            let second = ed.read(cx).toc_entries();
+            assert_eq!(second.len(), 2, "标题数不变");
+            let d = ed.read(cx).toc_diag();
+            assert_eq!(d.calls, 1);
+            assert_eq!(d.cache_hits, 0, "非标题编辑也必须判缓存失效");
+            assert_eq!(d.rebuilds, 1);
+            assert_eq!(d.blocks_scanned, blocks);
+            assert_eq!(d.line_text_calls, 2);
+            assert_eq!(d.entry_count, 2);
+        });
+    }
+
+    /// D2：边界——空文档 / 无标题文档计数自洽（重建但不产条目、不调 `line_text`）。
+    #[gpui::test]
+    fn toc_diag_boundaries_empty_and_no_heading(cx: &mut gpui::TestAppContext) {
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let ed = cx.new(|cx| WyEditor::new(window, cx));
+            ReproHost { ed }
+        });
+        let vcx: &mut gpui::VisualTestContext = vcx;
+        vcx.update(|_window, cx: &mut gpui::App| {
+            let ed = host.read(cx).ed.clone();
+
+            ed.update(cx, |w, _| w.set_source_text(""));
+            let empty_blocks = ed.read(cx).doc.block_count() as u64;
+            assert!(ed.read(cx).toc_entries().is_empty());
+            let empty = ed.read(cx).toc_diag();
+            assert_eq!(empty.calls, 1);
+            assert_eq!(empty.rebuilds, 1);
+            assert_eq!(empty.blocks_scanned, empty_blocks);
+            assert_eq!(empty.line_text_calls, 0);
+            assert_eq!(empty.entry_count, 0);
+
+            ed.update(cx, |w, _| {
+                w.set_source_text("纯文本第一段\n纯文本第二段\n无标题");
+                w.toc_diag_reset();
+            });
+            assert!(ed.read(cx).toc_entries().is_empty());
+            let plain = ed.read(cx).toc_diag();
+            assert_eq!(plain.calls, 1);
+            assert_eq!(plain.cache_hits, 0);
+            assert_eq!(plain.rebuilds, 1);
+            assert_eq!(plain.blocks_scanned, 3);
+            assert_eq!(plain.line_text_calls, 0);
+            assert_eq!(plain.entry_count, 0);
+        });
+    }
+
+    /// D2：标题文本编辑/新增标题后必须判失效重扫——`entry_count`/`line_text_calls`/
+    /// `rebuilds` 与条目文本同步更新（撤计数或不重扫会红）。
+    #[gpui::test]
+    fn toc_diag_heading_text_edit_and_new_heading_rebuilds(cx: &mut gpui::TestAppContext) {
+        let (host, vcx) = cx.add_window_view(|window, cx| {
+            let ed = cx.new(|cx| WyEditor::new(window, cx));
+            ReproHost { ed }
+        });
+        let vcx: &mut gpui::VisualTestContext = vcx;
+        vcx.update(|_window, cx: &mut gpui::App| {
+            let ed = host.read(cx).ed.clone();
+            ed.update(cx, |w, _| w.set_source_text("# 标题一\n正文"));
+            let first = ed.read(cx).toc_entries();
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].2.as_ref(), "标题一");
+
+            // 旧标题改文字（等字节替换）→ 缓存失效重建，文本与计数同步变化。
+            ed.update(cx, |w, _| w.toc_diag_reset());
+            let old_text = ed.read(cx).text().to_string();
+            let start = old_text.find("标题一").expect("旧标题");
+            let end = start + "标题一".len();
+            let blocks1 = ed.read(cx).doc.block_count() as u64;
+            ed.update(cx, |w, cx| w.replace_range(start..end, "标题甲", cx));
+            let edited = ed.read(cx).toc_entries();
+            assert_eq!(edited.len(), 1);
+            assert_eq!(edited[0].2.as_ref(), "标题甲", "旧标题文本应刷新");
+            let d1 = ed.read(cx).toc_diag();
+            assert_eq!(d1.calls, 1);
+            assert_eq!(d1.cache_hits, 0);
+            assert_eq!(d1.rebuilds, 1);
+            assert_eq!(d1.blocks_scanned, blocks1);
+            assert_eq!(d1.line_text_calls, 1);
+            assert_eq!(d1.entry_count, 1);
+
+            // 末尾新增一个标题 → entry_count 1→2、line_text_calls==新标题数 2。
+            ed.update(cx, |w, _| w.toc_diag_reset());
+            let len = ed.read(cx).len();
+            ed.update(cx, |w, cx| {
+                w.replace_range(len..len, "\n## 标题二", cx)
+            });
+            let blocks2 = ed.read(cx).doc.block_count() as u64;
+            let added = ed.read(cx).toc_entries();
+            assert_eq!(added.len(), 2);
+            assert_eq!(added[0].2.as_ref(), "标题甲");
+            assert_eq!(added[1].2.as_ref(), "标题二");
+            let d2 = ed.read(cx).toc_diag();
+            assert_eq!(d2.calls, 1);
+            assert_eq!(d2.cache_hits, 0);
+            assert_eq!(d2.rebuilds, 1);
+            assert_eq!(d2.blocks_scanned, blocks2);
+            assert_eq!(d2.line_text_calls, 2);
+            assert_eq!(d2.entry_count, 2);
         });
     }
 }

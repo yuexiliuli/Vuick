@@ -26,6 +26,19 @@ pub const TOC_VIRTUALIZE_MIN: usize = 200;
 /// `pub`：shell 仍留的 `files.rs`（文件树虚拟化同口径）跨 crate 引用。
 pub const TOC_BAND_BUFFER: usize = 8;
 
+/// Markdown 目录条目 `idx` 是否有下级（可折叠）——无窗口纯函数：直接看 `entries[idx]`
+/// 的层级与紧邻下一条 `entries[idx + 1]` 的层级（`next > level`）。
+/// 与旧「先整表投影 `Vec<usize>` 再 `toc::toc_node_has_child`」逐值等价，但每帧零
+/// 全量分配（Slice 0）；`idx` 越界/末项/空表一律 false。
+pub fn md_entries_has_child(entries: &[(usize, u8, SharedString)], idx: usize) -> bool {
+    entries.get(idx).is_some_and(|&(_, level, _)| {
+        toc::toc_node_has_child_next(
+            level as usize,
+            entries.get(idx + 1).map(|&(_, next, _)| next as usize),
+        )
+    })
+}
+
 impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
     /// 当前激活选项卡的 Markdown TOC 数据源 + 跳转目标（A4，经模型直取，与宿主
     /// `EditorApp::md_toc_source` 同口径）：按可见 Wy 面（`visible_wy_editor`）取——
@@ -51,13 +64,9 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
                     let levels: Vec<usize> = outlines.iter().map(|e| e.level).collect();
                     toc::toc_node_has_child(&levels, idx)
                 }
-                _ => {
-                    let levels: Vec<usize> = self
-                        .md_toc_source(cx)
-                        .map(|(entries, _)| entries.iter().map(|&(_, l, _)| l as usize).collect())
-                        .unwrap_or_default();
-                    toc::toc_node_has_child(&levels, idx)
-                }
+                _ => self
+                    .md_toc_source(cx)
+                    .is_some_and(|(entries, _)| md_entries_has_child(&entries, idx)),
             },
             None => false,
         }
@@ -585,12 +594,13 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
         scroll: MdTocScroll,
         cx: &mut Context<Self>,
     ) -> Vec<gpui::AnyElement> {
-        let levels: Vec<usize> = entries.iter().map(|&(_, l, _)| l as usize).collect();
         let mut rows: Vec<gpui::AnyElement> = Vec::with_capacity(visible.len());
         for &i in visible {
             let (tgt, lvl, ref text) = entries[i];
             let sc = scroll.clone();
-            let has_child = toc::toc_node_has_child(&levels, i);
+            // `i` 是 `visible` 中的全局下标：直接查 entries 紧邻下一条（带外也取得到），
+            // 与旧全量 levels 投影等价且每帧零 Vec<usize> 分配（Slice 0）。
+            let has_child = md_entries_has_child(entries, i);
             let is_collapsed = has_child && collapsed.contains(&i);
             let idx = i;
             // 折叠回调先物化（与下方 `window, cx` 参数不可同表达式借用 cx）。
@@ -625,5 +635,74 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
             ));
         }
         rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entries_from_levels(levels: &[u8]) -> Vec<(usize, u8, SharedString)> {
+        levels
+            .iter()
+            .enumerate()
+            .map(|(i, &l)| (i, l, SharedString::from(format!("h{i}"))))
+            .collect()
+    }
+
+    /// 旧实现语义 oracle：先整表投影 levels，再 `toc::toc_node_has_child`。
+    fn legacy_md_has_child(entries: &[(usize, u8, SharedString)], idx: usize) -> bool {
+        let levels: Vec<usize> = entries.iter().map(|&(_, l, _)| l as usize).collect();
+        toc::toc_node_has_child(&levels, idx)
+    }
+
+    #[test]
+    fn md_entries_has_child_matches_legacy_projection_all_sequences() {
+        let sequences: &[&[u8]] = &[
+            &[],
+            &[0],
+            &[0, 1, 1, 0, 3, 3, 2],
+            &[1, 2, 2, 4, 4],
+            &[2, 2, 2],
+            &[3, 1, 5, 5, 4],
+        ];
+        for levels in sequences {
+            let entries = entries_from_levels(levels);
+            for idx in 0..=entries.len() + 2 {
+                assert_eq!(
+                    md_entries_has_child(&entries, idx),
+                    legacy_md_has_child(&entries, idx),
+                    "levels={levels:?} idx={idx}: md_entries_has_child 须与旧全量投影等价"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn md_entries_has_child_edge_cases() {
+        let entries = entries_from_levels(&[0, 1, 1, 0, 3, 3, 2]);
+        let got: Vec<bool> = (0..entries.len())
+            .map(|i| md_entries_has_child(&entries, i))
+            .collect();
+        assert_eq!(
+            got,
+            vec![true, false, false, true, false, false, false],
+            "嵌套有 / 同 level 无 / 跳跃 0→3 有 / 末项 2 无"
+        );
+        let empty: Vec<(usize, u8, SharedString)> = Vec::new();
+        assert!(!md_entries_has_child(&empty, 0), "空表 false");
+        assert!(!md_entries_has_child(&entries, entries.len()), "越界 false");
+        assert!(
+            !md_entries_has_child(&entries, entries.len() + 5),
+            "远越界 false"
+        );
+        // 虚拟带任意起点切片：紧邻下一条即使在带外也必须可见（等价旧全量）。
+        for start in 0..entries.len() {
+            assert_eq!(
+                md_entries_has_child(&entries, start),
+                legacy_md_has_child(&entries, start),
+                "虚拟带起点 start={start}"
+            );
+        }
     }
 }

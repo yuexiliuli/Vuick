@@ -19,11 +19,19 @@ use ui::icon::{Icon, IconName};
 /// 侧边栏 TOC 虚拟化按此做等高滚动间距（可视带 + 上下 spacer 严格对齐）。
 pub const TOC_ROW_H: f32 = 31.0;
 
+/// 纯层级判定：当前项层级 `level`、紧邻下一项层级 `next` 时是否有下级。
+/// 仅看相邻下一项（`next > level`）——无需全量 `levels` 投影（TOC 侧栏 Slice 0：
+/// 渲染/折叠路径零每帧 `Vec<usize>` 分配）。
+pub fn toc_node_has_child_next(level: usize, next: Option<usize>) -> bool {
+    next.is_some_and(|n| n > level)
+}
+
 /// 断言 pre-order 条目 `idx` 是否有下级（可折叠）：紧邻下一项层级更深即有子项。
 pub fn toc_node_has_child(levels: &[usize], idx: usize) -> bool {
+    // `idx` 越界时「当前项不存在」→ 无下级（旧实现经 `levels.get(idx+1)` 同为 false）。
     levels
-        .get(idx + 1)
-        .is_some_and(|&next| next > levels[idx])
+        .get(idx)
+        .is_some_and(|&level| toc_node_has_child_next(level, levels.get(idx + 1).copied()))
 }
 
 /// 目录折叠可见性：按 pre-order 条目判断每个下标是否应显示。
@@ -285,5 +293,53 @@ mod tests {
         assert!(!toc_node_has_child(&levels, 2), "L1(2) 下一项更浅 → 无子项");
         assert!(toc_node_has_child(&levels, 3), "L0(3) 下一项 L1 更深");
         assert!(!toc_node_has_child(&levels, 4), "末项无子项");
+    }
+
+    #[test]
+    fn toc_node_has_child_next_matches_legacy_full_projection_all_sequences() {
+        // 旧实现（全量 levels 投影 + 查 idx/idx+1）——作为语义 oracle。
+        fn legacy(levels: &[usize], idx: usize) -> bool {
+            levels.get(idx + 1).is_some_and(|&next| next > levels[idx])
+        }
+        let sequences: &[&[usize]] = &[
+            &[],
+            &[0],
+            &[1, 1],
+            &[0, 1],
+            &[1, 0],
+            &[0, 1, 1, 0, 3, 3, 2],
+            &[0, 1, 2, 3, 0],
+            &[1, 3, 2, 4, 4, 0],
+            &[5, 5, 5, 9],
+        ];
+        for levels in sequences {
+            for idx in 0..=levels.len() + 2 {
+                let legacy_val = legacy(levels, idx);
+                let next = levels.get(idx + 1).copied();
+                let got = levels
+                    .get(idx)
+                    .is_some_and(|&level| toc_node_has_child_next(level, next));
+                assert_eq!(
+                    got, legacy_val,
+                    "levels={levels:?} idx={idx}: toc_node_has_child_next 须与旧投影逐值等价"
+                );
+                assert_eq!(
+                    toc_node_has_child(levels, idx),
+                    legacy_val,
+                    "levels={levels:?} idx={idx}: toc_node_has_child 签名/语义不变"
+                );
+            }
+        }
+        // 跳跃 level（1→3）与虚拟带任意起点：只依赖相邻两项。
+        assert!(toc_node_has_child_next(1, Some(3)), "1→3 跳跃更深 → 有下级");
+        assert!(!toc_node_has_child_next(3, Some(1)), "3→1 更浅 → 无下级");
+        assert!(!toc_node_has_child_next(2, Some(2)), "同 level → 无下级");
+        assert!(!toc_node_has_child_next(2, None), "末项 → 无下级");
+        assert!(!toc_node_has_child_next(0, None), "空/越界 → 无下级");
+        let band = [0usize, 1, 1, 0, 3, 3, 2];
+        for start in 0..band.len() {
+            let got = toc_node_has_child_next(band[start], band.get(start + 1).copied());
+            assert_eq!(got, legacy(&band, start), "任意起点 start={start}");
+        }
     }
 }

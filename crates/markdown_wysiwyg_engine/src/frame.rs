@@ -787,6 +787,34 @@ pub fn invalidate_image_row_cache(rd: &RefCell<WyRenderModel>, doc: &Doc, src: &
     rd.borrow_mut().shape_rows.borrow_mut().invalidate_ids(&ids);
 }
 
+/// 加载成功后已获显示尺寸是否需要写回 `image_sizes`：
+/// 仅「已有已知成功尺寸」`Some(Some((w, h)))`（正数）跳过；`None`（未尝试）与
+/// `Some(None)`（失败占位）都必须允许写回真实尺寸——D1 修复：失败占位恢复成功后
+/// 旧实现按 `state.is_none()` 判断为 false 不回写，行高永久滞留占位高。
+pub fn image_size_needs_write(state: Option<Option<(f32, f32)>>) -> bool {
+    !matches!(state, Some(Some((w, h))) if w > 0. && h > 0.)
+}
+
+/// 把已成功加载图片的显示尺寸回写 `rd`（失败占位 `Some(None)` 恢复同样写回 →
+/// `images_gen` 自增、行高稀疏更新；已知成功尺寸保持既有去重，不重复写/递增）。
+/// 返回按当前显示宽换算的 `(w, h)` 供 paint 绘制同一几何。
+pub fn apply_loaded_image_size(
+    rd: &RefCell<WyRenderModel>,
+    doc: &Doc,
+    src: gpui::SharedString,
+    state_before_load: Option<Option<(f32, f32)>>,
+    iw: f32,
+    ih: f32,
+    img_w: f32,
+) -> (f32, f32) {
+    let w = img_w.max(1.);
+    let h = (w * ih / iw).max(1.);
+    if image_size_needs_write(state_before_load) {
+        set_image_size(rd, doc, src, Some((w, h)));
+    }
+    (w, h)
+}
+
 /// 记录 `src` 的显示尺寸；尺寸变化自增 `images_gen` 使帧缓存失效，并把「含该图的块高」
 /// 收录进 `pending_image_srcs`（下一帧 `build_frame` 基表复用路径稀疏覆写）。
 pub fn set_image_size(
@@ -3147,6 +3175,91 @@ mod tests {
         };
         assert_eq!(key1, fresh1, "换代后 memo 必须重算并等于新新鲜值");
         assert_ne!(key1, key0, "内容编辑失效后 memo 键必须变化");
+    }
+
+    /// D1 尺寸写回判别式：失败占位 `Some(None)` 恢复成功后必须写回真实尺寸并递增
+    /// `images_gen`、行高从占位高更新；已知成功尺寸 `Some(Some(..))` 保持去重（不重复写/
+    /// 不递增 gen）。修复前 `state.is_none()` 对 `Some(None)` 为 false → 不回写。
+    #[test]
+    fn failed_placeholder_recovery_writes_size_and_known_size_dedups() {
+        let doc = Doc::open("![alt](late.png)\n".into());
+        let rd = RefCell::new(WyRenderModel::new(test_theme()));
+        // 写回条件：None 与失败占位 Some(None) 都允许写；已知成功尺寸跳过。
+        assert!(image_size_needs_write(None), "未尝试应写");
+        assert!(
+            image_size_needs_write(Some(None)),
+            "失败占位必须允许恢复写回（旧 state.is_none() bug 判别）"
+        );
+        assert!(
+            !image_size_needs_write(Some(Some((200., 100.)))),
+            "已知成功尺寸不得重复写"
+        );
+
+        // 先落失败占位（paint Err 路径）。
+        set_image_size(&rd, &doc, "late.png".into(), None);
+        assert_eq!(
+            rd.borrow().image_sizes.borrow().get("late.png").copied(),
+            Some(None)
+        );
+        let h_failed = crate::shape::image_row_height(&rd, "late.png", 800.);
+        assert_eq!(
+            h_failed,
+            px(config::markdown::IMAGE_ROW_DEFAULT_H),
+            "失败占位行高应为占位高"
+        );
+        let gen_failed = rd.borrow().images_gen.get();
+
+        // 恢复成功：1:1 图 200×200，显示宽 200 → 尺寸写回 + gen 自增 + 行高更新。
+        let state_before = Some(None);
+        let (w, h) = apply_loaded_image_size(
+            &rd,
+            &doc,
+            "late.png".into(),
+            state_before,
+            200.,
+            200.,
+            200.,
+        );
+        assert_eq!((w, h), (200., 200.));
+        assert_eq!(
+            rd.borrow().image_sizes.borrow().get("late.png").copied(),
+            Some(Some((200., 200.))),
+            "失败占位恢复后应写回真实显示尺寸"
+        );
+        assert_eq!(
+            rd.borrow().images_gen.get(),
+            gen_failed + 1,
+            "失败占位→真实尺寸必须递增 images_gen 使帧重建"
+        );
+        let h_recovered = crate::shape::image_row_height(&rd, "late.png", 800.);
+        assert!(
+            (f32::from(h_recovered) - 600.).abs() < 0.01,
+            "恢复后行高应按真实 1:1 比例（有效宽 600 → 高 600），实得 {h_recovered:?}"
+        );
+        assert_ne!(h_recovered, h_failed, "行高应从占位高更新");
+
+        // 已知成功尺寸重复到达：保持去重，不重复写 / 不递增 gen。
+        let gen_known = rd.borrow().images_gen.get();
+        let state_known = rd.borrow().image_sizes.borrow().get("late.png").copied();
+        let (w2, h2) = apply_loaded_image_size(
+            &rd,
+            &doc,
+            "late.png".into(),
+            state_known,
+            200.,
+            200.,
+            200.,
+        );
+        assert_eq!((w2, h2), (200., 200.));
+        assert_eq!(
+            rd.borrow().images_gen.get(),
+            gen_known,
+            "已知成功尺寸不得每帧重复写/image gen 自增"
+        );
+        assert_eq!(
+            rd.borrow().image_sizes.borrow().get("late.png").copied(),
+            Some(Some((200., 200.)))
+        );
     }
 
     /// 一块「已整形」代码块的占位行：src_line 标记其为某块的正文（测试只用它作身份标记，

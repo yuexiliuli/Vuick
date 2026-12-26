@@ -15,6 +15,7 @@ pub mod element;
 pub mod frame;
 pub mod hit;
 pub mod host;
+pub mod image_retry;
 pub mod layout;
 pub mod mermaid_cache;
 pub mod model;

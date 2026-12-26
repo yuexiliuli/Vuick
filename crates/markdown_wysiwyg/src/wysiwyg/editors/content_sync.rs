@@ -96,6 +96,8 @@ impl WyEditor {
     pub(crate) fn flush_image_cache_drop(&self, window: &mut Window, cx: &mut Context<Self>) {
         if self.image_cache_dirty.replace(false) {
             self.image_cache.update(cx, |c, cx| c.clear(window, cx));
+            // 缓存整清（换源场景）：旧文档图片失败记录同步清空，旧失败不落新文档（D1）。
+            self.rd.borrow().image_retries.borrow_mut().clear();
         }
     }
 
@@ -141,7 +143,11 @@ impl WyEditor {
 
     /// 设置某围栏块缩放并自增缩放代（纳入帧缓存/基础布局代 → 整帧+块高按新比例重建）。
     pub(crate) fn set_mermaid_zoom(&self, src_line: usize, z: f32) {
-        self.rd.borrow_mut().mermaid_zoom.borrow_mut().insert(src_line, z);
+        self.rd
+            .borrow_mut()
+            .mermaid_zoom
+            .borrow_mut()
+            .insert(src_line, z);
         self.rd.borrow().invalidate_mermaid_zoom();
     }
 
@@ -182,7 +188,9 @@ impl WyEditor {
 
     /// 节流时钟：生产用真实墙钟；测试可注入覆盖（确定性断言，K26——禁真后台时钟竞态）。
     fn code_parse_clock_now(&self) -> Instant {
-        self.code_parse_clock_override.get().unwrap_or_else(Instant::now)
+        self.code_parse_clock_override
+            .get()
+            .unwrap_or_else(Instant::now)
     }
 
     /// 判定某源行所属代码块是否「围栏未闭合」（开放态）。开放 = 关闭围栏行的下标
@@ -208,7 +216,10 @@ impl WyEditor {
     pub(crate) fn request_code_parse(&self, lang: &str, code: &str, src_line: usize) {
         let key: CodeParseKey = (lang.into(), code.into());
         // 已就绪（Done）：无需再解析；顺带清掉可能残留的节流登记（防 sync 评估旧键）。
-        if matches!(self.code_parse.lock().unwrap().lookup(&key), Some(CodeParseState::Done(_))) {
+        if matches!(
+            self.code_parse.lock().unwrap().lookup(&key),
+            Some(CodeParseState::Done(_))
+        ) {
             self.code_parse_reg.borrow_mut().remove(&src_line);
         } else {
             // 开放态 = 围栏未闭合（延后到静止）；闭合态 = 下次 sync 立即解析。
@@ -217,7 +228,15 @@ impl WyEditor {
             let mut reg = self.code_parse_reg.borrow_mut();
             // 覆盖 = 跨键合并（并入最近一次）；保留 in_flight：旧键在途期间新键不并发。
             let in_flight = reg.get(&src_line).is_some_and(|r| r.in_flight);
-            reg.insert(src_line, CodeParseReg { key, open, last_ts: now, in_flight });
+            reg.insert(
+                src_line,
+                CodeParseReg {
+                    key,
+                    open,
+                    last_ts: now,
+                    in_flight,
+                },
+            );
         }
         // 捕获请求时刻该块的**内容指纹**（`block_content_id`：kind+跨度+首末行文本）——
         // 不随块下标/行号位移。`on_code_parse_ready` 完成回调按此钉作废整形缓存，替代
@@ -289,7 +308,8 @@ impl WyEditor {
                     let _ = m.insert(key.clone(), CodeParseState::Pending);
                 }
             }
-            self.code_parse_spawn_count.set(self.code_parse_spawn_count.get() + 1);
+            self.code_parse_spawn_count
+                .set(self.code_parse_spawn_count.get() + 1);
             if self.code_parse_no_spawn.get() {
                 // 测试模式：只登记不真跑后台（确定性断言，K26）——完成由测试经
                 // `finish_code_parse` 模拟。
@@ -304,9 +324,7 @@ impl WyEditor {
                 let code2 = code.clone();
                 let result: Option<syntax::CodeLineRuns> = cx
                     .background_executor()
-                    .spawn(async move {
-                        syntax::parse_code_lines(lang2.as_ref(), code2.as_ref())
-                    })
+                    .spawn(async move { syntax::parse_code_lines(lang2.as_ref(), code2.as_ref()) })
                     .await;
                 // 换源守卫：跨了 `install_open`（epoch 变）的旧任务不写新文档缓存、也
                 // 不按旧 `src_line` 作废新文档的块（否则跨源斜错位作废）。
@@ -412,7 +430,8 @@ impl WyEditor {
         let stale = self.code_parse_stale.borrow();
         match stale.get(&src_line) {
             Some((s_aux, s_lang, runs)) if *s_aux == aux && s_lang.as_ref() == lang => {
-                self.code_parse_stale_hits.set(self.code_parse_stale_hits.get() + 1);
+                self.code_parse_stale_hits
+                    .set(self.code_parse_stale_hits.get() + 1);
                 Some(runs.clone())
             }
             _ => None,
@@ -483,21 +502,13 @@ impl WyEditor {
             .shape_rows
             .borrow_mut()
             .invalidate_ids(&ids);
-        let in_band = self
-            .rd
-            .borrow()
-            .frame
-            .borrow()
-            .as_ref()
-            .is_some_and(|f| {
-                f.rows.iter().any(|r| {
-                    let cid = frame::block_content_id(
-                        &self.doc,
-                        self.doc.block_index_for_line(r.src_line),
-                    );
-                    ids.contains(&cid)
-                })
-            });
+        let in_band = self.rd.borrow().frame.borrow().as_ref().is_some_and(|f| {
+            f.rows.iter().any(|r| {
+                let cid =
+                    frame::block_content_id(&self.doc, self.doc.block_index_for_line(r.src_line));
+                ids.contains(&cid)
+            })
+        });
         if in_band {
             *self.rd.borrow_mut().frame.borrow_mut() = None;
             cx.notify();
@@ -651,7 +662,8 @@ impl WyEditor {
             let mut rows = self.inline_math_rows.borrow_mut();
             let v = rows.entry(key_ss.clone()).or_default();
             if !v.iter().any(|(s, _)| *s == src_line) {
-                let cid = frame::block_content_id(&self.doc, self.doc.block_index_for_line(src_line));
+                let cid =
+                    frame::block_content_id(&self.doc, self.doc.block_index_for_line(src_line));
                 v.push((src_line, cid));
             }
         }
@@ -706,7 +718,9 @@ impl WyEditor {
             // 自增，使帧/折叠计划按**真实位图高**重建（旧 `.is_none()` 恒假使卡片永远
             // 停在回退高 42px）。
             let applied = this
-                .update(cx, |e, _| e.apply_math_slot_result(key_ss.as_ref(), slot, claim_epoch))
+                .update(cx, |e, _| {
+                    e.apply_math_slot_result(key_ss.as_ref(), slot, claim_epoch)
+                })
                 .unwrap_or(Ok(false));
             let became_ready = match applied {
                 Ok(ready) => ready,
