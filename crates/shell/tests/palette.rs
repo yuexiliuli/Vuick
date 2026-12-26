@@ -502,7 +502,8 @@ use common::*;
     // ---------------------------------------------------------------------
 
     use shell::app::{
-        quick_open_collect, QUICK_OPEN_MAX_FILE_BYTES, QUICK_OPEN_MAX_FILES,
+        quick_open_collect, quick_open_collect_cancellable, QUICK_OPEN_MAX_FILE_BYTES,
+        QUICK_OPEN_MAX_FILES,
     };
 
     /// 测试辅助：泵后台 quick open 扫描直到完成（轮询上限内未完成 → panic 防死循环）。
@@ -861,6 +862,154 @@ use common::*;
         std::fs::remove_dir_all(&dir_b).ok();
     }
 
+    /// C2 判别式（真实 in-flight）：dispatch 打开即同步持令牌且 `scanning=true`；toggle
+    /// 关闭 cancel 真实令牌；完成 Done 清令牌；换根时取消并把开着（scanning=true）的
+    /// palette 关闭（不卡「正在扫描…」），重开新根正常重扫。
+    #[gpui::test]
+    async fn quick_open_real_inflight_cancel_and_root_change_closes_palette(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let dir_a = std::env::temp_dir().join(format!("gpui-qq-ra-{}", std::process::id()));
+        let dir_b = std::env::temp_dir().join(format!("gpui-qq-rb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("a_only.rs"), "a").unwrap();
+        std::fs::write(dir_b.join("b_only.rs"), "b").unwrap();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_folder_path(dir_a.clone(), window, cx));
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        cx.update(|window, cx| {
+            let f = app.read(cx).editor_focus_handle(cx);
+            window.focus(&f, cx);
+        });
+        cx.run_until_parked();
+
+        // ① 打开即同步进入扫描态并持真实令牌；toggle 关闭（同步）→ cancel 真实令牌。
+        // 不经 `cx.dispatch_action`（其末尾会 run_until_parked 让 scan 完成清令牌），
+        // 直接同步派发 action 后立刻读模型（真实 in-flight 态）。
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(QuickOpenFile), cx);
+        });
+        let (tok1, scanning1) = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let tok = a.model.borrow().quick_open_cancel.clone();
+            let scanning = a
+                .palette
+                .as_ref()
+                .is_some_and(|p| p.read(cx).scanning());
+            (tok, scanning)
+        });
+        let tok1 = tok1.expect("打开面板发起 quick open 扫描应持有令牌");
+        assert!(scanning1, "发起扫描后 palette 应处于 scanning=true");
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(QuickOpenFile), cx); // toggle 关闭（同步）
+        });
+        assert!(tok1.is_cancelled(), "关闭面板应 cancel 真实在途 quick open 令牌");
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        assert!(tok1.is_cancelled(), "关闭面板应 cancel 真实在途 quick open 令牌");
+        let closed = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            (a.palette.is_none(), a.model.borrow().quick_open_cancel.is_some())
+        });
+        assert!(closed.0, "toggle 后面板应关闭");
+        assert!(!closed.1, "关闭取消后令牌槽应清空");
+
+        // ② 重开 → 正常扫描完成（scanning 复位），Done 后令牌槽清空。
+        cx.dispatch_action(QuickOpenFile);
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        qo_wait_scan(&app, cx);
+        let after_done = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            (
+                a.palette
+                    .as_ref()
+                    .is_some_and(|p| p.read(cx).scanning()),
+                a.model.borrow().quick_open_cancel.is_some(),
+            )
+        });
+        assert!(!after_done.0, "扫描完成后 scanning 应复位");
+        assert!(!after_done.1, "扫描完成应用结果后应清空令牌槽");
+        cx.dispatch_action(QuickOpenFile); // 关掉（toggle）
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+
+        // ③ 重新打开（scanning=true 真实在途）时换根 → 取消令牌 + 关闭面板（不卡
+        //    「正在扫描…」）+ 推进代际；随后重开新根正常扫出 b_only。
+        cx.update(|window, cx| {
+            window.dispatch_action(Box::new(QuickOpenFile), cx);
+        });
+        let (tok2, scanning2, gen_before) = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let tok = a.model.borrow().quick_open_cancel.clone();
+            let scanning = a
+                .palette
+                .as_ref()
+                .is_some_and(|p| p.read(cx).scanning());
+            let generation = a.model.borrow().quick_open_gen;
+            (tok, scanning, generation)
+        });
+        let tok2 = tok2.expect("重开扫描应持有新令牌");
+        assert!(scanning2, "重开扫描应处于 scanning=true");
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_folder_path(dir_b.clone(), window, cx));
+        });
+        assert!(tok2.is_cancelled(), "换根应 cancel 真实在途 quick open 令牌");
+        let after_root = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            (
+                a.palette.is_none(),
+                m.quick_open_cancel.is_some(),
+                m.quick_open_gen,
+            )
+        });
+        assert!(after_root.0, "换根时开着的 palette 应关闭（不卡正在扫描…）");
+        assert!(!after_root.1, "换根取消后令牌槽应清空");
+        assert_ne!(after_root.2, gen_before, "换根应推进 quick_open_gen");
+        cx.dispatch_action(QuickOpenFile);
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        qo_wait_scan(&app, cx);
+        let palette_b = cx.update(|_w, cx| app.read(cx).palette.as_ref().unwrap().clone());
+        cx.update(|window, cx| {
+            let input = palette_b.read(cx).input_entity();
+            input.update(cx, |s, cx| s.set_value("b_only", window, cx));
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            cx.update(|_w, cx| palette_b.read(cx).visible_len()),
+            1,
+            "换根重开应命中新根 b_only"
+        );
+        assert!(
+            cx.update(|_w, cx| app.read(cx).model.borrow().quick_open_cancel.is_none()),
+            "新根扫描 Done 后令牌槽应清空"
+        );
+        cx.dispatch_action(QuickOpenFile); // 收尾关闭
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        std::fs::remove_dir_all(&dir_a).ok();
+        std::fs::remove_dir_all(&dir_b).ok();
+    }
+
     /// quick open 纯函数：候选上限 500 截断；黑名单扩展名 / 超大 / 黑名单目录不入候选。
     #[test]
     fn quick_open_collect_caps_and_skip_list() {
@@ -900,6 +1049,172 @@ use common::*;
         quick_open_collect(&base.join("不存在"), &sess, &mut out2);
         assert!(out2.is_empty(), "不存在的根应空返回不 panic");
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// C2：cancellable 版预取消立即空返回；未取消与旧 3 参 wrapper 结果一致（对照组）。
+    #[test]
+    fn quick_open_collect_cancellable_pre_cancel_and_control() {
+        let base = std::env::temp_dir().join(format!("gpui-qq-cancel-{}", std::process::id()));
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        std::fs::write(base.join("a.txt"), "a").unwrap();
+        std::fs::write(base.join("sub/b.txt"), "b").unwrap();
+        std::fs::write(base.join("skip.png"), [0u8; 4]).unwrap();
+        let sess = std::env::temp_dir().join("gpui-qq-session-cancel");
+
+        let cancel = shell_scan::ScanCancel::new();
+        cancel.cancel();
+        let mut cancelled_out = Vec::new();
+        quick_open_collect_cancellable(&base, &sess, &mut cancelled_out, &cancel);
+        assert!(cancelled_out.is_empty(), "预取消应立即早退、零候选");
+
+        let mut legacy = Vec::new();
+        quick_open_collect(&base, &sess, &mut legacy);
+        let mut control = Vec::new();
+        quick_open_collect_cancellable(&base, &sess, &mut control, &shell_scan::ScanCancel::new());
+        assert_eq!(control.len(), 2, "对照：应收集 a.txt + sub/b.txt");
+        assert_eq!(
+            legacy.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            control.iter().map(|(p, _)| p).collect::<Vec<_>>(),
+            "旧 3 参 API 与新 cancellable 对照结果一致"
+        );
+        assert!(
+            !control.iter().any(|(p, _)| p.ends_with("skip.png")),
+            "跳过清单语义保持"
+        );
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// C2：quick open 取消触发点——Esc/关闭（DismissEvent）、关闭 action（toggle）、换根
+    /// 均 cancel 旧令牌并清令牌槽；重开/换根后可正常重扫出候选（旧根结果不残留）。
+    #[gpui::test]
+    async fn quick_open_cancel_on_close_and_folder_switch(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let dir_a = std::env::temp_dir().join(format!("gpui-qq-ca-{}", std::process::id()));
+        let dir_b = std::env::temp_dir().join(format!("gpui-qq-cb-{}", std::process::id()));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("a_only.rs"), "a").unwrap();
+        std::fs::write(dir_b.join("b_only.rs"), "b").unwrap();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_folder_path(dir_a.clone(), window, cx));
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        cx.update(|window, cx| {
+            let f = app.read(cx).editor_focus_handle(cx);
+            window.focus(&f, cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(QuickOpenFile);
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        qo_wait_scan(&app, cx);
+
+        // ① Esc（DismissEvent）→ cancel 在途令牌 + 清令牌槽。
+        let c_esc = cx.update(|_w, cx| {
+            let cancel = shell_scan::ScanCancel::new();
+            app.read(cx).model.borrow_mut().quick_open_cancel = Some(cancel.clone());
+            cancel
+        });
+        cx.simulate_keystrokes("escape");
+        for _ in 0..4 {
+            cx.run_until_parked();
+        }
+        assert!(c_esc.is_cancelled(), "Esc 关面板应 cancel 在途 quick open 令牌");
+        let (closed, tok_after_esc) = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            (a.palette.is_none(), a.model.borrow().quick_open_cancel.is_some())
+        });
+        assert!(closed, "Esc 后面板应关闭");
+        assert!(!tok_after_esc, "关面板后令牌槽应清空");
+
+        // ② 重开可重扫；再按 Ctrl+P（toggle close）→ cancel 在途令牌。
+        cx.dispatch_action(QuickOpenFile);
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        qo_wait_scan(&app, cx);
+        let palette = cx.update(|_w, cx| app.read(cx).palette.as_ref().unwrap().clone());
+        cx.update(|window, cx| {
+            let input = palette.read(cx).input_entity();
+            input.update(cx, |s, cx| s.set_value("a_only", window, cx));
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            cx.update(|_w, cx| palette.read(cx).visible_len()),
+            1,
+            "重开面板后应能重新扫描并命中 a_only"
+        );
+        let c_toggle = cx.update(|_w, cx| {
+            let cancel = shell_scan::ScanCancel::new();
+            app.read(cx).model.borrow_mut().quick_open_cancel = Some(cancel.clone());
+            cancel
+        });
+        cx.dispatch_action(QuickOpenFile);
+        for _ in 0..4 {
+            cx.run_until_parked();
+        }
+        assert!(c_toggle.is_cancelled(), "toggle 关闭面板应 cancel 在途 quick open 令牌");
+        assert!(
+            cx.update(|_w, cx| app.read(cx).palette.is_none()),
+            "toggle 后面板应关闭"
+        );
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+
+        // ③ 换根（open_folder_path）→ cancel quick open 令牌；新根重扫只出新根文件。
+        let (c_root, gen_before) = cx.update(|_w, cx| {
+            let cancel = shell_scan::ScanCancel::new();
+            let mut m = app.read(cx).model.borrow_mut();
+            m.quick_open_cancel = Some(cancel.clone());
+            let g = m.quick_open_gen;
+            (cancel, g)
+        });
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_folder_path(dir_b.clone(), window, cx));
+        });
+        assert!(c_root.is_cancelled(), "换根应 cancel 在途 quick open 令牌");
+        let (tok_root, gen_after) = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            (m.quick_open_cancel.is_some(), m.quick_open_gen)
+        });
+        assert!(!tok_root, "换根取消后令牌槽应清空");
+        assert_ne!(gen_after, gen_before, "换根应推进 quick_open_gen 防迟到块");
+        cx.dispatch_action(QuickOpenFile);
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        qo_wait_scan(&app, cx);
+        let palette_b = cx.update(|_w, cx| app.read(cx).palette.as_ref().unwrap().clone());
+        cx.update(|window, cx| {
+            let input = palette_b.read(cx).input_entity();
+            input.update(cx, |s, cx| s.set_value("b_only", window, cx));
+        });
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        assert_eq!(
+            cx.update(|_w, cx| palette_b.read(cx).visible_len()),
+            1,
+            "换根重开应只命中新根 b_only"
+        );
+        cx.simulate_keystrokes("escape");
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        std::fs::remove_dir_all(&dir_a).ok();
+        std::fs::remove_dir_all(&dir_b).ok();
     }
 
 

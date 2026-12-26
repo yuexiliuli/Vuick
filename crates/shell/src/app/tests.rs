@@ -27,3 +27,4 @@ include!("tests/batch2a.rs");
 include!("tests/batch2a2.rs");
 include!("tests/batch4d2.rs");
 include!("tests/batch4s.rs");
+include!("tests/window_lifecycle.rs");

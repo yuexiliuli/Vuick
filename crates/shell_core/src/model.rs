@@ -342,6 +342,9 @@ pub struct AppModel {
     pub session_slot_hashes: HashMap<String, u64>,
     /// 上次成功写盘时的清单指纹（清单序列化后 hash）。
     pub session_last_manifest_digest: Option<u64>,
+    /// `persist_session` 通过角色/恢复门控并实际执行（含测试构建短路前）的次数。
+    /// 测试用：验证主窗口转正 / 关闭等路径确实触发了会话持久化（不锁盘面写次数）。
+    pub session_flush_calls: usize,
     /// 已推送给 PDF 阅读器的查询 `(活动标签, 查询词)`。
     pub pdf_search: Option<(usize, String)>,
     /// 侧边栏搜索的惰性扫描缓存：按（查询词, 活动文档）复用。
@@ -354,8 +357,12 @@ pub struct AppModel {
     pub folder_search: Option<Rc<shell_scan::FolderSearchScan>>,
     /// 文件夹扫描**代**：每次发起新扫描 +1。
     pub folder_search_gen: u64,
+    /// 文件夹扫描在途取消令牌（C2：新扫描/清空/换范围/关面板/换根时 cancel 旧扫描）。
+    pub folder_search_cancel: Option<shell_scan::ScanCancel>,
     /// quick open 后台扫描**代**。
     pub quick_open_gen: u64,
+    /// quick open 在途取消令牌（C2：新扫描/关面板/换根时 cancel 旧扫描）。
+    pub quick_open_cancel: Option<shell_scan::ScanCancel>,
     /// 最近一条 GoToLine 提示通知的 key。
     pub goto_line_toast_key: Option<ElementId>,
     /// 最近一条 Find「当前选项卡不支持查找」提示通知的 key。
@@ -475,13 +482,16 @@ impl AppModel {
             session_restoring: false,
             session_slot_hashes: HashMap::new(),
             session_last_manifest_digest: None,
+            session_flush_calls: 0,
             pdf_search: None,
             search_scan: None,
             search_scope: SearchScopeTab::CurrentFile,
             search_scope_manual: false,
             folder_search: None,
             folder_search_gen: 0,
+            folder_search_cancel: None,
             quick_open_gen: 0,
+            quick_open_cancel: None,
             goto_line_toast_key: None,
             find_toast_key: None,
             settings_toast_key: None,
@@ -725,13 +735,16 @@ impl Default for AppModel {
             session_restoring: false,
             session_slot_hashes: HashMap::new(),
             session_last_manifest_digest: None,
+            session_flush_calls: 0,
             pdf_search: None,
             search_scan: None,
             search_scope: SearchScopeTab::CurrentFile,
             search_scope_manual: false,
             folder_search: None,
             folder_search_gen: 0,
+            folder_search_cancel: None,
             quick_open_gen: 0,
+            quick_open_cancel: None,
             goto_line_toast_key: None,
             find_toast_key: None,
             settings_toast_key: None,

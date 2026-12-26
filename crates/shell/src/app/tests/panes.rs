@@ -10,13 +10,13 @@
             let reg = cx.global::<EditorAppRegistry>();
             reg.windows
                 .iter()
-                .filter_map(|(weak, _)| {
-                    let entity = weak.upgrade()?;
+                .filter_map(|entry| {
+                    let entity = entry.weak.upgrade()?;
                     let snap = entity.read_with(cx, |a, c| {
                         let model = a.model.borrow();
                         let tab = model.tabs.get(model.active_tab);
                         (
-                            a.is_detached,
+                            a.is_detached(),
                             a.model.borrow().tabs.len(),
                             tab.and_then(|t| t.payload.file_path.clone()).is_some(),
                             tab.map(|t| t.payload.editor.read(c).value()),
@@ -166,10 +166,10 @@
             let reg = cx.global::<EditorAppRegistry>();
             reg.windows
                 .iter()
-                .filter_map(|(weak, wh)| {
-                    let e = weak.upgrade()?;
-                    let detached = e.read_with(cx, |a, _| a.is_detached);
-                    Some((detached, *wh))
+                .filter_map(|entry| {
+                    let e = entry.weak.upgrade()?;
+                    let detached = e.read_with(cx, |a, _| a.is_detached());
+                    Some((detached, entry.handle))
                 })
                 .collect()
         });
@@ -229,8 +229,8 @@
                 let reg = cx.global::<EditorAppRegistry>();
                 reg.windows
                     .iter()
-                    .filter_map(|(w, _)| w.upgrade())
-                    .find(|e| e.read_with(cx, |a, _| a.is_detached))
+                    .filter_map(|entry| entry.weak.upgrade())
+                    .find(|e| e.read_with(cx, |a, _| a.is_detached()))
             })
             .expect("应存在独立窗口");
         assert_eq!(
@@ -243,7 +243,16 @@
         let payload2 = cx
             .update(|_w, cx| det.update(cx, |app, _| app.take_tab_payload(0)))
             .expect("独立窗口应有选项卡");
-        cx.update(|_w, cx| det.update(cx, |app, cx| app.restore_tab_to_primary(payload2, cx)));
+        let outcome = cx.update(|window, cx| {
+            det.update(cx, |app, cx| {
+                app.restore_tab_to_primary(payload2, window, cx)
+            })
+        });
+        assert_eq!(
+            outcome,
+            super::tab_drag::RestoreOutcome::AdoptedIntoPrimary,
+            "已有 Primary 时应并入主窗口（调用方据此销毁独立窗口）"
+        );
         for _ in 0..5 {
             cx.run_until_parked();
         }
@@ -299,8 +308,8 @@
                 let reg = cx.global::<EditorAppRegistry>();
                 reg.windows
                     .iter()
-                    .filter_map(|(w, _)| w.upgrade())
-                    .find(|e| e.read_with(cx, |a, _| a.is_detached))
+                    .filter_map(|entry| entry.weak.upgrade())
+                    .find(|e| e.read_with(cx, |a, _| a.is_detached()))
             })
             .expect("应存在独立窗口");
         // 在独立窗口上按下 → 拖出窗外（越界未松手：不还原、幽灵跟手）
@@ -1720,5 +1729,207 @@
             vec![None, Some("gpui-reorder-b.txt".into()), Some("gpui-reorder-a.txt".into())],
             "选项卡边缘入行→松手应插到 A（tab-1）之前：[未命名, B, A]"
         );
+    }
+
+    /// C1a：三构造器注册表 role 正确（Primary/Detached/Media）且旧 `(is_detached,
+    /// is_session_persist)` 值语义逐一等价；媒体窗存在（且注册顺序早于主窗口）时
+    /// `restore_tab_to_primary` 仍选 `Primary`，不会被先登记的 `Media` 截走。
+    /// 判别式：撤掉 `entry.role == WindowRole::Primary` 过滤（回退「首个非 detached」）→
+    /// 本测试把选项卡收进先登记的媒体窗口，断言红。
+    #[gpui::test]
+    async fn window_roles_and_restore_filters_media(cx: &mut TestAppContext) {
+        init_test(cx);
+        // 先建媒体窗口（注册顺序在 Primary 之前），旧逻辑会把它当作第一个非 detached 窗口。
+        let media_holder: std::rc::Rc<std::cell::RefCell<Option<gpui::Entity<EditorApp>>>> =
+            std::rc::Rc::default();
+        let (_media_root, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| EditorApp::new_media_window(window, cx));
+            *media_holder.borrow_mut() = Some(app.clone());
+            ui::root::Root::new(app, window, cx)
+        });
+        let media = media_holder.borrow().clone().expect("媒体窗口实体");
+        // 再建主窗口（Primary）与独立窗口（Detached）。
+        let (primary, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let f = std::env::temp_dir().join("gpui-window-role-media.txt");
+        std::fs::write(&f, "ROLE FILTER").unwrap();
+        cx.update(|window, cx| {
+            primary.update(cx, |app, cx| app.open_file(f.to_str().unwrap(), window, cx));
+        });
+        for _ in 0..5 {
+            cx.run_until_parked();
+        }
+        let payload = cx
+            .update(|_w, cx| primary.update(cx, |app, _| app.take_tab_payload(1)))
+            .expect("应有可拔出的选项卡");
+        let det_holder: std::rc::Rc<std::cell::RefCell<Option<gpui::Entity<EditorApp>>>> =
+            std::rc::Rc::default();
+        let (_det_root, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| EditorApp::new_detached(window, cx, payload));
+            *det_holder.borrow_mut() = Some(app.clone());
+            ui::root::Root::new(app, window, cx)
+        });
+        let det = det_holder.borrow().clone().expect("独立窗口实体");
+        for _ in 0..5 {
+            cx.run_until_parked();
+        }
+        let roles = cx.update(|_w, cx| {
+            let reg = cx.global::<EditorAppRegistry>();
+            (
+                reg.windows.len(),
+                media.read(cx).role(),
+                primary.read(cx).role(),
+                det.read(cx).role(),
+                (
+                    AppHost::is_detached(primary.read(cx)),
+                    AppHost::is_session_persist(primary.read(cx)),
+                ),
+                (
+                    AppHost::is_detached(det.read(cx)),
+                    AppHost::is_session_persist(det.read(cx)),
+                ),
+                (
+                    AppHost::is_detached(media.read(cx)),
+                    AppHost::is_session_persist(media.read(cx)),
+                ),
+                reg.windows.iter().map(|e| e.role).collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(roles.0, 3, "应登记媒体+主+独立 3 个窗口");
+        assert_eq!(roles.1, WindowRole::Media, "new_media_window → Media");
+        assert_eq!(roles.2, WindowRole::Primary, "new → Primary");
+        assert_eq!(roles.3, WindowRole::Detached, "new_detached → Detached");
+        assert_eq!(roles.4, (false, true), "Primary 旧语义 (is_detached, session_persist)");
+        assert_eq!(roles.5, (true, false), "Detached 旧语义");
+        assert_eq!(roles.6, (false, false), "Media 旧语义");
+        assert_eq!(
+            roles.7,
+            vec![WindowRole::Media, WindowRole::Primary, WindowRole::Detached],
+            "注册表 role 与构造器一致（媒体先注册）"
+        );
+
+        let payload2 = cx
+            .update(|_w, cx| det.update(cx, |app, _| app.take_tab_payload(0)))
+            .expect("独立窗口应有选项卡");
+        let outcome = cx.update(|window, cx| {
+            det.update(cx, |app, cx| {
+                app.restore_tab_to_primary(payload2, window, cx)
+            })
+        });
+        assert_eq!(
+            outcome,
+            super::tab_drag::RestoreOutcome::AdoptedIntoPrimary,
+            "已有 Primary（先登记的 Media 不算）时应并入主窗口"
+        );
+        for _ in 0..5 {
+            cx.run_until_parked();
+        }
+        let (primary_has_file, primary_content, media_tabs, det_role) = cx.update(|_w, cx| {
+            let a = primary.read(cx);
+            let model = a.model.borrow();
+            let tab = model.tabs.iter().find(|t| t.payload.file_path.is_some());
+            (
+                tab.is_some(),
+                tab.map(|t| t.payload.editor.read(cx).value().to_string()),
+                media.read(cx).model.borrow().tabs.len(),
+                det.read(cx).role(),
+            )
+        });
+        assert!(primary_has_file, "选项卡应还原回 Primary（而非先登记的 Media）");
+        assert_eq!(primary_content.as_deref(), Some("ROLE FILTER"), "正文应完整还原");
+        assert_eq!(media_tabs, 0, "Media 窗口不得被 restore_tab_to_primary 选为主窗口");
+        assert_eq!(det_role, WindowRole::Detached, "Primary 存在时 Detached 保持原角色");
+        let _ = std::fs::remove_file(&f);
+    }
+
+    /// C1a：无 Primary 时仅 Detached 可自转正为 Primary 并原地保留选项卡；同时在场的
+    /// Media 不得被转正/收进选项卡，且注册表 role 同步为 Primary。
+    /// 判别式：撤掉 role 过滤（旧「首个非 detached」）→ 选项卡落入 Media、Detached 仍为
+    /// detached，本测试红。
+    #[gpui::test]
+    async fn detached_self_promotes_over_media_when_no_primary(cx: &mut TestAppContext) {
+        init_test(cx);
+        let media_holder: std::rc::Rc<std::cell::RefCell<Option<gpui::Entity<EditorApp>>>> =
+            std::rc::Rc::default();
+        let (_media_root, cx) = cx.add_window_view(|window, cx| {
+            let app = cx.new(|cx| EditorApp::new_media_window(window, cx));
+            *media_holder.borrow_mut() = Some(app.clone());
+            ui::root::Root::new(app, window, cx)
+        });
+        let media = media_holder.borrow().clone().expect("媒体窗口实体");
+        let det_holder: std::rc::Rc<std::cell::RefCell<Option<gpui::Entity<EditorApp>>>> =
+            std::rc::Rc::default();
+        let (_det_root, cx) = cx.add_window_view(|window, cx| {
+            let editor = cx.new(|cx| editor::CodeEditor::new(cx));
+            let payload = DetachedTab {
+                editor,
+                reader: MediaReader::None,
+                md_wy: None,
+                md_wy_vscroll: gpui::ScrollHandle::new(),
+                md_wy_install: MdWyInstall::default(),
+                epub_images: Default::default(),
+                epub_notes: Default::default(),
+                file_path: None,
+                dirty: false,
+                source_encoding: None,
+                content: SharedString::default(),
+                line_count: 1,
+                char_count: 0,
+                cursor_row: 0,
+                cursor_col: 0,
+                preview_on: false,
+                preview_fullscreen: false,
+                readonly_preview: false,
+                loading_lock: false,
+                edit_version: 0,
+                reading_restore: None,
+                md_restore_pending: None,
+                live2_restore: None,
+            };
+            let app = cx.new(|cx| EditorApp::new_detached(window, cx, payload));
+            *det_holder.borrow_mut() = Some(app.clone());
+            ui::root::Root::new(app, window, cx)
+        });
+        let det = det_holder.borrow().clone().expect("独立窗口实体");
+        for _ in 0..5 {
+            cx.run_until_parked();
+        }
+        let payload = cx
+            .update(|_w, cx| det.update(cx, |app, _| app.take_tab_payload(0)))
+            .expect("独立窗口应有选项卡");
+        let outcome = cx.update(|window, cx| {
+            det.update(cx, |app, cx| {
+                app.restore_tab_to_primary(payload, window, cx)
+            })
+        });
+        assert_eq!(
+            outcome,
+            super::tab_drag::RestoreOutcome::RetainedInSelf,
+            "无 Primary 时 Detached 原地自转正并保留窗口"
+        );
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let (det_role, det_tabs, reg_role, media_role, media_tabs) = cx.update(|_w, cx| {
+            let reg = cx.global::<EditorAppRegistry>();
+            (
+                det.read(cx).role(),
+                det.read(cx).model.borrow().tabs.len(),
+                reg.windows
+                    .iter()
+                    .find(|e| e.weak.entity_id() == det.entity_id())
+                    .map(|e| e.role),
+                media.read(cx).role(),
+                media.read(cx).model.borrow().tabs.len(),
+            )
+        });
+        assert_eq!(det_role, WindowRole::Primary, "无 Primary 时 Detached 自转正");
+        assert_eq!(det_tabs, 1, "选项卡原地保留在转正后的窗口");
+        assert_eq!(reg_role, Some(WindowRole::Primary), "注册表 role 同步更新为 Primary");
+        assert_eq!(media_role, WindowRole::Media, "Media 不被转正为主窗口");
+        assert_eq!(media_tabs, 0, "Media 不应收到该选项卡");
     }
 

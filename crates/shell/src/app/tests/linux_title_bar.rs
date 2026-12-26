@@ -133,6 +133,7 @@
     #[gpui::test]
     async fn linux_title_ctrl_close_runs_confirmation(cx: &mut TestAppContext) {
         init_test(cx);
+        let _tray = LifTrayGuard::new();
         let (app, cx) = add_app_zero_tabs(cx);
         cx.simulate_resize(gpui::size(px(980.), px(720.)));
         settle_frames(cx, 3);

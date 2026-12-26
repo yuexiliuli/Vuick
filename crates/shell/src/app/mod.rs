@@ -70,6 +70,7 @@ mod session;
 mod settings_xfer;
 mod sync;
 mod tab_drag;
+mod window_set;
 
 #[cfg(test)]
 mod tests;
@@ -141,7 +142,10 @@ pub use shell_media::media_window::{
     resolve_media_open_target, resolve_recorded_size, MediaOpenTarget, MediaWindowKind,
 };
 #[doc(hidden)]
-pub use palette::{quick_open_collect, QUICK_OPEN_MAX_FILE_BYTES, QUICK_OPEN_MAX_FILES};
+pub use palette::{
+    quick_open_collect, quick_open_collect_cancellable, QUICK_OPEN_MAX_FILE_BYTES,
+    QUICK_OPEN_MAX_FILES,
+};
 #[doc(hidden)]
 // `pdf_bookmarks` 纯逻辑在 `shell_pdf::bookmarks`；
 // 此处经 shell_pdf 重导出维持既有 `app::{load, normalize_key}` 面（书签盘上断言）。
@@ -149,9 +153,9 @@ pub use shell_pdf::bookmarks::{load, normalize_key};
 #[doc(hidden)]
 pub use file_ops::MediaKind;
 
-/// 所有 `EditorApp` 窗口的注册表（全局）：记录每个窗口的弱实体句柄与窗口句柄。
-/// 「拖出拆分」创建的子窗口带 `is_detached=true`，把选项卡拖回主窗口时据此找到
-/// 主窗口（第一个非 detached 的 EditorApp 窗口）。
+/// 所有 `EditorApp` 窗口的注册表（全局）：记录每个窗口的弱实体句柄、窗口句柄与角色。
+/// 「拖出拆分」创建的子窗口角色为 `Detached`，把选项卡拖回主窗口时据此找到
+/// 主窗口（角色为 `Primary` 的 EditorApp 窗口；媒体窗口 `Media` 不得被选中）。
 /// `#[doc(hidden)] pub`：`tests/bench.rs`（`bench_new_media_window_first_frame` 断
 /// 言「窗口数 +1」）与 `tests/` 媒体夹具经 `cx.global::<EditorAppRegistry>()` 读
 /// `windows` 长度/枚举（§8.6 外提清单；生产仍仅供 shell 内部使用）。
@@ -159,9 +163,17 @@ pub use file_ops::MediaKind;
 #[doc(hidden)]
 pub struct EditorAppRegistry {
     #[doc(hidden)]
-    pub windows: Vec<(gpui::WeakEntity<EditorApp>, AnyWindowHandle)>,
+    pub windows: WindowSet,
+    /// 全 App 级窗口关闭/退出钩子是否已安装（每 App 只装一次；多窗注册不重复）。
+    hooks_installed: bool,
+    /// 钩子安装次数（测试用：断言多窗/转正不重复安装）。
+    hooks_install_count: usize,
+    /// `reconcile_after_close` 被调次数（测试用：ghost 窗口关闭应早退不触发）。
+    reconcile_calls: usize,
 }
 
+#[doc(hidden)]
+pub use window_set::{WindowEntry, WindowRole, WindowSet};
 
 impl gpui::Global for EditorAppRegistry {}
 
@@ -322,15 +334,19 @@ pub struct EditorApp {
     /// Alt+F4 复入）→ 仍返回 false 保持窗口、不重复 spawn 第二个确认流。
     /// headless 可断言：`simulate_close` 用例读此字段验证确认流已被触发 / 复位。
     window_close_pending: bool,
-    /// 本窗口是否为「拖出拆分」生成的独立文件窗口。是 → 把选项卡拖出窗口 = 还原回主窗口；
-    /// 否（主窗口）→ 把选项卡拖出窗口 = 拆分出新的独立窗口。
-    is_detached: bool,
-    /// 会话持久化责任窗口：仅**首个主窗口**（`new_impl` 的 `startup=true`）为 true。
-    /// 媒体窗口 / 拆出窗口为 false——会话清单是**单份全局文件**（`session/session.json`），
-    /// 非主窗口若参与 `persist_session` 会用它自己的选项卡覆盖主窗口清单（打开视频即触发
-    /// `make_tab` 的即时落盘 → 下次启动主窗口会话被视频选项卡顶替丢失）。见 session.rs
-    /// `persist_session` 门控与 init.rs `new_impl`。
-    session_persist: bool,
+    /// 当前在途关窗确认流是否为「托盘强制退出」模式（全部确认后整应用 `cx.quit()`，
+    /// 而非仅移除本窗口并转正其它窗口）；确认流结束/取消时复位。
+    window_close_force_quit: bool,
+    /// 调用了整应用 `cx.quit()` 的关窗/退出次数（测试用：test 平台 `quit` 为 no-op，
+    /// 借此观测 force_quit 整应用退出分支确实被走，而普通关窗走 remove_window 不增）。
+    quit_requests: usize,
+    /// 主窗口关闭前最终会话保存被调次数（测试用；磁盘写仍由 `is_test_build` 守卫）。
+    close_session_save_count: usize,
+    /// 本窗口角色（三构造器逐一对应）：
+    /// - `Primary`：首个主窗口（会话持久化责任窗口、拖出=拆新窗、启动/退出职责）；
+    /// - `Detached`：拖出拆分的独立文件窗口（拖出=还原回主窗口、无主窗时可自转正）；
+    /// - `Media`：专用媒体窗口（普通拖拽语义，但不承担启动/退出/会话职责、不得选为主窗口）。
+    role: WindowRole,
     /// 图片/视频右键「锁定/解锁」上下文菜单槽位（位置/实体/订阅三件套，
     /// [`ui::menu::MenuSlot`]）。None = 未打开。
     media_lock_menu: ui::menu::MenuSlot,
@@ -438,6 +454,29 @@ impl Focusable for EditorApp {
 }
 
 impl EditorApp {
+    /// 本窗口角色（`#[doc(hidden)]`：测试/多窗口配对面读取）。
+    #[doc(hidden)]
+    pub fn role(&self) -> WindowRole {
+        self.role
+    }
+
+    /// 是否独立文件窗口（拖出拆分生成）：`role == Detached`（与旧 `is_detached` 等值；
+    /// 主窗口/媒体窗口均为 false）。
+    pub(crate) fn is_detached(&self) -> bool {
+        self.role == WindowRole::Detached
+    }
+
+    /// 是否主窗口：`role == Primary`（仅首个主窗口；会话持久化责任窗口）。
+    pub(crate) fn is_primary(&self) -> bool {
+        self.role == WindowRole::Primary
+    }
+
+    /// 应用整退出请求（关窗 force_quit / 菜单 / 命令面板共用）：计数 + 调平台 quit。
+    pub(super) fn request_app_quit(&mut self, cx: &mut Context<Self>) {
+        self.quit_requests = self.quit_requests.wrapping_add(1);
+        cx.quit();
+    }
+
     /// `#[doc(hidden)] pub`：`tests/reading_progress.rs` / `tests/splitter.rs` 等 md 集成
     /// 测试在「md 打开默认进入 WYSIWYG（所见即所得）」之后显式**退出/重入** WYSIWYG
     /// （转发 [`Self::toggle_live_test`] 的守卫/收尾，测试构建与生产同一真源），以恢复

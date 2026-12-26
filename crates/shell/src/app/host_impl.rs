@@ -26,11 +26,11 @@ impl AppHost for EditorApp {
     }
 
     fn is_detached(&self) -> bool {
-        self.is_detached
+        self.role == WindowRole::Detached
     }
 
     fn is_session_persist(&self) -> bool {
-        self.session_persist
+        self.is_primary()
     }
 
     fn root_focus_handle(&self, _cx: &App) -> FocusHandle {
@@ -93,6 +93,8 @@ impl AppHost for EditorApp {
 // 转发宿主既有文件侧副作用（打开/激活/新建/重命名/删除/剪贴板/探索器），零业务逻辑。
 impl shell_sidebar::SidebarHost for EditorApp {
     fn sidebar_toggle_view(&mut self, view: crate::app::SidebarView, cx: &mut Context<Self>) {
+        // 切换/收起侧栏视图 → 取消在途文件夹扫描（旧块不写回；重开可重扫）。
+        shell_sidebar::search::cancel_folder_search(&mut self.model.borrow_mut());
         self.sidebar.toggle_view(view);
         cx.notify();
     }
@@ -299,15 +301,15 @@ impl shell_media::MediaHost for EditorApp {
         }
         let self_id = cx.entity().entity_id();
         let registry = cx.global::<EditorAppRegistry>();
-        registry.windows.iter().rev().find_map(|(weak, wh)| {
-            let entity = weak.upgrade()?;
+        registry.windows.iter().rev().find_map(|entry| {
+            let entity = entry.weak.upgrade()?;
             if entity.entity_id() == self_id {
                 return None;
             }
             let kind = entity.read_with(cx, |app, _| {
                 shell_media::media_window::media_window_kind(&app.model.borrow())
             })?;
-            Some((*wh, kind))
+            Some((entry.handle, kind))
         })
     }
 
@@ -702,8 +704,9 @@ impl shell_tabs::TabDragHost for EditorApp {
     fn tab_drag_host_restore_to_primary(
         &mut self,
         payload: DetachedTab,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.restore_tab_to_primary(payload, cx);
+        let _ = self.restore_tab_to_primary(payload, window, cx);
     }
 }

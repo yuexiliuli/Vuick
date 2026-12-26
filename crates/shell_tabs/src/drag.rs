@@ -297,12 +297,13 @@ pub trait TabDragHost: 'static {
     ) where
         Self: Sized;
 
-    /// 还原到主（非 detached）窗口：`EditorAppRegistry`
-    /// 查询首个非 detached 窗口 → 目标窗 `adopt_tab` 收纳 + 聚焦；找不到主窗口则本窗转正
-    /// 原地收纳。宿主独占：注册表查询 / 跨窗口实体 update / 焦点。
+    /// 还原到主窗口：`EditorAppRegistry` 查询存活 `Primary`（排除自身/Media）→ 目标窗
+    /// `adopt_tab` 收纳 + 聚焦；找不到主窗口则仅 `Detached` 本窗转正并原地收纳（宿主据
+    /// outcome 决定是否销毁本窗）。宿主独占：注册表查询 / 跨窗口实体 update / 焦点 / 转正。
     fn tab_drag_host_restore_to_primary(
         &mut self,
         payload: DetachedTab,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) where
         Self: Sized;

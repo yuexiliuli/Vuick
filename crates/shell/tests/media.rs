@@ -57,8 +57,8 @@ use common::*;
             let reg = cx.global::<EditorAppRegistry>();
             reg.windows
                 .iter()
-                .filter_map(|(weak, _)| {
-                    let e = weak.upgrade()?;
+                .filter_map(|entry| {
+                    let e = entry.weak.upgrade()?;
                     (e.entity_id() != exclude.entity_id()).then_some(e)
                 })
                 .collect()
@@ -695,9 +695,9 @@ use common::*;
             let reg = cx.global::<EditorAppRegistry>();
             reg.windows
                 .iter()
-                .filter_map(|(weak, wh)| {
-                    let e = weak.upgrade()?;
-                    (e.entity_id() != exclude.entity_id()).then_some((e, *wh))
+                .filter_map(|entry| {
+                    let e = entry.weak.upgrade()?;
+                    (e.entity_id() != exclude.entity_id()).then_some((e, entry.handle))
                 })
                 .collect()
         })

@@ -101,6 +101,19 @@ impl EditorApp {
         self.model.borrow_mut().save_all_reading_progress(host, cx);
     }
 
+    /// 主窗口关闭前的最终会话保存入口（clean 放行前 / 确认流 remove 前 / force_quit 前）：
+    /// 计数供 headless 断言关闭路径确实走到了保存（磁盘写在测试构建 / `VUICK_TEST` 下仍跳过；
+    /// 真实落盘逻辑同 [`Self::save_session`]）。单选一处保存点，避免重复落盘与指纹抖动。
+    pub(super) fn save_session_before_close(&mut self, cx: &Context<Self>) {
+        self.close_session_save_count = self.close_session_save_count.wrapping_add(1);
+        #[cfg(not(test))]
+        if !base::diag::is_test_build() {
+            self.save_session(cx);
+        }
+        #[cfg(test)]
+        let _ = cx;
+    }
+
     /// 启动恢复入口（`new_impl` 里无 CLI 首参时调用）：开关开启且清单存在且有效才恢复。
     /// **A1 非阻塞化**：首帧前只「读清单 + 登记首帧后逐步恢复」（不打开任何选项卡）；
     /// 逐选项卡打开从首帧前同步段挪到首帧 render 之后按帧逐个进行（窗口先渲染、tab

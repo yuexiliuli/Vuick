@@ -1507,8 +1507,8 @@ fn other_app_entity(
         let reg = cx.global::<EditorAppRegistry>();
         reg.windows
             .iter()
-            .filter_map(|(weak, _)| {
-                let e = weak.upgrade()?;
+            .filter_map(|entry| {
+                let e = entry.weak.upgrade()?;
                 (e.entity_id() != exclude.entity_id()).then_some(e)
             })
             .collect()

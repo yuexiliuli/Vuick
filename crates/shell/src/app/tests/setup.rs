@@ -15,6 +15,18 @@
         cx.update(crate::bind_local_keymaps);
     }
 
+    /// 进程内 tray 全局 flag 串行锁：tray 状态（FORCE_QUIT / close_to_tray / HWND /
+    /// 图标注册）是进程级静态原子；同测试二进制的关窗/托盘用例必须互斥，否则并发用例
+    /// 会互相消费 FORCE_QUIT 或清掉托盘态造成随机失败。所有触碰 tray 全局态的 lib 测试
+    /// 统一经 [`lock_tray_globals`]（或 `window_lifecycle::LifTrayGuard`）串行。
+    static TRAY_GLOBAL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn lock_tray_globals() -> std::sync::MutexGuard<'static, ()> {
+        TRAY_GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
     /// 测试辅助：取选项卡的图片查看器实体（经 `MediaReader::Image` 取）。
     fn tab_image(tab: &EditorTab) -> Option<&gpui::Entity<image_viewer::ImageViewer>> {
         match &tab.payload.reader {

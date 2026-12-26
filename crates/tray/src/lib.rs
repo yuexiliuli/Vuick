@@ -52,6 +52,12 @@ pub fn set_close_to_tray(enabled: bool) {
     CLOSE_TO_TRAY.store(enabled, Ordering::SeqCst);
 }
 
+/// 读取当前「关闭到系统托盘」开关（不消费任何状态；供新主窗口转正时同步偏好，
+/// 避免用旧独立窗口的陈旧 model 值覆盖全局较新设置）。
+pub fn close_to_tray_enabled() -> bool {
+    CLOSE_TO_TRAY.load(Ordering::SeqCst)
+}
+
 /// 测试辅助（跨 crate 集成测试模拟「托盘图标已挂载」态，见 `shell/tests/tray_menu.rs`）。
 /// 生产路径的挂载位由实现侧 `add_tray_icon` 成功后置位、`remove_tray_icon`/`shutdown`/
 /// Explorer 重启重挂时清位，应用代码不应手动调用。
@@ -99,6 +105,13 @@ pub fn hide_main_window() {
 pub fn set_window_icon() {
     #[cfg(windows)]
     imp::set_window_icon();
+}
+
+/// 读取并消费「强制真退出」一次性标记（托盘菜单「退出」置位）。主窗口关窗钩子
+/// **先于** [`should_close_to_tray`] 取它，以区分「托盘退出整个应用」与普通关窗
+/// （后者才按开关隐藏到托盘或仅关主窗口）。返回 true = 本次关窗应整应用退出。
+pub fn take_force_quit() -> bool {
+    FORCE_QUIT.swap(false, Ordering::SeqCst)
 }
 
 /// 请求真正退出：置「强制退出」标记 + 向主窗口投递 `WM_CLOSE`（主窗口
@@ -1220,6 +1233,32 @@ mod tests {
             should_close_to_tray(),
             "FORCE_QUIT 消费后回到按 CLOSE_TO_TRAY 判定"
         );
+    }
+
+    /// C1b：`take_force_quit` 一次性消费强制退出标记；消费后不改变其它托盘 flag。
+    #[test]
+    fn take_force_quit_consumes_once_and_leaves_close_to_tray() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset();
+        set_close_to_tray(true);
+        set_main_hwnd(12345);
+        set_tray_icon_registered(true);
+        request_quit();
+        assert!(take_force_quit(), "首次读取应消费到强制退出标记");
+        assert!(!take_force_quit(), "一次性标记第二次读取应为 false");
+        assert!(should_close_to_tray(), "take 后应回到按开关判定（不再隐藏逻辑误伤）");
+    }
+
+    /// C1b：`close_to_tray_enabled` 反映当前全局开关（不消费任何状态）。
+    #[test]
+    fn close_to_tray_enabled_reflects_flag() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        reset();
+        assert!(!close_to_tray_enabled());
+        set_close_to_tray(true);
+        assert!(close_to_tray_enabled());
+        set_close_to_tray(false);
+        assert!(!close_to_tray_enabled());
     }
 
     /// P1 红测：托盘图标**未挂载**时必须拒绝「关闭到托盘」（否则退化为真关窗）。

@@ -340,18 +340,37 @@ impl EditorApp {
                 break;
             }
         }
-        // 任何路径结束都复位重入守卫（取消 → 窗口保持、可再点 ×；全部关闭 → 即将退出）。
-        let _ = cx.update_window_entity(app, |this, _w, _cx| {
-            this.window_close_pending = false;
-        });
+        // 任何路径结束都复位重入守卫/模式（取消 → 窗口保持、可再点 ×；全部关闭 → 收尾）。
+        let force_quit = cx
+            .update_window_entity(app, |this, _w, _cx| {
+                this.window_close_pending = false;
+                let force_quit = this.window_close_force_quit;
+                this.window_close_force_quit = false;
+                force_quit
+            })
+            .unwrap_or(false);
         if aborted {
             return;
         }
-        // 全部确认关闭 → 真正退出（绕 should_close：本平台 `cx.quit` 走 PostQuitMessage
-        // 直出，不再触发关窗钩子，见 init.rs `on_window_should_close` 注释）。
-        let _ = cx.update(|_window, cx| {
-            tray::shutdown();
-            cx.quit();
+        if force_quit {
+            // 托盘「退出」强制模式：整应用退出（不转正/不 remove 后留存 app；test 平台
+            // `quit` 为 no-op，`quit_requests` 供可观测断言）。
+            let _ = cx.update_window_entity(app, |this, _window, cx| {
+                if this.is_primary() {
+                    this.save_session_before_close(cx);
+                }
+                tray::shutdown();
+                this.request_app_quit(cx);
+            });
+            return;
+        }
+        // 普通关窗：全部确认关闭 → 仅移除本窗口；其它窗口转正/托盘撤销由
+        // `on_window_closed` → reconcile 接手（最后窗口由 gpui 自动退出）。
+        let _ = cx.update_window_entity(app, |this, window, cx| {
+            if this.is_primary() {
+                this.save_session_before_close(cx);
+            }
+            window.remove_window();
         });
     }
 
@@ -703,8 +722,9 @@ impl EditorApp {
         let before: Vec<AnyWindowHandle> = if cx.has_global::<EditorAppRegistry>() {
             cx.global::<EditorAppRegistry>()
                 .windows
+                .snapshot()
                 .iter()
-                .map(|(_, wh)| *wh)
+                .map(|entry| entry.handle)
                 .collect()
         } else {
             Vec::new()
@@ -737,18 +757,18 @@ impl EditorApp {
         };
         self.split_tab_to_new_window(placeholder, Point::new(px(24.), px(24.)), window, cx);
         // ② 找到刚注册的 detached 新窗口实体（不在 before）→ 占位让位、按原路径重开。
-        let Some((target, wh)) = cx
-            .global::<EditorAppRegistry>()
-            .windows
-            .iter()
-            .find(|(weak, wh)| {
-                !before.contains(wh)
-                    && weak
-                        .upgrade()
-                        .is_some_and(|e| e.read_with(cx, |a, _| a.is_detached))
-            })
-            .map(|(weak, wh)| (weak.clone(), *wh))
-        else {
+        let target = {
+            let snapshot = cx.global::<EditorAppRegistry>().windows.snapshot();
+            snapshot
+                .iter()
+                .find(|entry| {
+                    !before.contains(&entry.handle)
+                        && entry.role == WindowRole::Detached
+                        && entry.weak.upgrade().is_some()
+                })
+                .map(|entry| (entry.weak.clone(), entry.handle))
+        };
+        let Some((target, wh)) = target else {
             return;
         };
         let reopen = path.to_path_buf();

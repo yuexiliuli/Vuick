@@ -18,6 +18,14 @@
 
 use super::*;
 
+/// `restore_tab_to_primary` 的结果：选项卡被并入已有主窗口（调用方释放本独立窗口），
+/// 或无主窗口时原地保留在本窗口（仅 Detached 会自转正；Media 防御性保留，不删窗口）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RestoreOutcome {
+    AdoptedIntoPrimary,
+    RetainedInSelf,
+}
+
 impl EditorApp {
     /// 从本窗口「拔出」一个选项卡：移除选项卡（**不**释放 PDF 纹理、不重置编辑器——
     /// 实体与元数据整体移到目标窗口），下标与激活态自动校正。
@@ -184,10 +192,12 @@ impl EditorApp {
         let Some(payload) = self.commit_live_and_take_tab_payload(idx, window, cx) else {
             return;
         };
-        if self.is_detached {
-            // 独立文件窗口：把选项卡还给主窗口（找不到主窗口则自我转正为主窗口）
-            self.restore_tab_to_primary(payload, cx);
-            window.remove_window();
+        if self.is_detached() {
+            // 独立文件窗口：把选项卡还给主窗口（找不到主窗口则自我转正为主窗口并保留本窗口）
+            match self.restore_tab_to_primary(payload, window, cx) {
+                RestoreOutcome::AdoptedIntoPrimary => window.remove_window(),
+                RestoreOutcome::RetainedInSelf => {}
+            }
         } else {
             // 主窗口：把选项卡拆进新开的独立窗口（窗口出现在鼠标释放处）
             self.split_tab_to_new_window(payload, release_position, window, cx);
@@ -580,18 +590,46 @@ impl EditorApp {
         cx.notify();
     }
 
-    /// 把选项卡还原到主（非 detached）窗口；找不到主窗口时把本窗口转正为主窗口并原地收纳。
-    pub(super) fn restore_tab_to_primary(&mut self, payload: DetachedTab, cx: &mut Context<Self>) {
-        let registry = cx.global::<EditorAppRegistry>();
-        let primary: Option<(gpui::Entity<EditorApp>, AnyWindowHandle)> = registry
-            .windows
-            .iter()
-            .filter_map(|(weak, wh)| {
-                let entity = weak.upgrade()?;
-                let detached = entity.read_with(cx, |app, _| app.is_detached);
-                (!detached).then_some((entity, *wh))
-            })
-            .next();
+    /// 把选项卡还原到主窗口（`role == Primary`、非自身、弱句柄可升级且窗口 id 仍存活）；
+    /// 找不到主窗口时，仅 `Detached` 窗口可自我转正为 `Primary` 并原地收纳（`Media`
+    /// 不得被选为/转正为主窗口，防御性原地保留选项卡）。
+    pub(super) fn restore_tab_to_primary(
+        &mut self,
+        payload: DetachedTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> RestoreOutcome {
+        let live_ids: Vec<gpui::WindowId> =
+            cx.windows().into_iter().map(|h| h.window_id()).collect();
+        let self_id = self.own_entity_id;
+        let (primary, has_live_primary) = {
+            let snapshot = cx.global::<EditorAppRegistry>().windows.snapshot();
+            let has_live_primary = snapshot.iter().any(|entry| {
+                entry.role == WindowRole::Primary
+                    && live_ids.contains(&entry.handle.window_id())
+                    && entry.weak.upgrade().is_some()
+            });
+            let primary: Option<(gpui::Entity<EditorApp>, AnyWindowHandle)> =
+                snapshot.into_iter().find_map(|entry| {
+                    if entry.role != WindowRole::Primary {
+                        return None;
+                    }
+                    if entry.weak.entity_id() == self_id {
+                        return None;
+                    }
+                    if !live_ids.contains(&entry.handle.window_id()) {
+                        return None;
+                    }
+                    let entity = entry.weak.upgrade()?;
+                    // 关窗确认流在途的主窗可能随后「不保存」关闭，不能把选项卡交给它
+                    // （否则确认流移除主窗后 tab 随窗口消失）。
+                    if entity.read_with(cx, |app, _| app.window_close_pending) {
+                        return None;
+                    }
+                    Some((entity, entry.handle))
+                });
+            (primary, has_live_primary)
+        };
         let focus_handle = payload.editor.read(cx).focus_handle();
         match primary {
             Some((entity, wh)) => {
@@ -600,11 +638,28 @@ impl EditorApp {
                 let _ = wh.update(cx, |_root, window, cx| {
                     window.focus(&focus_handle, cx);
                 });
+                RestoreOutcome::AdoptedIntoPrimary
             }
             None => {
-                // 主窗口已不存在（例如被关闭）→ 本窗口转正为主窗口，选项卡原地保留
-                self.is_detached = false;
-                self.adopt_tab(payload, None, cx);
+                // 仍有存活主窗（仅因关窗确认在途被跳过）：保持本窗角色原地保留选项卡，
+                // 避免与在途主窗并存两个 Primary；待其确认流收尾（关闭转正/取消）再处理。
+                if self.role == WindowRole::Detached && !has_live_primary {
+                    // 主窗口已不存在（例如被关闭）→ 仅独立文件窗口可转正为主窗口，选项卡原地保留。
+                    // 先以 Detached 角色 adopt（其内部 persist 被角色门控跳过），再转正统一
+                    // 清指纹 + 单次 flush（避免 adopt 与转正双计数）。
+                    self.adopt_tab(payload, Some(window), cx);
+                    // 自转正是「还原到主窗口」而非拆出独立窗，覆盖 adopt 的拆分提示。
+                    {
+                        let mut model = self.model.borrow_mut();
+                        model.status = SharedString::from("已还原到主窗口");
+                        model.status_ok = true;
+                    }
+                    self.promote_to_primary(window, cx);
+                } else {
+                    // 防御：Media（或异常无注册主窗）不得自转正为主窗口；选项卡原地保留
+                    self.adopt_tab(payload, None, cx);
+                }
+                RestoreOutcome::RetainedInSelf
             }
         }
     }

@@ -896,11 +896,13 @@
             let reg = cx.global::<EditorAppRegistry>();
             reg.windows
                 .iter()
-                .find(|(weak, _)| {
-                    weak.upgrade()
-                        .is_some_and(|e| e.read_with(cx, |a, _| a.is_detached))
+                .find(|entry| {
+                    entry
+                        .weak
+                        .upgrade()
+                        .is_some_and(|e| e.read_with(cx, |a, _| a.is_detached()))
                 })
-                .and_then(|(weak, _)| weak.upgrade())
+                .and_then(|entry| entry.weak.upgrade())
                 .expect("应有 detached 窗口实体")
         });
         cx.update(|_w, cx| {
@@ -968,9 +970,11 @@
                 .global::<EditorAppRegistry>()
                 .windows
                 .iter()
-                .filter(|(weak, _)| {
-                    weak.upgrade()
-                        .is_some_and(|e| e.read_with(cx, |a, _| a.is_detached))
+                .filter(|entry| {
+                    entry
+                        .weak
+                        .upgrade()
+                        .is_some_and(|e| e.read_with(cx, |a, _| a.is_detached()))
                 })
                 .count();
             (main.model.borrow().active_tab, main.model.borrow().tabs.len(), det_count)

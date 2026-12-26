@@ -452,9 +452,13 @@ impl AppModel {
             || host.is_detached()
             || !self.session_restore
             || self.session_restoring
-            // 测试构建恒短路早退（cfg!(test) 经 host 回传）；磁盘写不触碰真实 APPDATA。
-            || host.is_test_build()
         {
+            return;
+        }
+        // 过角色/恢复门控后计数（测试构建也会落到此处，供转正/关闭路径可观测断言）。
+        self.session_flush_calls = self.session_flush_calls.wrapping_add(1);
+        // 测试构建恒短路早退（cfg!(test) 经 host 回传）；磁盘写不触碰真实 APPDATA。
+        if host.is_test_build() {
             return;
         }
         let _ = self.save_session_to(&UserPrefs::session_dir(), cx);
@@ -595,6 +599,11 @@ impl AppModel {
             self.session_slot_hashes.clear();
             self.session_last_manifest_digest = None;
             return clear_session(dir);
+        }
+        // 会话恢复期间：渐进恢复尚未完成，当前 tabs 只是部分状态；保存/关窗兜底/退出
+        // 路径不能把半恢复清单写盘或 prune 掉尚未恢复的槽位。
+        if self.session_restoring {
+            return false;
         }
         let (manifest, slots) = self.collect_session_data(cx);
         for (slot, text) in &slots {
@@ -988,5 +997,160 @@ mod tests {
         assert_eq!(prefs.editor_sticky_scroll, Some(false), "关 → 落盘 Some(false)");
         let back = config::user::UserPrefs::from_json_value(&prefs.to_json_value());
         assert_eq!(back.editor_sticky_scroll, Some(false), "collect_prefs → JSON → 读回一致");
+    }
+
+    /// 会话恢复期间 `save_session_to` 必须整体短路（不写槽位/清单、不 prune、不改
+    /// 指纹）——否则退出兜底/关窗保存会把渐进恢复的半份 tabs 写盘并清掉尚未恢复槽位。
+    /// 判别式：撤掉 `session_restoring` guard → restoring 分支 `save_session_to` 返回
+    /// true 且盘面被改写/孤儿槽被 prune → 本断言红；对照 `session_restoring=false`
+    /// 可正常落盘并 prune 旧槽（证明不是 `save_session_to` 本身不可写）。
+    #[gpui::test]
+    fn session_restoring_blocks_save_and_preserves_disk(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        use std::fs;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        struct SessionHost {
+            entity_id: gpui::EntityId,
+            weak: gpui::AnyWeakEntity,
+        }
+        impl AppHost for SessionHost {
+            fn self_entity_id(&self) -> gpui::EntityId {
+                self.entity_id
+            }
+            fn self_weak(&self) -> gpui::AnyWeakEntity {
+                self.weak.clone()
+            }
+            fn notify_host(&self, _cx: &mut gpui::App) {}
+            fn is_constructing(&self) -> bool {
+                false
+            }
+            fn is_detached(&self) -> bool {
+                false
+            }
+            fn is_session_persist(&self) -> bool {
+                true
+            }
+            fn root_focus_handle(&self, cx: &gpui::App) -> gpui::FocusHandle {
+                cx.focus_handle()
+            }
+            fn subscribe_editor(
+                &self,
+                editor: &gpui::Entity<editor::CodeEditor>,
+                cx: &mut gpui::App,
+            ) -> gpui::Subscription {
+                cx.subscribe(editor, |_, _: &editor::EditorEvent, _| {})
+            }
+            fn files_root(&self) -> Option<PathBuf> {
+                None
+            }
+            fn sidebar_width_manual(&self) -> Option<f32> {
+                None
+            }
+            fn is_test_build(&self) -> bool {
+                true
+            }
+        }
+        struct SessionMarker;
+
+        let marker = cx.new(|_| SessionMarker);
+        let host = SessionHost {
+            entity_id: marker.entity_id(),
+            weak: marker.downgrade().into(),
+        };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "vuick-session-restoring-save-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let seeded = SessionManifest {
+            version: 1,
+            active_tab: 0,
+            tabs: vec![
+                SessionTab::New {
+                    slot: "t0".into(),
+                    name: "未命名".into(),
+                },
+                SessionTab::New {
+                    slot: "t1".into(),
+                    name: "未命名".into(),
+                },
+            ],
+        };
+        assert!(write_manifest(&dir, &seeded));
+        assert!(write_slot(&dir, "t0", "旧内容"));
+        assert!(write_slot(&dir, "t1", "尚未恢复槽"));
+        let manifest_before = fs::read_to_string(dir.join("session.json")).unwrap();
+        let slot0_before = fs::read_to_string(dir.join("t0")).unwrap();
+        let slot1_before = fs::read_to_string(dir.join("t1")).unwrap();
+
+        let make_model = |cx: &mut gpui::TestAppContext| {
+            let mut model = AppModel::default();
+            let idx = cx.update(|cx| model.make_tab(&host, cx));
+            cx.update(|cx| {
+                model.tabs[idx]
+                    .payload
+                    .editor
+                    .update(cx, |ed, _| ed.set_text("恢复中的新内容"));
+            });
+            model
+        };
+
+        // —— restoring 分支：保存应整体短路，盘面/指纹不变 ——
+        let mut restoring = make_model(cx);
+        restoring.session_restoring = true;
+        let saved = cx.update(|cx| restoring.save_session_to(&dir, cx));
+        assert!(!saved, "恢复期 save_session_to 应返回 false（跳过写盘）");
+        assert_eq!(
+            fs::read_to_string(dir.join("session.json")).unwrap(),
+            manifest_before,
+            "恢复期清单不得被半恢复 tabs 覆盖"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("t0")).unwrap(),
+            slot0_before,
+            "恢复期槽位 t0 不得被覆盖"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("t1")).unwrap(),
+            slot1_before,
+            "恢复期不得 prune 尚未恢复的 t1 槽"
+        );
+        assert!(
+            restoring.session_slot_hashes.is_empty(),
+            "恢复期短路不得写入槽位指纹"
+        );
+        assert!(
+            restoring.session_last_manifest_digest.is_none(),
+            "恢复期短路不得推进清单指纹"
+        );
+
+        // —— 对照分支：非恢复期同一模型可正常落盘并 prune 旧槽 ——
+        let mut normal = make_model(cx);
+        normal.session_restoring = false;
+        let saved = cx.update(|cx| normal.save_session_to(&dir, cx));
+        assert!(saved, "非恢复期 save_session_to 应成功落盘");
+        assert_ne!(
+            fs::read_to_string(dir.join("session.json")).unwrap(),
+            manifest_before,
+            "非恢复期清单应更新为当前单 tab"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("t0")).unwrap(),
+            "恢复中的新内容",
+            "非恢复期槽位 t0 应写入当前内容"
+        );
+        assert!(
+            !dir.join("t1").exists(),
+            "非恢复期清单变更后应 prune 不再引用的 t1 槽"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

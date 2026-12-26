@@ -245,6 +245,8 @@ impl EditorApp {
             if let Some(folder) = prefs.opened_folder {
                 let p = PathBuf::from(&folder);
                 if p.is_dir() {
+                    // 导入即换根：先取消在途 folder/quick open 扫描并清旧结果。
+                    self.cancel_scans_for_root_change(window, cx);
                     self.sidebar.files.set_root(Some(p.clone()));
                     self.sidebar.files.expanded.insert(p.clone());
                     self.spawn_file_tree_scan(p, window, cx);

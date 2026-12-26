@@ -32,8 +32,9 @@ use gpui::{
 use shell_core::model::{ActiveTextSurface, WySurfaceRole};
 use shell_core::{MediaReader, SearchScopeTab};
 use shell_scan::{
-    contains_ci, folder_scan_collect, highlight_ranges, scan_line_hits, FolderScanUpdate,
-    FolderSearchScan, SearchLineHit, SidebarSearchScan, SidebarSearchSurface,
+    contains_ci, folder_scan_collect, highlight_ranges, scan_line_hits, FolderScanOutcome,
+    FolderScanUpdate, FolderSearchScan, ScanCancel, SearchLineHit, SidebarSearchScan,
+    SidebarSearchSurface,
 };
 use ui::icon::{Icon, IconName};
 use ui::input::Input;
@@ -46,6 +47,26 @@ use crate::prompt::FileTreePromptHost;
 use crate::state::{
     effective_search_scope, normalize_search_query, SidebarChromeState, SEARCH_DEBOUNCE_MS,
 };
+
+/// 统一取消当前文件夹搜索（C2）：cancel 在途令牌 + 清掉 `running=true` 的在途缓存
+/// （已完成结果保留，缓存命中语义不变）+ 推进代际防迟到块写回。幂等：空闲/已完成时无
+/// 副作用（不空转代际）。宿主（关闭/切换侧栏视图/面板、换根）与实体（新扫描/切范围/
+/// 清空查询）共用。
+pub fn cancel_folder_search(model: &mut shell_core::AppModel) {
+    let cancelled_token = model.folder_search_cancel.take().map(|t| t.cancel()).is_some();
+    let was_running = model
+        .folder_search
+        .as_ref()
+        .is_some_and(|s| s.running);
+    if was_running {
+        // 在途未完成：清掉半成品缓存（重开/同查询会重新发起扫描，避免永久「搜索中」
+        // 或把半成品当完整结果复用）；已完成结果走下方保留。
+        model.folder_search = None;
+    }
+    if cancelled_token || was_running {
+        model.folder_search_gen = model.folder_search_gen.wrapping_add(1);
+    }
+}
 
 /// 截断纯函数（Pattern 5.5 低成本护栏）：给定原始条数 `count` 与渲染上限 `cap`，
 /// 返回 `(渲染行数, 是否截断)`。`count <= cap` → 原样（渲染行数 = count，不截断）；
@@ -128,6 +149,8 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
             SearchScopeTab::Folder => "输入关键字，搜索整个文件夹内文本文件内容",
         };
         let result_area: gpui::AnyElement = if q.is_empty() {
+            // 清空查询：取消在途文件夹扫描并清掉半成品（重开/新查询可重扫，不永久搜索中）。
+            cancel_folder_search(&mut self.model.borrow_mut());
             div()
                 .id("sidebar-search-hint")
                 .debug_selector(|| "sidebar-search-hint".into())
@@ -295,6 +318,7 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
     /// 下帧重建），实体直改 + 自 notify（面板开启时本实体在窗口渲染态内，notify 即
     /// 重绘窗口，行为与旧宿主 `cx.notify()` 一致）。
     pub fn set_search_scope(&mut self, scope: SearchScopeTab, cx: &mut Context<Self>) {
+        cancel_folder_search(&mut self.model.borrow_mut());
         self.model.borrow_mut().search_scope_manual = true;
         self.model.borrow_mut().search_scope = scope;
         self.model.borrow_mut().search_scan = None; // 范围变化 → 当前文件扫描缓存也一并失效（下帧重建）
@@ -611,17 +635,24 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
     /// 「宿主侧 spawn + update_window_entity 反调纯变换」——本扫描缓存就在共享模型，
     /// 实体直接 self-update 更贴合；绝不在行 on_click/on_input 回调经宿主回租本实体）。
     fn start_folder_scan(&mut self, root: PathBuf, q: &str, window: &mut Window, cx: &mut Context<Self>) {
+        // 新扫描前先取消旧令牌（统一入口：旧 in-flight 清掉 + 代际推进，旧块必被丢弃）。
+        cancel_folder_search(&mut self.model.borrow_mut());
         let generation = self.model.borrow().folder_search_gen.wrapping_add(1);
-        self.model.borrow_mut().folder_search_gen = generation;
-        self.model.borrow_mut().folder_search = Some(Rc::new(FolderSearchScan {
-            query: q.to_string(),
-            root: Some(root.clone()),
-            files: Vec::new(),
-            truncated: false,
-            running: true,
-            generation,
-            total_hits: 0,
-        }));
+        let cancel = ScanCancel::new();
+        {
+            let mut model = self.model.borrow_mut();
+            model.folder_search_gen = generation;
+            model.folder_search_cancel = Some(cancel.clone());
+            model.folder_search = Some(Rc::new(FolderSearchScan {
+                query: q.to_string(),
+                root: Some(root.clone()),
+                files: Vec::new(),
+                truncated: false,
+                running: true,
+                generation,
+                total_hits: 0,
+            }));
+        }
         let entity = cx.entity();
         let q_owned = q.to_string();
         let (tx, rx) = futures::channel::mpsc::channel::<FolderScanUpdate>(4);
@@ -633,19 +664,25 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
                 let prod_root = root;
                 let prod_q = q_owned;
                 let prod_sess = config::user::UserPrefs::session_dir();
+                let prod_cancel = cancel.clone();
                 cx.background_executor()
                     .spawn(async move {
                         let mut total = 0usize;
-                        let truncated = folder_scan_collect(
+                        let outcome = folder_scan_collect(
                             &prod_root,
                             &prod_q,
                             prod_tx.clone(),
                             &prod_sess,
                             &mut total,
                             config::limits::FOLDER_SEARCH_RESULT_CAP,
+                            &prod_cancel,
                         )
                         .await;
-                        let _ = prod_tx.send(FolderScanUpdate::Done { truncated }).await;
+                        // 取消：不发 Done（不制造完成语义），消费者自然收尾；已完成/截断才发。
+                        if outcome != FolderScanOutcome::Cancelled {
+                            let truncated = outcome == FolderScanOutcome::Truncated;
+                            let _ = prod_tx.send(FolderScanUpdate::Done { truncated }).await;
+                        }
                     })
                     .detach();
                 // 原始 sender 立即释放：生产者外推完毕后 channel 关闭 → 消费者收完退出。
@@ -654,8 +691,15 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
                 // ---- 消费者（主线程任务）：逐块增量装配，扫描中逐块刷新 ----
                 let mut rx = rx;
                 while let Some(update) = rx.next().await {
+                    if cancel.is_cancelled() {
+                        break; // 旧 token 已取消 → 丢弃所有迟到块
+                    }
                     let scan_gen = generation;
+                    let cancel_check = cancel.clone();
                     let _ = cx.update_window_entity(&entity, move |this, _w, cx| {
+                        if cancel_check.is_cancelled() {
+                            return; // 取消后不写回结果 / 不置 running=false 覆盖新状态
+                        }
                         // 先提纯 owned Rc 再 let-else，避免 `if let` 掮获的 Ref 临时
                         // 存活整个分支体（块内 `borrow_mut` 运行期双借 panic）。
                         let folder_search = this.model.borrow().folder_search.clone();
@@ -667,6 +711,7 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
                         }
                         // 逐块增量：基于当前状态克隆应用增量后放回（Rc 共享读、写时替换）。
                         let mut next = existing.as_ref().clone();
+                        let mut done = false;
                         match update {
                             FolderScanUpdate::File(f) => {
                                 next.total_hits += f.hits.len();
@@ -675,9 +720,14 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
                             FolderScanUpdate::Done { truncated } => {
                                 next.truncated = truncated;
                                 next.running = false;
+                                done = true;
                             }
                         }
                         this.model.borrow_mut().folder_search = Some(Rc::new(next));
+                        if done {
+                            // 当前代扫描完成：清令牌（避免完成后误取消下一次）。
+                            this.model.borrow_mut().folder_search_cancel = None;
+                        }
                         cx.notify();
                     });
                 }
@@ -1130,7 +1180,11 @@ impl<H: SidebarHost + FileTreePromptHost> Sidebar<H> {
                 let pending = std::mem::take(&mut this.model.borrow_mut().search_pending);
                 let search_committed = this.model.borrow().search_committed.clone();
                 if search_committed != pending {
+                    let cleared = pending.is_empty();
                     this.model.borrow_mut().search_committed = pending;
+                    if cleared {
+                        cancel_folder_search(&mut this.model.borrow_mut());
+                    }
                     cx.notify();
                 }
             },

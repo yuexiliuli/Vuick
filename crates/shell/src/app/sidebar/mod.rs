@@ -100,6 +100,8 @@ impl EditorApp {
     /// RefCell 双借 panic）。
     #[doc(hidden)]
     pub fn toggle_sidebar_view(&mut self, view: SidebarView, cx: &mut Context<Self>) {
+        // 切换/收起侧栏视图 → 取消在途文件夹扫描（旧块不写回；重开可重扫）。
+        shell_sidebar::search::cancel_folder_search(&mut self.model.borrow_mut());
         let sb = &mut self.sidebar;
         self.sidebar_view
             .update(cx, |v, _| v.toggle_sidebar_view(sb, view));

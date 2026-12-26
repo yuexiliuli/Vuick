@@ -2291,6 +2291,417 @@
         let _ = std::fs::remove_dir_all(&dir_b);
     }
 
+    /// 注入「在途文件夹扫描」状态探针（C2）：返回可观察取消令牌（触发点应 cancel 它）。
+    fn fs_inject_running(
+        app: &gpui::Entity<EditorApp>,
+        cx: &mut VisualTestContext,
+        q: &str,
+        root: &std::path::Path,
+    ) -> shell_scan::ScanCancel {
+        cx.update(|_w, cx| {
+            let mut model = app.read(cx).model.borrow_mut();
+            let cancel = shell_scan::ScanCancel::new();
+            let generation = model.folder_search_gen.wrapping_add(1);
+            model.folder_search_gen = generation;
+            model.folder_search_cancel = Some(cancel.clone());
+            model.folder_search = Some(Rc::new(shell_scan::FolderSearchScan {
+                query: q.to_string(),
+                root: Some(root.to_path_buf()),
+                files: Vec::new(),
+                truncated: false,
+                running: true,
+                generation,
+                total_hits: 0,
+            }));
+            cancel
+        })
+    }
+
+    /// 等待指定查询词的文件夹扫描完成（比 `fs_wait_scan` 多核查询词，避免旧结果抢先命中）。
+    fn fs_wait_query(
+        app: &gpui::Entity<EditorApp>,
+        cx: &mut VisualTestContext,
+        q: &str,
+        expect_min_hits: usize,
+    ) -> crate::app::sidebar::FolderSearchScan {
+        for _ in 0..600 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+            let snap = cx.update(|_w, cx| app.read(cx).model.borrow().folder_search.clone());
+            if let Some(s) = &snap
+                && s.query == q
+                && !s.running
+                && s.total_hits >= expect_min_hits
+            {
+                return (**s).clone();
+            }
+        }
+        panic!("查询 {q:?} 的文件夹扫描未在轮询上限内完成");
+    }
+
+    fn fs_set_query(app: &gpui::Entity<EditorApp>, cx: &mut VisualTestContext, q: &str) {
+        cx.update(|window, cx| {
+            let input = app.read(cx).search_state(cx);
+            input.update(cx, |s, cx| s.set_value(q, window, cx));
+        });
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(200));
+        for _ in 0..4 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+    }
+
+    /// C2：文件夹扫描取消触发点——清空查询 / 新查询 / 切范围 / 切视图 / 收起侧栏 /
+    /// 换根均 cancel 旧令牌并清 in-flight（不永久「搜索中」）；取消后重开/新查询可重扫。
+    #[gpui::test]
+    async fn sidebar_folder_scan_cancel_triggers_and_rescan(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        fs_clear_restored_folder(&app, cx);
+        let dir_a = std::env::temp_dir().join(format!("gpui-fs-cancel-a-{}", std::process::id()));
+        let dir_b = std::env::temp_dir().join(format!("gpui-fs-cancel-b-{}", std::process::id()));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("hit.txt"), "alpha needle only\n").unwrap();
+        std::fs::write(dir_b.join("other.txt"), "nothing here\n").unwrap();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_folder_path(dir_a.clone(), window, cx));
+        });
+        cx.update(|_w, cx| {
+            app.update(
+                cx,
+                |app, cx| app.toggle_sidebar_view(crate::app::sidebar::SidebarView::Search, cx),
+            );
+        });
+        for _ in 0..4 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+
+        // ① 清空查询 → cancel 旧令牌 + 清 in-flight（不卡 running），随后可重新搜出结果。
+        let c_clear = fs_inject_running(&app, cx, "needle", &dir_a);
+        fs_set_query(&app, cx, "");
+        assert!(c_clear.is_cancelled(), "清空查询应 cancel 旧令牌");
+        let (stuck, tok) = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            (m.folder_search.as_ref().is_some_and(|s| s.running), m.folder_search_cancel.is_some())
+        });
+        assert!(!stuck, "清空查询取消后不应残留 running=true");
+        assert!(!tok, "取消后令牌槽应清空");
+        fs_set_query(&app, cx, "needle");
+        let scan = fs_wait_query(&app, cx, "needle", 1);
+        assert_eq!(scan.total_hits, 1, "清空后重新搜索应正常出结果");
+
+        // ② 新查询开始新扫描 → cancel 旧令牌；新查询正常完成。
+        let c_new = fs_inject_running(&app, cx, "needle", &dir_a);
+        fs_set_query(&app, cx, "alpha");
+        assert!(c_new.is_cancelled(), "新查询发起新扫描应 cancel 旧令牌");
+        let scan2 = fs_wait_query(&app, cx, "alpha", 1);
+        assert_eq!(scan2.total_hits, 1, "新查询应正常出结果");
+
+        // ③ 切换搜索范围 → cancel 旧令牌。
+        for _ in 0..3 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        let c_scope = fs_inject_running(&app, cx, "alpha", &dir_a);
+        let current_tab = cx
+            .debug_bounds("sidebar-search-scope-current")
+            .expect("应渲染「当前文件」tab");
+        cx.simulate_click(current_tab.center(), Default::default());
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        assert!(c_scope.is_cancelled(), "切换搜索范围应 cancel 旧令牌");
+        // 切回「整个文件夹」供后续折叠/重开验证。
+        let folder_tab = cx
+            .debug_bounds("sidebar-search-scope-folder")
+            .expect("应渲染「整个文件夹」tab");
+        cx.simulate_click(folder_tab.center(), Default::default());
+        for _ in 0..4 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+
+        // ④ 切换侧栏视图（Search → Toc）→ cancel 旧令牌 + 清 in-flight；切回 Search 重扫。
+        let c_view = fs_inject_running(&app, cx, "alpha", &dir_a);
+        cx.update(|_w, cx| {
+            app.update(
+                cx,
+                |app, cx| app.toggle_sidebar_view(crate::app::sidebar::SidebarView::Toc, cx),
+            );
+        });
+        assert!(c_view.is_cancelled(), "切换侧栏视图应 cancel 旧令牌");
+        let running_after_view = cx.update(|_w, cx| {
+            app.read(cx)
+                .model
+                .borrow()
+                .folder_search
+                .as_ref()
+                .is_some_and(|s| s.running)
+        });
+        assert!(!running_after_view, "切视图取消后不应残留 running=true");
+        cx.update(|_w, cx| {
+            app.update(
+                cx,
+                |app, cx| app.toggle_sidebar_view(crate::app::sidebar::SidebarView::Search, cx),
+            );
+        });
+        for _ in 0..4 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        let scan3 = fs_wait_query(&app, cx, "alpha", 1);
+        assert_eq!(scan3.total_hits, 1, "切回搜索视图后应可重扫出结果");
+
+        // ⑤ 收起/展开侧栏 → cancel 旧令牌。
+        let c_toggle = fs_inject_running(&app, cx, "alpha", &dir_a);
+        cx.update(|_w, cx| app.update(cx, |app, cx| app.toggle_sidebar(cx)));
+        assert!(c_toggle.is_cancelled(), "收起侧栏应 cancel 旧令牌");
+        let (toggle_running, toggle_tok) = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            (
+                m.folder_search.as_ref().is_some_and(|s| s.running),
+                m.folder_search_cancel.is_some(),
+            )
+        });
+        assert!(!toggle_running, "收起侧栏取消后不应残留 running=true");
+        assert!(!toggle_tok, "收起侧栏取消后令牌槽应清空");
+        cx.update(|_w, cx| app.update(cx, |app, cx| app.toggle_sidebar(cx)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+
+        // ⑥ 换根（open_folder_path）→ cancel 旧令牌 + 旧结果清空。
+        let c_root = fs_inject_running(&app, cx, "alpha", &dir_a);
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_folder_path(dir_b.clone(), window, cx));
+        });
+        assert!(c_root.is_cancelled(), "换根应 cancel 旧文件夹扫描令牌");
+        let (root_state, tok_state) = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            (m.folder_search.is_none(), m.folder_search_cancel.is_some())
+        });
+        assert!(root_state, "换根后旧文件夹搜索结果应清空");
+        assert!(!tok_state, "换根取消后令牌槽应清空");
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
+    /// C2 判别式（真实 in-flight 扫描，不注入状态）：`c.cx.refresh()` 渲染即同步发起
+    /// 扫描并持有令牌（消费任务尚待执行），旋即在同一 UI 步触发新查询/空查询/活动栏
+    /// 点击/换根 → 捕获的旧令牌必须被 cancel；旧块不写回新状态；Done 清令牌；重扫正确。
+    #[gpui::test]
+    async fn sidebar_folder_scan_real_inflight_cancel_discards_old_results(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        fs_clear_restored_folder(&app, cx);
+        let dir_a = std::env::temp_dir().join(format!("gpui-fs-real-a-{}", std::process::id()));
+        let dir_b = std::env::temp_dir().join(format!("gpui-fs-real-b-{}", std::process::id()));
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("old.txt"), "before_token line\n").unwrap();
+        std::fs::write(dir_a.join("new.txt"), "after_token line\n").unwrap();
+        std::fs::write(dir_b.join("rootb.txt"), "rootb_token line\n").unwrap();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_folder_path(dir_a.clone(), window, cx));
+        });
+        cx.update(|_w, cx| {
+            app.update(
+                cx,
+                |app, cx| app.toggle_sidebar_view(crate::app::sidebar::SidebarView::Search, cx),
+            );
+        });
+        for _ in 0..4 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+
+        // 启动真实扫描并同步捕获在途令牌（渲染后未跑前台任务 → 令牌必在）。
+        let start_scan = |app: &gpui::Entity<EditorApp>,
+                          cx: &mut VisualTestContext,
+                          q: &str|
+         -> shell_scan::ScanCancel {
+            cx.update(|_w, cx| app.read(cx).model.borrow_mut().search_committed = q.to_string());
+            let _ = cx.cx.refresh();
+            cx.update(|_w, _cx| {}); // flush 刷新 effect → 同步渲染发起扫描（不跑前台任务）
+            cx.update(|_w, cx| {
+                let m = app.read(cx).model.borrow();
+                assert!(
+                    m.folder_search
+                        .as_ref()
+                        .is_some_and(|s| s.running && s.query == q),
+                    "渲染应同步发起查询 {q:?} 的在途扫描"
+                );
+                m.folder_search_cancel
+                    .clone()
+                    .expect("在途扫描应持有取消令牌")
+            })
+        };
+
+        // ① 新查询（同一步切 committed 并刷新）→ cancel 旧真实令牌；新查询结果正确且
+        //    不含旧查询文件；Done 后令牌槽清空、不卡 running。
+        let tok_new = start_scan(&app, cx, "before_token");
+        cx.update(|_w, cx| {
+            app.read(cx).model.borrow_mut().search_committed = "after_token".to_string();
+        });
+        let _ = cx.cx.refresh();
+        cx.update(|_w, _cx| {}); // flush 刷新 effect → 同步渲染发起新扫描
+        assert!(tok_new.is_cancelled(), "新查询渲染发起新扫描应 cancel 旧真实令牌");
+        let scan_new = fs_wait_query(&app, cx, "after_token", 1);
+        assert_eq!(scan_new.total_hits, 1);
+        assert!(
+            scan_new.files.iter().all(|f| f.path.ends_with("new.txt")),
+            "新查询结果只应含 new.txt，旧查询内容不得混入，实得 {:?}",
+            scan_new.files.iter().map(|f| f.path.clone()).collect::<Vec<_>>()
+        );
+        let tok_none_after_done = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            (
+                m.folder_search_cancel.is_none(),
+                m.folder_search.as_ref().is_some_and(|s| s.running),
+            )
+        });
+        assert!(tok_none_after_done.0, "Done 落地后应清空取消令牌槽");
+        assert!(!tok_none_after_done.1, "Done 后不应残留 running=true");
+
+        // ② 清空查询（render 空查询分支）→ cancel 真实在途令牌 + 清 in-flight。
+        let tok_empty = start_scan(&app, cx, "before_token");
+        cx.update(|_w, cx| app.read(cx).model.borrow_mut().search_committed = String::new());
+        let _ = cx.cx.refresh();
+        cx.update(|_w, _cx| {}); // flush 刷新 effect → 空查询渲染分支取消
+        assert!(tok_empty.is_cancelled(), "清空查询渲染应 cancel 真实在途令牌");
+        let state_empty = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            (m.folder_search.is_none(), m.folder_search_cancel.is_some())
+        });
+        assert!(state_empty.0, "清空查询取消后应清 in-flight 缓存");
+        assert!(!state_empty.1, "清空查询取消后令牌槽应清空");
+        for _ in 0..3 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+        }
+        assert!(
+            cx.update(|_w, cx| app.read(cx).model.borrow().folder_search.is_none()),
+            "旧扫描迟到块不得写回（空查询取消后仍应无结果）"
+        );
+
+        // ③ 活动栏切换视图（host_impl SidebarHost::sidebar_toggle_view）→ cancel 真实令牌；
+        //    再重开搜索 → 重扫出结果，令牌 Done 后清空。
+        let tok_click = start_scan(&app, cx, "before_token");
+        cx.update(|_w, cx| {
+            app.update(cx, |app, cx| {
+                <EditorApp as shell_sidebar::SidebarHost>::sidebar_toggle_view(
+                    app,
+                    crate::app::sidebar::SidebarView::Search,
+                    cx,
+                );
+            });
+        });
+        assert!(tok_click.is_cancelled(), "活动栏切换视图应 cancel 真实在途令牌");
+        let after_click = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            (
+                m.folder_search.is_none(),
+                m.folder_search_cancel.is_some(),
+                a.sidebar.panel_open,
+            )
+        });
+        assert!(after_click.0, "活动栏收起取消后应清 in-flight 缓存");
+        assert!(!after_click.1, "活动栏收起取消后令牌槽应清空");
+        assert!(!after_click.2, "切换当前搜索视图应收起面板");
+        let _ = cx.cx.refresh();
+        cx.update(|_w, _cx| {});
+        cx.update(|_w, cx| {
+            app.update(
+                cx,
+                |app, cx| app.toggle_sidebar_view(crate::app::sidebar::SidebarView::Search, cx),
+            );
+        });
+        for _ in 0..4 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        let scan_reopen = fs_wait_query(&app, cx, "before_token", 1);
+        assert_eq!(scan_reopen.total_hits, 1, "重开搜索应可重新扫描出结果");
+
+        // ④ 换根（open_folder_path）→ cancel 真实在途令牌 + 清旧结果；迟到的旧块
+        //    不得写回；新根重扫只命中 rootb.txt，Done 后令牌清空。
+        let tok_root = start_scan(&app, cx, "after_token");
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_folder_path(dir_b.clone(), window, cx));
+        });
+        assert!(tok_root.is_cancelled(), "换根应 cancel 真实在途文件夹扫描令牌");
+        let after_root = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            (m.folder_search.is_none(), m.folder_search_cancel.is_some())
+        });
+        assert!(after_root.0, "换根后旧文件夹搜索结果应清空");
+        assert!(!after_root.1, "换根后令牌槽应清空");
+        for _ in 0..3 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+        }
+        assert!(
+            cx.update(|_w, cx| app.read(cx).model.borrow().folder_search.is_none()),
+            "旧根扫描迟到块不得写回新状态"
+        );
+        cx.update(|_w, cx| {
+            app.update(
+                cx,
+                |app, cx| app.toggle_sidebar_view(crate::app::sidebar::SidebarView::Search, cx),
+            );
+        });
+        cx.update(|_w, cx| {
+            app.read(cx).model.borrow_mut().search_committed = "rootb_token".to_string();
+        });
+        let _ = cx.cx.refresh();
+        for _ in 0..4 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        let scan_root = fs_wait_query(&app, cx, "rootb_token", 1);
+        assert_eq!(scan_root.total_hits, 1, "新根应可重扫出正确结果");
+        assert_eq!(scan_root.root.as_deref(), Some(dir_b.as_path()));
+        assert!(
+            scan_root.files.iter().all(|f| f.path.ends_with("rootb.txt")),
+            "新根结果只应含 rootb.txt"
+        );
+        assert!(
+            cx.update(|_w, cx| app.read(cx).model.borrow().folder_search_cancel.is_none()),
+            "新根扫描 Done 后令牌槽应清空"
+        );
+        let _ = std::fs::remove_dir_all(&dir_a);
+        let _ = std::fs::remove_dir_all(&dir_b);
+    }
+
     // -----------------------------------------------------------------
     // WP-C：文件树增强（过滤 / 右键菜单 / 新建 / 重命名 / 删除）
     // -----------------------------------------------------------------

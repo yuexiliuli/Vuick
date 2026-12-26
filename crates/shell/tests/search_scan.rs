@@ -2,7 +2,9 @@
 // `find_ci` 大小写折叠、首个命中、UTF-8 字节区间；`scan_line_hits` 行偏移、
 // 单行多命中、上限截断、空文档/尾换行、极长行。保证优化不漂移命中语义。
 
-use shell_scan::{find_ci, folder_scan_collect, scan_line_hits, FolderScanUpdate};
+use shell_scan::{
+    find_ci, folder_scan_collect, scan_line_hits, FolderScanOutcome, FolderScanUpdate, ScanCancel,
+};
 use config::limits::SEARCH_RESULT_CAP;
 
 #[test]
@@ -177,14 +179,17 @@ fn folder_scan_skips_symlinked_dirs_prevents_cycle() {
     }
     let (mut tx, mut rx) = futures::channel::mpsc::channel::<FolderScanUpdate>(4);
     let mut total = 0usize;
-    let truncated = futures::executor::block_on(folder_scan_collect(
+    let outcome = futures::executor::block_on(folder_scan_collect(
         &base,
         "needle",
         tx.clone(),
         &std::path::PathBuf::from("__nonexistent_session__").as_path(),
         &mut total,
         SEARCH_RESULT_CAP,
+        &ScanCancel::new(),
     ));
+    let truncated = outcome == FolderScanOutcome::Truncated;
+    assert_eq!(outcome, FolderScanOutcome::Completed, "小目录应正常完成（非截断/非取消）");
     assert!(!truncated, "小目录不应截断");
     assert_eq!(total, 1, "应命中 hit.txt 且不因循循环重复计数");
     // 模拟生产端：扫描结束后补发 Done（`start_folder_scan` 的真实姿势），再释放全部 sender
@@ -200,6 +205,71 @@ fn folder_scan_skips_symlinked_dirs_prevents_cycle() {
     }
     assert!(done, "应收到 Done 块（扫描正常结束而非挂死）");
     assert_eq!(blocks, 2, "应恰好 1 个 File 块 + 1 个 Done 块");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// 取消三态：对照无取消 → Completed；预取消 → Cancelled（零计数、无 File）；达 cap →
+/// Truncated（与取消区分）。
+#[test]
+fn folder_scan_cancel_and_outcome_states() {
+    use futures::StreamExt as _;
+    let base = std::env::temp_dir().join(format!("gpui-fs-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("hit.txt"), "needle here\n").unwrap();
+    let session = std::path::PathBuf::from("__nonexistent_session__");
+
+    let (tx, mut rx) = futures::channel::mpsc::channel::<FolderScanUpdate>(4);
+    let cancel = ScanCancel::new();
+    cancel.cancel();
+    let mut total = 0usize;
+    let out = futures::executor::block_on(folder_scan_collect(
+        &base,
+        "needle",
+        tx,
+        &session,
+        &mut total,
+        SEARCH_RESULT_CAP,
+        &cancel,
+    ));
+    assert_eq!(out, FolderScanOutcome::Cancelled);
+    assert_eq!(total, 0, "预取消不应计数");
+    assert!(
+        futures::executor::block_on(rx.next()).is_none(),
+        "预取消不应外推任何 File"
+    );
+
+    let (tx, mut rx) = futures::channel::mpsc::channel::<FolderScanUpdate>(4);
+    let mut total = 0usize;
+    let out = futures::executor::block_on(folder_scan_collect(
+        &base,
+        "needle",
+        tx,
+        &session,
+        &mut total,
+        SEARCH_RESULT_CAP,
+        &ScanCancel::new(),
+    ));
+    assert_eq!(out, FolderScanOutcome::Completed);
+    assert_eq!(total, 1);
+    assert!(matches!(
+        futures::executor::block_on(rx.next()),
+        Some(FolderScanUpdate::File(_))
+    ));
+
+    let (tx, mut rx) = futures::channel::mpsc::channel::<FolderScanUpdate>(4);
+    let mut total = 0usize;
+    let out = futures::executor::block_on(folder_scan_collect(
+        &base,
+        "needle",
+        tx,
+        &session,
+        &mut total,
+        1,
+        &ScanCancel::new(),
+    ));
+    assert_eq!(out, FolderScanOutcome::Truncated, "达 cap 应为截断而非取消");
+    while futures::executor::block_on(rx.next()).is_some() {}
     let _ = std::fs::remove_dir_all(&base);
 }
 

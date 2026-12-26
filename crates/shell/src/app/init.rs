@@ -8,33 +8,33 @@ impl EditorApp {
     /// `ui::root::Root` 宿主包裹）。
     /// shell 独立 crate 后由二进制壳 `main.rs` 消费，`pub(crate)` → `pub`。
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> EditorApp {
-        Self::new_impl(window, cx, None, false, true)
+        Self::new_impl(window, cx, None, WindowRole::Primary, true)
     }
 
     /// 「拖出拆分」创建独立文件窗口：首个选项卡直接采用拖出的选项卡快照。
-    /// 返回的 `EditorApp` 标记为 `is_detached`，它的选项卡再被拖出 = 还原回主窗口。
+    /// 返回的 `EditorApp` 角色为 `Detached`，它的选项卡再被拖出 = 还原回主窗口。
     pub(crate) fn new_detached(
         window: &mut Window,
         cx: &mut Context<Self>,
         first_tab: DetachedTab,
     ) -> EditorApp {
-        Self::new_impl(window, cx, Some(first_tab), true, false)
+        Self::new_impl(window, cx, Some(first_tab), WindowRole::Detached, false)
     }
 
-    /// 「媒体在新窗口打开」创建的独立媒体窗口：普通拖拽语义（`is_detached=false`），
-    /// 但**不承担**启动/退出职责（不读 CLI 首参、不恢复会话、不挂退出/托盘钩子）——这些
+    /// 「媒体在新窗口打开」创建的独立媒体窗口：角色 `Media`（普通拖拽语义，非 Detached），
+    /// 但**不承担**启动/退出/会话职责（不读 CLI 首参、不恢复会话、不挂退出/托盘钩子）——这些
     /// 职责只属于首个主窗口。媒体由调用方在窗口创建后经 `open_file_here` 补开（media_window.rs）。
     /// `#[doc(hidden)] pub`：`tests/media.rs` 新媒体窗口尺寸记录断言（§8.6 外提清单）。
     #[doc(hidden)]
     pub fn new_media_window(window: &mut Window, cx: &mut Context<Self>) -> EditorApp {
-        Self::new_impl(window, cx, None, false, false)
+        Self::new_impl(window, cx, None, WindowRole::Media, false)
     }
 
     pub(super) fn new_impl(
         window: &mut Window,
         cx: &mut Context<Self>,
         first_tab: Option<DetachedTab>,
-        is_detached: bool,
+        role: WindowRole,
         startup: bool,
     ) -> EditorApp {
         let focus_handle = cx.focus_handle();
@@ -191,10 +191,10 @@ impl EditorApp {
             constructing: false,
             drag_ghost_pending: false,
             window_close_pending: false,
-            is_detached,
-            // 会话持久化责任：仅首个主窗口（`startup` 仅 `new` 传 true；new_media_window /
-            // new_detached 传 false）——会话清单单份全局，非主窗口参与写会顶替主窗口会话。
-            session_persist: startup,
+            window_close_force_quit: false,
+            quit_requests: 0,
+            close_session_save_count: 0,
+            role,
             media_lock_menu: Default::default(),
             pdf_menu: Default::default(),
             tab_bar_menu: Default::default(),
@@ -210,8 +210,8 @@ impl EditorApp {
             md_scroll_sync: MdScrollSync::default(),
             rp_last: None,
             _appearance_sub: None,
-            // 专用媒体窗口尺寸变化订阅：仅 `new_media_window` 构造并在下方注册（未注册 =
-            // None，见 `!startup && !is_detached` 分支）。
+            // 专用媒体窗口尺寸变化订阅：仅 `new_media_window`（`role == Media`）构造并在
+            // 下方注册（未注册 = None）。
             _bounds_sub: None,
             // 主窗口尺寸变化订阅：仅 `startup` 构造并在下方注册（未注册 = None，见
             // `if startup` 分支）。
@@ -297,11 +297,11 @@ impl EditorApp {
                 }
             },
         ));
-        // 专用媒体窗口（`new_media_window` 创建 = `!startup && !is_detached`）尺寸变化订阅：
+        // 专用媒体窗口（`new_media_window` 创建 = `role == Media`）尺寸变化订阅：
         // 用户 resize 后按当前角色自动记录音乐/视频窗口尺寸到 config.json（下次新开按记录
         // 尺寸）。主窗口 / 拖出 / 复用目标不注册（不记录，尺寸各自沿用自身，见 media_window.rs）。
         // 最大化/全屏不记录（尺寸随系统态跳变无意义）；重复 resize 去重在 `record_media_window_size`。
-        if !startup && !is_detached {
+        if role == WindowRole::Media {
             app._bounds_sub = Some(cx.observe_window_bounds(window, |this, window, cx| {
                 if window.is_maximized() || window.is_fullscreen() {
                     return;
@@ -374,117 +374,210 @@ impl EditorApp {
         if startup {
             base::startup::mark("restore");
         }
-        // 退出钩子：仅**主窗口**（is_detached == false）实体注册——退出前把主窗口的
-        // 选项卡集合保存到会话目录，覆盖全部退出路径（菜单退出 / Ctrl+Q / 命令面板 /
-        // 点窗口关闭）。detach 拆分窗口不参与会话持久化/恢复（见 session 模块注释）。
-        // 已核实本平台/GPUI 版本下最后一个窗口关闭触发 quit 不走 `App::shutdown()` →
-        // `on_app_quit`（退出钩子在此是死路），故本钩子仅作**兜底**：万一某平台确实
-        // 触发仍做最终同步落盘（无害）。常态保存依赖「状态变化即持久化」的连续落盘。
+        // 主窗口职责（尺寸记录 + 托盘 HWND/图标 + should_close 钩子）：仅 `startup`
+        // 构造的主窗口安装；独立窗口自转正时由 [`Self::promote_to_primary`] 复用同一
+        // helper 安装（不重复读 CLI / 不恢复会话 / 不重设托盘开关）。
+        // 全局退出/窗口关闭钩子由注册表在首次注册窗口时一次性安装（`ensure_registry_hooks`）。
         if startup {
-            #[cfg(not(test))]
-            {
-                cx.on_app_quit(|this, cx| {
-                    this.save_session(cx);
-                    // 优雅清理系统托盘（best-effort；进程退出系统也会自动清托盘图标）。
-                    tray::shutdown();
-                    async {}
-                })
-                .detach();
-            }
-            // 关闭到托盘接线（仅主窗口；detached 拆分窗口不参与托盘隐藏/恢复）：
-            // 1) 提取主窗口原生 HWND 交给 tray crate 记录（0 = 未知）；
-            // 2) 按当前开关建/撤托盘图标（默认关仅清状态不建图标）；
-            // 3) 注册 `should_close` 钩子：开关开且非强制退出 → 隐藏到托盘并拦下关闭
-            //    （返回 false）；否则走「关窗未保存确认」或放行真正退出。显式退出路径
-            //    （Ctrl+Q / 菜单退出 / 命令面板 → cx.quit，本平台走 PostQuitMessage 不触发
-            //    should_close）天然不受影响。
-            //
-            // **本接线不从 `cfg(not(test))` 排除**：tray 侧全部函数在测试构建为纯 flag /
-            // no-op（建隐藏窗口 / 图标 / WM_SETICON / 销毁等 unsafe Win32 内层均有
-            // `#[cfg(not(test))]` 守卫），故 `on_window_should_close` 及其「关窗未保存确认」
-            // 可在 headless 测试经 `simulate_close` 驱动断言（test_context 注释：无钩子时
-            // `simulate_close` 恒返 false）；仅 `cx.on_app_quit`（真实会话落盘点）保留
-            // `not(test)`。issue 语义：统一逐 tab 原生对话框；任一「取消」→ 阻止关窗。
-            //
-            // CPU/托盘部分（HWND 提取 + 图标）仅 Windows 有托盘能力；`should_close` 钩子
-            // 则**跨平台**注册（Windows 由 WM_CLOSE 驱动、Linux 由平台关窗请求驱动），
-            // 钩子体统一走 [`EditorApp::close_needs_no_confirm`]（托盘隐藏分支在方法内
-            // `#[cfg(windows)]`，Windows 语义逐字不变；Linux 无托盘 = 走确认/放行两分支）。
-            #[cfg(windows)]
-            {
-                use raw_window_handle::HasWindowHandle as _;
-                if let Ok(handle) = window.window_handle()
-                    && let raw_window_handle::RawWindowHandle::Win32(win32) = From::from(handle)
-                {
-                    tray::set_main_hwnd(win32.hwnd.get());
-                }
-                tray::set_close_to_tray(app.model.borrow().close_to_tray);
-                // A5：托盘图标 / 程序窗口图标 **defer 到首帧后**（窗口先显示、图标随后
-                // 毫秒级出现）。`add_tray_icon`（建隐藏消息窗口 + 解码 PNG +
-                // Shell_NotifyIconW）与 `WM_SETICON` 不再挡首帧；`set_main_hwnd` /
-                // `set_close_to_tray` / `on_window_should_close` 是纯 flag + 注册（零
-                // 窗口/图标成本），保持首帧前同步。图标在此注册，行为 = 稍晚出现。
-                // 托盘图标常驻（用户要求：任务栏 + 系统托盘都用变色龙；不随开关消失）。
-                window.on_next_frame(move |_window, _cx| {
-                    tray::ensure_tray_icon();
-                    // 程序图标：运行时对主窗口 HWND 发 WM_SETICON（任务栏 / Alt+Tab /
-                    // 标题栏）= icon-chameleon_64x64.ico 图标（tray::APP_ICO，与托盘共用）。
-                    tray::set_window_icon();
-                });
-            }
-            let app_weak = app.own_weak.clone();
-            window.on_window_should_close(cx, move |window, cx| {
-                // 真正关闭主窗口 = 应用即将退出。统一先走「共享关窗确认入口」：有「需
-                // 确认 tab」（脏 / 未命名，口径同 `close_tab`）→ 返回 false 保持窗口 +
-                // spawn 逐 tab 原生确认流；全部确认关闭后才 `tray::shutdown` + `cx.quit`
-                // 真正退出（绕 should_close）。无需确认 → 直接放行并先移除托盘图标
-                // （NIM_DELETE），杜绝「幽灵图标」残留：本平台最后窗口退出不走
-                // on_app_quit（K9）。实体已销毁 → 放行关闭。返回值：true=放行关窗。
-                let Some(app) = app_weak.upgrade() else {
-                    tray::shutdown();
-                    return true;
-                };
-                app.update(cx, |this, cx| this.close_needs_no_confirm(window, cx))
-            });
+            app.install_primary_duties(window, cx, true);
         }
         app
     }
 
-    /// 共享关窗确认入口（`on_window_should_close` 钩子 / Linux Close 钮共用）：
-    /// 返回 `true` = 无需确认、调用方应真正关闭/退出；`false` = 已拦截（关到托盘）/
-    /// 确认流已在途（重入）或已 spawn（保持窗口）。
+    /// 安装「主窗口职责」（首个主窗口 `startup` 与 `Detached` 自转正共用）：
+    /// - 主窗口尺寸变化订阅（`_main_bounds_sub.is_none()` 时；转正窗口此前未注册）；
+    /// - Windows：记录主窗口原生 HWND、按首帧/下一帧重挂托盘图标与窗口图标；
+    /// - `on_window_should_close` 弱句柄闭包 → [`Self::close_needs_no_confirm`]。
     ///
-    /// 顺序镜像旧 `on_window_should_close` 钩子体，Windows 语义逐字不变：托盘隐藏分支在
-    /// `#[cfg(windows)]`（Linux 无托盘能力，`should_close_to_tray()` 恒 false）；无「需确认
-    /// tab」→ `tray::shutdown()` + 放行；确认流在途（连点 × / Alt+F4 复入）→ 保持窗口、
-    /// 不重复 spawn；否则置位重入守卫 + 以与旧钩子相同的姿势 spawn 逐 tab 确认流
-    /// （`cx.entity()` clone + `window.spawn` + `.detach()`），关窗确认内容
-    /// （`run_window_close_confirmation` / `has_tabs_needing_confirm`）本就跨平台。
+    /// `sync_tray_pref`：仅 **startup 首个主窗口**从自身 model 落地 `tray::set_close_to_tray`
+    /// （启动恢复偏好）。转正窗口**不得**用旧独立窗口的 model 值覆盖全局较新开关（reviewer
+    /// P2）——转正由调用方从全局开关回写自身 model。
+    pub(super) fn install_primary_duties(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        sync_tray_pref: bool,
+    ) {
+        if self._main_bounds_sub.is_none() {
+            self._main_bounds_sub = Some(cx.observe_window_bounds(window, |this, window, cx| {
+                if window.is_maximized() || window.is_fullscreen() {
+                    return;
+                }
+                this.record_main_window_size(window.bounds().size, cx);
+            }));
+        }
+        // 关闭到托盘接线（Windows）：提取主窗口原生 HWND 交给 tray crate；托盘图标/
+        // 窗口图标 defer 到首帧后（A5：不挡首帧）；`on_window_should_close` 跨平台注册，
+        // 钩子体统一走 `close_needs_no_confirm`（托盘分支在方法内 `#[cfg(windows)]`）。
+        // 不从 `cfg(not(test))` 排除：tray 测试构建为纯 flag/no-op，headless 经
+        // `simulate_close` 可断言钩子行为。
+        #[cfg(windows)]
+        {
+            use raw_window_handle::HasWindowHandle as _;
+            if let Ok(handle) = window.window_handle()
+                && let raw_window_handle::RawWindowHandle::Win32(win32) = From::from(handle)
+            {
+                tray::set_main_hwnd(win32.hwnd.get());
+            }
+            if sync_tray_pref {
+                tray::set_close_to_tray(self.model.borrow().close_to_tray);
+            }
+            window.on_next_frame(move |_window, _cx| {
+                tray::ensure_tray_icon();
+                tray::set_window_icon();
+            });
+        }
+        let app_weak = self.own_weak.clone();
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(app) = app_weak.upgrade() else {
+                if !Self::has_any_live_primary_or_detached(cx) {
+                    tray::shutdown();
+                }
+                return true;
+            };
+            app.update(cx, |this, cx| this.close_needs_no_confirm(window, cx))
+        });
+    }
+
+    /// 将本窗口（仅 `Detached`）转正为主窗口：同步角色/注册表、安装主窗口职责、
+    /// 清会话指纹并立即落盘（新主窗口接管单份会话清单），向观察者通知。幂等：已是
+    /// `Primary` 直接返回；`Media` 不允许转正（debug 断言）。
+    pub(super) fn promote_to_primary(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        debug_assert!(
+            matches!(self.role, WindowRole::Primary | WindowRole::Detached),
+            "Media window must not be promoted to Primary"
+        );
+        if self.role == WindowRole::Primary {
+            return;
+        }
+        if self.role != WindowRole::Detached {
+            return;
+        }
+        self.role = WindowRole::Primary;
+        if cx.has_global::<EditorAppRegistry>() {
+            cx.global_mut::<EditorAppRegistry>()
+                .windows
+                .set_role_by_entity(self.own_entity_id, WindowRole::Primary);
+        }
+        // 全局托盘开关是较新真值（独立窗口构造时的 model 副本可能陈旧）：转正只回写
+        // 自身 model，不反向覆盖全局。
+        self.model.borrow_mut().close_to_tray = tray::close_to_tray_enabled();
+        self.install_primary_duties(window, cx, false);
+        // 新主窗口接管会话：清旧指纹（候选窗口此前从不落盘）→ 立即持久化其选项卡。
+        {
+            let mut model = self.model.borrow_mut();
+            model.session_slot_hashes.clear();
+            model.session_last_manifest_digest = None;
+        }
+        self.schedule_session_flush(cx, true);
+        cx.notify();
+    }
+
+    /// 是否存在「除本窗口外其它存活的 Primary/Detached 窗口」（Media 不计：无
+    /// Primary/Detached 时托盘入口随主窗口撤除，Media 窗口继续存活）。
+    fn has_other_live_primary_or_detached(&self, cx: &App) -> bool {
+        Self::has_other_live_primary_or_detached_excluding(cx, self.own_entity_id)
+    }
+
+    fn has_other_live_primary_or_detached_excluding(cx: &App, exclude: EntityId) -> bool {
+        let Some(registry) = cx.try_global::<EditorAppRegistry>() else {
+            return false;
+        };
+        let live_ids: Vec<gpui::WindowId> = cx.windows().into_iter().map(|h| h.window_id()).collect();
+        registry.windows.iter().any(|entry| {
+            entry.weak.entity_id() != exclude
+                && matches!(entry.role, WindowRole::Primary | WindowRole::Detached)
+                && entry.weak.upgrade().is_some()
+                && live_ids.contains(&entry.handle.window_id())
+        })
+    }
+
+    fn has_any_live_primary_or_detached(cx: &App) -> bool {
+        let Some(registry) = cx.try_global::<EditorAppRegistry>() else {
+            return false;
+        };
+        let live_ids: Vec<gpui::WindowId> = cx.windows().into_iter().map(|h| h.window_id()).collect();
+        registry.windows.iter().any(|entry| {
+            matches!(entry.role, WindowRole::Primary | WindowRole::Detached)
+                && entry.weak.upgrade().is_some()
+                && live_ids.contains(&entry.handle.window_id())
+        })
+    }
+
+    /// 共享关窗确认入口（`on_window_should_close` 钩子 / Linux 自绘 Close 钮共用）：
+    /// 返回 `true` = 无需确认、调用方应真正关闭本窗口（native 放行 / 自绘 `remove_window`）；
+    /// `false` = 已拦截（托盘隐藏 / force_quit 整应用退出 / 确认流在途或已 spawn）。
+    ///
+    /// 顺序：
+    /// 1) 先取托盘强制退出标记（`take_force_quit`，一次性消费，先于 `should_close_to_tray`）：
+    ///    force_quit → 整应用退出语义（clean：保存会话 + `tray::shutdown` + `cx.quit` 并
+    ///    返回 false；dirty：走确认流但确认尾同样 `cx.quit`，不转正/不 remove 留 app）。
+    /// 2) 普通关窗：Windows 托盘开关命中 → 隐藏主窗口返回 false（不删窗不转正）。
+    /// 3) 有需确认 tab → 置位重入守卫 + spawn 逐 tab 确认流（普通模式：确认尾仅移除本窗口，
+    ///    由 `on_window_closed` → reconcile 决定转正）。
+    /// 4) clean：主窗口先保存最终会话；排除 self 后无其它存活 Primary/Detached（含仅 Media
+    ///    或最后窗口）→ `tray::shutdown()` 撤除悬空的托盘入口；返回 true 放行。
     pub(super) fn close_needs_no_confirm(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        let force_quit = tray::take_force_quit();
+        if force_quit {
+            if self.has_tabs_needing_confirm() {
+                if self.window_close_pending {
+                    // 确认流已在途（普通关窗触发）：补置 force 模式，确认流尾才会整应用
+                    // 退出而非普通关窗；不可只消费 FORCE_QUIT 后静默返回。
+                    self.window_close_force_quit = true;
+                    return false;
+                }
+                self.window_close_pending = true;
+                self.window_close_force_quit = true;
+                self.spawn_window_close_confirmation(window, cx);
+                return false;
+            }
+            if self.is_primary() {
+                self.save_session_before_close(cx);
+            }
+            tray::shutdown();
+            self.request_app_quit(cx);
+            return false;
+        }
         #[cfg(windows)]
         if tray::should_close_to_tray() {
             tray::hide_main_window();
             return false;
         }
-        if !self.has_tabs_needing_confirm() {
-            tray::shutdown();
-            return true;
-        }
-        if self.window_close_pending {
+        if self.has_tabs_needing_confirm() {
+            if self.window_close_pending {
+                return false;
+            }
+            self.window_close_pending = true;
+            self.window_close_force_quit = false;
+            self.spawn_window_close_confirmation(window, cx);
             return false;
         }
-        self.window_close_pending = true;
+        if self.is_primary() {
+            self.save_session_before_close(cx);
+        }
+        if !self.has_other_live_primary_or_detached(cx) {
+            tray::shutdown();
+        }
+        true
+    }
+
+    /// spawn 逐 tab 关窗确认流（`window_close_pending` 重入守卫由调用方置位）。
+    fn spawn_window_close_confirmation(&self, window: &mut Window, cx: &mut Context<Self>) {
         let this = cx.entity();
         window
             .spawn(cx, async move |cx| {
                 EditorApp::run_window_close_confirmation(cx, &this).await;
             })
             .detach();
-        false
     }
 
     /// 把本窗口登记进全局 `EditorAppRegistry`（惰性清理已关闭窗口的失效项）。
@@ -492,11 +585,142 @@ impl EditorApp {
         if !cx.has_global::<EditorAppRegistry>() {
             cx.set_global(EditorAppRegistry::default());
         }
+        Self::ensure_registry_hooks(cx);
         let weak = cx.weak_entity();
         let handle = window.window_handle();
+        let role = self.role;
         let registry = cx.global_mut::<EditorAppRegistry>();
-        registry.windows.retain(|(weak, _)| weak.upgrade().is_some());
-        registry.windows.push((weak, handle));
+        registry.windows.retain_weak();
+        registry.windows.register(weak, handle, role);
+    }
+
+    /// 每 App 一次性安装窗口关闭/应用退出全局钩子（detach 订阅随 App 存活；不随窗口
+    /// 销毁）。`App::on_app_quit` 显式限定：Context 固有同名方法会遮蔽 App 方法。
+    fn ensure_registry_hooks(cx: &mut Context<Self>) {
+        if !cx.has_global::<EditorAppRegistry>() {
+            cx.set_global(EditorAppRegistry::default());
+        }
+        if cx.global::<EditorAppRegistry>().hooks_installed {
+            return;
+        }
+        {
+            let registry = cx.global_mut::<EditorAppRegistry>();
+            registry.hooks_installed = true;
+            registry.hooks_install_count = registry.hooks_install_count.wrapping_add(1);
+        }
+        let app: &App = &*cx;
+        App::on_window_closed(app, |app, window_id| {
+            EditorApp::handle_window_closed(app, window_id);
+        })
+        .detach();
+        App::on_app_quit(app, |app| {
+            EditorApp::handle_app_quit(app);
+            async {}
+        })
+        .detach();
+    }
+
+    /// `App::on_window_closed`：仅处理注册表中的 EditorApp 窗口；未知 WindowId（拖拽
+    /// ghost 窗 / 测试占位窗）直接早退，不 defer、不误判托盘。删除条目后 `defer`
+    /// reconcile（窗口关闭回调在更新栈 trail 内，不能跨窗 update）。
+    fn handle_window_closed(app: &mut App, window_id: gpui::WindowId) {
+        if !app.has_global::<EditorAppRegistry>() {
+            return;
+        }
+        let removed = app
+            .global_mut::<EditorAppRegistry>()
+            .windows
+            .remove_window(window_id);
+        if removed.is_none() {
+            return;
+        }
+        app.defer(|cx| EditorApp::reconcile_after_close(cx, true));
+    }
+
+    /// 应用退出兜底（`App::on_app_quit`，每 App 一次）：快照当前存活 Primary → 保存
+    /// 会话 → `tray::shutdown()`。测试构建 / `VUICK_TEST` 下不触盘（`is_test_build`）。
+    fn handle_app_quit(app: &mut App) {
+        #[cfg(not(test))]
+        if !base::diag::is_test_build() {
+            let primary = app.try_global::<EditorAppRegistry>().and_then(|registry| {
+                registry
+                    .windows
+                    .iter()
+                    .find(|entry| {
+                        entry.role == WindowRole::Primary && entry.weak.upgrade().is_some()
+                    })
+                    .and_then(|entry| entry.weak.upgrade())
+            });
+            if let Some(entity) = primary {
+                entity.update(app, |this, cx| this.save_session(cx));
+            }
+            tray::shutdown();
+        }
+        #[cfg(test)]
+        let _ = app;
+    }
+
+    /// 窗口关闭后的角色协调（defer 到 effect flush，所有窗口已出更新栈）：
+    /// 存在存活 Primary 则不动；否则倒序选最新存活 `Detached`（绝不含 Media）转正。
+    /// `AnyWindowHandle::update` Err 不直接删 entry：仅窗口 id 已不在 `App::windows()`
+    /// 才删；仍在（on-stack 候选）则 `defer` 重试一次（防丢转正）。最后无任何存活
+    /// Primary/Detached（含仅 Media / 最后窗口）→ `tray::shutdown()`（幂等）。
+    fn reconcile_after_close(app: &mut App, allow_retry: bool) {
+        if !app.has_global::<EditorAppRegistry>() {
+            return;
+        }
+        {
+            let registry = app.global_mut::<EditorAppRegistry>();
+            registry.reconcile_calls = registry.reconcile_calls.wrapping_add(1);
+        }
+        let snapshot = app.global::<EditorAppRegistry>().windows.snapshot();
+        let live_ids: std::collections::HashSet<gpui::WindowId> =
+            app.windows().into_iter().map(|h| h.window_id()).collect();
+        let is_live = |entry: &WindowEntry| {
+            entry.weak.upgrade().is_some() && live_ids.contains(&entry.handle.window_id())
+        };
+        let has_live_primary = snapshot
+            .iter()
+            .any(|entry| entry.role == WindowRole::Primary && is_live(entry));
+        if !has_live_primary {
+            let candidate = snapshot
+                .iter()
+                .rev()
+                .find(|entry| entry.role == WindowRole::Detached && is_live(entry))
+                .cloned();
+            if let Some(candidate) = candidate {
+                let window_id = candidate.handle.window_id();
+                let weak = candidate.weak.clone();
+                let updated = candidate.handle.update(app, |_root, window, cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| this.promote_to_primary(window, cx));
+                    }
+                });
+                if updated.is_err() {
+                    let still_open = app.windows().iter().any(|h| h.window_id() == window_id);
+                    if !still_open {
+                        let _ = app
+                            .global_mut::<EditorAppRegistry>()
+                            .windows
+                            .remove_window(window_id);
+                    } else if allow_retry {
+                        app.defer(|cx| EditorApp::reconcile_after_close(cx, false));
+                    }
+                }
+            }
+        }
+        // 重新快照（promote 会改 role）：无任何存活 Primary/Detached → 撤托盘入口。
+        let snapshot = app.global::<EditorAppRegistry>().windows.snapshot();
+        let live_ids: std::collections::HashSet<gpui::WindowId> =
+            app.windows().into_iter().map(|h| h.window_id()).collect();
+        let has_live_owner = snapshot.iter().any(|entry| {
+            matches!(entry.role, WindowRole::Primary | WindowRole::Detached)
+                && entry.weak.upgrade().is_some()
+                && live_ids.contains(&entry.handle.window_id())
+        });
+        if !has_live_owner {
+            tray::shutdown();
+        }
     }
 
     /// 选项卡的编辑焦点句柄：逻辑在 `AppModel::tab_focus_handle`

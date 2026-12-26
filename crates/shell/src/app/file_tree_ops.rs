@@ -111,7 +111,8 @@ impl EditorApp {
         std::fs::rename(path, &target).map_err(|e| format!("重命名失败：{e}"))?;
         let was_root = self.sidebar.files.root.as_deref() == Some(path);
         if was_root {
-            // 重命名根：换根重建树（展开/缓存全清，不可复用旧路径）。
+            // 重命名根：换根重建树（展开/缓存全清，不可复用旧路径）；取消在途扫描。
+            self.cancel_scans_for_root_change(window, cx);
             self.sidebar.files.set_root(Some(target.clone()));
             self.sidebar.files.expanded.insert(target.clone());
             self.spawn_file_tree_scan(target.clone(), window, cx);
@@ -284,6 +285,8 @@ impl EditorApp {
         match res {
             Ok(()) => {
                 if was_root {
+                    // 删根：取消在途扫描（folder/quick open）并清旧结果，再清根。
+                    self.cancel_scans_for_root_change(window, cx);
                     self.sidebar.files.set_root(None);
                     self.persist_prefs(); // opened_folder 写回 null
                 } else {
@@ -371,6 +374,8 @@ impl EditorApp {
         let Some(root) = self.sidebar.files.root.clone() else {
             return;
         };
+        // 切到 Files 视图 → 取消在途文件夹搜索（旧块不写回；重开搜索可重扫）。
+        shell_sidebar::search::cancel_folder_search(&mut self.model.borrow_mut());
         self.sidebar.view = sidebar::SidebarView::Files;
         self.sidebar.open = true;
         self.sidebar.panel_open = true;

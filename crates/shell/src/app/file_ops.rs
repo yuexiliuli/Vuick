@@ -2030,6 +2030,22 @@ impl EditorApp {
         }
     }
 
+    /// 换根/删根统一取消（C2）：取消在途文件夹扫描（清 in-flight + 推进代际）并清旧
+    /// `folder_search` 结果；取消 quick open 令牌/推进代际，palette 开着则关闭（防
+    /// `scanning=true` 永不复位）。换根（open_folder_path/重命名根/导入设置）与删根共用。
+    pub(super) fn cancel_scans_for_root_change(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        {
+            let mut model = self.model.borrow_mut();
+            shell_sidebar::search::cancel_folder_search(&mut model);
+            model.folder_search = None;
+        }
+        self.cancel_quick_open_for_root_change(window, cx);
+    }
+
     /// 把一个文件夹设为文件树根：路径无效 → 清空树（后续写 prefs 同步清掉）；
     /// 有效 → 换根（清整棵树）→ 展开根 → 后台读根直接子项 → 切到「文件」视图 →
     /// 持久化根路径跨重启恢复。
@@ -2040,12 +2056,9 @@ impl EditorApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // 换根 / 关文件夹 → 旧文件夹级搜索结果失效（下次渲染按新根重扫；根为 None 时
-        // 「整个文件夹」范围不可用，走未打开文件夹提示）。
-        self.model.borrow_mut().folder_search = None;
-        // 换工作区 → 在途 quick open 扫描结果作废（代际丢弃，防止旧扫描晚到串库）。
-        let quick_open_gen = self.model.borrow_mut().quick_open_gen.wrapping_add(1);
-        self.model.borrow_mut().quick_open_gen = quick_open_gen;
+        // 换根 / 关文件夹 → 取消在途扫描并清旧结果（下次渲染按新根重扫；根为 None 时
+        // 「整个文件夹」范围不可用，走未打开文件夹提示）；palette 开着则关闭。
+        self.cancel_scans_for_root_change(window, cx);
         if !path.is_dir() {
             self.sidebar.files.set_root(None);
             self.model.borrow_mut().status =

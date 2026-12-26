@@ -37,6 +37,8 @@ impl EditorApp {
     /// 复位 override）。非视频上下文行为与旧版完全一致（普通翻转 `open`）。
     #[doc(hidden)]
     pub fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        // 收起/展开侧栏 → 取消在途文件夹扫描（旧块不写回；重开可重扫）。
+        shell_sidebar::search::cancel_folder_search(&mut self.model.borrow_mut());
         // 先判状态再写字段（`active_media_is_video` 只读借用 self.model，先取 bool
         // 避免与后续 &mut self.sidebar 冲突）。
         let video_autohide_active = self.active_media_is_video() && !self.sidebar.video_hide_override;
@@ -463,7 +465,10 @@ impl EditorApp {
                             // Windows 运行时不干预（原生 HTCLOSE 处理；此处恒跳过）。
                             if cfg!(test) || cfg!(target_os = "linux") {
                                 if this.close_needs_no_confirm(window, cx) {
-                                    cx.quit();
+                                    // 普通关窗只移除本窗口（其它窗口转正/最后窗口退出由
+                                    // reconcile / gpui 自动退出接手；force_quit 已在
+                                    // close_needs_no_confirm 内走 cx.quit 并返回 false）。
+                                    window.remove_window();
                                 }
                             }
                         }

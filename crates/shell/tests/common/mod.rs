@@ -27,7 +27,7 @@ pub use shell::EditorApp;
 /// `SidebarView`：`splitter.rs` 切换侧栏视图路径重写（`shell::app::SidebarView`，
 /// 原 `crate::app::sidebar::SidebarView` 在 integration 不可达）。
 pub use shell::app::{
-    EditorAppRegistry, EditorTab, MediaKind, MediaReader, SidebarView,
+    EditorAppRegistry, EditorTab, MediaKind, MediaReader, SidebarView, WindowRole,
 };
 pub use shell::actions::*;
 pub use gpui::{

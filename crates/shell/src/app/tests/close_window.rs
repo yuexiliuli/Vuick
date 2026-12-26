@@ -34,6 +34,7 @@
     #[gpui::test]
     async fn window_close_clean_tab_allows_close(cx: &mut TestAppContext) {
         init_test(cx);
+        let _tray = LifTrayGuard::new();
         let (app, cx) = add_app_zero_tabs(cx);
         cx.simulate_resize(gpui::size(px(980.), px(720.)));
         settle_frames(cx, 3);
@@ -54,6 +55,7 @@
     #[gpui::test]
     async fn window_close_dirty_tab_confirms_then_closes(cx: &mut TestAppContext) {
         init_test(cx);
+        let _tray = LifTrayGuard::new();
         let (app, cx) = add_app_zero_tabs(cx);
         cx.simulate_resize(gpui::size(px(980.), px(720.)));
         settle_frames(cx, 3);
@@ -90,7 +92,9 @@
         // 答「不保存」→ 确认流执行完成：tab 移除、守卫复位（headless 可观测的终点）。
         cx.simulate_prompt_answer("不保存");
         settle_frames(cx, 8);
-        let (guard_off, tabs) = cx.update(|_w, cx| {
+        // 普通关窗确认尾仅移除本窗口（主窗被删，VisualTestContext::update 会 unwrap
+        // panic → 经 TestAppContext 读实体状态）。
+        let (guard_off, tabs) = cx.cx.update(|cx| {
             let a = app.read(cx);
             (a.window_close_pending, a.model.borrow().tabs.len())
         });
@@ -103,6 +107,7 @@
     #[gpui::test]
     async fn window_close_cancel_keeps_window(cx: &mut TestAppContext) {
         init_test(cx);
+        let _tray = LifTrayGuard::new();
         let (app, cx) = add_app_zero_tabs(cx);
         cx.simulate_resize(gpui::size(px(980.), px(720.)));
         settle_frames(cx, 3);
