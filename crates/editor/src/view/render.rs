@@ -3790,7 +3790,7 @@ impl IntoElement for EditorElement {
 
 impl Element for EditorElement {
     type RequestLayoutState = ();
-    type PrepaintState = ();
+    type PrepaintState = gpui::Hitbox;
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -3823,13 +3823,17 @@ impl Element for EditorElement {
         _request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) {
+    ) -> Self::PrepaintState {
         // WY_TRACE breakdown：编辑器 prepaint/布局段（元素 bounds 回写 + 内部树）。
         let _t_pp = crate::prof::begin();
         self.editor
             .update(cx, |editor, _| editor.element_bounds = bounds);
+        // 编辑区 Normal hitbox：供窗口级滚轮监听按 gpui 遮挡语义门控
+        // （`should_handle_scroll` 被浮层 `occlude()` 排除后不响应，同内建滚动容器）。
+        let hitbox = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);
         self.inner.prepaint(window, cx);
         crate::prof::end("ed.prepaint", _t_pp);
+        hitbox
     }
 
     fn paint(
@@ -3838,7 +3842,7 @@ impl Element for EditorElement {
         _inspector_id: Option<&gpui::InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        _prepaint: &mut Self::PrepaintState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -3867,9 +3871,15 @@ impl Element for EditorElement {
         // 像素再滚动（原生 List 用 20px/行 → 一格只见 ~1 行，太慢）。touchpad 的
         // Pixels 增量原样透传。注册在 `inner.paint` 之后 → bubble 先于列表触发，
         // `stop_propagation` 使列表原生 handler 不会二次滚动。
+        // 遮挡门控：编辑区 Normal hitbox 的 `should_handle_scroll` 与内建滚动容器/元素级
+        // on_scroll_wheel 同语义——被浮层 `occlude()` 排除时不滚动（不穿透）。
         let editor = self.editor.clone();
-        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, _, cx| {
+        let scroll_hitbox = prepaint.id;
+        window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble {
+                return;
+            }
+            if !scroll_hitbox.should_handle_scroll(window) {
                 return;
             }
             if !editor.read(cx).element_bounds.contains(&event.position) {

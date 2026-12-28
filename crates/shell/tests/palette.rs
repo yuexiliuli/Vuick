@@ -1217,4 +1217,126 @@ use common::*;
         std::fs::remove_dir_all(&dir_b).ok();
     }
 
+    /// 面板/浮层 deferred 渲染收敛泵帧。
+    fn palette_pump(cx: &mut VisualTestContext) {
+        for _ in 0..3 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+    }
+
+    /// 在 `pos` 派发一次像素滚轮并泵帧（deferred 浮层/滚动容器重排落位）。
+    fn palette_wheel(cx: &mut VisualTestContext, pos: gpui::Point<gpui::Pixels>, dx: f32, dy: f32) {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: pos,
+            delta: gpui::ScrollDelta::Pixels(gpui::Point::new(px(dx), px(dy))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        palette_pump(cx);
+    }
+
+    /// 滚轮不穿透（命令面板）：列表内滚轮只滚自身（offset 变）、编辑器不变；滚到
+    /// max_offset 边界追加滚轮、鼠标在查询框（非滚动区）上滚均不穿透；Esc 关闭后
+    /// 编辑器竖向滚轮恢复。
+    #[gpui::test]
+    async fn palette_wheel_does_not_penetrate_editor(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(700.), px(600.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let f = std::env::temp_dir().join(format!("palette-wheel-long-{}.rs", std::process::id()));
+        let mut text = String::new();
+        for i in 0..400 {
+            text.push_str(&format!("let l{i} = {i};\n"));
+        }
+        std::fs::write(&f, &text).unwrap();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_file(f.to_str().unwrap(), window, cx));
+        });
+        palette_pump(cx);
+        let editor = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            a.model.borrow().tabs[a.model.borrow().active_tab]
+                .payload
+                .editor
+                .clone()
+        });
+        cx.update(|window, cx| {
+            let fh = app.read(cx).editor_focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(ToggleCommandPalette);
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let palette = cx.update(|_w, cx| {
+            app.read(cx).palette.clone().expect("命令面板应在场")
+        });
+        let offset = |cx: &mut VisualTestContext| -> f32 {
+            cx.update(|_w, cx| palette.read(cx).scroll_handle().offset().y.as_f32())
+        };
+        let max_off = |cx: &mut VisualTestContext| -> f32 {
+            cx.update(|_w, cx| palette.read(cx).scroll_handle().max_offset().y.as_f32())
+        };
+        let desired = |cx: &mut VisualTestContext| -> f32 {
+            cx.update(|_w, cx| editor.read(cx).test_desired_scroll_px())
+        };
+        let scroll = cx
+            .debug_bounds("command-palette-scroll")
+            .expect("列表滚动容器应渲染");
+        let max_y = max_off(cx);
+        assert!(max_y > 1.0, "夹具前提：命令面板列表应溢出可滚（max={max_y}）");
+        let ed_before = desired(cx);
+        assert_eq!(ed_before, 0.0, "初始编辑器在顶部");
+        let o0 = offset(cx);
+        palette_wheel(cx, scroll.center(), 0.0, -120.0);
+        let o1 = offset(cx);
+        assert!(o1 < o0 - 1.0, "面板列表内滚轮应滚自身（{o0:.0} → {o1:.0}）");
+        assert_eq!(desired(cx), ed_before, "命令面板列表内滚轮不得穿透编辑器");
+
+        // 边界档。
+        palette_wheel(cx, scroll.center(), 0.0, -100_000.0);
+        let max_now = max_off(cx);
+        let bound = offset(cx);
+        assert!(
+            (bound + max_now).abs() <= 2.0,
+            "应滚到 max_offset 边界（offset={bound:.1}, max=-{max_now:.1}）"
+        );
+        palette_wheel(cx, scroll.center(), 0.0, -120.0);
+        assert_eq!(desired(cx), ed_before, "边界追加滚轮也不得穿透编辑器");
+
+        // 查询框（非滚动区）上滚轮。
+        let query = cx
+            .debug_bounds("command-palette-query")
+            .expect("查询框应渲染");
+        let oq = offset(cx);
+        palette_wheel(cx, query.center(), 0.0, -120.0);
+        assert_eq!(desired(cx), ed_before, "鼠标在面板查询框上滚轮不得穿透编辑器");
+        assert!(
+            (offset(cx) - oq).abs() <= 1.0,
+            "查询框非滚动区，面板列表不应滚动"
+        );
+
+        // 关闭后编辑器滚轮恢复。
+        cx.simulate_keystrokes("escape");
+        palette_pump(cx);
+        assert!(
+            cx.update(|_w, cx| app.read(cx).palette.is_none()),
+            "Esc 应关闭命令面板"
+        );
+        let eb = cx.debug_bounds("code-editor").expect("编辑区应渲染");
+        let before_v = desired(cx);
+        palette_wheel(cx, eb.center(), 0.0, -120.0);
+        assert!(
+            desired(cx) > before_v + 1.0,
+            "关闭面板后竖向滚轮应恢复滚编辑器（{before_v:.0} → {:.0}）",
+            desired(cx)
+        );
+        let _ = std::fs::remove_file(&f);
+    }
 

@@ -132,6 +132,9 @@ impl Notification {
         div()
             .id(self.key.clone())
             .cursor_pointer()
+            // 卡片自身遮挡：卡片区域滚轮/点击不穿透到下层编辑器（通知层整窗 layer 不加
+            // occlude，空白区域不锁死滚轮）。
+            .occlude()
             .flex()
             .flex_col()
             .w(px(320.))

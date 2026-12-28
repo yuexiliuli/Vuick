@@ -962,6 +962,9 @@ impl Render for PopupMenu {
             // bubble 而非 capture：capture stop 会跳过整轮 bubble，菜单项自身的
             // pending_mouse_down（click 依赖）也在 bubble 记录 → 点不了菜单。
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // 遮挡语义：菜单面板区域参与 hit-test 遮挡（阻断下层编辑器/预览的窗口级滚轮
+            // 监听命中，滚轮不穿透）；面板外空白不遮挡（点击外关闭仍由 on_mouse_down_out 管）。
+            .occlude()
             .flex()
             .flex_col()
             .p(PANEL_PADDING)
@@ -1022,6 +1025,8 @@ impl Render for PopupMenu {
                 // 次级面板同样拦截左键按下（bubble）：flyout 次级是独立 deferred 层，父面板
                 // 的拦截不覆盖它——否则点次级内的 mousedown 仍会穿透到下层 viewer。
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                // 次级面板同样参与遮挡（独立 deferred 层，须自带 occlude 才能阻断下层滚轮）。
+                .occlude()
                 .bg(surface.opacity(if is_dark {
                     crate::ui::theme::FLOAT_ACRYLIC_ALPHA_DARK
                 } else {

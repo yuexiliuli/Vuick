@@ -122,12 +122,14 @@ pub(crate) struct WyEditorElement {
 }
 
 /// 元素一帧的 prepaint 产物：可点击链接的 hand 光标 hitbox（paint 期设光标样式）。
-#[derive(Default)]
 pub(crate) struct WyPrepaint {
     link_grips: Vec<Hitbox>,
     /// 图片调整条（右中边缘）的 hitbox：既触发 hit_test 变化（进/出该区即刷新光标），
     /// 也让 paint 用其 bounds 判定「指针落在调整区」→ 发窗口级 resize 光标。
     resize_grips: Vec<Hitbox>,
+    /// 元素整体 Normal hitbox：窗口级滚轮监听按 `should_handle_scroll` 门控遮挡
+    /// （被浮层 `occlude()` 排除后不触发 on_scroll_wheel）。
+    hitbox: Hitbox,
 }
 
 impl IntoElement for WyEditorElement {
@@ -525,10 +527,14 @@ impl Element for WyEditorElement {
                 resize_grips.push(window.insert_hitbox(hb, HitboxBehavior::Normal));
             }
         }
+        // 元素整体 Normal hitbox：供 paint 期窗口级滚轮监听按 gpui 遮挡语义门控
+        // （与内建滚动容器/元素级 on_scroll_wheel 同 `should_handle_scroll` 语义）。
+        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         crate::prof::end("wy.prepaint", _t_pp);
         WyPrepaint {
             link_grips,
             resize_grips,
+            hitbox,
         }
     }
 
@@ -676,9 +682,15 @@ impl Element for WyEditorElement {
         // `stop_propagation`，宿主不滚动）；其余位置放行（Ctrl 归全局字号缩放；
         // 非 Ctrl 归宿主滚动）。必须走 `window.on_mouse_event`：元素在宿主 `zoom_overlay`
         // 顶层兄弟之下，元素级 `.on_scroll_wheel` 会被遮罩吞掉（对比 `editor/view/render.rs`）。
+        // 遮挡门控：元素 Normal hitbox 被浮层 `occlude()` 阻断时 `should_handle_scroll`
+        // 为 false → 不调 `on_scroll_wheel`（含 image_edit 无条件拦截分支也不在遮挡下消费）。
         let wzeditor = self.editor.clone();
+        let scroll_hitbox = prepaint.hitbox.id;
         window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
             if !matches!(phase, DispatchPhase::Bubble) {
+                return;
+            }
+            if !scroll_hitbox.should_handle_scroll(window) {
                 return;
             }
             let consumed = wzeditor.update(cx, |e, c| e.on_scroll_wheel(event, window, c));

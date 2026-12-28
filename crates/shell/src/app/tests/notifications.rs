@@ -200,3 +200,86 @@
         assert!(messages(&app, cx).is_empty(), "新 PDF toast 到点后应自动移除");
     }
 
+    struct WheelToast;
+
+    /// 滚轮不穿透（通知卡片）：卡片自身 occlude → 卡片区域滚轮不得滚背后编辑器；
+    /// 通知层（整窗 absolute 无 hitbox/occlude）空白区域不得整体锁死滚轮，编辑区滚轮仍生效。
+    #[gpui::test]
+    async fn notification_card_wheel_does_not_penetrate_editor(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(gpui::px(980.), gpui::px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let f = std::env::temp_dir().join(format!("gpui-note-wheel-{}.rs", std::process::id()));
+        let mut text = String::new();
+        for i in 0..400 {
+            text.push_str(&format!("let l{i} = {i};\n"));
+        }
+        std::fs::write(&f, &text).unwrap();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_file(f.to_str().unwrap(), window, cx));
+        });
+        for _ in 0..8 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        let editor = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            a.model.borrow().tabs[a.model.borrow().active_tab]
+                .payload
+                .editor
+                .clone()
+        });
+        let desired = |cx: &mut VisualTestContext| -> f32 {
+            cx.update(|_w, cx| editor.read(cx).test_desired_scroll_px())
+        };
+        push_note(
+            &app,
+            cx,
+            Notification::new()
+                .id1::<WheelToast>(gpui::ElementId::from("wheel-toast"))
+                .title("滚轮")
+                .message("通知卡片区域")
+                .autohide(false),
+        );
+        draw_frame(cx);
+        draw_frame(cx);
+        let ed_before = desired(cx);
+        assert_eq!(ed_before, 0.0, "初始编辑器在顶部");
+        // 卡片中心（980 宽窗：卡片 x 656..976、top 68）派发滚轮。
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: first_card_click_point(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-120.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        draw_frame(cx);
+        assert_eq!(
+            desired(cx),
+            ed_before,
+            "通知卡片区域滚轮不得穿透滚动背后编辑器"
+        );
+        // 通知层空白区域（编辑区下部，卡片之外）：滚轮应正常滚编辑器。
+        let eb = cx.debug_bounds("code-editor").expect("编辑区应渲染");
+        let empty_pos = gpui::point(
+            gpui::px(eb.origin.x.as_f32() + eb.size.width.as_f32() / 2.),
+            gpui::px(eb.origin.y.as_f32() + eb.size.height.as_f32() * 0.75),
+        );
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: empty_pos,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-120.))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        draw_frame(cx);
+        assert!(
+            desired(cx) > ed_before + 1.0,
+            "通知层空白区域不得锁死滚轮：编辑区滚轮应生效（{ed_before:.0} → {:.0}）",
+            desired(cx)
+        );
+        let _ = std::fs::remove_file(&f);
+    }
+

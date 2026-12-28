@@ -1033,3 +1033,218 @@ use common::*;
         let _ = std::fs::remove_file(&f);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// 判据夹具：生成 > 一屏且含超长行的合成 .rs 文件（不依赖 target/测试.rs）。
+    fn write_long_editor_fixture(tag: &str) -> std::path::PathBuf {
+        let f = std::env::temp_dir().join(format!("{tag}-{}.rs", std::process::id()));
+        let mut text = String::from("let long = \"");
+        text.push_str(&"x".repeat(600));
+        text.push_str("\";\n");
+        for i in 0..400 {
+            text.push_str(&format!("let l{i} = {i};\n"));
+        }
+        std::fs::write(&f, &text).unwrap();
+        f
+    }
+
+    /// 在 `pos` 派发一次像素滚轮并泵帧（deferred 浮层/滚动容器重排落位）。
+    fn wheel_at(cx: &mut VisualTestContext, pos: gpui::Point<gpui::Pixels>, dx: f32, dy: f32) {
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: pos,
+            delta: gpui::ScrollDelta::Pixels(gpui::Point::new(px(dx), px(dy))),
+            modifiers: gpui::Modifiers::default(),
+            touch_phase: gpui::TouchPhase::Moved,
+        });
+        pump_panel(cx);
+    }
+
+    /// 滚轮不穿透（最近面板）：面板列表内滚轮只滚自身（offset 变），背后 CodeEditor
+    /// 滚动偏移不变；滚到 max_offset 边界追加滚轮、鼠标在搜索框（非滚动区）上滚均不穿透；
+    /// 关闭面板后编辑器竖向/横向滚轮恢复正常。
+    #[gpui::test]
+    async fn recent_panel_wheel_does_not_penetrate_editor(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let f = write_long_editor_fixture("recent-wheel-long");
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_file(f.to_str().unwrap(), window, cx));
+        });
+        pump_panel(cx);
+        let editor = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            a.model.borrow().tabs[a.model.borrow().active_tab]
+                .payload
+                .editor
+                .clone()
+        });
+        // 预置 40 个最近文件夹让面板列表溢出可滚。
+        let folders: Vec<String> = (0..40)
+            .map(|i| {
+                std::env::temp_dir()
+                    .join(format!("recent-wheel-dir-{i}"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        cx.update(|_w, cx| {
+            app.update(cx, |app, _| {
+                app.model.borrow_mut().recent_folders = folders.clone();
+                app.model.borrow_mut().recent_files.clear();
+            });
+        });
+        open_panel(&app, cx);
+        let panel = cx.update(|_w, cx| {
+            app.read(cx).recent_panel.clone().expect("最近面板应在场")
+        });
+        let panel_offset = |cx: &mut VisualTestContext| -> f32 {
+            cx.update(|_w, cx| panel.read(cx).scroll_handle().offset().y.as_f32())
+        };
+        let panel_max = |cx: &mut VisualTestContext| -> f32 {
+            cx.update(|_w, cx| panel.read(cx).scroll_handle().max_offset().y.as_f32())
+        };
+        let desired = |cx: &mut VisualTestContext| -> f32 {
+            cx.update(|_w, cx| editor.read(cx).test_desired_scroll_px())
+        };
+        let list = cx
+            .debug_bounds("recent-panel-scroll")
+            .expect("最近列表滚动容器应渲染");
+        let list_center = list.center();
+        let max_off = panel_max(cx);
+        assert!(max_off > 1.0, "夹具前提：最近列表应溢出可滚（max={max_off}）");
+        let ed_before = desired(cx);
+        assert_eq!(ed_before, 0.0, "初始编辑器在顶部");
+        let p0 = panel_offset(cx);
+        wheel_at(cx, list_center, 0.0, -120.0);
+        let p1 = panel_offset(cx);
+        assert!(p1 < p0 - 1.0, "面板列表内滚轮应滚自身（{p0:.0} → {p1:.0}）");
+        assert_eq!(desired(cx), ed_before, "面板列表内滚轮不得穿透滚动编辑器");
+
+        // 边界档：滚到 max_offset 后追加滚轮仍不穿透。
+        wheel_at(cx, list_center, 0.0, -100_000.0);
+        let max_now = panel_max(cx);
+        let p_boundary = panel_offset(cx);
+        assert!(
+            (p_boundary + max_now).abs() <= 2.0,
+            "应滚到 max_offset 边界（offset={p_boundary:.1}, max=-{max_now:.1}）"
+        );
+        wheel_at(cx, list_center, 0.0, -120.0);
+        assert!(
+            (panel_offset(cx) + panel_max(cx)).abs() <= 2.0,
+            "到边界后继续滚应停在边界"
+        );
+        assert_eq!(desired(cx), ed_before, "边界追加滚轮也不得穿透编辑器");
+
+        // 搜索框（非滚动区）上滚轮：同样不得穿透。
+        let search = cx
+            .debug_bounds("recent-search-input")
+            .expect("搜索框应渲染");
+        let p_before_search = panel_offset(cx);
+        wheel_at(cx, search.center(), 0.0, -120.0);
+        assert_eq!(desired(cx), ed_before, "鼠标在面板搜索框上滚轮不得穿透编辑器");
+        assert!(
+            (panel_offset(cx) - p_before_search).abs() <= 1.0,
+            "搜索框非滚动区，面板列表不应滚动"
+        );
+
+        // 关闭面板后正常滚轮恢复（纵向 + 横向）。
+        cx.simulate_keystrokes("escape");
+        pump_panel(cx);
+        assert!(
+            cx.update(|_w, cx| app.read(cx).recent_panel.is_none()),
+            "Esc 应关闭最近面板"
+        );
+        let ed_bounds = cx.debug_bounds("code-editor").expect("编辑区应渲染");
+        let ed_center = ed_bounds.center();
+        let before_v = desired(cx);
+        wheel_at(cx, ed_center, 0.0, -120.0);
+        assert!(
+            desired(cx) > before_v + 1.0,
+            "关闭面板后竖向滚轮应恢复滚编辑器（{before_v:.0} → {:.0}）",
+            desired(cx)
+        );
+        let hmax = cx.update(|_w, cx| editor.read(cx).test_hscroll_max_px());
+        assert!(hmax > 1.0, "夹具前提：超长行应可横向滚动（hmax={hmax}）");
+        let h0 = cx.update(|_w, cx| editor.read(cx).test_hscroll_px());
+        wheel_at(cx, ed_center, 120.0, 0.0);
+        let h1 = cx.update(|_w, cx| editor.read(cx).test_hscroll_px());
+        assert!(
+            h1 > h0 + 1.0,
+            "关闭面板后横向滚轮应恢复滚编辑器（{h0:.0} → {h1:.0}）"
+        );
+        let _ = std::fs::remove_file(&f);
+    }
+
+    /// 滚轮不穿透（PopupMenu / 文件菜单 flyout）：菜单面板与次级面板区域内滚轮
+    /// 不滚动背后编辑器；菜单项 hover/点击仍正常（点「新建文件」建新 tab 并关闭菜单）。
+    #[gpui::test]
+    async fn popup_menu_wheel_does_not_penetrate_editor(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let f = write_long_editor_fixture("menu-wheel-long");
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_file(f.to_str().unwrap(), window, cx));
+        });
+        pump_panel(cx);
+        let editor = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            a.model.borrow().tabs[a.model.borrow().active_tab]
+                .payload
+                .editor
+                .clone()
+        });
+        let desired = |cx: &mut VisualTestContext| -> f32 {
+            cx.update(|_w, cx| editor.read(cx).test_desired_scroll_px())
+        };
+        let ed_before = desired(cx);
+        assert_eq!(ed_before, 0.0, "初始编辑器在顶部");
+
+        // 文件菜单面板区域滚轮。
+        cx.simulate_click(gpui::Point::new(px(36.), px(16.)), Default::default());
+        pump_panel(cx);
+        let menu = cx.debug_bounds("menu-panel").expect("文件菜单面板应渲染");
+        wheel_at(cx, menu.center(), 0.0, -120.0);
+        assert_eq!(desired(cx), ed_before, "菜单面板区域滚轮不得穿透编辑器");
+        assert!(cx.debug_bounds("menu-panel").is_some(), "滚轮后菜单应保持展开");
+
+        // 悬停「打开最近…」展开 flyout → flyout 区域滚轮。
+        let root = cx
+            .debug_bounds("recent-menu-open")
+            .expect("「打开最近…」项应在场")
+            .center();
+        cx.simulate_mouse_move(root, None, Default::default());
+        pump_panel(cx);
+        let fly = cx.debug_bounds("menu-flyout").expect("菜单 flyout 应展开");
+        wheel_at(cx, fly.center(), 0.0, -120.0);
+        assert_eq!(desired(cx), ed_before, "菜单 flyout 区域滚轮不得穿透编辑器");
+        assert!(cx.debug_bounds("menu-flyout").is_some(), "滚轮后 flyout 应保持展开");
+
+        // 菜单项 hover/点击仍正常：点「新建文件」建新选项卡并关闭菜单。
+        let item = cx
+            .debug_bounds("menu-item-0")
+            .expect("「新建文件」项应在场")
+            .center();
+        cx.simulate_mouse_move(item, None, Default::default());
+        pump_panel(cx);
+        let tabs_before = cx.update(|_w, cx| app.read(cx).model.borrow().tabs.len());
+        cx.simulate_click(item, Default::default());
+        pump_panel(cx);
+        let tabs_after = cx.update(|_w, cx| app.read(cx).model.borrow().tabs.len());
+        assert_eq!(
+            tabs_after,
+            tabs_before + 1,
+            "滚轮后菜单项点击仍应正常（新建文件）"
+        );
+        assert!(
+            cx.debug_bounds("menu-panel").is_none(),
+            "点击菜单项后菜单应关闭"
+        );
+        let _ = std::fs::remove_file(&f);
+    }
