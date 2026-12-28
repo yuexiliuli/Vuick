@@ -47,3 +47,4 @@ include!("tests/batch2a.rs");
 include!("tests/batch3b.rs");
 include!("tests/batch5.rs");
 include!("tests/pass1_multiwidth_cache.rs");
+include!("tests/width_anchor.rs");

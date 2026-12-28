@@ -212,10 +212,40 @@ impl Element for WyEditorElement {
             // 帧缓存：内容/宽度/可视带/图片代数都没变 → 直接复用总高，不再整篇重建
             // （大文档的每帧“卡死”就是这里：每次 notify 都重排全 16 万行）。
             let band = e.shape_band().unwrap_or((0., 2048.));
-            let cached_total = Self::cached_frame(&e, rgen, igen, mgen, zgen, build_w, band)
-                .map(|f| f.total);
+            let cached_rc = Self::cached_frame(&e, rgen, igen, mgen, zgen, build_w, band);
+            let cached_total = cached_rc.as_ref().map(|f| f.total);
+            // 缓存帧命中且与活跃帧不同宽（侧栏关回旧宽等）：在 layout 期就切换活跃帧
+            // 并按锚点写偏移（赶在父滚动容器 prepaint 快照之前，消除首帧旧偏移跳闪）；
+            // 探针测量不切，避免过渡宽污染活跃槽与帧缓存。
+            let activate_cached = if probe {
+                None
+            } else {
+                cached_rc
+                    .as_ref()
+                    .filter(|f| {
+                        !e.rd
+                            .borrow()
+                            .frame
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|active| std::rc::Rc::ptr_eq(active, f))
+                    })
+                    .cloned()
+            };
             let total = match cached_total {
-                Some(t) => t,
+                Some(t) => {
+                    if let Some(f) = activate_cached {
+                        let _ = e;
+                        editor.update(cx, |er, _| {
+                            let old = er.rd.borrow().frame.borrow().clone();
+                            if let Some(old) = old.as_ref() {
+                                er.on_width_frame_swapped(old, &f);
+                            }
+                            *er.rd.borrow_mut().frame.borrow_mut() = Some(f);
+                        });
+                    }
+                    t
+                }
                 // 探测性测量：不建占位帧，直接返回现成总高 / 行数估算。
                 None if probe => e
                     .rd
@@ -334,6 +364,13 @@ impl Element for WyEditorElement {
             };
             if need_activate {
                 self.editor.update(cx, |e, _| {
+                    // 激活缓存里的另一宽帧（如侧栏关回旧宽，旧宽帧仍在多宽缓存）同样属于
+                    // 宽度变化：替换活跃槽之前按锚点换算并写回（layout 期已提前切换的走
+                    // measure 分支；此处兜底 prepaint 路径）。
+                    let old = e.rd.borrow().frame.borrow().clone();
+                    if let Some(old) = old.as_ref() {
+                        e.on_width_frame_swapped(old, &f);
+                    }
                     *e.rd.borrow_mut().frame.borrow_mut() = Some(f);
                 });
             }
@@ -407,6 +444,18 @@ impl Element for WyEditorElement {
                     window.refresh();
                 }
             }
+
+        // 宽度变化**视口锚定**（WyEditor 自驱动）：layout 期（measure/store_frame）已
+        // 按新宽帧首写宿主偏移（赶在父滚动容器 prepaint 偏移快照之前，消除首帧旧偏移
+        // 跳闪），此处 prepaint 逐帧按新帧精确几何细化收敛（写回同时同步
+        // `viewport_top_px`，render 前置消费方读到新顶）；收敛即静止、不请求新帧。
+        if self.editor.read(cx).width_anchor_active()
+            && self.editor.read(cx).advance_width_restore()
+        {
+            // ⚠️ 同 `advance_pending_scroll`：prepaint 相位 `window.refresh()` 是
+            // no-op，必须走 `request_animation_frame` 才能保证下一帧真正投递。
+            window.request_animation_frame();
+        }
 
         // 编辑区⇄预览滚动同步（WY 自驱动落地）：宿主把目标行写进 `scroll_target`，
         // 在此每帧经 `advance_pending_scroll` 重钉宿主偏移直至稳住（仿缩放恢复收敛，
@@ -728,6 +777,16 @@ impl WyEditorElement {
 
     /// 写入新建帧：同步活跃槽并登记到多宽缓存（换内容代时裁掉旧代条目，容量上限 4）。
     fn store_frame(editor: &WyEditor, frame: std::rc::Rc<Frame>) {
+        // 宽度重排锚点必须在覆盖活跃槽之前捕捉：measure 回调先 `store_frame` 新宽帧，
+        // 到 prepaint 时旧宽帧已不在 `rd.frame`；此处持新旧两帧 + 宿主视口顶一次捕捉，
+        // 并立即按新帧目标写回宿主偏移（layout 期 → 父滚动容器 prepaint 快照之前）。
+        let old = {
+            let rd = editor.rd.borrow();
+            rd.frame.borrow().clone()
+        };
+        if let Some(old) = old.as_ref() {
+            editor.on_width_frame_swapped(old, &frame);
+        }
         {
             let active = {
                 let rd = editor.rd.borrow();

@@ -38,6 +38,11 @@ impl WyEditor {
             )),
             last_bounds: Cell::new(None),
             zoom_anchor: RefCell::new(None),
+            width_anchor: RefCell::new(None),
+            width_last_target: Cell::new(None),
+            width_applies: Cell::new(0),
+            width_last_offset: Cell::new(None),
+            width_anchor_captures: Cell::new(0),
             viewport_top_px: Cell::new(0.0),
             scroll_target: Cell::new(None),
             last_pin: Cell::new(None),
@@ -116,6 +121,7 @@ impl WyEditor {
 
     /// 覆盖主题。
     pub fn set_theme(&mut self, theme: WyTheme) {
+        self.clear_width_anchor();
         self.rd.borrow_mut().theme = theme;
         self.invalidate_theme_dependent_layout();
         *self.rd.borrow_mut().frame.borrow_mut() = None;
@@ -166,6 +172,7 @@ impl WyEditor {
         if self.editable == editable {
             return;
         }
+        self.clear_width_anchor();
         self.editable = editable;
         if !editable {
             self.marked = None;
@@ -218,6 +225,7 @@ impl WyEditor {
         if self.epub == on {
             return;
         }
+        self.clear_width_anchor();
         self.epub = on;
         *self.rd.borrow_mut().frame.borrow_mut() = None;
         self.rd.borrow().invalidate_shaping_caches();
@@ -463,6 +471,7 @@ impl WyEditor {
     /// 装配后台结果（UI 线程）：整篇重活已发生（`WyOpenResult`），这里只剩换源后的
     /// 状态重置/缓存失效（除 `rebuild_block_regions` 为 O(块) 外全 O(1)/微量）。
     pub fn install_open(&mut self, r: WyOpenResult) {
+        self.clear_width_anchor();
         self.doc = r.doc;
         let _t = crate::prof::begin();
         self.rebuild_block_regions();

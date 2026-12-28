@@ -5,6 +5,28 @@ use super::*;
 // 原样成立。
 pub(crate) use markdown_wysiwyg_engine::frame::region_containing;
 
+/// 帧内二分定位：元素局部 y `top_px` 落在的块下标 + 块内比例
+/// `(top − 块顶)/块高`。`WyEditor::block_of_px`（缩放/宽度锚点捕捉）与断言共用；空帧 `None`。
+fn block_of_px_in(f: &element::Frame, top_px: f32) -> Option<(usize, f32)> {
+    let n = f.block_count();
+    if n == 0 {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = n;
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if f.block_top(mid) <= top_px {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let block = lo.saturating_sub(1).min(n - 1);
+    let h = f.block_height(block).max(1.);
+    Some((block, ((top_px - f.block_top(block)) / h).clamp(0.0, 1.0)))
+}
+
 /// WyEditor 滚动 / 缩放 / 布局状态 / 折叠计划 / notdef 桥接（M2.1 自 mod.rs 拆出）。
 impl WyEditor {
     /// 缩放锚点收敛判定：相邻两帧恢复目标位移小于此值（px）即视为高度已稳定并消费锚点。
@@ -12,11 +34,18 @@ impl WyEditor {
     /// 缩放锚点收敛兜底：最多逐帧施加这么多次后强制消费（防高度持续细化的极端文档上
     /// 锚点永不收敛、宿主每帧覆盖用户滚动）。
     pub(crate) const ZOOM_ANCHOR_MAX_APPLIES: u32 = 30;
+    /// 宽度重排锚点收敛判定：相邻两帧恢复目标位移小于此值（px）即视为高度已稳定。
+    pub(crate) const WIDTH_ANCHOR_EPS: f32 = 0.5;
+    /// 宽度重排锚点收敛兜底：最多逐帧施加这么多次后强制消费（防极端文档高度持续
+    /// 细化时永不收敛，对齐缩放恢复兜底）。
+    pub(crate) const WIDTH_ANCHOR_MAX_APPLIES: u32 = 30;
     /// A4：目录/搜索跳转 —— 把（只读）预览滚动到**源码第 `src_line` 行**所在块。
     /// 镜像 `prepare_font_zoom` 渲染期重建套路：先以当前（或默认带建的）窗口化帧估块顶
     /// → 定位目标可视带 → 在目标带重建窗口化帧读**精确**块顶 → 写回宿主 `ScrollHandle`
     ///（内容坐标 top = −offset.y − pad_y → offset = −(top + pad_y)），并发布新带给下帧。
     pub fn scroll_to_line(&mut self, src_line: usize, window: &mut Window) {
+        // 显式跳转优先：丢弃在途宽度重排锚点（避免重钉把目标行拉走）。
+        self.clear_width_anchor();
         let _ = self.scroll_to_line_impl(src_line, window);
     }
 
@@ -74,6 +103,8 @@ impl WyEditor {
     /// 逐帧重钉宿主偏移直到稳住——提前在宿主 render 期调 `scroll_to_line` 会被本帧
     /// 布局复位，必须借 WY 自己的重钉循环（同缩放恢复收敛）。
     pub fn set_scroll_target(&self, src_line: usize) {
+        // 显式目标行跳转优先：丢弃在途宽度重排锚点，避免两套重钉互踩。
+        self.clear_width_anchor();
         self.scroll_target.set(Some(src_line));
         self.last_pin.set(None);
         self.scroll_applies.set(0);
@@ -257,23 +288,7 @@ impl WyEditor {
     /// 供缩放锚点捕捉与（测试）断言缩放后视口顶部内容点不变。
     pub fn block_of_px(&self, top_px: f32) -> Option<(usize, f32)> {
         let f = self.rd.borrow().frame.borrow().clone()?;
-        let n = f.block_count();
-        if n == 0 {
-            return None;
-        }
-        let mut lo = 0usize;
-        let mut hi = n;
-        while lo < hi {
-            let mid = (lo + hi) / 2;
-            if f.block_top(mid) <= top_px {
-                lo = mid + 1;
-            } else {
-                hi = mid;
-            }
-        }
-        let block = lo.saturating_sub(1).min(n - 1);
-        let h = f.block_height(block).max(1.);
-        Some((block, ((top_px - f.block_top(block)) / h).clamp(0.0, 1.0)))
+        block_of_px_in(&f, top_px)
     }
 
     /// 当前视口顶部落点块的**起始源码行**（0 基；帧未就绪返回 `None`）。编辑区⇄
@@ -425,10 +440,242 @@ impl WyEditor {
         idx
     }
     /// 重排前捕捉缩放锚点：当前视口顶部 px → 落在的块 + 块内比例。
+    /// 缩放语义优先：清掉在途宽度重排锚点，避免两套锚定互踩。
     pub(crate) fn capture_zoom_anchor(&self) {
+        self.clear_width_anchor();
         if let Some(a) = self.block_of_px(self.viewport_top_px.get()) {
             *self.zoom_anchor.borrow_mut() = Some(a);
         }
+    }
+
+    /// 清空宽度重排锚点及其逐帧收敛状态。
+    pub(crate) fn clear_width_anchor(&self) {
+        *self.width_anchor.borrow_mut() = None;
+        self.width_last_target.set(None);
+        self.width_applies.set(0);
+        self.width_last_offset.set(None);
+    }
+
+    /// 是否有待收敛的宽度重排滚动锚点（元素 prepaint 据此驱动重钉 + 请求下一帧）。
+    pub(crate) fn width_anchor_active(&self) -> bool {
+        self.width_anchor.borrow().is_some()
+    }
+
+    /// （测试探针）宽度重锚**收敛完成**累计次数：宽度未变 / 多宽探测往返不递增。
+    pub fn width_anchor_capture_count(&self) -> u64 {
+        self.width_anchor_captures.get()
+    }
+
+    /// 宽度锚定写回：按元素局部内容顶 `target` 写宿主偏移 `-(target + pad_y)`，并**同步**
+    /// `viewport_top_px`——render 期早于 `drive_wy_host` 的消费方（分屏滚动同步 / 阅读
+    /// 进度）因此读到新顶，不会拿新宽帧 + 旧 top 算错块。记录 last_written 供接管判定。
+    fn write_width_target(&self, vh: &gpui::ScrollHandle, pad_y: f32, target: f32) {
+        let offset_y = -(target + pad_y);
+        vh.set_offset(gpui::point(gpui::px(0.), gpui::px(offset_y)));
+        self.viewport_top_px.set(target.max(0.));
+        self.width_last_offset.set(Some(offset_y));
+    }
+
+    /// 原样写回宿主偏移 y 与对应元素局部视口顶（多宽探测回到基准宽时还原捕捉前快照）。
+    fn write_width_raw(&self, vh: &gpui::ScrollHandle, offset_y: f32, viewport_top: f32) {
+        vh.set_offset(gpui::point(gpui::px(0.), gpui::px(offset_y)));
+        self.viewport_top_px.set(viewport_top.max(0.));
+        self.width_last_offset.set(Some(offset_y));
+    }
+
+    /// P2-1 用户接管判定（所有宽度写回路径的统一前置门）：宿主当前偏移偏离我方上次写入值
+    /// 超过 `USER_TAKEOVER_PX` → 用户已滚动，立即弃锚并返回 `true`；`width_last_offset`
+    /// 缺失（尚无我方写入）或未偏离 → `false`。
+    fn width_user_took_over(&self, vh: &gpui::ScrollHandle) -> bool {
+        let Some(last) = self.width_last_offset.get() else {
+            return false;
+        };
+        let cur = vh.offset().y.as_f32();
+        if (cur - last).abs() > Self::USER_TAKEOVER_PX {
+            self.clear_width_anchor();
+            return true;
+        }
+        false
+    }
+
+    /// 回到基准宽时的还原：仅当我方上次写入未被改动（`cur≈width_last_offset`）才写回
+    /// 捕捉前偏移/视口顶；用户已接管或无我方写入 → 保留当前（用户）偏移，不写回旧值。
+    fn restore_width_base_if_unmodified(&self, vh: &gpui::ScrollHandle, a: &WidthAnchor) {
+        if self.width_user_took_over(vh) {
+            return;
+        }
+        let cur = vh.offset().y.as_f32();
+        let can_restore = self
+            .width_last_offset
+            .get()
+            .is_some_and(|last| (cur - last).abs() <= Self::USER_TAKEOVER_PX);
+        if can_restore && (cur - a.base_offset).abs() > 0.01 {
+            self.write_width_raw(vh, a.base_offset, a.base_top);
+        }
+    }
+
+    /// 首次宽度变化时捕捉锚点：用旧宽帧 + 宿主推入的视口顶部取 `(块, 比例)`，并记录
+    /// 旧帧基准宽 / 宿主原始偏移 / 视口顶（供多宽探测回滚与接管判定）。返回是否捕捉成功。
+    ///
+    /// 跳过条件（各自优先语义）：
+    /// - 内容代不一致（非纯宽度重排）/ 在途缩放锚点 / 显式滚动目标：让位给各自语义；
+    /// - 视口顶未离开顶部（`viewport_top_px <= 0`）：保持原偏移 0，不把顶部内衬 pad
+    ///   当成滚动位移（否则打开侧栏会凭空滚动 `pad_y` 像素）；
+    /// - 未注入宿主滚动句柄：无落点可写。
+    fn capture_width_anchor(&self, old: &element::Frame, new: &element::Frame) -> bool {
+        if old.frame_gens() != new.frame_gens() {
+            return false;
+        }
+        if self.zoom_anchor.borrow().is_some() || self.scroll_target.get().is_some() {
+            return false;
+        }
+        let Some((vh, _pad_y)) = self.host_scroll.borrow().clone() else {
+            return false;
+        };
+        let top = self.viewport_top_px.get();
+        if top <= 0.0 {
+            return false;
+        }
+        let Some((block, frac)) = block_of_px_in(old, top) else {
+            return false;
+        };
+        *self.width_anchor.borrow_mut() = Some(WidthAnchor {
+            block,
+            frac,
+            gens: new.frame_gens(),
+            base_width: old.width,
+            base_offset: vh.offset().y.as_f32(),
+            base_top: top,
+        });
+        self.width_last_target.set(None);
+        self.width_applies.set(0);
+        self.width_last_offset.set(None);
+        true
+    }
+
+    /// 把当前（或新到）帧布局宽与活跃帧不同时的新帧按锚点落位：若回到基准宽则还原捕捉前
+    /// 偏移/视口顶并清锚；否则立即按新帧目标写回宿主偏移（layout 期调用即赶在父滚动
+    /// 容器 prepaint 偏移快照之前，消除首帧旧偏移跳闪），锚点保留给 prepaint 逐帧收敛。
+    pub(crate) fn on_width_frame_swapped(&self, old: &element::Frame, new: &element::Frame) {
+        if old.width == new.width {
+            return;
+        }
+        let pending = *self.width_anchor.borrow();
+        if let Some(a) = pending {
+            // 内容代变化优先于基准宽还原：代变后旧像素偏移已无意义，必须清锚让新帧重建。
+            if new.frame_gens() != a.gens {
+                self.clear_width_anchor();
+                return;
+            }
+            if new.width == a.base_width {
+                // P2-2：多宽探测往返回到基准宽（无净重排）→ 仅当未被用户接管才还原现场；
+                // 用户滚动过则保留用户偏移、清锚不误钉。
+                if let Some((vh, _pad_y)) = self.host_scroll.borrow().clone() {
+                    self.restore_width_base_if_unmodified(&vh, &a);
+                }
+                self.clear_width_anchor();
+                return;
+            }
+            self.apply_width_anchor_to_frame(new);
+            return;
+        }
+        if self.capture_width_anchor(old, new) {
+            self.apply_width_anchor_to_frame(new);
+        }
+    }
+
+    /// 按当前锚点在 `new` 帧布局里换算目标局部 y 并写回宿主偏移（layout 期首写 /
+    /// 同趟后续宽帧改写）；同时更新收敛基准 `width_last_target`。
+    fn apply_width_anchor_to_frame(&self, new: &element::Frame) {
+        let pending = *self.width_anchor.borrow();
+        let Some(a) = pending else {
+            return;
+        };
+        if new.frame_gens() != a.gens {
+            self.clear_width_anchor();
+            return;
+        }
+        if new.width == a.base_width {
+            if let Some((vh, _pad_y)) = self.host_scroll.borrow().clone() {
+                self.restore_width_base_if_unmodified(&vh, &a);
+            }
+            self.clear_width_anchor();
+            return;
+        }
+        let count = new.block_count();
+        if count == 0 {
+            self.clear_width_anchor();
+            return;
+        }
+        let block = a.block.min(count - 1);
+        let h = new.block_height(block).max(1.);
+        let target = new.block_top(block) + a.frac * h;
+        if let Some((vh, pad_y)) = self.host_scroll.borrow().clone() {
+            if self.width_user_took_over(&vh) {
+                return;
+            }
+            self.write_width_target(&vh, pad_y, target);
+        }
+        self.width_last_target.set(Some(target));
+        self.width_applies
+            .set(self.width_applies.get().saturating_add(1));
+    }
+
+    /// 推进（并最终消费）宽度重排滚动锚定：返回 `true` = 尚未收敛、prepaint 需请求下一帧。
+    /// 写回宿主偏移时**同步 `viewport_top_px`**（P1-1：render 前置消费方读到新顶）。
+    /// - 最终布局宽回到基准宽 → 还原偏移并清锚（P2-2）；
+    /// - 用户接管（宿主当前偏移偏离上次我方写入 > [`Self::USER_TAKEOVER_PX`]）→ 弃锚（P2-1）；
+    /// - 新宽帧 `block_top/block_height` 随带内整形细化逐帧变动 → 按 `(块, 比例)` 重算目标，
+    ///   直到与上帧目标差 < [`Self::WIDTH_ANCHOR_EPS`] 或达 [`Self::WIDTH_ANCHOR_MAX_APPLIES`]
+    ///   兜底；收敛完成时累计探针计数并清锚（收敛即静止、不请求新帧）。
+    pub(crate) fn advance_width_restore(&self) -> bool {
+        let pending = *self.width_anchor.borrow();
+        let Some(a) = pending else {
+            return false;
+        };
+        let Some((vh, pad_y)) = self.host_scroll.borrow().clone() else {
+            self.clear_width_anchor();
+            return false;
+        };
+        let Some(f) = self.rd.borrow().frame.borrow().clone() else {
+            return false;
+        };
+        if f.frame_gens() != a.gens {
+            // 内容/图片/数学/mermaid 缩放代已变：锚点是旧内容坐标，作废（各自语义优先）。
+            self.clear_width_anchor();
+            return false;
+        }
+        // P2-1 用户接管：看宿主**当前偏移** vs 上次我方写入值（不看新旧 target 差——
+        // 高度细化会改 target 但宿主仍停在我方写入值，不算接管）；先于基准宽还原判定。
+        if self.width_user_took_over(&vh) {
+            return false;
+        }
+        if f.width == a.base_width {
+            self.restore_width_base_if_unmodified(&vh, &a);
+            self.clear_width_anchor();
+            return false;
+        }
+        let count = f.block_count();
+        if count == 0 {
+            self.clear_width_anchor();
+            return false;
+        }
+        let block = a.block.min(count - 1);
+        let h = f.block_height(block).max(1.);
+        let target = f.block_top(block) + a.frac * h;
+        let applies = self.width_applies.get();
+        let done = matches!(self.width_last_target.get(), Some(prev)
+            if (target - prev).abs() < Self::WIDTH_ANCHOR_EPS)
+            || applies + 1 >= Self::WIDTH_ANCHOR_MAX_APPLIES;
+        self.write_width_target(&vh, pad_y, target);
+        self.width_last_target.set(Some(target));
+        self.width_applies.set(applies + 1);
+        if done {
+            self.width_anchor_captures
+                .set(self.width_anchor_captures.get() + 1);
+            self.clear_width_anchor();
+        }
+        !done
     }
 
     /// 宿主把 WYSIWYG 宿主滚动容器（`ScrollHandle`）与内容顶部内衬注入；`None` =

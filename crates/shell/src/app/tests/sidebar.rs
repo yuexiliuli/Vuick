@@ -3863,3 +3863,184 @@
         let _ = std::fs::remove_file(&p);
     }
 
+    /// 验收（用户诉求「保持当前阅读位置」）：长折行 Markdown 在 WYSIWYG 深滚后，打开
+    /// 侧栏目录挤占正文宽度（flex_row 重排）→ 可见 WyEditor 的视口顶锚定块/块内比例/
+    /// 源码行保持不变（滚动偏移按内容锚点补偿，不跳到更早内容）；再关侧栏恢复宽度同样
+    /// 锚定（走多宽缓存激活路径）。
+    #[gpui::test]
+    async fn sidebar_toc_toggle_keeps_wy_reading_position(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let p = std::env::temp_dir().join(format!(
+            "gpui-wy-width-anchor-{}.md",
+            std::process::id()
+        ));
+        let unit = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau ";
+        let body = format!("{unit}{unit}{unit}{unit}");
+        let mut doc = String::new();
+        for i in 0..96 {
+            if i % 12 == 0 {
+                // 超长标题：让目录自适应宽度钳到上限（侧栏宽 480）→ 正文可用宽 500 < 阅读栏。
+                doc.push_str(&format!(
+                    "# 第{i}章 这是一个特别长的目录条目标题用于验证侧栏打开后挤占正文可用宽度导致自动折行重排\n\n"
+                ));
+            }
+            doc.push_str(&format!("par{i:03} {body}\n\n"));
+        }
+        std::fs::write(&p, &doc).unwrap();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_file(p.to_str().unwrap(), window, cx));
+        });
+        let mut ready = false;
+        for _ in 0..300 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+            ready = cx.update(|_, cx| {
+                let a = app.read(cx);
+                let i = a.model.borrow().active_tab;
+                let m = a.model.borrow();
+                m.tabs
+                    .get(i)
+                    .and_then(|t| t.visible_wy_editor(cx))
+                    .is_some_and(|v| v.entity.read(cx).is_loaded())
+            });
+            if ready {
+                break;
+            }
+        }
+        assert!(ready, "可见 WyEditor 未就绪");
+        let (wy, vhand) = cx.update(|_, cx| {
+            let a = app.read(cx);
+            let i = a.model.borrow().active_tab;
+            let m = a.model.borrow();
+            let tab = &m.tabs[i];
+            let vis = tab.visible_wy_editor(cx).expect("可见 WyEditor");
+            let h = if vis.role == shell_core::model::WySurfaceRole::Live {
+                tab.live_vscroll.clone()
+            } else {
+                tab.payload.md_wy_vscroll.clone()
+            };
+            (vis.entity, h)
+        });
+        // 每次 refresh 都包在 app 更新内：finish_update 的测试模式会把 dirty 窗口自动
+        // 重绘一次（render → layout → prepaint），逐帧推进宿主视口顶推送与锚定收敛。
+        let settle = |cx: &mut VisualTestContext, n: usize| {
+            for _ in 0..n {
+                cx.update(|window, _cx| {
+                    window.refresh();
+                });
+                cx.run_until_parked();
+            }
+        };
+        // 宿主渲染注入滚动句柄后才可写偏移（drive_wy_host 每帧调用）。
+        let mut host_ready = false;
+        for _ in 0..20 {
+            settle(cx, 1);
+            host_ready = wy.read_with(cx, |e, _| e.host_scroll().is_some());
+            if host_ready {
+                break;
+            }
+        }
+        assert!(host_ready, "WyEditor 应已注入宿主滚动句柄");
+
+        // 滚到靠后的 "par055" 段落所在源码行。
+        let target_line = {
+            let t = cx.update(|_, cx| wy.read(cx).text());
+            let at = t.as_ref().find("par055 ").expect("par055 应存在");
+            t.as_ref()[..at].bytes().filter(|&b| b == b'\n').count()
+        };
+        cx.update(|window, cx| {
+            wy.update(cx, |e, _| e.scroll_to_line(target_line, window));
+        });
+        settle(cx, 10);
+        let read_state = |cx: &mut VisualTestContext| -> ((usize, f32), Option<usize>, f32, u64) {
+            let off = (-vhand.offset().y).as_f32();
+            let top = (off - shell_core::LIVE_BODY_PAD_Y).max(0.0);
+            cx.update(|_, cx| {
+                let e = wy.read(cx);
+                (
+                    e.block_of_px(top).expect("帧应可定位块"),
+                    e.top_source_line(),
+                    off,
+                    e.width_anchor_capture_count(),
+                )
+            })
+        };
+        let (anchor, line_before, off_before, captures_before) = read_state(cx);
+        assert!(
+            anchor.0 > 20 && line_before.is_some_and(|l| l > 30),
+            "夹具前提：应深滚到靠后块（block={} line={line_before:?} off={off_before:.1}）",
+            anchor.0
+        );
+
+        // 打开侧栏目录：正文变窄重排 → 锚定块/比例/源码行不变，偏移按内容锚点下移补偿。
+        cx.update(|_w, cx| {
+            app.update(cx, |app, cx| {
+                app.toggle_sidebar_view(crate::app::sidebar::SidebarView::Toc, cx)
+            });
+        });
+        settle(cx, 14);
+        assert!(
+            cx.debug_bounds("sidebar-toc").is_some(),
+            "侧栏目录面板应已展开"
+        );
+        let (anchor_open, line_open, off_open, captures_open) = read_state(cx);
+        assert!(
+            captures_open > captures_before,
+            "宽度变化应触发宽度重排锚点（captures {captures_before} → {captures_open}）"
+        );
+        assert_eq!(
+            anchor_open.0, anchor.0,
+            "打开侧栏后视口顶锚定块应保持不变（期望 {}，实际 {}）",
+            anchor.0, anchor_open.0
+        );
+        assert!(
+            (anchor_open.1 - anchor.1).abs() < 0.03,
+            "打开侧栏后块内比例应保持不变（期望 {:.3}，实际 {:.3}）",
+            anchor.1,
+            anchor_open.1
+        );
+        assert_eq!(
+            line_open, line_before,
+            "打开侧栏后视口顶源码行应保持不变（期望 {line_before:?}，实际 {line_open:?}）"
+        );
+        assert!(
+            off_open > off_before + 50.0,
+            "重排后应下移宿主偏移补偿前面的累计折行（{off_before:.1} → {off_open:.1}）"
+        );
+
+        // 再关侧栏恢复宽度：同样锚定（含多宽缓存帧激活路径）。
+        cx.update(|_w, cx| {
+            app.update(cx, |app, cx| {
+                app.toggle_sidebar_view(crate::app::sidebar::SidebarView::Toc, cx)
+            });
+        });
+        settle(cx, 14);
+        let (anchor_close, line_close, off_close, _captures_close) = read_state(cx);
+        assert_eq!(
+            anchor_close.0, anchor.0,
+            "关闭侧栏后视口顶锚定块应保持不变（期望 {}，实际 {}）",
+            anchor.0, anchor_close.0
+        );
+        assert!(
+            (anchor_close.1 - anchor.1).abs() < 0.03,
+            "关闭侧栏后块内比例应保持不变（期望 {:.3}，实际 {:.3}）",
+            anchor.1,
+            anchor_close.1
+        );
+        assert_eq!(
+            line_close, line_before,
+            "关闭侧栏后视口顶源码行应保持不变（期望 {line_before:?}，实际 {line_close:?}）"
+        );
+        assert!(
+            (off_close - off_before).abs() < 15.0,
+            "关闭侧栏恢复宽后偏移应回到原锚点位置附近（{off_before:.1} vs {off_close:.1}）"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+

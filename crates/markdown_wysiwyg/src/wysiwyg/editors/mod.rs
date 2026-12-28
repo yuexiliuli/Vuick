@@ -140,6 +140,25 @@ pub struct WyInstallState {
     seq: usize,
 }
 
+/// 宽度重排滚动锚点：捕捉瞬间的旧布局快照（块 + 块内比例 + 内容代 + 基准宽/宿主偏移）。
+/// 新宽帧建好后按同一 `(block, frac)` 换算新布局目标；多宽探测回到基准宽时用
+/// `base_offset/base_top` 还原现场并清锚（不误钉）。
+#[derive(Clone, Copy)]
+pub(crate) struct WidthAnchor {
+    /// 锚定块下标。
+    pub(crate) block: usize,
+    /// 块内比例 0..=1（按新块高换算，保持同一段文字）。
+    pub(crate) frac: f32,
+    /// 捕捉时帧内容代（内容/图/数学/mermaid 变 → 锚点作废）。
+    pub(crate) gens: (u64, u64, u64, u64),
+    /// 重排前基准布局宽（`build_w`）：后续新帧回到该宽即无净重排。
+    pub(crate) base_width: Pixels,
+    /// 捕捉时宿主原始滚动偏移 y（负向，含 pad）。
+    pub(crate) base_offset: f32,
+    /// 捕捉时元素局部视口顶 px（`viewport_top_px`，已 max(0)）。
+    pub(crate) base_top: f32,
+}
+
 /// 项目管线的所见即所得编辑器：`Doc`（内部 rope）为唯一数据源，`caret` 是**源字节偏移**。
 pub struct WyEditor {
     /// `doc`（源 rope）被 sibling 模块（`frame`/`element`，留在 `wysiwyg/` 层）经
@@ -190,6 +209,20 @@ pub struct WyEditor {
     /// `ScrollHandle`——Ctrl+滚轮缩放不带动滚动位置（对齐 `markdown/view`、`editor`
     /// 的视口锚定）。
     zoom_anchor: RefCell<Option<(usize, f32)>>,
+    /// 宽度重排**滚动锚点**：可用宽（`build_w`）真实变化导致重排前，在旧宽帧被替换
+    /// 之前用旧帧 + 宿主推入的视口顶部捕捉；新宽帧建好后在 layout 期（measure/store_frame）
+    /// 立即按新布局写回宿主 `ScrollHandle`（赶在父滚动容器 prepaint 偏移快照之前，消除
+    /// 首帧旧偏移跳闪），prepaint 经 [`Self::advance_width_restore`] 逐帧收敛高度细化。
+    width_anchor: RefCell<Option<WidthAnchor>>,
+    /// 宽度锚点收敛状态：上帧目标局部 y（块顶 + 比例×块高），细化后逐帧比对。
+    width_last_target: Cell<Option<f32>>,
+    /// 宽度锚点已施加帧数（[`Self::WIDTH_ANCHOR_MAX_APPLIES`] 兜底，防持续细化不收敛）。
+    width_applies: Cell<u32>,
+    /// 上次我方写入宿主 `ScrollHandle` 的原始偏移 y（负向）：后续帧宿主当前偏移偏离
+    /// 该值超 [`Self::USER_TAKEOVER_PX`] 即判用户接管/外部控制流抢走 → 放弃重钉。
+    width_last_offset: Cell<Option<f32>>,
+    /// 宽度重锚**收敛完成**累计次数（测试探针：宽度未变/多宽探测往返不递增）。
+    width_anchor_captures: Cell<u64>,
     /// 宿主每帧推入的「当前视口顶部 px」（元素局部 y，来自 `#live-scroll` 的
     /// `ScrollHandle::offset` + #live-body 顶部内衬换算）。
     viewport_top_px: Cell<f32>,
