@@ -4,9 +4,12 @@
 
 use std::time::Instant;
 
-use gpui::{Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Window, px};
+use gpui::{
+    Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Window,
+    point, px,
+};
 
-use super::{CodeEditor, EditorEvent, WordHlMode};
+use super::{CodeEditor, EditorEvent, HSCROLL_MARGIN_COLS, WordHlMode};
 use crate::editor::movement;
 
 /// mousedown 后位移 ≤ 此值（逻辑像素）视为抖动：忽略 move、不写 `pending_drag`
@@ -176,6 +179,11 @@ impl CodeEditor {
         cx.notify();
     }
 
+    /// 窗口级拖选移动（`EditorElement::paint` 注册的窗口级 `MouseMoveEvent` 监听调用；
+    /// 不受元素 `hitbox.is_hovered` 门控 → 指针拖出编辑区/窗口外仍持续收到带符号坐标）。
+    /// 先按指针到文本视口边缘的距离驱动自动横/纵向滚动（对齐 Zed `mouse_dragged`），
+    /// 再把（夹到文本视口范围内的）拖点记入 `pending_drag`，本帧 `render` 开头
+    /// `flush_pending_drag` 统一映射到新滚动位置下的字符偏移。
     pub(super) fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -201,7 +209,13 @@ impl CodeEditor {
         // WY_TRACE 操作级计时：拖选每步「移动 → 本帧 paint 结束」一次（与单击同机制，
         // 量「拖选 → 落帧」逐帧感知延迟）。
         crate::prof::op_start("ed_drag");
+        // 边缘自动滚动：先滚动偏移，再在新滚动位置下记录拖点（`flush_pending_drag`
+        // 读 `hscroll_px()`/`scroll_top_px()` 时已是新值 → 落点与滚动后视口一致）。
+        self.autoscroll_during_drag(event.position);
         let local = event.position - self.element_bounds.origin;
+        // 拖点夹回文本视口范围：视口外负/超界远坐标不产生落点漂移（视口内拖选与既有
+        // 测试语义逐位不变）；横向滚动后用新 `hscroll_px()` 自然映射到更早列。
+        let local = self.clamp_drag_point(local);
         // 帧级合并（B2）：只记**最新拖点**，本帧 `render` 开头 `flush_pending_drag`
         // 统一换算/落地——鼠标事件可比帧快得多（高分屏/高速鼠标），不再逐事件重复
         // offset 换算 + set_head + emit + notify。语义不变：拖选仍逐帧实时推进，且
@@ -210,6 +224,116 @@ impl CodeEditor {
         // `pending_target`→prepaint 落地先例。
         self.pending_drag = Some(local);
         cx.notify();
+    }
+
+    /// 拖选边缘自动滚动（Zed `mouse_dragged` 同口径）：在文本视口四周留 margin，
+    /// 指针越界距离 `dist`（逻辑 px）→ 速度：
+    /// - 纵向 `(dist^1.2 / 100).min(3)` 行 / 事件（上负下正）；
+    /// - 横向 `dist^1.2 / 300` 列 / 事件（左负右正）。
+    /// 只动当前溢出轴（横滚夹在 `h_handle` 量程、竖滚经 `scroll_to_px` 夹 [0, 到达底]）。
+    /// margin：纵向 `line_height.min(文本区高/3)`、横向 `HSCROLL_MARGIN_COLS × char_width`
+    /// （本仓既有横向 reveal 常量；Zed 默认 5 em 宽度，等价语义）。
+    fn autoscroll_during_drag(&mut self, position: Point<Pixels>) {
+        let bounds = self.element_bounds;
+        let width = bounds.size.width.as_f32();
+        let height = bounds.size.height.as_f32();
+        if width <= 0. || height <= 0. {
+            return;
+        }
+        let lh = self.line_height.as_f32().max(1.);
+        let cw = self.char_width.as_f32().max(1.);
+        let origin_x = bounds.origin.x.as_f32();
+        let origin_y = bounds.origin.y.as_f32();
+        let x = position.x.as_f32();
+        let y = position.y.as_f32();
+
+        // 纵向：Sticky 钉头占视口顶一段高度 → 文本区从 sticky 下方开始。
+        let sticky = self.sticky_px();
+        let text_h = (height - sticky).max(0.);
+        let v_margin = lh.min(text_h / 3.0);
+        let top = origin_y + sticky + v_margin;
+        let bottom = origin_y + height - v_margin;
+        let mut dy_rows = 0.0_f32;
+        if y < top {
+            dy_rows = -scale_vertical_mouse_autoscroll_delta(top - y);
+        } else if y > bottom {
+            dy_rows = scale_vertical_mouse_autoscroll_delta(y - bottom);
+        }
+
+        // 横向：文本视口左 = 元素左 + gutter，右 = 元素右（与 harea_w/content_w_px 同口径）。
+        let text_left = origin_x + self.gutter_width_px.as_f32();
+        let text_right = origin_x + width;
+        let h_margin = HSCROLL_MARGIN_COLS as f32 * cw;
+        let left = text_left + h_margin;
+        let right = text_right - h_margin;
+        let mut dx_cols = 0.0_f32;
+        if x < left {
+            dx_cols = -scale_horizontal_mouse_autoscroll_delta(left - x);
+        }
+        if x > right {
+            dx_cols = scale_horizontal_mouse_autoscroll_delta(x - right);
+        }
+
+        if dx_cols != 0. {
+            self.autoscroll_horizontal_px(dx_cols * cw);
+        }
+        if dy_rows != 0. {
+            self.scroll_to_px(self.scroll_top_px() + dy_rows * lh);
+        }
+    }
+
+    /// 拖选拖点夹回文本视口（本地坐标）：x ∈ [gutter, 元素宽]、y ∈ [0, 元素高]。
+    fn clamp_drag_point(&self, local: Point<Pixels>) -> Point<Pixels> {
+        let width = self.element_bounds.size.width.as_f32();
+        let height = self.element_bounds.size.height.as_f32();
+        if width <= 0. || height <= 0. {
+            return local;
+        }
+        let gutter = self.gutter_width_px.as_f32().min(width);
+        point(
+            px(local.x.as_f32().clamp(gutter, width)),
+            px(local.y.as_f32().clamp(0., height)),
+        )
+    }
+
+    /// 像素级横向自动滚动：写 `h_handle` 新偏移（夹 [0, max_offset.x]）并立即同步
+    /// `hscroll_cols`。不走 `scroll_horizontal_px`（那会丢弃 <半格增量、且按半格量化，
+    /// 拖选连续滚动会卡顿/不跟手）；亚像素增量保留在句柄偏移里，`offset_at_point`
+    /// 直接读像素偏移。
+    fn autoscroll_horizontal_px(&mut self, dx_px: f32) {
+        if dx_px == 0. || self.char_width.as_f32() <= 0. {
+            return;
+        }
+        let max_px = self.h_handle.max_offset().x.as_f32().max(0.);
+        if max_px <= 0. {
+            return;
+        }
+        let cur_px = self.hscroll_px().clamp(0., max_px);
+        let target_px = (cur_px + dx_px).clamp(0., max_px);
+        if (target_px - cur_px).abs() <= f32::EPSILON {
+            return;
+        }
+        let y = self.h_handle.offset().y;
+        self.h_handle.set_offset(point(px(-target_px), y));
+        let cw = self.char_width.as_f32().max(1.);
+        self.hscroll_cols = (target_px / cw).round() as usize;
+    }
+
+    /// 窗口级 `MouseUpEvent`（Capture 阶段）兜底收口：顶层叠层/菜单 `stop_propagation`
+    /// 或窗口外松手导致元素级 `on_mouse_up`/`on_mouse_up_out` 收不到时，这里先落地最后
+    /// 未落地的拖点（选区包含最终位置）再统一 `cancel_mouse_drag`。与元素级钩子幂等
+    /// （`flush_pending_drag` 消费 `pending_drag` 后再次调用 no-op；`cancel` 幂等）。
+    pub(super) fn on_window_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if event.button != MouseButton::Left || !self.dragging {
+            return;
+        }
+        self.flush_pending_drag(window, cx);
+        self.cancel_mouse_drag();
     }
 
     /// 拖选帧级合并落地（B2，每帧至多一次）：把 `on_mouse_move` 记下的最新拖点换算
@@ -280,4 +404,14 @@ impl CodeEditor {
         // 抖动门与拖选态同一生命周期：新一次 mousedown 会重设起点。
         self.drag_origin = None;
     }
+}
+
+/// Zed `scale_vertical_mouse_autoscroll_delta` 同式：越界距离（px）→ 行 / 事件。
+fn scale_vertical_mouse_autoscroll_delta(distance_px: f32) -> f32 {
+    (distance_px.powf(1.2) / 100.0).min(3.0)
+}
+
+/// Zed `scale_horizontal_mouse_autoscroll_delta` 同式：越界距离（px）→ 列 / 事件。
+fn scale_horizontal_mouse_autoscroll_delta(distance_px: f32) -> f32 {
+    distance_px.powf(1.2) / 300.0
 }

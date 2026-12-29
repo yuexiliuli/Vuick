@@ -24,7 +24,8 @@ use gpui::{
     Anchor, AnimationExt, AnyElement, App, Bounds, Context, DispatchPhase, Edges, Element,
     ElementId, ElementInputHandler, Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId,
     HighlightStyle, Hsla, InteractiveElement, IntoElement, LayoutId, ListState, MouseButton,
-    MouseDownEvent, ParentElement, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Point, Render,
+    ScrollDelta, ScrollWheelEvent,
     SharedString, StatefulInteractiveElement, Styled, StyledText, Window, anchored, canvas,
     deferred, div, list, point, prelude::FluentBuilder as _, px, size,
 };
@@ -2058,7 +2059,9 @@ fn attach_input_actions(
             MouseButton::Left,
             window.listener_for(entity, CodeEditor::on_mouse_down),
         )
-        .on_mouse_move(window.listener_for(entity, CodeEditor::on_mouse_move))
+        // 拖选移动/收口改走窗口级监听（见 `EditorElement::paint`）：元素级
+        // `on_mouse_move` 受 `hitbox.is_hovered` 门控，指针拖出编辑区/窗口外即收不到，
+        // 无法做边缘自动滚动。元素级 on_mouse_up/on_mouse_up_out 保留为幂等兜底。
         .on_mouse_up(
             MouseButton::Left,
             window.listener_for(entity, CodeEditor::on_mouse_up),
@@ -3909,6 +3912,32 @@ impl Element for EditorElement {
                 cx.notify();
             });
             cx.stop_propagation();
+        });
+        // 拖选窗口级监听：不依赖 event.pressed_button（用 editor.dragging 真源），也不受
+        // 元素 hitbox.is_hovered 门控——拖出编辑区/窗口外仍持续收到 move（Windows
+        // SetCapture 带符号坐标）→ 边缘自动横/纵向滚动 + 继续扩选。不 stop_propagation。
+        let move_editor = self.editor.clone();
+        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+            if phase != DispatchPhase::Bubble {
+                return;
+            }
+            // 未在拖选态时零 update 早退（鼠标悬停/滚动条拖动/他层拖动都不触碰编辑器）。
+            if !move_editor.read(cx).dragging {
+                return;
+            }
+            move_editor.update(cx, |ed, cx| ed.on_mouse_move(event, window, cx));
+        });
+        // 拖选结束兜底（窗口级 Capture）：顶层叠层/菜单 stop_propagation 或窗口外松手
+        // 使元素级 on_mouse_up/on_mouse_up_out 收不到时，先 flush 最后拖点再清 dragging。
+        let up_editor = self.editor.clone();
+        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+            if phase != DispatchPhase::Capture {
+                return;
+            }
+            if !up_editor.read(cx).dragging {
+                return;
+            }
+            up_editor.update(cx, |ed, cx| ed.on_window_mouse_up(event, window, cx));
         });
         crate::prof::end("ed.paint", _t_paint);
         // 操作级实时计时结算：本帧若含未结算操作（ed_edit/ed_undo/ed_redo/ed_scroll…），

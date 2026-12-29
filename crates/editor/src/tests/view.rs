@@ -3550,6 +3550,164 @@ fn mouse_drag_released_outside_does_not_extend_on_next_move(cx: &mut TestAppCont
     );
 }
 
+/// 拖选边缘自动横向滚动（左缘，逆向拖选）：横向滚到最右后按下，鼠标拖到视口
+/// 左缘外/窗口外 → 事件驱动自动向左滚（hscroll_px 减小到 0），anchor 不动、head
+/// 向左扩展（reversed）；窗口外松手不残留拖选态。
+/// 判别式（K201/K173）：撤掉窗口级拖选监听/自动滚动 → hscroll_px 保持最右 → 红。
+#[gpui::test]
+fn drag_select_autoscrolls_horizontally_past_left_edge(cx: &mut TestAppContext) {
+    let long = "x".repeat(600);
+    let (host, cx) = open(cx, &long);
+    focus(&host, cx);
+    settle(cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (cw, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let cw = cw.max(1.0);
+    let lh = lh.max(1.0);
+    let max_px = cx.update(|_, cx| ed.read(cx).test_hscroll_max_px());
+    assert!(
+        max_px > 200.0,
+        "超宽行应产生足够横向量程（max={max_px:.1}）"
+    );
+    // 先横向滚到最右。
+    let max_cols = (max_px / cw).ceil() as usize;
+    ed.update(cx, |ed, _| ed.test_set_hscroll(max_cols));
+    settle(cx);
+    let h_before = cx.update(|_, cx| ed.read(cx).test_hscroll_px());
+    assert!(
+        h_before > max_px - cw,
+        "应先滚到最右（h={h_before:.1} max={max_px:.1} cw={cw:.2}）"
+    );
+    let bounds = cx.debug_bounds("code-editor").expect("编辑器应渲染");
+    let y = px(bounds.origin.y.as_f32() + lh * 0.5);
+    let x_down = px(bounds.origin.x.as_f32() + gutter + 200.0);
+    let mods = Modifiers::default();
+    cx.simulate_mouse_move(point(x_down, y), MouseButton::Left, mods);
+    cx.simulate_mouse_down(point(x_down, y), MouseButton::Left, mods);
+    settle(cx);
+    let anchor = editor_selection(&host, cx).anchor();
+    assert!(
+        anchor > 100,
+        "按下点应落在长行后段（anchor={anchor}，hscroll={h_before:.1}）"
+    );
+    // 从右往左拖到视口左缘外（窗口外负坐标）：每事件触发自动横滚。
+    let x_far_left = px(bounds.origin.x.as_f32() - 5000.0);
+    for _ in 0..20 {
+        cx.simulate_mouse_move(point(x_far_left, y), MouseButton::Left, mods);
+        settle(cx);
+        let h = cx.update(|_, cx| ed.read(cx).test_hscroll_px());
+        if h <= 0.5 {
+            break;
+        }
+    }
+    let h_after = cx.update(|_, cx| ed.read(cx).test_hscroll_px());
+    assert!(
+        h_after <= 0.5,
+        "拖到视口左缘外应自动向左滚到 0（h={h_before:.1} → {h_after:.1}）"
+    );
+    let sel = editor_selection(&host, cx);
+    assert_eq!(sel.anchor(), anchor, "自动横滚不得让 anchor 漂移");
+    assert!(
+        sel.head() < anchor,
+        "head 应向左扩展（head={} anchor={anchor}）",
+        sel.head()
+    );
+    assert!(sel.reversed(), "从右往左拖选应为 reversed");
+    assert_eq!(sel.range(), 0..anchor, "滚到最左且指针在文本左缘 → [0, anchor)");
+    // 窗口外松手 → 拖选态不残留（后续仅移动鼠标不再扩选）。
+    cx.simulate_mouse_up(point(x_far_left, y), MouseButton::Left, mods);
+    settle(cx);
+    let after_up = editor_selection(&host, cx);
+    let x_inside = px(bounds.origin.x.as_f32() + gutter + 20.0);
+    cx.simulate_mouse_move(point(x_inside, y), MouseButton::Left, mods);
+    settle(cx);
+    let after_move = editor_selection(&host, cx);
+    assert_eq!(
+        after_move.range(),
+        after_up.range(),
+        "窗口外松手后仅移动鼠标不得继续扩选：{after_up:?} → {after_move:?}"
+    );
+}
+
+/// 拖选边缘自动纵向滚动（下/上）：长文档向下拖出视口底 → scroll 增大且 head 向下
+/// 行推进；再向上拖出视口顶 → scroll 减小且 head 向上行推进；anchor 始终不动。
+/// 判别式（K201/K173）：撤掉自动滚动 → desired_scroll 不变/head 不推进 → 红。
+#[gpui::test]
+fn drag_select_autoscrolls_vertically_past_viewport_edges(cx: &mut TestAppContext) {
+    let text: String = (0..400).map(|i| format!("line {i}\n")).collect();
+    let (host, cx) = open(cx, &text);
+    focus(&host, cx);
+    settle(cx);
+    let ed = cx.update(|_, cx| host.read(cx).ed.clone());
+    let (_, lh, gutter) = cx.update(|_, cx| ed.read(cx).test_metrics());
+    let lh = lh.max(1.0);
+    let bounds = cx.debug_bounds("code-editor").expect("编辑器应渲染");
+    let mods = Modifiers::default();
+    let x = px(bounds.origin.x.as_f32() + gutter + 20.0);
+    let y_down = px(bounds.origin.y.as_f32() + lh * 1.5);
+    cx.simulate_mouse_move(point(x, y_down), MouseButton::Left, mods);
+    cx.simulate_mouse_down(point(x, y_down), MouseButton::Left, mods);
+    settle(cx);
+    let anchor = editor_selection(&host, cx).anchor();
+    assert_eq!(
+        cx.update(|_, cx| ed.read(cx).test_desired_scroll_px()),
+        0.0,
+        "初始应在文档顶"
+    );
+    // 向下拖出视口底。
+    let y_far_bottom = px(bounds.origin.y.as_f32() + bounds.size.height.as_f32() + 1000.0);
+    for _ in 0..16 {
+        cx.simulate_mouse_move(point(x, y_far_bottom), MouseButton::Left, mods);
+        settle(cx);
+    }
+    let scroll_down = cx.update(|_, cx| ed.read(cx).test_desired_scroll_px());
+    assert!(
+        scroll_down > lh * 6.0,
+        "向下拖出视口底应自动向下滚（desired_scroll={scroll_down:.1} lh={lh:.1}）"
+    );
+    let down_sel = editor_selection(&host, cx);
+    assert_eq!(down_sel.anchor(), anchor, "向下自动滚 anchor 不动");
+    assert!(
+        down_sel.head() > anchor + 100,
+        "向下自动滚 head 应随滚动向后推进（head={} anchor={anchor}）",
+        down_sel.head()
+    );
+    assert!(!down_sel.reversed(), "向下拖选应为正向选区");
+    cx.simulate_mouse_up(point(x, y_far_bottom), MouseButton::Left, mods);
+    settle(cx);
+
+    // 再滚到文档中部并向上拖出视口顶：scroll 减小、head 向上行推进。
+    let start_px = lh * 60.0;
+    ed.update(cx, |ed, _| ed.test_scroll_to_px(start_px));
+    settle(cx);
+    let scroll_before_up = cx.update(|_, cx| ed.read(cx).test_desired_scroll_px());
+    assert!(scroll_before_up > lh * 30.0, "应已滚到中部（{scroll_before_up:.1}）");
+    let y_mid = px(bounds.origin.y.as_f32() + lh * 2.5);
+    cx.simulate_mouse_move(point(x, y_mid), MouseButton::Left, mods);
+    cx.simulate_mouse_down(point(x, y_mid), MouseButton::Left, mods);
+    settle(cx);
+    let anchor_up = editor_selection(&host, cx).anchor();
+    let y_far_top = px(bounds.origin.y.as_f32() - 1000.0);
+    for _ in 0..16 {
+        cx.simulate_mouse_move(point(x, y_far_top), MouseButton::Left, mods);
+        settle(cx);
+    }
+    let scroll_up = cx.update(|_, cx| ed.read(cx).test_desired_scroll_px());
+    assert!(
+        scroll_up < scroll_before_up - lh * 3.0,
+        "向上拖出视口顶应自动向上滚（{scroll_before_up:.1} → {scroll_up:.1}）"
+    );
+    let up_sel = editor_selection(&host, cx);
+    assert_eq!(up_sel.anchor(), anchor_up, "向上自动滚 anchor 不动");
+    assert!(
+        up_sel.head() < anchor_up,
+        "向上自动滚 head 应向左/前行推进（head={} anchor={anchor_up}）",
+        up_sel.head()
+    );
+    cx.simulate_mouse_up(point(x, y_far_top), MouseButton::Left, mods);
+    settle(cx);
+}
+
 #[gpui::test]
 fn caret_image_is_laid_out_when_focused(cx: &mut TestAppContext) {
     let (host, cx) = open(cx, "abc\nxyz");
