@@ -1248,3 +1248,571 @@ use common::*;
         );
         let _ = std::fs::remove_file(&f);
     }
+
+    /// 统计当前帧物化的 `prefix{i}` 行数（i ∈ 0..cap）。`debug_bounds` 需要 `&'static str`，
+    /// 测试内一次性 leak（仅测试进程短命，不进入生产）。
+    fn count_recent_rows(cx: &mut VisualTestContext, prefix: &str, cap: usize) -> usize {
+        (0..cap)
+            .filter(|i| {
+                let name: &'static str =
+                    Box::leak(format!("{prefix}{i}").into_boxed_str());
+                cx.debug_bounds(name).is_some()
+            })
+            .count()
+    }
+
+    /// 满列表（50+50 = 102 行）虚拟化判别式 + 几何保持 + 底部行点击映射：
+    /// - 仅物化可视带 + 上下缓冲（远小于 102；撤虚拟化此断言必红）；
+    /// - 内容总高（各行 26 + 间距 1 + 容器上下 padding 4×2）与旧全量布局一致，
+    ///   `max_offset = content_h - viewport_h`；
+    /// - 滚到底部后末行物化、点击打开对应文件（全局行索引不错位）。
+    #[gpui::test]
+    async fn recent_panel_virtualizes_full_list_rows_and_preserves_geometry(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let folders: Vec<String> = (0..50)
+            .map(|i| {
+                std::env::temp_dir()
+                    .join(format!("recent-virt-dir-{i}"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let last_real = std::env::temp_dir().join(format!(
+            "recent-virt-last-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&last_real, "data").unwrap();
+        let last_path = last_real.to_string_lossy().into_owned();
+        let mut files: Vec<String> = (0..49)
+            .map(|i| {
+                std::env::temp_dir()
+                    .join(format!("recent-virt-file-{i}.txt"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        files.push(last_path.clone());
+        cx.update(|_w, cx| {
+            app.update(cx, |app, _| {
+                app.model.borrow_mut().recent_folders = folders.clone();
+                app.model.borrow_mut().recent_files = files.clone();
+            });
+        });
+        open_panel(&app, cx);
+
+        let folder_rows = count_recent_rows(cx, "recent-folder-row-", 50);
+        let file_rows = count_recent_rows(cx, "recent-file-row-", 50);
+        assert!(
+            folder_rows + file_rows <= 30,
+            "满列表应虚拟化：物化行应 ≤ 可视行+2×缓冲(4)，实际 folders={folder_rows} files={file_rows}"
+        );
+        assert!(
+            folder_rows + file_rows < 100,
+            "满列表不得全量物化（102 行夹具：100 条目行）"
+        );
+        assert!(cx.debug_bounds("recent-folder-row-0").is_some(), "首行应物化");
+        assert!(
+            cx.debug_bounds("recent-file-row-49").is_none(),
+            "底部末行首屏不应物化（虚拟化带外）"
+        );
+
+        // 精确高度模型：各行 26px、行间距 1px、滚动容器上下 padding 4px。
+        let row0 = cx
+            .debug_bounds("recent-folder-row-0")
+            .expect("首行应在场");
+        let row1 = cx
+            .debug_bounds("recent-folder-row-1")
+            .expect("第二行应在场");
+        assert!(
+            (row0.size.height.as_f32() - 26.0).abs() <= 0.5,
+            "行高应为 26，实际 {}",
+            row0.size.height.as_f32()
+        );
+        assert!(
+            ((row1.origin.y - row0.origin.y).as_f32() - 27.0).abs() <= 0.5,
+            "行节距应为 26+1=27，实际 {}",
+            (row1.origin.y - row0.origin.y).as_f32()
+        );
+        let panel = cx.update(|_w, cx| {
+            app.read(cx).recent_panel.clone().expect("最近面板应在场")
+        });
+        let (max_off, viewport_h) = cx.update(|_w, cx| {
+            let h = panel.read(cx).scroll_handle();
+            (h.max_offset().y.as_f32(), h.bounds().size.height.as_f32())
+        });
+        let total_lines = 102usize;
+        let expected_content_h =
+            total_lines as f32 * 26.0 + (total_lines - 1) as f32 * 1.0 + 2.0 * 4.0;
+        assert!(viewport_h > 0.0, "滚动视口高应已布局");
+        assert!(
+            (max_off - (expected_content_h - viewport_h)).abs() <= 1.0,
+            "滚动量程应与全量布局一致：max_off={max_off} content_h={expected_content_h} viewport={viewport_h}"
+        );
+
+        // 滚到底部：末行应物化且可见，物化行数仍在带内。
+        let list_center = cx
+            .debug_bounds("recent-panel-scroll")
+            .expect("滚动容器应渲染")
+            .center();
+        wheel_at(cx, list_center, 0.0, -100_000.0);
+        let bottom_folder_rows = count_recent_rows(cx, "recent-folder-row-", 50);
+        let bottom_file_rows = count_recent_rows(cx, "recent-file-row-", 50);
+        assert!(
+            bottom_folder_rows + bottom_file_rows <= 30,
+            "底部应仍只物化可视带，实际 folders={bottom_folder_rows} files={bottom_file_rows}"
+        );
+        let last_bounds = cx
+            .debug_bounds("recent-file-row-49")
+            .expect("滚到底应物化文件末行");
+        let tabs_before = cx.update(|_w, cx| app.read(cx).model.borrow().tabs.len());
+        cx.simulate_click(last_bounds.center(), Default::default());
+        for _ in 0..5 {
+            cx.run_until_parked();
+        }
+        let (tabs_after, panel_open, active_path) = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            let active = m.tabs.get(m.active_tab).and_then(|t| t.payload.file_path.clone());
+            (m.tabs.len(), a.recent_panel.is_some(), active)
+        });
+        assert_eq!(tabs_after, tabs_before + 1, "点击末行应打开对应文件");
+        assert!(!panel_open, "点击后面板应关闭");
+        assert_eq!(
+            active_path,
+            Some(last_real.clone()),
+            "末行点击应打开最后一个文件（全局索引映射不错位）"
+        );
+        let _ = std::fs::remove_file(&last_real);
+    }
+
+    /// 缓存失效源集中 + 虚拟化键盘确保可见 + 过滤复位：
+    /// - hover / 滚轮帧不得重建缓存（`cache_build_count` 不变）；query Change 重建一次；
+    /// - 过滤后滚动偏移复位顶部；清空 query 再重建一次；
+    /// - 虚拟化列表连续 ↓ 选中带外行时自动滚入可视区，Enter 打开对应文件（全局索引入树）。
+    #[gpui::test]
+    async fn recent_panel_cache_invalidation_and_keyboard_ensure_visible(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let folders: Vec<String> = (0..50)
+            .map(|i| {
+                let tag = if i % 2 == 0 { "alpha" } else { "beta" };
+                std::env::temp_dir()
+                    .join(format!("recent-cache-{tag}-dir-{i}"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let first_real = std::env::temp_dir().join(format!(
+            "recent-cache-alpha-first-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&first_real, "data").unwrap();
+        let first_path = first_real.to_string_lossy().into_owned();
+        let mut files: Vec<String> = vec![first_path.clone()];
+        for i in 1..50 {
+            let tag = if i % 2 == 0 { "alpha" } else { "beta" };
+            files.push(
+                std::env::temp_dir()
+                    .join(format!("recent-cache-{tag}-file-{i}.txt"))
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        cx.update(|_w, cx| {
+            app.update(cx, |app, _| {
+                app.model.borrow_mut().recent_folders = folders.clone();
+                app.model.borrow_mut().recent_files = files.clone();
+            });
+        });
+        open_panel(&app, cx);
+        let panel = cx.update(|_w, cx| {
+            app.read(cx).recent_panel.clone().expect("最近面板应在场")
+        });
+        let cache_builds = |cx: &mut VisualTestContext| -> u64 {
+            cx.update(|_w, cx| panel.read(cx).cache_build_count())
+        };
+        let panel_offset_y = |cx: &mut VisualTestContext| -> f32 {
+            cx.update(|_w, cx| panel.read(cx).scroll_handle().offset().y.as_f32())
+        };
+        assert_eq!(cache_builds(cx), 1, "打开面板仅构建一次行缓存");
+
+        // hover 行：弹簧帧重绘但不重建过滤/缓存。
+        let row0 = cx
+            .debug_bounds("recent-folder-row-0")
+            .expect("首行应在场")
+            .center();
+        cx.simulate_mouse_move(row0, None, Default::default());
+        pump_panel(cx);
+        assert_eq!(cache_builds(cx), 1, "hover/动画帧不得重建缓存");
+
+        // 滚轮滚动：仍不重建缓存。
+        let list_center = cx
+            .debug_bounds("recent-panel-scroll")
+            .expect("滚动容器应渲染")
+            .center();
+        wheel_at(cx, list_center, 0.0, -240.0);
+        assert_eq!(cache_builds(cx), 1, "滚轮滚动帧不得重建缓存");
+        assert!(panel_offset_y(cx) < -100.0, "滚轮后应已离开顶部");
+
+        // 查询过滤：重建一次 + 滚动复位顶部（命中 ~52 行仍走虚拟化）。
+        type_recent_query(&app, cx, "alpha");
+        assert_eq!(cache_builds(cx), 2, "query 变化应恰好重建一次缓存");
+        assert!(
+            panel_offset_y(cx).abs() <= 0.5,
+            "过滤后滚动偏移应复位顶部，实际 {}",
+            panel_offset_y(cx)
+        );
+        assert!(
+            cx.debug_bounds("recent-folder-row-0").is_some(),
+            "过滤后首行应在顶部物化"
+        );
+
+        // 清空 query：再重建一次 + 恢复全量顶部。
+        type_recent_query(&app, cx, "");
+        assert_eq!(cache_builds(cx), 3, "清空 query 应恰好再重建一次");
+        assert!(panel_offset_y(cx).abs() <= 0.5, "清空后滚动复位顶部");
+
+        // 虚拟化键盘：连续 ↓ 到首个文件行（50 个文件夹后可导航项 + 1 → files[0]），
+        // 选中行带外时自动滚入可视区；键盘操作不重建缓存。
+        for _ in 0..51 {
+            cx.simulate_keystrokes("down");
+        }
+        pump_panel(cx);
+        assert_eq!(cache_builds(cx), 3, "键盘上下键不得重建缓存");
+        assert!(
+            panel_offset_y(cx) < -1.0,
+            "选中带外文件行应自动滚入可视区，实际 offset={}",
+            panel_offset_y(cx)
+        );
+        assert!(
+            cx.debug_bounds("recent-file-row-0").is_some(),
+            "滚入可视区后选中文件行应已物化"
+        );
+        cx.simulate_keystrokes("enter");
+        for _ in 0..5 {
+            cx.run_until_parked();
+        }
+        let (panel_open, active_path) = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            let active = m.tabs.get(m.active_tab).and_then(|t| t.payload.file_path.clone());
+            (a.recent_panel.is_some(), active)
+        });
+        assert!(!panel_open, "Enter 打开文件后面板应关闭");
+        assert_eq!(
+            active_path,
+            Some(first_real.clone()),
+            "虚拟化键盘选中 + Enter 应打开对应文件（不因行虚拟化错位）"
+        );
+        let _ = std::fs::remove_file(&first_real);
+    }
+
+    /// 被动行 + 容器级命中判别式（hover 路径）：容器坐标按 ListLayout 映射可导航行；
+    /// hover 组头（非可导航）不选中并清旧 hover 行；移出列表清 hover；键盘改选其它行后
+    /// 移出不得误清键盘选中；点击组头不激活不关面板。
+    #[gpui::test]
+    async fn recent_container_hover_skips_headers_and_clears_on_leave(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let folders: Vec<String> = (0..3)
+            .map(|i| {
+                std::env::temp_dir()
+                    .join(format!("recent-hover-dir-{i}"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        cx.update(|_w, cx| {
+            app.update(cx, |app, _| {
+                app.model.borrow_mut().recent_folders = folders.clone();
+                app.model.borrow_mut().recent_files.clear();
+            });
+        });
+        open_panel(&app, cx);
+        let panel = cx.update(|_w, cx| {
+            app.read(cx).recent_panel.clone().expect("最近面板应在场")
+        });
+        let row0 = cx
+            .debug_bounds("recent-folder-row-0")
+            .expect("文件夹首行 debug_selector 应仍在")
+            .center();
+        let row1 = cx
+            .debug_bounds("recent-folder-row-1")
+            .expect("文件夹第 2 行应在场")
+            .center();
+        let header = cx
+            .debug_bounds("recent-folder-header")
+            .expect("文件夹组头应在场")
+            .center();
+        // 布局：0=组头(不可导航), 1=folder-row-0, 2=folder-row-1, 3=folder-row-2。
+        cx.simulate_mouse_move(row0, None, Default::default());
+        pump_panel(cx);
+        assert_eq!(
+            cx.update(|_w, cx| panel.read(cx).selected_line()),
+            Some(1),
+            "hover folder-row-0 应选中布局行 1"
+        );
+        // 移到组头（非可导航）：离开旧 hover 行 → 清选中；组头不得被选中。
+        cx.simulate_mouse_move(header, None, Default::default());
+        pump_panel(cx);
+        assert_eq!(
+            cx.update(|_w, cx| panel.read(cx).selected_line()),
+            None,
+            "移到组头应清旧 hover 选中且不选中组头"
+        );
+        assert_eq!(
+            cx.update(|_w, cx| panel.read(cx).prev_selected_line()),
+            Some(1),
+            "selected 清 None 时旧行 1 应记入 prev_selected（淡出弹簧）"
+        );
+        // 点击组头：无激活、面板保持打开。
+        cx.simulate_click(header, Default::default());
+        pump_panel(cx);
+        assert!(
+            cx.update(|_w, cx| app.read(cx).recent_panel.is_some()),
+            "点击不可导航组头不得关闭面板"
+        );
+        assert_eq!(
+            cx.update(|_w, cx| panel.read(cx).selected_line()),
+            None,
+            "点击组头不得产生选中"
+        );
+
+        cx.simulate_mouse_move(row1, None, Default::default());
+        pump_panel(cx);
+        assert_eq!(
+            cx.update(|_w, cx| panel.read(cx).selected_line()),
+            Some(2),
+            "hover folder-row-1 应选中布局行 2"
+        );
+        // 移到搜索框（列表容器外）→ 清 hover 选中。
+        let search = cx
+            .debug_bounds("recent-search-input")
+            .expect("搜索框应渲染")
+            .center();
+        cx.simulate_mouse_move(search, None, Default::default());
+        pump_panel(cx);
+        assert_eq!(
+            cx.update(|_w, cx| panel.read(cx).selected_line()),
+            None,
+            "移出列表应清 hover 选中"
+        );
+
+        // 悬停行 1 → 键盘 ↓ 改选行 2 → 移出列表不得清键盘选中。
+        cx.simulate_mouse_move(row0, None, Default::default());
+        pump_panel(cx);
+        assert_eq!(
+            cx.update(|_w, cx| panel.read(cx).selected_line()),
+            Some(1),
+            "再次 hover folder-row-0 选中行 1"
+        );
+        cx.simulate_keystrokes("down");
+        pump_panel(cx);
+        assert_eq!(
+            cx.update(|_w, cx| panel.read(cx).selected_line()),
+            Some(2),
+            "↓ 应从 hover 行 1 移到行 2"
+        );
+        assert_eq!(
+            cx.update(|_w, cx| panel.read(cx).prev_selected_line()),
+            Some(1),
+            "键盘 1→2 时 prev_selected_line 应为 1"
+        );
+        cx.simulate_mouse_move(search, None, Default::default());
+        pump_panel(cx);
+        assert_eq!(
+            cx.update(|_w, cx| panel.read(cx).selected_line()),
+            Some(2),
+            "鼠标移出不得误清键盘所选行 2"
+        );
+
+        cx.simulate_keystrokes("escape");
+        pump_panel(cx);
+        assert!(
+            cx.update(|_w, cx| app.read(cx).recent_panel.is_none()),
+            "Esc 应关闭最近面板"
+        );
+    }
+
+    /// 被动行 + 容器级命中判别式（click 路径）：键盘先选中文件夹行后点击文件行，
+    /// 容器点击按布局映射激活**被点击的文件行**（不取当前 selected 行）并关闭面板。
+    #[gpui::test]
+    async fn recent_click_activates_clicked_row_after_keyboard_move(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let folder = std::env::temp_dir()
+            .join("recent-click-kbd-dir")
+            .to_string_lossy()
+            .into_owned();
+        let f = std::env::temp_dir().join(format!(
+            "recent-click-kbd-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&f, "data").unwrap();
+        let s = f.to_string_lossy().into_owned();
+        let tabs_before = cx.update(|_w, cx| app.read(cx).model.borrow().tabs.len());
+        cx.update(|_w, cx| {
+            app.update(cx, |app, _| {
+                app.model.borrow_mut().recent_folders = vec![folder.clone()];
+                app.model.borrow_mut().recent_files = vec![s.clone()];
+            });
+        });
+        open_panel(&app, cx);
+        let panel = cx.update(|_w, cx| {
+            app.read(cx).recent_panel.clone().expect("最近面板应在场")
+        });
+        // 布局：0=文件夹组头, 1=文件夹行, 2=文件组头, 3=文件行。
+        cx.simulate_keystrokes("down");
+        pump_panel(cx);
+        assert_eq!(
+            cx.update(|_w, cx| panel.read(cx).selected_line()),
+            Some(1),
+            "↓ 应选中首个可导航行（文件夹行 1）"
+        );
+        let file_row = cx
+            .debug_bounds("recent-file-row-0")
+            .expect("文件行应渲染")
+            .center();
+        cx.simulate_click(file_row, Default::default());
+        for _ in 0..5 {
+            cx.run_until_parked();
+        }
+        let (tabs_after, panel_open, active_path) = cx.update(|_w, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            let active = m.tabs.get(m.active_tab).and_then(|t| t.payload.file_path.clone());
+            (m.tabs.len(), a.recent_panel.is_some(), active)
+        });
+        assert_eq!(tabs_after, tabs_before + 1, "点击文件行应打开新选项卡");
+        assert!(!panel_open, "点击文件行后面板应关闭");
+        assert_eq!(
+            active_path,
+            Some(f.clone()),
+            "应激活被点击的文件行（布局行 3），而非当前 selected 文件夹行"
+        );
+        let _ = std::fs::remove_file(&f);
+    }
+
+    /// P1-2 判别式：鼠标落在可导航行后**静止不动**，仅用滚轮滚动（含滚到底），
+    /// selected_line 必须跟随指针下新可导航行（旧行滚出物化带不得滞留选中）。
+    #[gpui::test]
+    async fn recent_scroll_follows_stationary_pointer_selection(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let folders: Vec<String> = (0..50)
+            .map(|i| {
+                std::env::temp_dir()
+                    .join(format!("recent-sync-dir-{i}"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        let files: Vec<String> = (0..50)
+            .map(|i| {
+                std::env::temp_dir()
+                    .join(format!("recent-sync-file-{i}.txt"))
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        cx.update(|_w, cx| {
+            app.update(cx, |app, _| {
+                app.model.borrow_mut().recent_folders = folders.clone();
+                app.model.borrow_mut().recent_files = files.clone();
+            });
+        });
+        open_panel(&app, cx);
+        let panel = cx.update(|_w, cx| {
+            app.read(cx).recent_panel.clone().expect("最近面板应在场")
+        });
+        // 布局行：0=文件夹组头，1=recent-folder-row-0，2=row-1，3=row-2，51=文件组头，
+        // 52+i=recent-file-row-i（可导航）。
+        let pointer = cx
+            .debug_bounds("recent-folder-row-2")
+            .expect("文件夹行 2 应物化可见")
+            .center();
+        cx.simulate_mouse_move(pointer, None, Default::default());
+        pump_panel(cx);
+        assert_eq!(
+            cx.update(|_w, cx| panel.read(cx).selected_line()),
+            Some(3),
+            "悬停 folder-row-2 应选中布局行 3"
+        );
+        let line_under_pointer = |cx: &mut VisualTestContext| -> Option<usize> {
+            for i in 0..50usize {
+                let folder: &'static str =
+                    Box::leak(format!("recent-folder-row-{i}").into_boxed_str());
+                if cx
+                    .debug_bounds(folder)
+                    .is_some_and(|b| b.contains(&pointer))
+                {
+                    return Some(i + 1);
+                }
+                let file: &'static str =
+                    Box::leak(format!("recent-file-row-{i}").into_boxed_str());
+                if cx.debug_bounds(file).is_some_and(|b| b.contains(&pointer)) {
+                    return Some(52 + i);
+                }
+            }
+            None
+        };
+
+        wheel_at(cx, pointer, 0.0, -120.0);
+        let expected_mid = line_under_pointer(cx).expect("滚动后指针下应有可导航行");
+        assert_ne!(expected_mid, 3, "滚轮后指针下应换成另一可导航行");
+        assert_eq!(
+            cx.update(|_w, cx| panel.read(cx).selected_line()),
+            Some(expected_mid),
+            "静止指针滚动后 selected_line 应跟随指针下新行 {expected_mid}"
+        );
+        assert!(
+            cx.debug_bounds("recent-folder-row-2")
+                .is_none_or(|b| !b.contains(&pointer)),
+            "旧 hover 行不再位于指针下"
+        );
+
+        // 滚到底：旧行滚出物化带，selected_line 跟随指针下末段行。
+        wheel_at(cx, pointer, 0.0, -100_000.0);
+        let expected_bottom = line_under_pointer(cx).expect("滚到底指针下应有可导航行");
+        assert_ne!(expected_bottom, expected_mid, "滚到底指针下应换成另一行");
+        assert!(
+            cx.debug_bounds("recent-folder-row-2").is_none(),
+            "旧选中行应已滚出物化带"
+        );
+        assert_eq!(
+            cx.update(|_w, cx| panel.read(cx).selected_line()),
+            Some(expected_bottom),
+            "滚到底后 selected_line 应跟随指针下末段行 {expected_bottom}"
+        );
+        cx.simulate_keystrokes("escape");
+        pump_panel(cx);
+        assert!(
+            cx.update(|_w, cx| app.read(cx).recent_panel.is_none()),
+            "Esc 应关闭最近面板"
+        );
+    }

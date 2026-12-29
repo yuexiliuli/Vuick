@@ -1713,4 +1713,1482 @@ fn placeholder_audio(tag: &str) -> std::path::PathBuf {
         let _ = std::fs::remove_file(&p);
     }
 
+// ===== 浮层面板性能探针（Phase-0 基线；debug headless 帧墙钟，单位 ms；只加探针不改生产代码）=====
+// 运行：cargo test -p shell --test bench bench_panel_ -- --ignored --nocapture --test-threads=1
+// 口径说明：
+// - 一帧 = `window.simulate_next_frame(cx)`（投递 request_animation_frame 回调 → notify）
+//   在 `GpuiMode::Test` 下 `App::update` 末尾同步完成的整窗 draw（含后方编辑器/预览重渲染）。
+//   打开/事件路径里的首帧在 `cx.update` 的 effect flush 末尾同步 draw，因此直接计时该
+//   `cx.update` 调用即含首帧。
+// - 弹簧动画真实时钟推进（SpringAnimationElement 用 `Instant::now()`），逐帧墙钟即真机
+//   同路径；reduce_motion 默认 false。
+// - 结构计数用 `cx.debug_bounds` 探测最近渲染帧（集成测试无法访问 pub(crate) 的 map 字段；
+//   用 runtime leak 生成 `&'static str` 探测固定前缀行名，上限 60/600）。
+
+fn panel_ms(d: std::time::Duration) -> f64 {
+    d.as_secs_f64() * 1000.0
+}
+
+fn panel_median(v: &mut Vec<f64>) -> f64 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    v[v.len() / 2]
+}
+
+fn panel_max(v: &[f64]) -> f64 {
+    v.iter().cloned().fold(0.0f64, f64::max)
+}
+
+fn panel_sum(v: &[f64]) -> f64 {
+    v.iter().sum()
+}
+
+fn panel_pump(cx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    let _ = cx.cx.refresh();
+    cx.run_until_parked();
+}
+
+/// 驱动一帧：投递 on_next_frame 回调（request_animation_frame → notify → test 模式整窗
+/// draw）。返回该帧墙钟 ms；`simulate_next_frame` 返回 0 表示无动画帧需求（静止），停止。
+fn panel_drive_frames(cx: &mut VisualTestContext, max_frames: usize) -> Vec<f64> {
+    let mut out = Vec::new();
+    for _ in 0..max_frames {
+        let t = std::time::Instant::now();
+        let n = cx.update(|window, cx| window.simulate_next_frame(cx));
+        if n == 0 {
+            break;
+        }
+        out.push(panel_ms(t.elapsed()));
+    }
+    out
+}
+
+fn panel_static_name(prefix: &str, i: usize) -> &'static str {
+    Box::leak(format!("{prefix}{i}").into_boxed_str())
+}
+
+/// 数最近一帧里 debug_bounds 命中 `prefix0..prefix{cap}` 的行数（结构计数；非虚拟化列表
+/// 全部行都会 paint 并记录 bounds）。
+fn panel_count_rows(cx: &mut VisualTestContext, prefix: &str, cap: usize) -> usize {
+    (0..cap)
+        .filter(|i| cx.debug_bounds(panel_static_name(prefix, *i)).is_some())
+        .count()
+}
+
+fn panel_recent_fixture(n_folders: usize, n_files: usize) -> (Vec<String>, Vec<String>) {
+    let base = std::env::temp_dir();
+    let folders = (0..n_folders)
+        .map(|i| {
+            let tag = if i % 2 == 0 { "alpha" } else { "beta" };
+            base.join(format!("panel-perf-{tag}-dir-{i}"))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let files = (0..n_files)
+        .map(|i| {
+            let tag = if i % 2 == 0 { "alpha" } else { "beta" };
+            base.join(format!("panel-perf-{tag}-file-{i}.txt"))
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    (folders, files)
+}
+
+fn panel_set_recents(
+    app: &Entity<EditorApp>,
+    cx: &mut VisualTestContext,
+    folders: &[String],
+    files: &[String],
+) {
+    cx.update(|_, cx| {
+        app.update(cx, |app, _| {
+            app.model.borrow_mut().recent_folders = folders.to_vec();
+            app.model.borrow_mut().recent_files = files.to_vec();
+        });
+    });
+}
+
+fn panel_open_recent_timed(app: &Entity<EditorApp>, cx: &mut VisualTestContext) -> f64 {
+    let t = std::time::Instant::now();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_recent_panel(window, cx));
+    });
+    panel_ms(t.elapsed())
+}
+
+fn panel_close_recent(app: &Entity<EditorApp>, cx: &mut VisualTestContext) {
+    if cx.update(|_, cx| app.read(cx).recent_panel.is_none()) {
+        return;
+    }
+    cx.simulate_keystrokes("escape");
+    panel_pump(cx);
+    for _ in 0..6 {
+        if cx.update(|_, cx| app.read(cx).recent_panel.is_none()) {
+            break;
+        }
+        panel_pump(cx);
+    }
+    assert!(
+        cx.update(|_, cx| app.read(cx).recent_panel.is_none()),
+        "Esc 应关闭最近面板"
+    );
+    panel_pump(cx);
+}
+
+fn panel_move_mouse(cx: &mut VisualTestContext, pos: gpui::Point<gpui::Pixels>) -> f64 {
+    let t = std::time::Instant::now();
+    cx.simulate_mouse_move(pos, None, Default::default());
+    panel_ms(t.elapsed())
+}
+
+fn panel_wheel(cx: &mut VisualTestContext, pos: gpui::Point<gpui::Pixels>, dy: f32) -> f64 {
+    let t = std::time::Instant::now();
+    cx.simulate_event(gpui::ScrollWheelEvent {
+        position: pos,
+        delta: gpui::ScrollDelta::Pixels(gpui::Point::new(px(0.), px(dy))),
+        modifiers: gpui::Modifiers::default(),
+        touch_phase: gpui::TouchPhase::Moved,
+    });
+    panel_ms(t.elapsed())
+}
+
+fn panel_dispatch_timed<A: gpui::Action + 'static>(cx: &mut VisualTestContext, action: A) -> f64 {
+    let t = std::time::Instant::now();
+    cx.update(|window, cx| {
+        window.dispatch_action(Box::new(action), cx);
+    });
+    panel_ms(t.elapsed())
+}
+
+fn panel_focus_editor(app: &Entity<EditorApp>, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        let fh = app.read(cx).editor_focus_handle(cx);
+        window.focus(&fh, cx);
+    });
+    panel_pump(cx);
+}
+
+fn panel_close_palette(app: &Entity<EditorApp>, cx: &mut VisualTestContext) -> f64 {
+    if cx.update(|_, cx| app.read(cx).palette.is_none()) {
+        return 0.0;
+    }
+    let t = std::time::Instant::now();
+    cx.simulate_keystrokes("escape");
+    panel_pump(cx);
+    let ms = panel_ms(t.elapsed());
+    for _ in 0..6 {
+        if cx.update(|_, cx| app.read(cx).palette.is_none()) {
+            break;
+        }
+        panel_pump(cx);
+    }
+    assert!(
+        cx.update(|_, cx| app.read(cx).palette.is_none()),
+        "Esc 应关闭命令面板"
+    );
+    let _ = panel_drive_frames(cx, 10);
+    ms
+}
+
+/// 最近面板单场景两轮（先 warmup 一次）：打开动画 / hover 跨行 / 滚轮 / 输入过滤 / 结构计数。
+fn panel_run_recent_case(
+    app: &Entity<EditorApp>,
+    cx: &mut VisualTestContext,
+    label: &str,
+    folders: &[String],
+    files: &[String],
+    expect_rows: (usize, usize),
+) {
+    panel_set_recents(app, cx, folders, files);
+    // warmup 1 次：开→收敛→关，排除首次实体/字体/文本系统预热。
+    let _ = panel_open_recent_timed(app, cx);
+    let _ = panel_drive_frames(cx, 120);
+    panel_close_recent(app, cx);
+
+    let mut sum_open = Vec::new();
+    let mut sum_anim_total = Vec::new();
+    let mut sum_anim_med = Vec::new();
+    let mut sum_anim_max = Vec::new();
+    let mut sum_hover_total = Vec::new();
+    let mut sum_hover_frame_med = Vec::new();
+    let mut sum_wheel_total = Vec::new();
+    let mut sum_wheel_frame_med = Vec::new();
+    let mut sum_filter = Vec::new();
+    let mut sum_close = Vec::new();
+
+    for round in 0..2 {
+        let open_first_ms = panel_open_recent_timed(app, cx);
+        assert!(
+            cx.debug_bounds("recent-panel").is_some(),
+            "打开最近面板首帧应已绘制（deferred 面板根 debug_bounds 在场）"
+        );
+        let anim = panel_drive_frames(cx, 120);
+        let anim_frames = anim.len();
+        let anim_total = panel_sum(&anim);
+        let anim_max = panel_max(&anim);
+        let anim_med = panel_median(&mut anim.clone());
+
+        // 结构计数（静止态）
+        let folder_rows = panel_count_rows(cx, "recent-folder-row-", 60);
+        let file_rows = panel_count_rows(cx, "recent-file-row-", 60);
+        let headers = ["recent-folder-header", "recent-file-header"]
+            .iter()
+            .filter(|s| cx.debug_bounds(s).is_some())
+            .count();
+        let empty_present = cx.debug_bounds("recent-file-empty").is_some();
+        let expected_items = expect_rows.0 + expect_rows.1;
+        let rendered_items = folder_rows + file_rows;
+        if expected_items > 40 {
+            // 满列表（> RECENT_VIRTUALIZE_MIN=40 行）走虚拟化：仅物化可视带 + 缓冲，
+            // 不得全量 100 行（撤虚拟化此断言必红）。
+            assert!(
+                rendered_items < expected_items,
+                "[{label}] 满列表应虚拟化：rendered={rendered_items} expect_full={expected_items}"
+            );
+            assert!(
+                rendered_items <= 40,
+                "[{label}] 物化行应 ≤ 可视行+2×缓冲：rendered={rendered_items}"
+            );
+        } else {
+            assert_eq!(
+                (folder_rows, file_rows),
+                expect_rows,
+                "[{label}] 小列表保持全量物化"
+            );
+        }
+
+        // hover 跨相邻行（6 次移动）
+        let mut hover_centers = Vec::new();
+        for name in [
+            "recent-folder-row-0",
+            "recent-folder-row-1",
+            "recent-folder-row-2",
+            "recent-folder-row-3",
+        ] {
+            if let Some(b) = cx.debug_bounds(name) {
+                hover_centers.push(b.center());
+            }
+        }
+        let mut hover_frame_ms: Vec<f64> = Vec::new();
+        let mut hover_total_ms: Vec<f64> = Vec::new();
+        let mut hover_frames = 0usize;
+        if hover_centers.len() >= 2 {
+            for &ix in &[0usize, 1, 2, 3, 2, 1] {
+                if ix >= hover_centers.len() {
+                    continue;
+                }
+                let ev = panel_move_mouse(cx, hover_centers[ix]);
+                let fr = panel_drive_frames(cx, 60);
+                hover_frames += fr.len();
+                hover_frame_ms.extend(fr.iter().cloned());
+                hover_total_ms.push(ev + panel_sum(&fr));
+            }
+        }
+
+        // 鼠标移出列表行到搜索框（非行 hover 区）并收敛，避免滚轮计时混入 hover 弹簧帧。
+        if let Some(search) = cx.debug_bounds("recent-search-input") {
+            let _ = panel_move_mouse(cx, search.center());
+            let _ = panel_drive_frames(cx, 40);
+        }
+
+        // 滚轮滚动列表（4 次）
+        let list_center = cx
+            .debug_bounds("recent-panel-scroll")
+            .expect("最近列表滚动容器应渲染")
+            .center();
+        let panel_entity = cx.update(|_, cx| {
+            app.read(cx)
+                .recent_panel
+                .clone()
+                .expect("最近面板实体应在场")
+        });
+        let off = |cx: &mut VisualTestContext| -> f32 {
+            cx.update(|_, cx| {
+                panel_entity
+                    .read(cx)
+                    .scroll_handle()
+                    .offset()
+                    .y
+                    .as_f32()
+            })
+        };
+        let max_off = cx.update(|_, cx| {
+            panel_entity
+                .read(cx)
+                .scroll_handle()
+                .max_offset()
+                .y
+                .as_f32()
+        });
+        let off_start = off(cx);
+        let mut wheel_event_ms: Vec<f64> = Vec::new();
+        let mut wheel_frame_ms: Vec<f64> = Vec::new();
+        let mut wheel_total_ms: Vec<f64> = Vec::new();
+        for _ in 0..4 {
+            let ev = panel_wheel(cx, list_center, -120.0);
+            let fr = panel_drive_frames(cx, 30);
+            wheel_event_ms.push(ev);
+            wheel_frame_ms.extend(fr.iter().cloned());
+            wheel_total_ms.push(ev + panel_sum(&fr));
+        }
+        let off_end = off(cx);
+
+        // 输入过滤（set_value → Change → 重算过滤 + 整窗 draw）
+        let input = cx.update(|_, cx| {
+            app.read(cx)
+                .recent_panel
+                .as_ref()
+                .expect("面板在场")
+                .read(cx)
+                .input_entity()
+                .expect("搜索框应已懒建")
+        });
+        let queries = ["p", "pa", "pan", "alpha", "zzz", ""];
+        let mut filter_ms: Vec<f64> = Vec::new();
+        let mut filter_frames = 0usize;
+        let mut zzz_empty = false;
+        for q in queries {
+            let t = std::time::Instant::now();
+            cx.update(|window, cx| {
+                input.update(cx, |s, cx| s.set_value(q, window, cx));
+            });
+            let base = panel_ms(t.elapsed());
+            let fr = panel_drive_frames(cx, 10);
+            filter_frames += fr.len();
+            filter_ms.push(base + panel_sum(&fr));
+            if q == "zzz" {
+                zzz_empty = cx.debug_bounds("recent-file-empty").is_some();
+            }
+        }
+
+        let close_ms = {
+            let t = std::time::Instant::now();
+            cx.simulate_keystrokes("escape");
+            panel_pump(cx);
+            panel_ms(t.elapsed())
+        };
+        assert!(
+            cx.update(|_, cx| app.read(cx).recent_panel.is_none()),
+            "Esc 应关闭最近面板"
+        );
+        panel_pump(cx);
+
+        let wheel_event_med = panel_median(&mut wheel_event_ms.clone());
+        let wheel_frame_med = panel_median(&mut wheel_frame_ms.clone());
+        let hover_frame_med = panel_median(&mut hover_frame_ms.clone());
+        println!(
+            "PANEL_PERF scene={label} round={round} kind=round open_first_ms={open_first_ms:.2} \
+             anim_frames={anim_frames} anim_total_ms={anim_total:.2} anim_med_ms={anim_med:.2} \
+             anim_max_ms={anim_max:.2} rows=folders:{folder_rows} files:{file_rows} headers:{headers} \
+             empty:{empty_present} total_lines={} hover_moves={} hover_frames={hover_frames} \
+             hover_total_med_ms={:.2} hover_frame_med_ms={hover_frame_med:.2} \
+             hover_frame_max_ms={:.2} scroll_max_offset={max_off:.1} off_start={off_start:.1} \
+             off_end={off_end:.1} scroll_event_med_ms={wheel_event_med:.2} \
+             scroll_frames={} scroll_frame_med_ms={wheel_frame_med:.2} scroll_frame_max_ms={:.2} \
+             filter_queries={} filter_med_ms={:.2} filter_max_ms={:.2} filter_frames={filter_frames} \
+             zzz_empty={zzz_empty} close_ms={close_ms:.2}",
+            folder_rows + file_rows + headers + usize::from(empty_present),
+            hover_total_ms.len(),
+            panel_median(&mut hover_total_ms.clone()),
+            panel_max(&hover_frame_ms),
+            wheel_frame_ms.len(),
+            panel_max(&wheel_frame_ms),
+            queries.len(),
+            panel_median(&mut filter_ms.clone()),
+            panel_max(&filter_ms),
+        );
+
+        sum_open.push(open_first_ms);
+        sum_anim_total.push(anim_total);
+        sum_anim_med.push(anim_med);
+        sum_anim_max.push(anim_max);
+        sum_hover_total.extend(hover_total_ms);
+        sum_hover_frame_med.push(hover_frame_med);
+        sum_wheel_total.extend(wheel_total_ms);
+        sum_wheel_frame_med.push(wheel_frame_med);
+        sum_filter.extend(filter_ms);
+        sum_close.push(close_ms);
+    }
+
+    println!(
+        "PANEL_PERF scene={label} kind=summary open_first_med_ms={:.2} anim_total_med_ms={:.2} \
+         anim_frame_med_ms={:.2} anim_max_med_ms={:.2} hover_total_med_ms={:.2} \
+         scroll_total_med_ms={:.2} filter_med_ms={:.2} close_med_ms={:.2} rows_expect={}x{} \
+         rounds=2 note=debug_headless_whole_window_frame_ms",
+        panel_median(&mut sum_open),
+        panel_median(&mut sum_anim_total),
+        panel_median(&mut sum_anim_med),
+        panel_median(&mut sum_anim_max),
+        panel_median(&mut sum_hover_total),
+        panel_median(&mut sum_wheel_total),
+        panel_median(&mut sum_filter),
+        panel_median(&mut sum_close),
+        expect_rows.0,
+        expect_rows.1,
+    );
+}
+
+/// 探针 1：最近面板（小列表 12 文件夹+2 文件 + 满列表 50+50）帧墙钟基线。
+#[gpui::test]
+#[ignore]
+async fn bench_panel_recent_frames(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let (small_folders, small_files) = panel_recent_fixture(12, 2);
+    panel_run_recent_case(
+        &app,
+        cx,
+        "recent_small_12f2l",
+        &small_folders,
+        &small_files,
+        (12, 2),
+    );
+    let (full_folders, full_files) = panel_recent_fixture(50, 50);
+    panel_run_recent_case(
+        &app,
+        cx,
+        "recent_full_50f50l",
+        &full_folders,
+        &full_files,
+        (50, 50),
+    );
+    let _ = (small_folders, small_files, full_folders, full_files);
+}
+
+/// 探针 2a：命令面板命令模式（Ctrl+Shift+P 约 27 行）。
+fn panel_run_palette_commands(app: &Entity<EditorApp>, cx: &mut VisualTestContext) {
+    // warmup
+    panel_focus_editor(app, cx);
+    let _ = panel_dispatch_timed(cx, ToggleCommandPalette);
+    let _ = panel_drive_frames(cx, 120);
+    panel_close_palette(app, cx);
+
+    let mut sum_open = Vec::new();
+    let mut sum_anim_total = Vec::new();
+    let mut sum_anim_med = Vec::new();
+    let mut sum_anim_max = Vec::new();
+    let mut sum_hover_total = Vec::new();
+    let mut sum_wheel_total = Vec::new();
+    let mut sum_filter = Vec::new();
+    let mut sum_close = Vec::new();
+
+    for round in 0..2 {
+        panel_focus_editor(app, cx);
+        let open_first_ms = panel_dispatch_timed(cx, ToggleCommandPalette);
+        assert!(
+            cx.debug_bounds("command-palette").is_some(),
+            "命令面板打开首帧应已绘制"
+        );
+        let anim = panel_drive_frames(cx, 120);
+        let anim_frames = anim.len();
+        let anim_total = panel_sum(&anim);
+        let anim_max = panel_max(&anim);
+        let anim_med = panel_median(&mut anim.clone());
+        let palette = cx.update(|_, cx| {
+            app.read(cx)
+                .palette
+                .clone()
+                .expect("命令面板实体应在场")
+        });
+        let visible_len = cx.update(|_, cx| palette.read(cx).visible_len());
+        let rendered_rows = panel_count_rows(cx, "command-palette-item-", 200);
+
+        // hover 跨相邻行
+        let mut hover_centers = Vec::new();
+        for i in 0..4 {
+            if let Some(b) = cx.debug_bounds(panel_static_name("command-palette-item-", i)) {
+                hover_centers.push(b.center());
+            }
+        }
+        let mut hover_frame_ms: Vec<f64> = Vec::new();
+        let mut hover_total_ms: Vec<f64> = Vec::new();
+        let mut hover_frames = 0usize;
+        if hover_centers.len() >= 2 {
+            for &ix in &[0usize, 1, 2, 3, 2, 1] {
+                if ix >= hover_centers.len() {
+                    continue;
+                }
+                let ev = panel_move_mouse(cx, hover_centers[ix]);
+                let fr = panel_drive_frames(cx, 60);
+                hover_frames += fr.len();
+                hover_frame_ms.extend(fr.iter().cloned());
+                hover_total_ms.push(ev + panel_sum(&fr));
+            }
+        }
+
+        // 移到查询框（非行 hover 区）收敛后测滚轮
+        if let Some(q) = cx.debug_bounds("command-palette-query") {
+            let _ = panel_move_mouse(cx, q.center());
+            let _ = panel_drive_frames(cx, 40);
+        }
+        let list_center = cx
+            .debug_bounds("command-palette-scroll")
+            .expect("命令面板滚动容器应渲染")
+            .center();
+        let off = |cx: &mut VisualTestContext| -> f32 {
+            cx.update(|_, cx| palette.read(cx).scroll_handle().offset().y.as_f32())
+        };
+        let max_off =
+            cx.update(|_, cx| palette.read(cx).scroll_handle().max_offset().y.as_f32());
+        let off_start = off(cx);
+        let mut wheel_frame_ms: Vec<f64> = Vec::new();
+        let mut wheel_total_ms: Vec<f64> = Vec::new();
+        for _ in 0..4 {
+            let ev = panel_wheel(cx, list_center, -120.0);
+            let fr = panel_drive_frames(cx, 30);
+            wheel_frame_ms.extend(fr.iter().cloned());
+            wheel_total_ms.push(ev + panel_sum(&fr));
+        }
+        let off_end = off(cx);
+
+        // 输入过滤（set_value；中文查询）
+        let input = cx.update(|_, cx| palette.read(cx).input_entity());
+        let queries = ["新", "新建", "新建文", "保存", "zzz-nope", ""];
+        let mut filter_ms: Vec<f64> = Vec::new();
+        let mut filter_frames = 0usize;
+        for q in queries {
+            let t = std::time::Instant::now();
+            cx.update(|window, cx| {
+                input.update(cx, |s, cx| s.set_value(q, window, cx));
+            });
+            let base = panel_ms(t.elapsed());
+            let fr = panel_drive_frames(cx, 10);
+            filter_frames += fr.len();
+            filter_ms.push(base + panel_sum(&fr));
+        }
+
+        let close_ms = panel_close_palette(app, cx);
+        println!(
+            "PANEL_PERF scene=palette_cmd round={round} kind=round open_first_ms={open_first_ms:.2} \
+             anim_frames={anim_frames} anim_total_ms={anim_total:.2} anim_med_ms={anim_med:.2} \
+             anim_max_ms={anim_max:.2} rows=visible:{visible_len} rendered:{rendered_rows} \
+             hover_moves={} hover_frames={hover_frames} hover_total_med_ms={:.2} \
+             hover_frame_med_ms={:.2} hover_frame_max_ms={:.2} scroll_max_offset={max_off:.1} \
+             off_start={off_start:.1} off_end={off_end:.1} scroll_frames={} \
+             scroll_frame_med_ms={:.2} scroll_frame_max_ms={:.2} filter_queries={} \
+             filter_med_ms={:.2} filter_max_ms={:.2} filter_frames={filter_frames} close_ms={close_ms:.2}",
+            hover_total_ms.len(),
+            panel_median(&mut hover_total_ms.clone()),
+            panel_median(&mut hover_frame_ms.clone()),
+            panel_max(&hover_frame_ms),
+            wheel_frame_ms.len(),
+            panel_median(&mut wheel_frame_ms.clone()),
+            panel_max(&wheel_frame_ms),
+            queries.len(),
+            panel_median(&mut filter_ms.clone()),
+            panel_max(&filter_ms),
+        );
+
+        sum_open.push(open_first_ms);
+        sum_anim_total.push(anim_total);
+        sum_anim_med.push(anim_med);
+        sum_anim_max.push(anim_max);
+        sum_hover_total.extend(hover_total_ms);
+        sum_wheel_total.extend(wheel_total_ms);
+        sum_filter.extend(filter_ms);
+        sum_close.push(close_ms);
+    }
+    println!(
+        "PANEL_PERF scene=palette_cmd kind=summary open_first_med_ms={:.2} anim_total_med_ms={:.2} \
+         anim_frame_med_ms={:.2} anim_max_med_ms={:.2} hover_total_med_ms={:.2} \
+         scroll_total_med_ms={:.2} filter_med_ms={:.2} close_med_ms={:.2} rounds=2 \
+         note=debug_headless_whole_window_frame_ms",
+        panel_median(&mut sum_open),
+        panel_median(&mut sum_anim_total),
+        panel_median(&mut sum_anim_med),
+        panel_median(&mut sum_anim_max),
+        panel_median(&mut sum_hover_total),
+        panel_median(&mut sum_wheel_total),
+        panel_median(&mut sum_filter),
+        panel_median(&mut sum_close),
+    );
+}
+
+/// 探针 2b：文件模式（Ctrl+P，set_items 近似 500 项合成候选；真实过滤与渲染路径）。
+fn panel_run_palette_files(app: &Entity<EditorApp>, cx: &mut VisualTestContext) {
+    // 确保无工作区根（不触发后台扫描，聚焦纯过滤/渲染成本；扫描尖峰由探针 4 独立测）。
+    cx.update(|_, cx| {
+        app.update(cx, |a, _| a.sidebar.files.set_root(None));
+    });
+    panel_pump(cx);
+    let make_items = || -> Vec<ui::palette::PaletteItem> {
+        (0..500usize)
+            .map(|i| {
+                let suffix = if i % 10 == 0 { "-alpha" } else { "" };
+                ui::palette::PaletteItem::new(
+                    format!("file-{i:04}{suffix}.rs"),
+                    format!("src/mod{}/file_{i}.rs", i % 20),
+                    "",
+                    |_, _| {},
+                )
+            })
+            .collect()
+    };
+
+    // warmup
+    panel_focus_editor(app, cx);
+    let _ = panel_dispatch_timed(cx, QuickOpenFile);
+    let _ = panel_drive_frames(cx, 120);
+    panel_close_palette(app, cx);
+
+    let mut sum_open = Vec::new();
+    let mut sum_anim_total = Vec::new();
+    let mut sum_anim_med = Vec::new();
+    let mut sum_set_items = Vec::new();
+    let mut sum_hover_total = Vec::new();
+    let mut sum_wheel_total = Vec::new();
+    let mut sum_filter = Vec::new();
+    let mut sum_close = Vec::new();
+
+    for round in 0..2 {
+        panel_focus_editor(app, cx);
+        let open_first_ms = panel_dispatch_timed(cx, QuickOpenFile);
+        assert!(
+            cx.debug_bounds("command-palette").is_some(),
+            "文件快选打开首帧应已绘制"
+        );
+        let (mode, visible_initial) = cx.update(|_, cx| {
+            let p = app.read(cx).palette.as_ref().expect("palette").clone();
+            let r = p.read(cx);
+            (r.mode(), r.visible_len())
+        });
+        assert_eq!(mode, ui::palette::PaletteMode::Files, "Ctrl+P 应文件模式");
+        let anim = panel_drive_frames(cx, 120);
+        let anim_frames = anim.len();
+        let anim_total = panel_sum(&anim);
+        let anim_med = panel_median(&mut anim.clone());
+
+        let palette = cx.update(|_, cx| app.read(cx).palette.clone().expect("palette"));
+
+        // set_items 500 合成候选（扫描完成同步刷新路径的成本近似；真实扫描尖峰见探针 4）
+        let items = make_items();
+        let t = std::time::Instant::now();
+        cx.update(|_, cx| {
+            palette.update(cx, |p, cx| {
+                p.set_items(items);
+                cx.notify();
+            });
+        });
+        let set_items_ms = panel_ms(t.elapsed());
+        let post_items_frames = panel_drive_frames(cx, 10);
+        let visible_len = cx.update(|_, cx| palette.read(cx).visible_len());
+        let rendered_rows = panel_count_rows(cx, "command-palette-item-", 600);
+
+        // hover 跨相邻行
+        let mut hover_centers = Vec::new();
+        for i in 0..4 {
+            if let Some(b) = cx.debug_bounds(panel_static_name("command-palette-item-", i)) {
+                hover_centers.push(b.center());
+            }
+        }
+        let mut hover_frame_ms: Vec<f64> = Vec::new();
+        let mut hover_total_ms: Vec<f64> = Vec::new();
+        let mut hover_frames = 0usize;
+        if hover_centers.len() >= 2 {
+            for &ix in &[0usize, 1, 2, 3, 2, 1] {
+                if ix >= hover_centers.len() {
+                    continue;
+                }
+                let ev = panel_move_mouse(cx, hover_centers[ix]);
+                let fr = panel_drive_frames(cx, 60);
+                hover_frames += fr.len();
+                hover_frame_ms.extend(fr.iter().cloned());
+                hover_total_ms.push(ev + panel_sum(&fr));
+            }
+        }
+
+        if let Some(q) = cx.debug_bounds("command-palette-query") {
+            let _ = panel_move_mouse(cx, q.center());
+            let _ = panel_drive_frames(cx, 40);
+        }
+        let list_center = cx
+            .debug_bounds("command-palette-scroll")
+            .expect("命令面板滚动容器应渲染")
+            .center();
+        let off = |cx: &mut VisualTestContext| -> f32 {
+            cx.update(|_, cx| palette.read(cx).scroll_handle().offset().y.as_f32())
+        };
+        let max_off = cx.update(|_, cx| {
+            palette.read(cx).scroll_handle().max_offset().y.as_f32()
+        });
+        let off_start = off(cx);
+        let mut wheel_frame_ms: Vec<f64> = Vec::new();
+        let mut wheel_total_ms: Vec<f64> = Vec::new();
+        for _ in 0..4 {
+            let ev = panel_wheel(cx, list_center, -120.0);
+            let fr = panel_drive_frames(cx, 30);
+            wheel_frame_ms.extend(fr.iter().cloned());
+            wheel_total_ms.push(ev + panel_sum(&fr));
+        }
+        let off_end = off(cx);
+
+        // 输入过滤：真实键入 + 退格 9 次（逐键计时：事件 + 整窗 draw）
+        let input_handle = cx.update(|_, cx| palette.read(cx).input_handle(cx));
+        cx.update(|window, cx| window.focus(&input_handle, cx));
+        panel_pump(cx);
+        let keys = [
+            "f", "i", "l", "e", "-", "0", "backspace", "backspace", "backspace",
+        ];
+        let mut filter_ms: Vec<f64> = Vec::new();
+        let mut filter_frames = 0usize;
+        for k in keys {
+            let t = std::time::Instant::now();
+            cx.simulate_keystrokes(k);
+            let base = panel_ms(t.elapsed());
+            let fr = panel_drive_frames(cx, 10);
+            filter_frames += fr.len();
+            filter_ms.push(base + panel_sum(&fr));
+        }
+        let visible_after_typing = cx.update(|_, cx| palette.read(cx).visible_len());
+        let query_after_typing = cx.update(|_, cx| palette.read(cx).query().to_string());
+
+        let close_ms = panel_close_palette(app, cx);
+        println!(
+            "PANEL_PERF scene=palette_files_500 round={round} kind=round \
+             visible_initial={visible_initial} open_first_ms={open_first_ms:.2} \
+             anim_frames={anim_frames} anim_total_ms={anim_total:.2} anim_med_ms={anim_med:.2} \
+             set_items_ms={set_items_ms:.2} post_items_frames={} rows=visible:{visible_len} \
+             rendered:{rendered_rows} hover_moves={} hover_frames={hover_frames} \
+             hover_total_med_ms={:.2} hover_frame_med_ms={:.2} hover_frame_max_ms={:.2} \
+             scroll_max_offset={max_off:.1} off_start={off_start:.1} off_end={off_end:.1} \
+             scroll_frames={} scroll_frame_med_ms={:.2} scroll_frame_max_ms={:.2} \
+             filter_keys={} filter_med_ms={:.2} filter_max_ms={:.2} filter_frames={filter_frames} \
+             visible_after_typing={visible_after_typing} query_after_typing={query_after_typing:?} \
+             close_ms={close_ms:.2}",
+            post_items_frames.len(),
+            hover_total_ms.len(),
+            panel_median(&mut hover_total_ms.clone()),
+            panel_median(&mut hover_frame_ms.clone()),
+            panel_max(&hover_frame_ms),
+            wheel_frame_ms.len(),
+            panel_median(&mut wheel_frame_ms.clone()),
+            panel_max(&wheel_frame_ms),
+            keys.len(),
+            panel_median(&mut filter_ms.clone()),
+            panel_max(&filter_ms),
+        );
+
+        sum_open.push(open_first_ms);
+        sum_anim_total.push(anim_total);
+        sum_anim_med.push(anim_med);
+        sum_set_items.push(set_items_ms);
+        sum_hover_total.extend(hover_total_ms);
+        sum_wheel_total.extend(wheel_total_ms);
+        sum_filter.extend(filter_ms);
+        sum_close.push(close_ms);
+    }
+    println!(
+        "PANEL_PERF scene=palette_files_500 kind=summary open_first_med_ms={:.2} \
+         anim_total_med_ms={:.2} anim_frame_med_ms={:.2} set_items_med_ms={:.2} \
+         hover_total_med_ms={:.2} scroll_total_med_ms={:.2} filter_keystroke_med_ms={:.2} \
+         close_med_ms={:.2} rounds=2 note=debug_headless_whole_window_frame_ms",
+        panel_median(&mut sum_open),
+        panel_median(&mut sum_anim_total),
+        panel_median(&mut sum_anim_med),
+        panel_median(&mut sum_set_items),
+        panel_median(&mut sum_hover_total),
+        panel_median(&mut sum_wheel_total),
+        panel_median(&mut sum_filter),
+        panel_median(&mut sum_close),
+    );
+}
+
+#[gpui::test]
+#[ignore]
+async fn bench_panel_palette_frames(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    panel_run_palette_commands(&app, cx);
+    panel_run_palette_files(&app, cx);
+}
+
+/// 探针 3：背景空文档 vs 1.5MB 大 txt，同窗交错 A/B（每轮背景顺序交替，2 轮中位）。
+#[derive(Clone, Copy, Default)]
+struct PanelBgRound {
+    open_first_ms: f64,
+    anim_frames: usize,
+    anim_total_ms: f64,
+    anim_frame_max_ms: f64,
+    wheel_event_med_ms: f64,
+    wheel_total_ms: f64,
+    wheel_frame_max_ms: f64,
+}
+
+fn panel_bg_median<F: Fn(&PanelBgRound) -> f64>(rounds: &[PanelBgRound], f: F) -> f64 {
+    let mut v: Vec<f64> = rounds.iter().map(&f).collect();
+    panel_median(&mut v)
+}
+
+#[gpui::test]
+#[ignore]
+async fn bench_panel_bg_doc_ab(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(1280.), px(800.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    // 合成 ~1.5MB / 40k 行大 txt（避免 md 预览装配变量，聚焦「背景 CodeEditor 整窗重渲染」）。
+    let p = std::env::temp_dir().join(format!("panel-perf-bg-{}.txt", std::process::id()));
+    let mut doc = String::with_capacity(1_600_000);
+    for i in 0..40_000usize {
+        doc.push_str(&format!(
+            "line {i:05}: lorem ipsum dolor sit amet consectetur {}\n",
+            (i * 7) % 997
+        ));
+    }
+    std::fs::write(&p, &doc).unwrap();
+    let doc_bytes = doc.len();
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_file(p.to_str().unwrap(), window, cx));
+    });
+    let mut max_lines = 0usize;
+    for _ in 0..600 {
+        panel_pump(cx);
+        max_lines = cx.update(|_, cx| {
+            let a = app.read(cx);
+            let m = a.model.borrow();
+            m.tabs
+                .iter()
+                .map(|t| t.payload.editor.read(cx).line_count())
+                .max()
+                .unwrap_or(0)
+        });
+        if max_lines > 1000 {
+            break;
+        }
+    }
+    assert!(max_lines > 1000, "大文档未就绪（line_count={max_lines}）");
+    let (empty_idx, big_idx, tab_count) = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let m = a.model.borrow();
+        let big = m
+            .tabs
+            .iter()
+            .position(|t| t.payload.editor.read(cx).line_count() > 1000)
+            .expect("大文档 tab");
+        let empty = m
+            .tabs
+            .iter()
+            .position(|t| t.payload.editor.read(cx).line_count() <= 1 && t.payload.file_path.is_none())
+            .unwrap_or(0);
+        (empty, big, m.tabs.len())
+    });
+    // 编辑器装配收敛（预览/高亮延迟帧排空）。
+    panel_pump(cx);
+    let _ = panel_drive_frames(cx, 120);
+
+    let (folders, files) = panel_recent_fixture(50, 50);
+    panel_set_recents(&app, cx, &folders, &files);
+
+    let switch_to = |cx: &mut VisualTestContext, idx: usize| {
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.activate_tab(idx, window, cx));
+        });
+        panel_pump(cx);
+        let _ = panel_drive_frames(cx, 120);
+        panel_pump(cx);
+    };
+    // warmup 每个背景各开/关一次
+    for idx in [empty_idx, big_idx] {
+        switch_to(cx, idx);
+        let _ = panel_open_recent_timed(&app, cx);
+        let _ = panel_drive_frames(cx, 120);
+        panel_close_recent(&app, cx);
+    }
+
+    let mut empty_rounds: Vec<PanelBgRound> = Vec::new();
+    let mut big_rounds: Vec<PanelBgRound> = Vec::new();
+
+    for round in 0..2 {
+        let order = if round == 0 {
+            // false = empty 背景，true = big 背景
+            [false, true]
+        } else {
+            [true, false]
+        };
+        for is_big in order {
+            let tag = if is_big { "big_doc" } else { "empty_doc" };
+            let idx = if is_big { big_idx } else { empty_idx };
+            switch_to(cx, idx);
+            let open_first_ms = panel_open_recent_timed(&app, cx);
+            assert!(cx.debug_bounds("recent-panel").is_some(), "面板首帧应已绘制");
+            let anim = panel_drive_frames(cx, 120);
+            let anim_frames = anim.len();
+            let anim_total_ms = panel_sum(&anim);
+            let anim_frame_max_ms = panel_max(&anim);
+
+            // 移出 hover 区 + 滚轮 3 次（满列表可滚）
+            if let Some(s) = cx.debug_bounds("recent-search-input") {
+                let _ = panel_move_mouse(cx, s.center());
+                let _ = panel_drive_frames(cx, 40);
+            }
+            let list_center = cx
+                .debug_bounds("recent-panel-scroll")
+                .expect("滚动容器")
+                .center();
+            let panel_entity = cx.update(|_, cx| {
+                app.read(cx)
+                    .recent_panel
+                    .clone()
+                    .expect("面板实体")
+            });
+            let off = |cx: &mut VisualTestContext| -> f32 {
+                cx.update(|_, cx| {
+                    panel_entity
+                        .read(cx)
+                        .scroll_handle()
+                        .offset()
+                        .y
+                        .as_f32()
+                })
+            };
+            let scroll_max_offset = cx.update(|_, cx| {
+                panel_entity
+                    .read(cx)
+                    .scroll_handle()
+                    .max_offset()
+                    .y
+                    .as_f32()
+            });
+            let off_start = off(cx);
+            let mut wheel_event_ms = Vec::new();
+            let mut wheel_total_ms = Vec::new();
+            let mut wheel_frame_max_ms = 0.0f64;
+            for _ in 0..3 {
+                let ev = panel_wheel(cx, list_center, -120.0);
+                let fr = panel_drive_frames(cx, 30);
+                wheel_event_ms.push(ev);
+                wheel_total_ms.push(ev + panel_sum(&fr));
+                wheel_frame_max_ms = wheel_frame_max_ms.max(panel_max(&fr));
+            }
+            let off_delta = off(cx) - off_start;
+            panel_close_recent(&app, cx);
+
+            let rec = PanelBgRound {
+                open_first_ms,
+                anim_frames,
+                anim_total_ms,
+                anim_frame_max_ms,
+                wheel_event_med_ms: panel_median(&mut wheel_event_ms),
+                wheel_total_ms: panel_median(&mut wheel_total_ms),
+                wheel_frame_max_ms,
+            };
+            if is_big {
+                big_rounds.push(rec);
+            } else {
+                empty_rounds.push(rec);
+            }
+            println!(
+                "PANEL_PERF scene=bg_doc_ab round={round} kind=round bg={tag} \
+                 open_first_ms={open_first_ms:.2} anim_frames={anim_frames} \
+                 anim_total_ms={anim_total_ms:.2} anim_frame_max_ms={anim_frame_max_ms:.2} \
+                 wheel_event_med_ms={:.2} wheel_total_ms={:.2} wheel_frame_max_ms={wheel_frame_max_ms:.2} \
+                 off_delta={off_delta:.1} scroll_max_offset={scroll_max_offset:.1} tabs={tab_count} \
+                 big_lines={max_lines} big_bytes={doc_bytes}",
+                rec.wheel_event_med_ms, rec.wheel_total_ms,
+            );
+        }
+    }
+
+    let em = |f: fn(&PanelBgRound) -> f64| panel_bg_median(&empty_rounds, f);
+    let bm = |f: fn(&PanelBgRound) -> f64| panel_bg_median(&big_rounds, f);
+    let fields: [(&str, fn(&PanelBgRound) -> f64); 7] = [
+        ("open_first_ms", |r| r.open_first_ms),
+        ("anim_frames", |r| r.anim_frames as f64),
+        ("anim_total_ms", |r| r.anim_total_ms),
+        ("anim_frame_max_ms", |r| r.anim_frame_max_ms),
+        ("wheel_event_med_ms", |r| r.wheel_event_med_ms),
+        ("wheel_total_ms", |r| r.wheel_total_ms),
+        ("wheel_frame_max_ms", |r| r.wheel_frame_max_ms),
+    ];
+    for (name, f) in fields {
+        let e = em(f);
+        let b = bm(f);
+        println!(
+            "PANEL_PERF scene=bg_doc_ab kind=diff metric={name} empty_med={e:.2} big_med={b:.2} \
+             diff_ms={:.2} big_over_empty={:.2}x rounds=2 note=debug_headless_whole_window_frame_ms",
+            b - e,
+            if e > 0.0 { b / e } else { 0.0 },
+        );
+    }
+    let _ = std::fs::remove_file(&p);
+}
+
+/// 探针 4：Ctrl+P 扫描完成尖峰（合成 500 文件工作区，2 轮；测扫描完成泵帧最重值）。
+#[gpui::test]
+#[ignore]
+async fn bench_panel_quick_open_scan_spike(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    let base = std::env::temp_dir().join(format!("gpui-panel-scan-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let mut created = 0usize;
+    for d in 0..10usize {
+        let sub = base.join(format!("sub{d}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        for i in 0..50usize {
+            std::fs::write(sub.join(format!("f{i:04}.txt")), "x").unwrap();
+            created += 1;
+        }
+    }
+    let sess = std::env::temp_dir().join(format!("gpui-panel-scan-sess-{}", std::process::id()));
+    // 纯收集耗时（同目录同函数，估计扫描本体；与 headless 泵帧成本对照）
+    let t_pure = std::time::Instant::now();
+    let mut out = Vec::new();
+    shell::app::quick_open_collect_cancellable(
+        &base,
+        &sess,
+        &mut out,
+        &shell_scan::ScanCancel::new(),
+    );
+    let pure_scan_ms = panel_ms(t_pure.elapsed());
+    assert_eq!(out.len(), 500, "夹具应收集 500 个候选");
+
+    cx.update(|window, cx| {
+        app.update(cx, |app, cx| app.open_folder_path(base.clone(), window, cx));
+    });
+    panel_pump(cx);
+    let _ = panel_drive_frames(cx, 60);
+    panel_pump(cx);
+
+    let mut sum_open = Vec::new();
+    let mut sum_completion = Vec::new();
+    let mut sum_max_pump = Vec::new();
+    let mut sum_total = Vec::new();
+
+    for round in 0..2 {
+        // 确保面板关闭
+        if cx.update(|_, cx| app.read(cx).palette.is_some()) {
+            let _ = panel_close_palette(&app, cx);
+        }
+        panel_focus_editor(&app, cx);
+        let open_action_ms = panel_dispatch_timed(cx, QuickOpenFile);
+        assert!(
+            cx.update(|_, cx| app.read(cx).palette.is_some()),
+            "Ctrl+P 应打开文件快选面板"
+        );
+
+        let mut pumps: Vec<f64> = Vec::new();
+        let mut completion_ms = 0.0f64;
+        let mut max_pump_ms = 0.0f64;
+        let mut done = false;
+        for _ in 0..400 {
+            let t = std::time::Instant::now();
+            panel_pump(cx);
+            let ms = panel_ms(t.elapsed());
+            pumps.push(ms);
+            max_pump_ms = max_pump_ms.max(ms);
+            let scanning = cx.update(|_, cx| {
+                app.read(cx)
+                    .palette
+                    .as_ref()
+                    .map(|p| p.read(cx).scanning())
+                    .unwrap_or(false)
+            });
+            if !scanning {
+                completion_ms = ms;
+                done = true;
+                break;
+            }
+        }
+        assert!(done, "quick open 扫描未在泵帧上限内完成");
+        let total_pump_ms = panel_sum(&pumps);
+        let (visible_len, rendered_rows) = {
+            let pal = cx.update(|_, cx| app.read(cx).palette.clone().expect("palette"));
+            let vl = cx.update(|_, cx| pal.read(cx).visible_len());
+            let rr = panel_count_rows(cx, "command-palette-item-", 600);
+            (vl, rr)
+        };
+        let close_ms = panel_close_palette(&app, cx);
+        println!(
+            "PANEL_PERF scene=quick_open_scan_spike round={round} kind=round files={created} \
+             pure_collect_ms={pure_scan_ms:.2} open_action_ms={open_action_ms:.2} \
+             pump_frames={} completion_pump_ms={completion_ms:.2} max_pump_ms={max_pump_ms:.2} \
+             total_pump_ms={total_pump_ms:.2} rows=visible:{visible_len} rendered:{rendered_rows} \
+             close_ms={close_ms:.2}",
+            pumps.len(),
+        );
+        sum_open.push(open_action_ms);
+        sum_completion.push(completion_ms);
+        sum_max_pump.push(max_pump_ms);
+        sum_total.push(total_pump_ms);
+    }
+    println!(
+        "PANEL_PERF scene=quick_open_scan_spike kind=summary files={created} \
+         pure_collect_ms={pure_scan_ms:.2} open_action_med_ms={:.2} completion_pump_med_ms={:.2} \
+         max_pump_med_ms={:.2} total_pump_med_ms={:.2} rounds=2 \
+         note=headless_deterministic_executor_bundles_scan_and_set_items_frame",
+        panel_median(&mut sum_open),
+        panel_median(&mut sum_completion),
+        panel_median(&mut sum_max_pump),
+        panel_median(&mut sum_total),
+    );
+    let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&sess);
+}
+
+// ===== 探针 5：基线拆分（无面板底噪 vs 每行斜率 vs 面板壳固定开销）=====
+// 运行：cargo test -p shell --test bench bench_panel_baseline_split -- --ignored --nocapture --test-threads=1
+// 口径：debug headless 整窗帧墙钟（含 test-support/debug 开销），单位 ms。
+// - 单帧 = `window.refresh()` 标脏 → `cx.update` 末尾 effect flush 同步整窗 draw 一次
+//   （稳定态下无动画/无输入；与普通状态变化帧同一条 draw 路径）。
+// - 每场景 warmup 1 帧 + 5 帧实测（中位 + 原始读数）；面板打开动画帧由
+//   `panel_drive_frames` 独立记录（`anim_frames` / `anim_frame_med_ms`）。
+
+/// 强制单帧整窗 draw（refresh 标脏 → Update 末尾 effect flush 同步 draw 一次）。
+fn panel_force_frame(cx: &mut VisualTestContext) -> f64 {
+    let t = std::time::Instant::now();
+    cx.update(|window, _| {
+        window.refresh();
+    });
+    panel_ms(t.elapsed())
+}
+
+/// 稳定态单帧：warmup 1 帧 + rounds 帧实测，返回原始读数。
+fn panel_measure_stable(cx: &mut VisualTestContext, rounds: usize) -> Vec<f64> {
+    let _ = panel_force_frame(cx);
+    (0..rounds).map(|_| panel_force_frame(cx)).collect()
+}
+
+fn panel_print_split(scene: &str, raw: &[f64], extra: &str) -> f64 {
+    let mut v = raw.to_vec();
+    let med = panel_median(&mut v);
+    let raw_text = raw
+        .iter()
+        .map(|x| format!("{x:.2}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    println!(
+        "PANEL_SPLIT scene={scene} frame_ms={med:.2} rounds={} raw_ms=[{raw_text}] {extra} \
+         note=debug_headless_whole_window_frame_ms",
+        raw.len()
+    );
+    med
+}
+
+fn panel_split_anim_note(anim: &[f64]) -> String {
+    let mut v = anim.to_vec();
+    format!(
+        "anim_frames={} anim_frame_med_ms={:.2}",
+        anim.len(),
+        panel_median(&mut v)
+    )
+}
+
+/// 同行风格合成项（命令面板 render 路径：label + detail + shortcut）。
+fn panel_split_synth_items(n: usize) -> Vec<ui::palette::PaletteItem> {
+    (0..n)
+        .map(|i| {
+            ui::palette::PaletteItem::new(
+                format!("合成命令 {i:02}"),
+                "合成/分类",
+                "Ctrl+K",
+                |_, _| {},
+            )
+        })
+        .collect()
+}
+
+/// 打开命令面板 → 驱动打开动画帧至静止 → 返回 (palette 实体, 动画帧读数)。
+fn panel_split_open_palette(
+    app: &Entity<EditorApp>,
+    cx: &mut VisualTestContext,
+) -> (Entity<ui::palette::CommandPalette>, Vec<f64>) {
+    panel_focus_editor(app, cx);
+    let _ = panel_dispatch_timed(cx, ToggleCommandPalette);
+    assert!(
+        cx.debug_bounds("command-palette").is_some(),
+        "命令面板打开首帧应已绘制"
+    );
+    let anim = panel_drive_frames(cx, 120);
+    panel_pump(cx);
+    let palette = cx.update(|_, cx| {
+        app.read(cx)
+            .palette
+            .clone()
+            .expect("命令面板实体应在场")
+    });
+    (palette, anim)
+}
+
+/// 最近面板单场景：开 → 收敛 → 结构计数 → warmup+5 帧 → 关。
+fn panel_split_measure_recent(
+    app: &Entity<EditorApp>,
+    cx: &mut VisualTestContext,
+    scene: &str,
+    folders: &[String],
+    files: &[String],
+    expect: (usize, usize, usize, bool),
+) -> f64 {
+    panel_set_recents(app, cx, folders, files);
+    panel_pump(cx);
+    let _ = panel_open_recent_timed(app, cx);
+    assert!(
+        cx.debug_bounds("recent-panel").is_some(),
+        "[{scene}] 最近面板打开首帧应已绘制"
+    );
+    let anim = panel_drive_frames(cx, 120);
+    panel_pump(cx);
+
+    let folder_rows = panel_count_rows(cx, "recent-folder-row-", 60);
+    let file_rows = panel_count_rows(cx, "recent-file-row-", 60);
+    let headers = ["recent-folder-header", "recent-file-header"]
+        .iter()
+        .filter(|s| cx.debug_bounds(s).is_some())
+        .count();
+    let empty_present = cx.debug_bounds("recent-file-empty").is_some();
+    assert_eq!(
+        (folder_rows, file_rows, headers, empty_present),
+        expect,
+        "[{scene}] 结构计数不符"
+    );
+    let rounds = 5;
+    let raw = panel_measure_stable(cx, rounds);
+    let rows_total = folder_rows + file_rows + headers + usize::from(empty_present);
+    let med = panel_print_split(
+        scene,
+        &raw,
+        &format!(
+            "rows_total={rows_total} folder_rows={folder_rows} file_rows={file_rows} \
+             headers={headers} empty={empty_present} {}",
+            panel_split_anim_note(&anim)
+        ),
+    );
+    panel_close_recent(app, cx);
+    med
+}
+
+#[gpui::test]
+#[ignore]
+async fn bench_panel_baseline_split(cx: &mut TestAppContext) {
+    init_test(cx);
+    let (app, cx) = add_app(cx);
+    cx.simulate_resize(gpui::size(px(980.), px(720.)));
+    for _ in 0..3 {
+        cx.run_until_parked();
+    }
+    panel_focus_editor(&app, cx);
+    panel_pump(cx);
+    let _ = panel_drive_frames(cx, 120);
+    panel_pump(cx);
+
+    let rounds = 5;
+
+    // ---- 1) 无面板底噪帧（单空 tab，不打开任何浮层）----
+    let raw_base = panel_measure_stable(cx, rounds);
+    let base_med = panel_print_split("baseline_nopanel_frame", &raw_base, "rows=0");
+
+    // 普通状态变化帧：编辑器 notify → effect flush 同步整窗 draw
+    let editor = cx.update(|_, cx| {
+        let a = app.read(cx);
+        let m = a.model.borrow();
+        m.tabs[0].payload.editor.clone()
+    });
+    let _ = cx.update(|_, cx| editor.update(cx, |_, cx| cx.notify()));
+    panel_pump(cx);
+    let mut notify_raw = Vec::new();
+    for _ in 0..rounds {
+        let t = std::time::Instant::now();
+        cx.update(|_, cx| editor.update(cx, |_, cx| cx.notify()));
+        notify_raw.push(panel_ms(t.elapsed()));
+    }
+    let notify_med =
+        panel_print_split("baseline_editor_notify_frame", &notify_raw, "rows=0");
+
+    // ---- 面板打开路径 warmup（首次实体/字体/文本系统预热，不计入场景）----
+    {
+        panel_focus_editor(&app, cx);
+        let _ = panel_dispatch_timed(cx, ToggleCommandPalette);
+        let _ = panel_drive_frames(cx, 120);
+        panel_pump(cx);
+        panel_close_palette(&app, cx);
+    }
+
+    // ---- 3) 命令面板空态（query 0 命中，仅渲染空态）----
+    let empty_med = {
+        let (palette, anim) = panel_split_open_palette(&app, cx);
+        let input = cx.update(|_, cx| palette.read(cx).input_entity());
+        cx.update(|window, cx| {
+            input.update(cx, |s, cx| s.set_value("zzz-nope", window, cx));
+        });
+        panel_pump(cx);
+        let rows = cx.update(|_, cx| palette.read(cx).visible_len());
+        let rendered = panel_count_rows(cx, "command-palette-item-", 60);
+        assert_eq!(rows, 0, "空态 query 应 0 命中");
+        assert_eq!(rendered, 0, "空态不应物化条目行");
+        let raw = panel_measure_stable(cx, rounds);
+        let med = panel_print_split(
+            "palette_cmd_empty",
+            &raw,
+            &format!(
+                "rows={rows} rendered={rendered} mode=commands {}",
+                panel_split_anim_note(&anim)
+            ),
+        );
+        panel_close_palette(&app, cx);
+        med
+    };
+    println!(
+        "PANEL_SPLIT scene=palette_empty_minus_baseline delta_ms={:.2} empty_ms={empty_med:.2} \
+         baseline_ms={base_med:.2} note=debug_headless_whole_window_frame_ms",
+        empty_med - base_med,
+    );
+
+    // ---- 2/3) 命令面板默认命令列表（~27 行，超过虚拟化阈值 20 → 可视带+缓冲物化）----
+    let default_med = {
+        let (palette, anim) = panel_split_open_palette(&app, cx);
+        let rows = cx.update(|_, cx| palette.read(cx).visible_len());
+        let rendered = panel_count_rows(cx, "command-palette-item-", 200);
+        assert!(
+            rendered > 0 && rendered < rows,
+            "27 行默认命令面板应走虚拟化：rows={rows} rendered={rendered}"
+        );
+        let raw = panel_measure_stable(cx, rounds);
+        let med = panel_print_split(
+            "palette_cmd_default",
+            &raw,
+            &format!(
+                "rows={rows} rendered={rendered} mode=commands {}",
+                panel_split_anim_note(&anim)
+            ),
+        );
+        panel_close_palette(&app, cx);
+        med
+    };
+
+    // ---- 2) 行数斜率：命令面板内 set_items 造 N=1/5/13/20 同行风格项（均 ≤ 阈值 20，全量物化；同一 render 路径）----
+    let mut row_points: Vec<(usize, f64)> = Vec::new();
+    let mut one_row_med = 0.0f64;
+    {
+        let (palette, anim) = panel_split_open_palette(&app, cx);
+        for n in [1usize, 5, 13, 20] {
+            let items = panel_split_synth_items(n);
+            cx.update(|_, cx| {
+                palette.update(cx, |p, cx| {
+                    p.set_items(items);
+                    cx.notify();
+                });
+            });
+            panel_pump(cx);
+            let rows = cx.update(|_, cx| palette.read(cx).visible_len());
+            let rendered = panel_count_rows(cx, "command-palette-item-", 60);
+            assert_eq!(rows, n, "合成命令面板应精确 {n} 行");
+            assert_eq!(rendered, n, "N≤阈值(20) 小列表应全量物化 {n} 行");
+            let raw = panel_measure_stable(cx, rounds);
+            let med = panel_print_split(
+                &format!("palette_cmd_rows_{n}"),
+                &raw,
+                &format!(
+                    "rows={rows} rendered={rendered} mode=commands {}",
+                    panel_split_anim_note(&anim)
+                ),
+            );
+            if n == 1 {
+                one_row_med = med;
+            }
+            row_points.push((n, med));
+        }
+        panel_close_palette(&app, cx);
+    }
+    // 线性拟合 frame_ms ≈ a + b*rows（最小二乘 + 1/20 两点估算；各点均全量物化）
+    {
+        let k = row_points.len() as f64;
+        let sum_x: f64 = row_points.iter().map(|(x, _)| *x as f64).sum();
+        let sum_y: f64 = row_points.iter().map(|(_, y)| *y).sum();
+        let sum_xx: f64 = row_points.iter().map(|(x, _)| (*x as f64) * (*x as f64)).sum();
+        let sum_xy: f64 = row_points.iter().map(|(x, y)| (*x as f64) * *y).sum();
+        let denom = k * sum_xx - sum_x * sum_x;
+        let slope = if denom > 0.0 {
+            (k * sum_xy - sum_x * sum_y) / denom
+        } else {
+            0.0
+        };
+        let intercept = (sum_y - slope * sum_x) / k;
+        let (x1, y1) = row_points[0];
+        let (x2, y2) = *row_points.last().unwrap();
+        let slope2 = (y2 - y1) / (x2 as f64 - x1 as f64);
+        let intercept2 = y1 - slope2 * x1 as f64;
+        println!(
+            "PANEL_SPLIT scene=palette_rows_fit intercept_ms={intercept:.2} \
+             slope_ms_per_row={slope:.3} two_point_intercept_ms={intercept2:.2} \
+             two_point_slope_ms_per_row={slope2:.3} rows=[{}] rounds={rounds} \
+             note=least_squares_median_frames",
+            row_points
+                .iter()
+                .map(|(x, _)| x.to_string())
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+    }
+    println!(
+        "PANEL_SPLIT scene=cmd_one_minus_empty delta_ms={:.2} one_ms={one_row_med:.2} \
+         empty_ms={empty_med:.2} default_ms={default_med:.2} \
+         note=debug_headless_whole_window_frame_ms",
+        one_row_med - empty_med,
+    );
+
+    // ---- 4) 最近面板：12 文件夹 + 2 文件（14 项 + 2 组头 = 16 行）vs 空列表（0 项）----
+    let (small_folders, small_files) = panel_recent_fixture(12, 2);
+    {
+        // 面板打开路径 warmup（同形态开→收敛→关）
+        panel_set_recents(&app, cx, &small_folders, &small_files);
+        panel_pump(cx);
+        let _ = panel_open_recent_timed(&app, cx);
+        let _ = panel_drive_frames(cx, 120);
+        panel_pump(cx);
+        panel_close_recent(&app, cx);
+    }
+    let recent_small_med = panel_split_measure_recent(
+        &app,
+        cx,
+        "recent_small_16",
+        &small_folders,
+        &small_files,
+        (12, 2, 2, false),
+    );
+    let recent_empty_med = panel_split_measure_recent(
+        &app,
+        cx,
+        "recent_empty",
+        &[],
+        &[],
+        (0, 0, 0, true),
+    );
+    println!(
+        "PANEL_SPLIT scene=recent_16_minus_empty delta_ms={:.2} rows16_ms={recent_small_med:.2} \
+         empty_ms={recent_empty_med:.2} note=debug_headless_whole_window_frame_ms",
+        recent_small_med - recent_empty_med,
+    );
+
+    // 收口：关面板后重测无面板底噪（漂移对照）
+    panel_focus_editor(&app, cx);
+    panel_pump(cx);
+    let _ = panel_drive_frames(cx, 30);
+    let raw_end = panel_measure_stable(cx, rounds);
+    let base_end_med = panel_print_split("baseline_nopanel_frame_end", &raw_end, "rows=0");
+    println!(
+        "PANEL_SPLIT scene=baseline_drift delta_ms={:.2} start_ms={base_med:.2} \
+         notify_ms={notify_med:.2} end_ms={base_end_med:.2} \
+         note=debug_headless_whole_window_frame_ms",
+        base_end_med - base_med,
+    );
+}
 

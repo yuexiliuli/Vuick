@@ -7,6 +7,8 @@ mod common;
 
 use common::*;
 
+use std::rc::Rc;
+
     // ---------------------------------------------------------------------
     // P2-8 命令面板：命令模式（Ctrl+Shift+P）+ 文件模式（Ctrl+P）
     // ---------------------------------------------------------------------
@@ -226,6 +228,13 @@ use common::*;
             cx.run_until_parked();
         }
         assert!(cx.update(|_w, cx| app.read(cx).palette.is_some()), "命令面板应打开");
+
+        // 默认命令面板 27 行超过虚拟化阈值（20）：只物化可视带 ± 缓冲，非全量 27 行。
+        let rendered = palette_rendered_row_count(cx, 27);
+        assert!(
+            rendered < 27,
+            "27 行命令面板应走虚拟化：物化行数 rendered={rendered} 应 < 27"
+        );
 
         // ① 面板高度 = 窗口 2/3（不随 16+ 条命令的总高增长）。
         let panel = cx.debug_bounds("command-palette").expect("面板应渲染");
@@ -1338,5 +1347,553 @@ use common::*;
             desired(cx)
         );
         let _ = std::fs::remove_file(&f);
+    }
+
+    /// 命令面板行 debug selector（`debug_bounds` 要求 `&'static str`；测试内一次性泄漏）。
+    fn palette_row_selector(i: usize) -> &'static str {
+        Box::leak(format!("command-palette-item-{i}").into_boxed_str())
+    }
+
+    /// 当前帧实际物化（paint 且记 debug bounds）的命令面板行数。
+    fn palette_rendered_row_count(cx: &mut VisualTestContext, visible_len: usize) -> usize {
+        (0..visible_len)
+            .filter(|i| cx.debug_bounds(palette_row_selector(*i)).is_some())
+            .count()
+    }
+
+    /// 打开文件快选并注入 500 个等高合成候选（`VUICK_TEST` 工作区根置空避免后台扫描）。
+    fn palette_open_with_500_files(
+        app: &Entity<EditorApp>,
+        cx: &mut VisualTestContext,
+        activated: Rc<std::cell::Cell<Option<usize>>>,
+    ) -> Entity<ui::palette::CommandPalette> {
+        cx.update(|_, cx| app.update(cx, |a, _| a.sidebar.files.set_root(None)));
+        palette_pump(cx);
+        cx.update(|window, cx| {
+            let f = app.read(cx).editor_focus_handle(cx);
+            window.focus(&f, cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(QuickOpenFile);
+        palette_pump(cx);
+        let palette = cx.update(|_, cx| app.read(cx).palette.clone().expect("文件快选应打开"));
+        let items: Vec<ui::palette::PaletteItem> = (0..500usize)
+            .map(|i| {
+                let activated = activated.clone();
+                ui::palette::PaletteItem::new(
+                    format!("file-{i:04}.rs"),
+                    format!("src/mod{}/file_{i}.rs", i % 20),
+                    "",
+                    move |_, _| activated.set(Some(i)),
+                )
+            })
+            .collect();
+        cx.update(|_, cx| {
+            palette.update(cx, |p, cx| {
+                p.set_items(items);
+                cx.notify();
+            });
+        });
+        palette_pump(cx);
+        palette
+    }
+
+    /// 虚拟化判别式（红→绿）：500 项仅物化可视带+缓冲行（非 500），
+    /// 总滚动量程保持等高全量口径，滚到底后底部行可点击激活到全局正确 index。
+    #[gpui::test]
+    async fn palette_virtualizes_large_file_list_and_click_maps_global_index(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let activated = Rc::new(std::cell::Cell::new(None));
+        let palette = palette_open_with_500_files(&app, cx, activated.clone());
+        let visible = cx.update(|_, cx| palette.read(cx).visible_len());
+        assert_eq!(visible, 500, "500 个候选应全部匹配空查询");
+
+        let scroll_bounds = cx
+            .debug_bounds("command-palette-scroll")
+            .expect("滚动容器应渲染");
+        let viewport_h = scroll_bounds.size.height.as_f32();
+        let rendered = palette_rendered_row_count(cx, 500);
+        // 可视行数（按 31px 节距估算、留 2 行边界误差）+ 上下缓冲 4×2 + 装配余量。
+        let viewport_rows = (viewport_h / 31.0).ceil() as usize + 2;
+        let max_expected = viewport_rows + 2 * 4 + 8;
+        assert!(
+            rendered <= max_expected,
+            "500 项应虚拟化：物化行数 {rendered} 应 ≤ 可视行数+缓冲 {max_expected}\
+             （visible={visible}, viewport_h={viewport_h:.1}）"
+        );
+        assert!(
+            rendered < 100,
+            "不得全量物化 500 行：rendered={rendered}"
+        );
+
+        // 总高 = N×30 + (N-1)×1 gap + 上下 padding 8（与原全量口径一致）。
+        let max_off = cx.update(|_, cx| {
+            palette
+                .read(cx)
+                .scroll_handle()
+                .max_offset()
+                .y
+                .as_f32()
+        });
+        let content_h = viewport_h + max_off;
+        let expect_h = 500.0 * 31.0 - 1.0 + 8.0;
+        assert!(
+            (content_h - expect_h).abs() <= 6.0,
+            "总滚动高度应与等高全量一致：content_h={content_h:.1} expect={expect_h:.1}"
+        );
+
+        // 滚到底：底部行应物化、可点击并映射回全局 index 499。
+        palette_wheel(cx, scroll_bounds.center(), 0.0, -100_000.0);
+        let rendered_bottom = palette_rendered_row_count(cx, 500);
+        assert!(
+            rendered_bottom <= max_expected,
+            "滚动后仍应只物化可视带：rendered={rendered_bottom} ≤ {max_expected}"
+        );
+        let bottom = cx
+            .debug_bounds(palette_row_selector(499))
+            .expect("滚到底后末行 command-palette-item-499 应物化可见");
+        cx.simulate_click(bottom.center(), Default::default());
+        palette_pump(cx);
+        assert_eq!(
+            activated.get(),
+            Some(499),
+            "点击末行应激活全局第 499 项（行索引不得错位）"
+        );
+        assert!(
+            cx.update(|_, cx| app.read(cx).palette.is_none()),
+            "激活后面板应关闭"
+        );
+    }
+
+    /// 虚拟化下键盘导航：选中项带外时自动滚入可视区（offset 变、目标行物化），
+    /// Enter 仍激活过滤后该行的真实条目（过滤映射非恒等）。
+    #[gpui::test]
+    async fn palette_virtualized_keyboard_nav_scrolls_and_enter_activates_selected(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let activated = Rc::new(std::cell::Cell::new(None));
+        let palette = palette_open_with_500_files(&app, cx, activated.clone());
+        let input = cx.update(|_, cx| palette.read(cx).input_entity());
+        cx.update(|window, cx| {
+            input.update(cx, |s, cx| s.set_value("mod1", window, cx));
+        });
+        palette_pump(cx);
+        let visible = cx.update(|_, cx| palette.read(cx).visible_len());
+        assert!(visible > 100, "mod1 应匹配超过 100 项以触发虚拟化，实际={visible}");
+        let offset0 = cx.update(|_, cx| palette.read(cx).scroll_handle().offset().y.as_f32());
+        assert_eq!(offset0, 0.0, "过滤后滚动应复位到顶部");
+
+        // 连续 ↓ 35 次，选中行越出首屏可视带。
+        let keys = vec!["down"; 35].join(" ");
+        cx.simulate_keystrokes(&keys);
+        palette_pump(cx);
+        let selected = cx.update(|_, cx| palette.read(cx).selected());
+        assert_eq!(selected, Some(35), "35 次 ↓ 应选中第 35 行");
+        let offset1 = cx.update(|_, cx| palette.read(cx).scroll_handle().offset().y.as_f32());
+        assert!(
+            offset1 < offset0 - 1.0,
+            "键盘导航选中带外行应自动滚入可视区：offset {offset0:.1} → {offset1:.1}"
+        );
+        assert!(
+            cx.debug_bounds(palette_row_selector(35)).is_some(),
+            "自动滚动后选中行 command-palette-item-35 应物化可见"
+        );
+
+        // 过滤顺序与 items 顺序不同：按选中行 label 反推原始 item index。
+        let label = cx
+            .update(|_, cx| palette.read(cx).visible_label(35).map(str::to_string))
+            .expect("选中行应有 label");
+        let item_ix: usize = label
+            .trim_start_matches("file-")
+            .trim_end_matches(".rs")
+            .parse()
+            .expect("label 格式应可反推 item index");
+        cx.simulate_keystrokes("enter");
+        palette_pump(cx);
+        assert_eq!(
+            activated.get(),
+            Some(item_ix),
+            "Enter 应激活过滤后选中行对应条目（label={label}）"
+        );
+        assert!(
+            cx.update(|_, cx| app.read(cx).palette.is_none()),
+            "激活后面板应关闭"
+        );
+    }
+
+    /// 被动行 + 容器级命中判别式（hover 路径）：鼠标跨行移动由面板列表容器坐标映射
+    /// 行号更新 selected；移到列表外（查询框）清 hover 选中；键盘改选其它行后移出列表
+    /// 不得误清键盘选中（复刻原每行 on_hover(true/false) 语义）；行 debug_selector 保留。
+    #[gpui::test]
+    async fn palette_container_hover_maps_rows_and_leave_semantics(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        cx.update(|window, cx| {
+            let f = app.read(cx).editor_focus_handle(cx);
+            window.focus(&f, cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(ToggleCommandPalette);
+        palette_pump(cx);
+        let palette = cx.update(|_, cx| app.read(cx).palette.clone().expect("面板应打开"));
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            Some(0),
+            "初始选中首行"
+        );
+
+        let row1 = cx
+            .debug_bounds(palette_row_selector(1))
+            .expect("第 1 行 debug_selector 应仍在（被动行无 id 仍记录）")
+            .center();
+        let row3 = cx
+            .debug_bounds(palette_row_selector(3))
+            .expect("第 3 行应在场")
+            .center();
+        cx.simulate_mouse_move(row1, None, Default::default());
+        palette_pump(cx);
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            Some(1),
+            "容器命中应把 hover 行 1 设为 selected"
+        );
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).prev_selected()),
+            Some(0),
+            "selected 0→1 时旧行 0 应记入 prev_selected（保留淡出弹簧）"
+        );
+        cx.simulate_mouse_move(row3, None, Default::default());
+        palette_pump(cx);
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            Some(3),
+            "跨行移动应更新 selected 到行 3"
+        );
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).prev_selected()),
+            Some(1),
+            "selected 1→3 时 prev_selected 应更新为 1（仅上一行淡出）"
+        );
+
+        // 移到查询框（列表容器外）→ 离开 hover 行 3，selected 清 None。
+        let query = cx
+            .debug_bounds("command-palette-query")
+            .expect("查询框应渲染")
+            .center();
+        cx.simulate_mouse_move(query, None, Default::default());
+        palette_pump(cx);
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            None,
+            "离开列表应清 hover 选中（与原行 on_hover(false) 一致）"
+        );
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).prev_selected()),
+            Some(3),
+            "selected 清 None 时旧选中行 3 应记入 prev_selected 完成淡出"
+        );
+
+        // 悬停行 2 → 键盘 ↓ 改选行 3 → 移出列表不得清键盘选中。
+        let row2 = cx
+            .debug_bounds(palette_row_selector(2))
+            .expect("第 2 行应在场")
+            .center();
+        cx.simulate_mouse_move(row2, None, Default::default());
+        palette_pump(cx);
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            Some(2),
+            "hover 行 2 应选中行 2"
+        );
+        cx.simulate_keystrokes("down");
+        palette_pump(cx);
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            Some(3),
+            "↓ 应从 hover 选中行 2 移到行 3"
+        );
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).prev_selected()),
+            Some(2),
+            "键盘 2→3 时 prev_selected 应为 2"
+        );
+        cx.simulate_mouse_move(query, None, Default::default());
+        palette_pump(cx);
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            Some(3),
+            "鼠标移出时 selected 已是键盘所选行 3，不得被 hover 清理误清"
+        );
+
+        // 收尾关闭。
+        cx.simulate_keystrokes("escape");
+        palette_pump(cx);
+        assert!(cx.update(|_, cx| app.read(cx).palette.is_none()), "Esc 应关闭面板");
+    }
+
+    /// 被动行 + 容器级命中判别式（click 路径）：键盘先选中行 3 后直接点击行 1，
+    /// 容器点击映射必须激活被点击的全局行 1（而非当前 selected 行）。
+    #[gpui::test]
+    async fn palette_click_activates_clicked_row_after_keyboard_move(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let activated = Rc::new(std::cell::Cell::new(None));
+        let palette = palette_open_with_500_files(&app, cx, activated.clone());
+        cx.simulate_keystrokes("down down down");
+        palette_pump(cx);
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            Some(3),
+            "键盘 3 次 ↓ 应选中行 3"
+        );
+        let row1 = cx
+            .debug_bounds(palette_row_selector(1))
+            .expect("行 1 应物化可见")
+            .center();
+        cx.simulate_click(row1, Default::default());
+        palette_pump(cx);
+        assert_eq!(
+            activated.get(),
+            Some(1),
+            "点击行 1 应激活全局下标 1（不取当前 selected=3）"
+        );
+        assert!(
+            cx.update(|_, cx| app.read(cx).palette.is_none()),
+            "激活后面板应关闭"
+        );
+    }
+
+    /// P1-2 判别式：鼠标落在某行后**静止不动**，仅用滚轮滚动列表（含滚到底），
+    /// selected 必须跟随指针下新行（旧行滚出带外不得滞留选中）；随后 Enter 激活
+    /// 指针下新行而非旧行。
+    #[gpui::test]
+    async fn palette_scroll_follows_stationary_pointer_selection(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let activated = Rc::new(std::cell::Cell::new(None));
+        let palette = palette_open_with_500_files(&app, cx, activated.clone());
+        let pointer = cx
+            .debug_bounds(palette_row_selector(2))
+            .expect("行 2 应物化可见")
+            .center();
+        cx.simulate_mouse_move(pointer, None, Default::default());
+        palette_pump(cx);
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            Some(2),
+            "悬停行 2 应选中行 2"
+        );
+        let row_under_pointer = |cx: &mut VisualTestContext| -> Option<usize> {
+            (0..500usize).find(|i| {
+                cx.debug_bounds(palette_row_selector(*i))
+                    .is_some_and(|b| b.contains(&pointer))
+            })
+        };
+
+        // 指针静止、滚轮向下滚 120px：指针下换成新行，selected 必须同步跟随。
+        palette_wheel(cx, pointer, 0.0, -120.0);
+        let expected_mid = row_under_pointer(cx).expect("滚动后指针下应有物化行");
+        assert_ne!(expected_mid, 2, "滚轮后指针下应换成另一行");
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            Some(expected_mid),
+            "静止指针滚动后 selected 应跟随指针下新行 {expected_mid}"
+        );
+
+        // 继续滚到底：旧行滚出物化带，selected 不得滞留旧行/带外行。
+        palette_wheel(cx, pointer, 0.0, -100_000.0);
+        let expected_bottom = row_under_pointer(cx).expect("滚到底指针下应有物化行");
+        assert_ne!(expected_bottom, expected_mid, "滚到底指针下应换成另一行");
+        assert!(
+            cx.debug_bounds(palette_row_selector(2)).is_none(),
+            "旧选中行 2 应已滚出物化带"
+        );
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            Some(expected_bottom),
+            "滚到底后 selected 应跟随指针下末段行 {expected_bottom}"
+        );
+
+        // 滚动后键盘导航仍正常：↓ 从指针同步行移到下一行。
+        cx.simulate_keystrokes("down");
+        palette_pump(cx);
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            Some((expected_bottom + 1) % 500),
+            "滚动后 ↓ 应把选中移到下一行"
+        );
+        // 滚动后点击仍正常：点静止指针处（指针下新行 expected_bottom，而非键盘选中行）。
+        cx.simulate_click(pointer, Default::default());
+        palette_pump(cx);
+        assert_eq!(
+            activated.get(),
+            Some(expected_bottom),
+            "滚轮同步后点击指针处应激活指针下新行 {expected_bottom}"
+        );
+        assert!(
+            cx.update(|_, cx| app.read(cx).palette.is_none()),
+            "激活后面板应关闭"
+        );
+    }
+
+    /// P2-1 判别式：hover / 滚轮 / 键盘 / 弹簧动画帧均不重建 row_cache/filter；
+    /// 仅 query 变化与 set_items 各 +1（等价 recent cache_build_count 测试）。
+    #[gpui::test]
+    async fn palette_cache_builds_stable_on_hover_scroll_keyboard_and_animation(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let activated = Rc::new(std::cell::Cell::new(None));
+        let palette = palette_open_with_500_files(&app, cx, activated.clone());
+        let builds = |cx: &mut VisualTestContext| -> u64 {
+            cx.update(|_, cx| palette.read(cx).cache_builds())
+        };
+        let b0 = builds(cx);
+
+        // hover（触发弹簧帧）不重建。
+        let row1 = cx
+            .debug_bounds(palette_row_selector(1))
+            .expect("行 1 应可见")
+            .center();
+        cx.simulate_mouse_move(row1, None, Default::default());
+        palette_pump(cx);
+        assert_eq!(builds(cx), b0, "hover/动画帧不得重建 row_cache/filter");
+
+        // 驱动弹簧动画帧若干次，仍不得重建。
+        let mut anim_frames = 0usize;
+        for _ in 0..30 {
+            cx.executor().advance_clock(std::time::Duration::from_millis(16));
+            let n = cx.update(|window, cx| window.simulate_next_frame(cx));
+            if n == 0 {
+                break;
+            }
+            anim_frames += 1;
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+        }
+        assert!(anim_frames > 0, "hover 后应有弹簧动画帧被请求");
+        assert_eq!(builds(cx), b0, "弹簧动画帧不得重建 row_cache/filter");
+
+        // 滚轮滚动不重建。
+        let scroll = cx
+            .debug_bounds("command-palette-scroll")
+            .expect("滚动容器应渲染")
+            .center();
+        palette_wheel(cx, scroll, 0.0, -240.0);
+        assert_eq!(builds(cx), b0, "滚轮滚动帧不得重建 row_cache/filter");
+
+        // 键盘导航不重建。
+        cx.simulate_keystrokes("down down");
+        palette_pump(cx);
+        assert_eq!(builds(cx), b0, "键盘导航不得重建 row_cache/filter");
+
+        // query 变化恰好重建一次。
+        let input = cx.update(|_, cx| palette.read(cx).input_entity());
+        cx.update(|window, cx| {
+            input.update(cx, |s, cx| s.set_value("mod1", window, cx));
+        });
+        palette_pump(cx);
+        let b1 = builds(cx);
+        assert_eq!(b1, b0 + 1, "query 变化应恰好重建一次过滤缓存");
+
+        // set_items 恰好再重建一次。
+        let items: Vec<ui::palette::PaletteItem> = (0..3usize)
+            .map(|i| {
+                ui::palette::PaletteItem::new(
+                    format!("fresh-{i}.rs"),
+                    "src/fresh.rs",
+                    "",
+                    |_, _| {},
+                )
+            })
+            .collect();
+        cx.update(|_, cx| {
+            palette.update(cx, |p, cx| {
+                p.set_items(items);
+                cx.notify();
+            });
+        });
+        palette_pump(cx);
+        assert_eq!(builds(cx), b1 + 1, "set_items 应恰好重建一次行缓存/过滤");
+    }
+
+    /// P1-2 resize 判别式：指针停在列表下部某行后缩小窗口高度，可视列表区变短、
+    /// 指针落到列表外 → selected 必须清空（不得滞留旧 hover 行）；恢复窗口后移动鼠标
+    /// 仍可正常 hover 选中。
+    #[gpui::test]
+    async fn palette_resize_clears_stale_hover_selection(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let activated = Rc::new(std::cell::Cell::new(None));
+        let palette = palette_open_with_500_files(&app, cx, activated.clone());
+        let pointer = cx
+            .debug_bounds(palette_row_selector(10))
+            .expect("行 10 应物化可见")
+            .center();
+        cx.simulate_mouse_move(pointer, None, Default::default());
+        palette_pump(cx);
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            Some(10),
+            "悬停行 10 应选中行 10"
+        );
+
+        // 缩小窗口：列表可视区高度缩到指针 y 之上，指针落到列表外。
+        cx.simulate_resize(gpui::size(px(980.), px(400.)));
+        palette_pump(cx);
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            None,
+            "resize 后静止指针落到列表可视区外应清 hover 选中"
+        );
+
+        // 恢复窗口后鼠标移到另一行仍正常工作。
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        palette_pump(cx);
+        let row1 = cx
+            .debug_bounds(palette_row_selector(1))
+            .expect("恢复窗口后行 1 应可见")
+            .center();
+        cx.simulate_mouse_move(row1, None, Default::default());
+        palette_pump(cx);
+        assert_eq!(
+            cx.update(|_, cx| palette.read(cx).selected()),
+            Some(1),
+            "恢复窗口后 hover 行 1 应重新选中行 1"
+        );
     }
 
