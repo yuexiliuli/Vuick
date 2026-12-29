@@ -2196,6 +2196,7 @@ pub fn build_frame(
         igen,
         mgen,
         re.mermaid_zoom_gen,
+        re.color_gen,
     )
 }
 
@@ -2248,6 +2249,7 @@ fn empty_frame(
         re.images_gen,
         re.math_gen,
         re.mermaid_zoom_gen,
+        re.color_gen,
     )
 }
 

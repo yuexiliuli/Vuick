@@ -6,8 +6,11 @@
 //! - 解析缓存键 = 源文本本身：源码编辑后新文本自然 miss；旧条目按 FIFO 上界淘汰。
 //! - 卡高只依赖解析结果，随解析缓存同条目保存。
 //! - 布局缓存键走统一 [`crate::cache::RenderEpoch::mermaid_layout_key`]（源 hash +
-//!   theme_gen + width + 实际 zoom + mermaid_zoom_gen）→ 主题/字号、宽度、缩放变化必 miss；
+//!   theme_gen + width + 实际 zoom + mermaid_zoom_gen）→ 几何主题/字号、宽度、缩放变化必 miss；
 //!   源内容变化必 miss。换源后旧源仍键一致（语义等价），新源按新键计算。
+//! - **纯颜色主题切换**不推进 `theme_gen`（只推 `color_gen`）；mermaid 解析/布局/卡高
+//!   缓存依赖 `invalidate_shaping_caches` 整体清空（含解析缓存）让新色生效——键层面
+//!   不会因纯颜色切换 miss。
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};

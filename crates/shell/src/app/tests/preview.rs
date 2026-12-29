@@ -351,6 +351,389 @@
         let _ = std::fs::remove_file(&md);
     }
 
+    /// 验收（用户诉求「切换主题保持当前阅读位置」）：Markdown 可见 WyEditor 深滚后经
+    /// 真实「主题…」预设路径（`set_theme_preset` → `refresh_theme_ui` → `rebuild_theme_from_global`）
+    /// 切换纯颜色预设：
+    /// - 视口顶 `(block, frac, top_source_line)` 保持不变、宿主偏移不变；
+    /// - `theme_gen` / 基础布局代不动、宽度/主题重锚捕捉计数不增（纯颜色不重排不锚定）；
+    /// - 新主题色（accent）已生效。
+    /// 判别式：若颜色分支仍清 `block_layout`/推进 `theme_gen`，带外真高丢失重排 → 漂移红。
+    #[gpui::test]
+    async fn theme_preset_keeps_wy_reading_position(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| ui::theme::Theme::set(ui::theme::ThemeMode::Light, cx));
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let p = std::env::temp_dir().join(format!(
+            "gpui-wy-theme-anchor-{}.md",
+            std::process::id()
+        ));
+        // 宽字符段落：估算高（0.5em）与整形真高差异显著，颜色切换若误清 block_layout 会漂移。
+        let unit = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW";
+        let mut doc = String::new();
+        for i in 0..110 {
+            doc.push_str(&format!("p{i:03} {unit}{unit}\n\n"));
+        }
+        std::fs::write(&p, &doc).unwrap();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_file(p.to_str().unwrap(), window, cx));
+        });
+        let mut ready = false;
+        for _ in 0..300 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+            ready = cx.update(|_, cx| {
+                let a = app.read(cx);
+                let i = a.model.borrow().active_tab;
+                let m = a.model.borrow();
+                m.tabs
+                    .get(i)
+                    .and_then(|t| t.visible_wy_editor(cx))
+                    .is_some_and(|v| v.entity.read(cx).is_loaded())
+            });
+            if ready {
+                break;
+            }
+        }
+        assert!(ready, "可见 WyEditor 未就绪");
+        let (wy, vhand) = cx.update(|_, cx| {
+            let a = app.read(cx);
+            let i = a.model.borrow().active_tab;
+            let m = a.model.borrow();
+            let tab = &m.tabs[i];
+            let vis = tab.visible_wy_editor(cx).expect("可见 WyEditor");
+            let h = if vis.role == shell_core::model::WySurfaceRole::Live {
+                tab.live_vscroll.clone()
+            } else {
+                tab.payload.md_wy_vscroll.clone()
+            };
+            (vis.entity, h)
+        });
+        let settle = |cx: &mut VisualTestContext, n: usize| {
+            for _ in 0..n {
+                cx.update(|window, _cx| {
+                    window.refresh();
+                });
+                cx.run_until_parked();
+            }
+        };
+        let mut host_ready = false;
+        for _ in 0..20 {
+            settle(cx, 1);
+            host_ready = wy.read_with(cx, |e, _| e.host_scroll().is_some());
+            if host_ready {
+                break;
+            }
+        }
+        assert!(host_ready, "WyEditor 应已注入宿主滚动句柄");
+        let target_line = {
+            let t = cx.update(|_, cx| wy.read(cx).text());
+            let at = t.as_ref().find("p070 ").expect("p070 应存在");
+            t.as_ref()[..at].bytes().filter(|&b| b == b'\n').count()
+        };
+        cx.update(|window, cx| {
+            wy.update(cx, |e, _| e.scroll_to_line(target_line, window));
+        });
+        settle(cx, 12);
+        let read_state = |cx: &mut VisualTestContext| {
+            let off = (-vhand.offset().y).as_f32();
+            let top = (off - shell_core::LIVE_BODY_PAD_Y).max(0.0);
+            cx.update(|_, cx| {
+                let e = wy.read(cx);
+                (
+                    e.block_of_px(top).expect("帧应可定位块"),
+                    e.top_source_line(),
+                    off,
+                    e.width_anchor_capture_count(),
+                    e.theme_anchor_capture_count(),
+                    e.test_theme_gen(),
+                    e.test_theme_accent(),
+                )
+            })
+        };
+        let mut baseline = read_state(cx);
+        // 先让滚动/重排锚点完全收敛（避免把前序宽度锚点收敛误算到主题切换上）。
+        for _ in 0..12 {
+            settle(cx, 4);
+            let next = read_state(cx);
+            let stable = next.0.0 == baseline.0.0
+                && (next.0.1 - baseline.0.1).abs() < 0.001
+                && next.1 == baseline.1
+                && (next.2 - baseline.2).abs() < 0.5
+                && next.3 == baseline.3
+                && next.4 == baseline.4
+                && next.5 == baseline.5;
+            baseline = next;
+            if stable {
+                break;
+            }
+        }
+        let (anchor, line_before, off_before, wcap_before, tcap_before, tgen_before, accent_before) =
+            baseline;
+        assert!(
+            anchor.0 > 20 && line_before.is_some_and(|l| l > 30),
+            "夹具前提：应深滚到靠后块（block={} line={line_before:?} off={off_before:.1}）",
+            anchor.0
+        );
+        let (stores_before, cgen_before, last_fg_before, fg_before) = cx.update(|_, cx| {
+            let e = wy.read(cx);
+            (
+                e.test_frame_store_count(),
+                e.test_color_gen(),
+                e.test_last_shaped_text_fg(),
+                e.test_theme_fg(),
+            )
+        });
+        assert_eq!(
+            last_fg_before,
+            Some(fg_before),
+            "前置：切色前画面整形实际使用旧主题文字色"
+        );
+        // 选「红色（netease）」预设：亮档同时改 accent 与 Fg（#202020 → #262626），
+        // 可同时断言主题状态与画面整形侧文字色均换新。
+        cx.update(|_w, cx| {
+            app.update(cx, |a, cx| a.set_theme_preset("netease", cx));
+        });
+        settle(cx, 14);
+        let (anchor2, line2, off2, wcap2, tcap2, tgen2, accent2) = read_state(cx);
+        assert_eq!(
+            anchor2.0, anchor.0,
+            "主题切换后视口顶锚定块应保持不变（期望 {}，实际 {}）",
+            anchor.0, anchor2.0
+        );
+        assert!(
+            (anchor2.1 - anchor.1).abs() < 0.03,
+            "主题切换后块内比例应保持不变（期望 {:.3}，实际 {:.3}）",
+            anchor.1,
+            anchor2.1
+        );
+        assert_eq!(line2, line_before, "主题切换后视口顶源码行应保持不变");
+        assert!(
+            (off2 - off_before).abs() < 1.0,
+            "纯颜色主题切换不得改动宿主滚动偏移（旧 {off_before:.1} → 新 {off2:.1}）"
+        );
+        assert_eq!(wcap2, wcap_before, "纯颜色主题切换不得触发宽度重排锚点");
+        assert_eq!(tcap2, tcap_before, "纯颜色主题切换不得触发主题重排锚点");
+        assert_eq!(
+            tgen2, tgen_before,
+            "纯颜色主题切换不得推进 theme_gen（无重排理由）"
+        );
+        assert_ne!(accent2, accent_before, "切换预设后主题 accent 色应已生效");
+        // 画面帧/整形侧真实刷新（不只是主题状态字段）：帧重建计数已增、帧带新颜色代、
+        // 整形实际用色 == 新主题 text 色。
+        let (stores_after, cgen_after, frame_cgen_after, last_fg_after, fg_after) =
+            cx.update(|_, cx| {
+                let e = wy.read(cx);
+                (
+                    e.test_frame_store_count(),
+                    e.test_color_gen(),
+                    e.test_frame_cgen(),
+                    e.test_last_shaped_text_fg(),
+                    e.test_theme_fg(),
+                )
+            });
+        assert!(
+            stores_after > stores_before,
+            "纯颜色主题切换应重建画面帧（帧写入计数未增：旧色帧仍被复用）"
+        );
+        assert_eq!(cgen_after, cgen_before + 1, "纯颜色主题切换应推进颜色代");
+        assert_eq!(
+            frame_cgen_after,
+            Some(cgen_after),
+            "重建帧应携带新颜色代（frame.cgen == color_gen）"
+        );
+        assert_ne!(fg_after, fg_before, "切换后主题文字色应已更新");
+        assert_eq!(
+            last_fg_after,
+            Some(fg_after),
+            "画面整形实际使用新主题文字色（渲染侧新色已生效）"
+        );
+        let _ = std::fs::remove_file(&p);
+    }
+
+    /// EPUB 只读宿主同验收：打开 `target/测试epub.epub`，深滚后切换纯颜色主题预设 →
+    /// 视口顶锚定块/比例/源码行/偏移保持不变、不触发重排锚点、新色生效。
+    /// 夹具缺失按 SKIP 约定。
+    #[gpui::test]
+    async fn theme_preset_keeps_epub_reading_position(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| ui::theme::Theme::set(ui::theme::ThemeMode::Light, cx));
+        let (app, cx) = add_app(cx);
+        cx.simulate_resize(gpui::size(px(980.), px(720.)));
+        for _ in 0..3 {
+            cx.run_until_parked();
+        }
+        let epub = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/测试epub.epub");
+        if !epub.exists() {
+            eprintln!("SKIP: missing target/测试epub.epub");
+            return;
+        }
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| app.open_file(epub.to_str().unwrap(), window, cx));
+        });
+        let mut ready = false;
+        for _ in 0..1200 {
+            cx.run_until_parked();
+            let _ = cx.cx.refresh();
+            cx.run_until_parked();
+            ready = cx.update(|_, cx| {
+                let a = app.read(cx);
+                let i = a.model.borrow().active_tab;
+                let m = a.model.borrow();
+                m.tabs.get(i).is_some_and(|t| {
+                    t.payload.readonly_preview
+                        && t.visible_wy_editor(cx)
+                            .is_some_and(|v| v.entity.read(cx).is_loaded())
+                })
+            });
+            if ready {
+                break;
+            }
+        }
+        assert!(ready, "EPUB 只读 WyEditor 未就绪");
+        let (wy, vhand) = cx.update(|_, cx| {
+            let a = app.read(cx);
+            let i = a.model.borrow().active_tab;
+            let m = a.model.borrow();
+            let tab = &m.tabs[i];
+            let vis = tab.visible_wy_editor(cx).expect("EPUB 可见 WyEditor");
+            (vis.entity, tab.payload.md_wy_vscroll.clone())
+        });
+        let settle = |cx: &mut VisualTestContext, n: usize| {
+            for _ in 0..n {
+                cx.update(|window, _cx| {
+                    window.refresh();
+                });
+                cx.run_until_parked();
+            }
+        };
+        let mut host_ready = false;
+        for _ in 0..20 {
+            settle(cx, 1);
+            host_ready = wy.read_with(cx, |e, _| e.host_scroll().is_some());
+            if host_ready {
+                break;
+            }
+        }
+        assert!(host_ready, "EPUB WyEditor 应已注入宿主滚动句柄");
+        let total_lines = cx.update(|_, cx| wy.read(cx).text().as_ref().lines().count().max(1));
+        let target_line = (total_lines * 2 / 3).max(1);
+        cx.update(|window, cx| {
+            wy.update(cx, |e, _| e.scroll_to_line(target_line, window));
+        });
+        settle(cx, 14);
+        let read_state = |cx: &mut VisualTestContext| {
+            let off = (-vhand.offset().y).as_f32();
+            let top = (off - shell_core::LIVE_BODY_PAD_Y).max(0.0);
+            cx.update(|_, cx| {
+                let e = wy.read(cx);
+                (
+                    e.block_of_px(top).expect("帧应可定位块"),
+                    e.top_source_line(),
+                    off,
+                    e.width_anchor_capture_count(),
+                    e.theme_anchor_capture_count(),
+                    e.test_theme_gen(),
+                    e.test_theme_accent(),
+                )
+            })
+        };
+        let mut baseline = read_state(cx);
+        for _ in 0..12 {
+            settle(cx, 4);
+            let next = read_state(cx);
+            let stable = next.0.0 == baseline.0.0
+                && (next.0.1 - baseline.0.1).abs() < 0.001
+                && next.1 == baseline.1
+                && (next.2 - baseline.2).abs() < 0.5
+                && next.3 == baseline.3
+                && next.4 == baseline.4
+                && next.5 == baseline.5;
+            baseline = next;
+            if stable {
+                break;
+            }
+        }
+        let (anchor, line_before, off_before, wcap_before, tcap_before, tgen_before, accent_before) =
+            baseline;
+        assert!(
+            anchor.0 > 2 && off_before > 200.0,
+            "夹具前提：EPUB 应深滚（block={} off={off_before:.1}）",
+            anchor.0
+        );
+        let (stores_before, cgen_before, last_fg_before, fg_before) = cx.update(|_, cx| {
+            let e = wy.read(cx);
+            (
+                e.test_frame_store_count(),
+                e.test_color_gen(),
+                e.test_last_shaped_text_fg(),
+                e.test_theme_fg(),
+            )
+        });
+        assert_eq!(
+            last_fg_before,
+            Some(fg_before),
+            "前置：EPUB 切色前画面整形实际使用旧主题文字色"
+        );
+        cx.update(|_w, cx| {
+            app.update(cx, |a, cx| a.set_theme_preset("netease", cx));
+        });
+        settle(cx, 14);
+        let (anchor2, line2, off2, wcap2, tcap2, tgen2, accent2) = read_state(cx);
+        assert_eq!(
+            anchor2.0, anchor.0,
+            "EPUB 主题切换后视口顶锚定块应保持不变（期望 {}，实际 {}）",
+            anchor.0, anchor2.0
+        );
+        assert!(
+            (anchor2.1 - anchor.1).abs() < 0.03,
+            "EPUB 主题切换后块内比例应保持不变（期望 {:.3}，实际 {:.3}）",
+            anchor.1,
+            anchor2.1
+        );
+        assert_eq!(line2, line_before, "EPUB 主题切换后视口顶源码行应保持不变");
+        assert!(
+            (off2 - off_before).abs() < 1.0,
+            "EPUB 纯颜色主题切换不得改动宿主滚动偏移（旧 {off_before:.1} → 新 {off2:.1}）"
+        );
+        assert_eq!(wcap2, wcap_before, "EPUB 纯颜色主题切换不得触发宽度重排锚点");
+        assert_eq!(tcap2, tcap_before, "EPUB 纯颜色主题切换不得触发主题重排锚点");
+        assert_eq!(tgen2, tgen_before, "EPUB 纯颜色主题切换不得推进 theme_gen");
+        assert_ne!(accent2, accent_before, "EPUB 切换预设后主题 accent 色应已生效");
+        let (stores_after, cgen_after, frame_cgen_after, last_fg_after, fg_after) =
+            cx.update(|_, cx| {
+                let e = wy.read(cx);
+                (
+                    e.test_frame_store_count(),
+                    e.test_color_gen(),
+                    e.test_frame_cgen(),
+                    e.test_last_shaped_text_fg(),
+                    e.test_theme_fg(),
+                )
+            });
+        assert!(
+            stores_after > stores_before,
+            "EPUB 纯颜色主题切换应重建画面帧（帧写入计数未增：旧色帧仍被复用）"
+        );
+        assert_eq!(cgen_after, cgen_before + 1, "EPUB 纯颜色切换应推进颜色代");
+        assert_eq!(
+            frame_cgen_after,
+            Some(cgen_after),
+            "EPUB 重建帧应携带新颜色代（frame.cgen == color_gen）"
+        );
+        assert_ne!(fg_after, fg_before, "EPUB 切换后主题文字色应已更新");
+        assert_eq!(
+            last_fg_after,
+            Some(fg_after),
+            "EPUB 画面整形实际使用新主题文字色（渲染侧新色已生效）"
+        );
+    }
+
     /// 回归守卫（issue-2）：预览宿主容器应恰好铺满正文区视口高
     /// （= 窗高 − 标题栏 − 选项卡栏 − 状态栏），滚动容器与预览外框等高、底不越到
     /// 状态栏——不塌缩（内容不可见）也不超高（底部被状态栏/窗口裁剪）。

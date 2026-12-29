@@ -187,17 +187,21 @@ pub struct Frame {
     pub mgen: u64,
     /// 本帧 mermaid 缩放代数；帧缓存键之一（滚轮缩放后卡高/几何按新比例重建）。
     pub zgen: u64,
+    /// 本帧颜色代（`RenderEpoch.color_gen`）；帧匹配键之一（纯颜色主题切换后旧色帧
+    /// 失配 → 不可被窄宽探测/缓存收编复用）。
+    pub cgen: u64,
 }
 
 impl Frame {
-    /// 帧缓存代四元组（与统一 [`crate::cache::RenderEpoch::frame_gens`] 同口径）。
+    /// 帧缓存代四元组（与统一 [`crate::cache::RenderEpoch::frame_gens`] 同口径；
+    /// 不含 `color_gen`，颜色切换不改几何、不打断宽度重排锚点）。
     pub fn frame_gens(&self) -> (u64, u64, u64, u64) {
         (self.rgen, self.igen, self.mgen, self.zgen)
     }
 
-    /// 本帧是否对应当前渲染代快照（四元组全等）。
+    /// 本帧是否对应当前渲染代快照（四元组 + 颜色代全等）。
     pub fn matches_epoch(&self, epoch: &crate::cache::RenderEpoch) -> bool {
-        self.frame_gens() == epoch.frame_gens()
+        self.frame_gens() == epoch.frame_gens() && self.cgen == epoch.color_gen
     }
 }
 
@@ -218,6 +222,7 @@ impl Frame {
         igen: u64,
         mgen: u64,
         zgen: u64,
+        cgen: u64,
     ) -> Self {
         debug_assert_eq!(
             delta_pref.len(),
@@ -245,6 +250,7 @@ impl Frame {
             igen,
             mgen,
             zgen,
+            cgen,
         }
     }
 
@@ -263,11 +269,12 @@ impl Frame {
         igen: u64,
         mgen: u64,
         zgen: u64,
+        cgen: u64,
     ) -> Self {
         let delta_pref = build_delta_pref(&deltas);
         Self::new(
             padding, line_h, rows, base, deltas, delta_pref, total, band, width, rgen, igen, mgen,
-            zgen,
+            zgen, cgen,
         )
     }
 
@@ -885,6 +892,7 @@ mod frame_delta_tests {
             gpui::px(10. * n as f32),
             (0., 1000.),
             gpui::px(600.),
+            0,
             0,
             0,
             0,

@@ -39,13 +39,18 @@ impl WyEditor {
     /// 宽度重排锚点收敛兜底：最多逐帧施加这么多次后强制消费（防极端文档高度持续
     /// 细化时永不收敛，对齐缩放恢复兜底）。
     pub(crate) const WIDTH_ANCHOR_MAX_APPLIES: u32 = 30;
+    /// 主题几何变化重排锚点收敛判定：相邻两帧目标位移小于此值（px）即视为高度稳定。
+    pub(crate) const THEME_ANCHOR_EPS: f32 = 0.5;
+    /// 主题几何变化重排锚点收敛兜底：最多逐帧施加这么多次后强制消费。
+    pub(crate) const THEME_ANCHOR_MAX_APPLIES: u32 = 30;
     /// A4：目录/搜索跳转 —— 把（只读）预览滚动到**源码第 `src_line` 行**所在块。
     /// 镜像 `prepare_font_zoom` 渲染期重建套路：先以当前（或默认带建的）窗口化帧估块顶
     /// → 定位目标可视带 → 在目标带重建窗口化帧读**精确**块顶 → 写回宿主 `ScrollHandle`
     ///（内容坐标 top = −offset.y − pad_y → offset = −(top + pad_y)），并发布新带给下帧。
     pub fn scroll_to_line(&mut self, src_line: usize, window: &mut Window) {
-        // 显式跳转优先：丢弃在途宽度重排锚点（避免重钉把目标行拉走）。
+        // 显式跳转优先：丢弃在途宽度/主题重排锚点（避免重钉把目标行拉走）。
         self.clear_width_anchor();
+        self.clear_theme_anchor();
         let _ = self.scroll_to_line_impl(src_line, window);
     }
 
@@ -103,8 +108,9 @@ impl WyEditor {
     /// 逐帧重钉宿主偏移直到稳住——提前在宿主 render 期调 `scroll_to_line` 会被本帧
     /// 布局复位，必须借 WY 自己的重钉循环（同缩放恢复收敛）。
     pub fn set_scroll_target(&self, src_line: usize) {
-        // 显式目标行跳转优先：丢弃在途宽度重排锚点，避免两套重钉互踩。
+        // 显式目标行跳转优先：丢弃在途宽度/主题重排锚点，避免两套重钉互踩。
         self.clear_width_anchor();
+        self.clear_theme_anchor();
         self.scroll_target.set(Some(src_line));
         self.last_pin.set(None);
         self.scroll_applies.set(0);
@@ -443,6 +449,7 @@ impl WyEditor {
     /// 缩放语义优先：清掉在途宽度重排锚点，避免两套锚定互踩。
     pub(crate) fn capture_zoom_anchor(&self) {
         self.clear_width_anchor();
+        self.clear_theme_anchor();
         if let Some(a) = self.block_of_px(self.viewport_top_px.get()) {
             *self.zoom_anchor.borrow_mut() = Some(a);
         }
@@ -527,6 +534,10 @@ impl WyEditor {
             return false;
         }
         if self.zoom_anchor.borrow().is_some() || self.scroll_target.get().is_some() {
+            return false;
+        }
+        // 主题重排锚点优先：避免同帧两套锚点双写互踩。
+        if self.theme_anchor.borrow().is_some() {
             return false;
         }
         let Some((vh, _pad_y)) = self.host_scroll.borrow().clone() else {
@@ -674,6 +685,197 @@ impl WyEditor {
             self.width_anchor_captures
                 .set(self.width_anchor_captures.get() + 1);
             self.clear_width_anchor();
+        }
+        !done
+    }
+
+    /// 清空主题几何变化重排锚点及其收敛状态。
+    pub(crate) fn clear_theme_anchor(&self) {
+        *self.theme_anchor.borrow_mut() = None;
+    }
+
+    /// 是否有待收敛的主题重排滚动锚点（元素 prepaint 据此驱动重钉 + 请求下一帧）。
+    pub(crate) fn theme_anchor_active(&self) -> bool {
+        self.theme_anchor.borrow().is_some()
+    }
+
+    /// （测试探针）主题重锚**收敛完成**累计次数：纯颜色切换 / 顶部不递增。
+    pub fn theme_anchor_capture_count(&self) -> u64 {
+        self.theme_anchor_captures.get()
+    }
+
+    /// 主题重排捕捉时的「当前内容顶」：优先取宿主 `ScrollHandle` 当前偏移换算
+    /// （`max(-offset,0) - pad_y`，比上次渲染推入的 `viewport_top_px` 更及时；
+    /// `set_theme` 在事件回调里调用时视口顶可能尚未刷新）；未注入宿主句柄回退
+    /// `viewport_top_px`。
+    fn theme_anchor_current_top(&self) -> f32 {
+        if let Some((vh, pad_y)) = self.host_scroll.borrow().clone() {
+            let off = (-vh.offset().y).as_f32().max(0.);
+            return (off - pad_y).max(0.);
+        }
+        self.viewport_top_px.get()
+    }
+
+    /// 重排前捕捉主题锚点（旧帧 + 宿主当前内容顶 → `(block, frac)`）。
+    /// 跳过条件（各自优先语义）：
+    /// - 已有待收敛主题锚点（连续主题切换）：保留旧锚（同一内容坐标系），勿丢；
+    /// - 缩放锚点活跃：缩放优先，不捕捉主题锚；
+    /// - 显式滚动目标活跃：显式目标优先，不捕捉并重置其重钉状态使其按新布局重算；
+    /// - 无宿主句柄 / 无旧帧 / 内容顶在顶部（`<= 0`，不把顶部内衬当滚动位移）。
+    pub(crate) fn capture_theme_anchor(&self) {
+        if self.theme_anchor.borrow().is_some() {
+            return;
+        }
+        if self.zoom_anchor.borrow().is_some() {
+            return;
+        }
+        if self.scroll_target.get().is_some() {
+            // 显式目标优先：清重钉缓存/计数，让 advance_pending_scroll 按新布局重建目标。
+            self.last_pin.set(None);
+            self.scroll_applies.set(0);
+            return;
+        }
+        if self.host_scroll.borrow().is_none() {
+            return;
+        }
+        let old = {
+            let rd = self.rd.borrow();
+            rd.frame.borrow().clone()
+        };
+        let Some(old) = old else {
+            return;
+        };
+        let top = self.theme_anchor_current_top();
+        if top <= 0.0 {
+            return;
+        }
+        let Some((block, frac)) = block_of_px_in(&old, top) else {
+            return;
+        };
+        let content_gen = self.rd.borrow().content_gen.get();
+        *self.theme_anchor.borrow_mut() = Some(ThemeAnchor {
+            block,
+            frac,
+            content_gen,
+            rgen: old.rgen,
+            last_target: None,
+            last_offset: None,
+            applies: 0,
+            confirm_pending: false,
+        });
+    }
+
+    /// 主题锚点代次门：帧 `rgen` 与当前 `content_gen` 未变才有效（编辑/换源/块索引变化
+    /// 即作废；`igen/mgen/zgen` 变化不丢锚，继续按新帧收敛）。
+    fn theme_anchor_matches(&self, a: &ThemeAnchor, frame: &element::Frame) -> bool {
+        frame.rgen == a.rgen && self.rd.borrow().content_gen.get() == a.content_gen
+    }
+
+    /// 主题锚定写回：按新帧 `block_top + frac*block_height` 算目标局部 y，写宿主偏移
+    /// `-(target + pad_y)` 并同步 `viewport_top_px`（render 前置消费方/阅读进度读到新顶）。
+    /// 用户接管（当前偏移偏离上次我方写入 > [`Self::USER_TAKEOVER_PX`]）→ 清锚不写。
+    /// layout 期首写（`store_frame` / 缓存激活）调用，赶在父滚动容器 prepaint 快照前。
+    pub(crate) fn apply_theme_anchor_to_frame(&self, frame: &element::Frame) {
+        let Some(mut a) = *self.theme_anchor.borrow() else {
+            return;
+        };
+        if !self.theme_anchor_matches(&a, frame) {
+            self.clear_theme_anchor();
+            return;
+        }
+        let count = frame.block_count();
+        if count == 0 {
+            self.clear_theme_anchor();
+            return;
+        }
+        let block = a.block.min(count - 1);
+        let h = frame.block_height(block).max(1.);
+        let target = frame.block_top(block) + a.frac * h;
+        if let Some((vh, pad_y)) = self.host_scroll.borrow().clone() {
+            if let Some(last) = a.last_offset {
+                let cur = vh.offset().y.as_f32();
+                if (cur - last).abs() > Self::USER_TAKEOVER_PX {
+                    self.clear_theme_anchor();
+                    return;
+                }
+            }
+            let offset_y = -(target + pad_y);
+            vh.set_offset(gpui::point(gpui::px(0.), gpui::px(offset_y)));
+            self.viewport_top_px.set(target.max(0.));
+            a.last_offset = Some(offset_y);
+        }
+        a.last_target = Some(target);
+        // `applies` 只在 `advance_theme_restore`（每 prepaint 一帧）计数一次：layout 期
+        // 首写仅置 `confirm_pending`，避免同帧 layout+prepaint 双增把 MAX_APPLIES 帧上限
+        // 折半。上限兜底仍在此比较，防 layout 连续重入无 prepaint 的退化。
+        a.confirm_pending = true;
+        if a.applies + 1 >= Self::THEME_ANCHOR_MAX_APPLIES {
+            self.theme_anchor_captures
+                .set(self.theme_anchor_captures.get() + 1);
+            self.clear_theme_anchor();
+            return;
+        }
+        *self.theme_anchor.borrow_mut() = Some(a);
+    }
+
+    /// 推进（并最终消费）主题几何重排滚动锚定：返回 `true` = 尚未收敛、prepaint 需请求
+    /// 下一帧。每帧按当前帧精确 `block_top/block_height` 重算目标并写回宿主偏移（同步
+    /// `viewport_top_px`），直到相邻目标位移 < [`Self::THEME_ANCHOR_EPS`] 或达
+    /// [`Self::THEME_ANCHOR_MAX_APPLIES`] 兜底；触发用户接管/代次变化/无宿主则清锚。
+    /// `confirm_pending`：本帧刚有 layout 期写入时不立即判收敛，至少再确认一帧（帧缓存
+    /// 命中/几何稳定）才消费，防「首帧估算高未细化」被当成已收敛而停止收敛。
+    pub(crate) fn advance_theme_restore(&self) -> bool {
+        let Some(mut a) = *self.theme_anchor.borrow() else {
+            return false;
+        };
+        let Some((vh, pad_y)) = self.host_scroll.borrow().clone() else {
+            self.clear_theme_anchor();
+            return false;
+        };
+        let f = {
+            let rd = self.rd.borrow();
+            rd.frame.borrow().clone()
+        };
+        let Some(f) = f else {
+            return false;
+        };
+        if !self.theme_anchor_matches(&a, &f) {
+            self.clear_theme_anchor();
+            return false;
+        }
+        if let Some(last) = a.last_offset {
+            let cur = vh.offset().y.as_f32();
+            if (cur - last).abs() > Self::USER_TAKEOVER_PX {
+                self.clear_theme_anchor();
+                return false;
+            }
+        }
+        let count = f.block_count();
+        if count == 0 {
+            self.clear_theme_anchor();
+            return false;
+        }
+        let block = a.block.min(count - 1);
+        let h = f.block_height(block).max(1.);
+        let target = f.block_top(block) + a.frac * h;
+        let was_pending = a.confirm_pending;
+        a.confirm_pending = false;
+        let done = (!was_pending
+            && a.last_target
+                .is_some_and(|prev| (target - prev).abs() < Self::THEME_ANCHOR_EPS))
+            || a.applies + 1 >= Self::THEME_ANCHOR_MAX_APPLIES;
+        let offset_y = -(target + pad_y);
+        vh.set_offset(gpui::point(gpui::px(0.), gpui::px(offset_y)));
+        self.viewport_top_px.set(target.max(0.));
+        a.last_offset = Some(offset_y);
+        a.last_target = Some(target);
+        a.applies = a.applies.saturating_add(1);
+        if done {
+            self.theme_anchor_captures
+                .set(self.theme_anchor_captures.get() + 1);
+            self.clear_theme_anchor();
+        } else {
+            *self.theme_anchor.borrow_mut() = Some(a);
         }
         !done
     }

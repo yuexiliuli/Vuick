@@ -20,7 +20,8 @@ use crate::element;
 /// Pass1 重建（M3 A4 前 `images_gen` 曾在代里：拖拽每 tick 2-5ms/10 万块近全量估算）。
 /// 纯算术混淆（不做 SipHash：15.9 万块逐块键构造会吃掉 ~200ms）。
 /// `theme_gen`（主题/字号代）：字号变化会改变所有行高/折行，必须进布局代；
-/// 主题切换（含字号/字体/色板）一并换代，避免旧字号的基础布局高度被复用。
+/// 几何主题切换（字号/字体/行高变化）一并换代，避免旧字号的基础布局高度被复用。
+/// 纯颜色主题切换走 `color_gen`（仅进帧匹配 `Frame.cgen`，不进任何布局键）。
 pub fn height_epoch(struct_ver: u64, width_bits: u32, zgen: u64, theme_gen: u64) -> u64 {
     RenderEpoch {
         struct_ver,
@@ -41,8 +42,10 @@ pub fn height_epoch(struct_ver: u64, width_bits: u32, zgen: u64, theme_gen: u64)
 /// - 折叠计划 `fold_plan_keys`：`layout_epoch` + `regions_ver`/`math_gen`/`fold_ver`/
 ///   `math_source_ver`/`theme_gen`；`marker_key` 不含 `layout_epoch`（marker 身份与宽度无关）。
 /// - marker 集合 `fp_sets_key`：`regions_ver`、`regions_shift_ver`、`fold_ver`。
-/// - 行整形 `shape_key`：宽度、`mermaid_zoom_gen`（主题变化由 `invalidate_shaping_caches` 清表）。
-/// - 帧代数 `frame_gens`：`content_gen`、`images_gen`、`math_gen`、`mermaid_zoom_gen`。
+/// - 行整形 `shape_key`：宽度、`mermaid_zoom_gen`（主题/颜色变化由 `invalidate_shaping_caches` 清表）。
+/// - 帧代数 `frame_gens`（宽度锚点四元组）：`content_gen`、`images_gen`、`math_gen`、`mermaid_zoom_gen`；
+///   纯颜色代 `color_gen` 单独进 `Frame.cgen`（`Frame::matches_epoch` / `frame_matches`），
+///   不进 `frame_gens`（颜色切换不改几何，不打断宽度重排锚点）。
 /// - 字形缓存代 `glyph_gen`：TableCellShapeKey / MathFallbackKey（`glyph_gen()`）。
 /// - mermaid 解析只依赖 source（缓存键 = source）；布局键含 `theme_gen`/`mermaid_zoom_gen`/
 ///   宽度/实际 zoom/源内容 hash。
@@ -55,6 +58,9 @@ pub struct RenderEpoch {
     pub fold_ver: u64,
     pub math_gen: u64,
     pub theme_gen: u64,
+    /// 纯颜色主题切换代：不推进 `theme_gen` / 不清基础布局，只进 `Frame.cgen` 帧匹配
+    /// （旧色帧失配重建，避免窄宽探测/缓存收编复用旧色活跃帧）。
+    pub color_gen: u64,
     pub math_source_ver: u64,
     pub mermaid_zoom_gen: u64,
     pub images_gen: u64,
@@ -71,6 +77,7 @@ impl RenderEpoch {
         "fold_ver",
         "math_gen",
         "theme_gen",
+        "color_gen",
         "math_source_ver",
         "mermaid_zoom_gen",
         "images_gen",
@@ -654,7 +661,7 @@ mod tests {
         let e0_mer = base.mermaid_layout_key(1234, width, 1.0f32.to_bits());
 
         // 逐字段单点变化，断言「受影响键变 / 未受影响键不变」。
-        let cases: [(&str, RenderEpoch); 11] = [
+        let cases: [(&str, RenderEpoch); 12] = [
             ("content_gen", RenderEpoch { content_gen: 1, ..base }),
             ("struct_ver", RenderEpoch { struct_ver: 1, ..base }),
             ("regions_ver", RenderEpoch { regions_ver: 1, ..base }),
@@ -662,6 +669,7 @@ mod tests {
             ("fold_ver", RenderEpoch { fold_ver: 1, ..base }),
             ("math_gen", RenderEpoch { math_gen: 1, ..base }),
             ("theme_gen", RenderEpoch { theme_gen: 1, ..base }),
+            ("color_gen", RenderEpoch { color_gen: 1, ..base }),
             ("math_source_ver", RenderEpoch { math_source_ver: 1, ..base }),
             ("mermaid_zoom_gen", RenderEpoch { mermaid_zoom_gen: 1, ..base }),
             ("images_gen", RenderEpoch { images_gen: 1, ..base }),
@@ -704,6 +712,7 @@ mod tests {
             assert_eq!(frame != e0_frame, exp_frame, "{name}: frame_gens 失效矩阵");
             assert_eq!(mer != e0_mer, exp_mer, "{name}: mermaid_layout_key 失效矩阵");
             assert_eq!(e.glyph_generation() != base.glyph_generation(), name == "glyph_gen");
+            assert_eq!(e.color_gen != base.color_gen, name == "color_gen");
         }
         // 宽度与源内容显式入各自键；不同宽度不误改 mermaid 解析（解析键仅源）。
         assert_ne!(base.height_epoch(700.0f32.to_bits()), e0_layout);
@@ -848,6 +857,7 @@ mod tests {
         rd.borrow().invalidate_theme();
         let t1 = rd.borrow().render_epoch();
         assert_eq!(t1.theme_gen, t0.theme_gen + 1);
+        assert_eq!(t1.color_gen, t0.color_gen + 1, "几何主题变化同步推进颜色代");
         assert_eq!(t1.glyph_gen, t0.glyph_gen, "主题事务自身不推进字形代（由全量塑形失效统一推进）");
         assert_ne!(t1.height_epoch(width), t0.height_epoch(width));
         assert_ne!(t1.fold_plan_keys(t1.height_epoch(width)).0, t0.fold_plan_keys(t0.height_epoch(width)).0);
@@ -869,5 +879,28 @@ mod tests {
         assert_ne!(c1.frame_gens(), c0.frame_gens());
         assert_eq!(c1.height_epoch(width), c0.height_epoch(width));
         assert_eq!(rd.borrow().shape_rows.borrow().len(), 1);
+
+        // 8) 纯颜色主题：只推进 color_gen（帧匹配用 Frame.cgen）；不进布局/整形/fold/
+        //    mermaid 键、不推 theme_gen/glyph_gen/宽度锚点四元组（无重排理由）。
+        let col0 = rd.borrow().render_epoch();
+        rd.borrow().invalidate_color();
+        let col1 = rd.borrow().render_epoch();
+        assert_eq!(col1.color_gen, col0.color_gen + 1);
+        assert_eq!(col1.theme_gen, col0.theme_gen, "纯颜色切换不得推进 theme_gen");
+        assert_eq!(col1.glyph_gen, col0.glyph_gen, "颜色事务自身不推进字形代");
+        assert_eq!(col1.frame_gens(), col0.frame_gens(), "color_gen 不进宽度锚点四元组");
+        assert_eq!(col1.height_epoch(width), col0.height_epoch(width), "颜色切换不得改布局代");
+        assert_eq!(col1.shape_key(width), col0.shape_key(width), "颜色切换不得改整形键");
+        assert_eq!(
+            col1.fold_plan_keys(col1.height_epoch(width)),
+            col0.fold_plan_keys(col0.height_epoch(width)),
+            "颜色切换不得改折叠计划键"
+        );
+        assert_eq!(
+            col1.mermaid_layout_key(9, width, 1.0f32.to_bits()),
+            col0.mermaid_layout_key(9, width, 1.0f32.to_bits()),
+            "颜色切换不得改 mermaid 布局键"
+        );
+        assert_eq!(rd.borrow().shape_rows.borrow().len(), 1, "颜色事务自身不清行整形");
     }
 }

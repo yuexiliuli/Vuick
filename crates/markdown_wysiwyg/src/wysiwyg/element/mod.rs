@@ -201,20 +201,20 @@ impl Element for WyEditorElement {
             // 比例 0.2×窗宽 ≈ ≥100px）的宽度只在与缓存内容代一致时按探针（不建帧、不覆写
             // 缓存、返回现成帧总高）——真实宽度的测量趟自然落到缓存命中或唯一一次建帧，
             // 内容真实变化（rgen 等换代）的窄宽仍会正常建帧（极小面板不退化）。
-            let (rgen, igen, mgen, zgen, content_stale) = {
+            let (rgen, igen, mgen, zgen, cgen, content_stale) = {
                 let rd = e.rd.borrow();
                 let re = rd.render_epoch();
                 let f = rd.frame.borrow();
                 let stale = f.as_ref().is_none_or(|f| !f.matches_epoch(&re));
                 let (rgen, igen, mgen, zgen) = re.frame_gens();
-                (rgen, igen, mgen, zgen, stale)
+                (rgen, igen, mgen, zgen, re.color_gen, stale)
             };
             let probe = !width_definite
                 || (f32::from(width) < WY_PROBE_MIN_WIDTH_PX && !content_stale);
-            // 帧缓存：内容/宽度/可视带/图片代数都没变 → 直接复用总高，不再整篇重建
+            // 帧缓存：内容/宽度/可视带/图片代数/颜色代都没变 → 直接复用总高，不再整篇重建
             // （大文档的每帧“卡死”就是这里：每次 notify 都重排全 16 万行）。
             let band = e.shape_band().unwrap_or((0., 2048.));
-            let cached_rc = Self::cached_frame(&e, rgen, igen, mgen, zgen, build_w, band);
+            let cached_rc = Self::cached_frame(&e, rgen, igen, mgen, zgen, cgen, build_w, band);
             let cached_total = cached_rc.as_ref().map(|f| f.total);
             // 缓存帧命中且与活跃帧不同宽（侧栏关回旧宽等）：在 layout 期就切换活跃帧
             // 并按锚点写偏移（赶在父滚动容器 prepaint 快照之前，消除首帧旧偏移跳闪）；
@@ -243,6 +243,7 @@ impl Element for WyEditorElement {
                             if let Some(old) = old.as_ref() {
                                 er.on_width_frame_swapped(old, &f);
                             }
+                            er.apply_theme_anchor_to_frame(&f);
                             *er.rd.borrow_mut().frame.borrow_mut() = Some(f);
                         });
                     }
@@ -276,6 +277,9 @@ impl Element for WyEditorElement {
                                 }
                                 if f.zgen != zgen {
                                     v.push("zgen".into());
+                                }
+                                if f.cgen != cgen {
+                                    v.push("cgen".into());
                                 }
                                 if f.width != build_w {
                                     v.push(format!(
@@ -338,21 +342,21 @@ impl Element for WyEditorElement {
         let band = super::zoom_band_for_top(top, window.viewport_size().height);
         self.editor.update(cx, |e, _| e.set_shape_band(Some(band)));
 
-        // 带移动 / 内容 / 宽度 / 图片/数学/mermaid缩放 变化 → 按新状态重建窗口化帧。
-        let (rgen, igen, mgen, zgen) = self
-            .editor
-            .read(cx)
-            .rd
-            .borrow()
-            .render_epoch()
-            .frame_gens();
+        // 带移动 / 内容 / 宽度 / 图片/数学/mermaid缩放 / 颜色 变化 → 按新状态重建窗口化帧。
+        let (rgen, igen, mgen, zgen, cgen) = {
+            let e = self.editor.read(cx);
+            let rd = e.rd.borrow();
+            let re = rd.render_epoch();
+            let (rgen, igen, mgen, zgen) = re.frame_gens();
+            (rgen, igen, mgen, zgen, re.color_gen)
+        };
         // 帧宽必须由**元素真实布局宽**推导（与 measure 同式），不能沿用当前活跃帧宽：
         // gpui 同趟可能以多档宽度测量（800/843），活跃帧可能是上一档；否则 prepaint
         // 与最终布局宽错配，且 width 永不触发重建判定。
         let width = Self::build_width(&self.editor.read(cx), bounds.size.width);
         let cached = {
             let e = self.editor.read(cx);
-            Self::cached_frame(&e, rgen, igen, mgen, zgen, width, band)
+            Self::cached_frame(&e, rgen, igen, mgen, zgen, cgen, width, band)
         };
         if let Some(f) = cached {
             let need_activate = {
@@ -373,6 +377,7 @@ impl Element for WyEditorElement {
                     if let Some(old) = old.as_ref() {
                         e.on_width_frame_swapped(old, &f);
                     }
+                    e.apply_theme_anchor_to_frame(&f);
                     *e.rd.borrow_mut().frame.borrow_mut() = Some(f);
                 });
             }
@@ -385,7 +390,7 @@ impl Element for WyEditorElement {
                     .frame
                     .borrow()
                     .as_ref()
-                    .filter(|f| Self::frame_matches(f, rgen, igen, mgen, zgen, width, band))
+                    .filter(|f| Self::frame_matches(f, rgen, igen, mgen, zgen, cgen, width, band))
                     .cloned()
             };
             if let Some(f) = active_match {
@@ -401,17 +406,19 @@ impl Element for WyEditorElement {
                         igen,
                         mgen,
                         zgen,
+                        cgen,
                         width,
                         band,
                     );
                     crate::prof::op_detail_append("stale", &reason);
                 }
-                // 操作级实时计时：无输入类操作在途时，按重建诱因标记 scroll/resize。
+                // 操作级实时计时：无输入类操作在途时，按重建诱因标记 theme/scroll/resize。
                 // 输入类操作已在事件处理入口 `op_start`（type/newline/backspace…）；
-                // 首帧（frame None）已在 measure 登记 open——这里只补纯滚动/尺寸帧。
+                // 首帧（frame None）已在 measure 登记 open——这里只补纯颜色/滚动/尺寸帧。
                 if !crate::prof::op_pending() {
                     let old = self.editor.read(cx).rd.borrow().frame.borrow().clone();
                     let kind = match old.as_ref() {
+                        Some(f) if f.cgen != cgen => "theme",
                         Some(f) if f.rgen == rgen && f.band != band => "scroll",
                         _ => "resize",
                     };
@@ -456,6 +463,15 @@ impl Element for WyEditorElement {
         {
             // ⚠️ 同 `advance_pending_scroll`：prepaint 相位 `window.refresh()` 是
             // no-op，必须走 `request_animation_frame` 才能保证下一帧真正投递。
+            window.request_animation_frame();
+        }
+
+        // 主题几何变化**视口锚定**（WyEditor 自驱动）：layout 期（store_frame / 缓存激活）
+        // 已按新度量首写宿主偏移；此处 prepaint 每帧按新帧精确几何重算目标，直到收敛
+        // （重排后高度细化/带重建逐帧稳定），收敛即静止不请求新帧。
+        if self.editor.read(cx).theme_anchor_active()
+            && self.editor.read(cx).advance_theme_restore()
+        {
             window.request_animation_frame();
         }
 
@@ -739,12 +755,14 @@ impl WyEditorElement {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn frame_matches(
         f: &Frame,
         rgen: u64,
         igen: u64,
         mgen: u64,
         zgen: u64,
+        cgen: u64,
         width: Pixels,
         band: (f32, f32),
     ) -> bool {
@@ -752,6 +770,7 @@ impl WyEditorElement {
             && f.igen == igen
             && f.mgen == mgen
             && f.zgen == zgen
+            && f.cgen == cgen
             && f.width == width
             && f.band == band
     }
@@ -764,6 +783,7 @@ impl WyEditorElement {
         igen: u64,
         mgen: u64,
         zgen: u64,
+        cgen: u64,
         width: Pixels,
         band: (f32, f32),
     ) -> Option<std::rc::Rc<Frame>> {
@@ -783,12 +803,16 @@ impl WyEditorElement {
         }
         cache
             .iter()
-            .find(|f| Self::frame_matches(f, rgen, igen, mgen, zgen, width, band))
+            .find(|f| Self::frame_matches(f, rgen, igen, mgen, zgen, cgen, width, band))
             .cloned()
     }
 
     /// 写入新建帧：同步活跃槽并登记到多宽缓存（换内容代时裁掉旧代条目，容量上限 4）。
     fn store_frame(editor: &WyEditor, frame: std::rc::Rc<Frame>) {
+        {
+            let rd = editor.rd.borrow();
+            rd.frame_stores.set(rd.frame_stores.get() + 1);
+        }
         // 宽度重排锚点必须在覆盖活跃槽之前捕捉：measure 回调先 `store_frame` 新宽帧，
         // 到 prepaint 时旧宽帧已不在 `rd.frame`；此处持新旧两帧 + 宿主视口顶一次捕捉，
         // 并立即按新帧目标写回宿主偏移（layout 期 → 父滚动容器 prepaint 快照之前）。
@@ -799,6 +823,9 @@ impl WyEditorElement {
         if let Some(old) = old.as_ref() {
             editor.on_width_frame_swapped(old, &frame);
         }
+        // 主题几何重排锚点：新帧（含 set_theme 清帧后 old=None 的情形）建好后立即按锚点
+        // 换算并写回宿主偏移（layout 期 → 父滚动容器 prepaint 偏移快照之前）。
+        editor.apply_theme_anchor_to_frame(&frame);
         {
             let active = {
                 let rd = editor.rd.borrow();
@@ -815,6 +842,7 @@ impl WyEditorElement {
                         && f.igen == frame.igen
                         && f.mgen == frame.mgen
                         && f.zgen == frame.zgen
+                        && f.cgen == frame.cgen
                 });
             } else {
                 cache.clear();
@@ -842,7 +870,7 @@ impl WyEditorElement {
     }
 
     /// 本帧带重建的诱因（WY_TRACE 诊断）：frame `None` → `"no-frame"`，否则以逗号连接
-    /// 变化的代标签（rgen/igen/mgen/zgen/width/band）。
+    /// 变化的代标签（rgen/igen/mgen/zgen/cgen/width/band）。
     #[allow(clippy::too_many_arguments)] // 各代数标签 + 宽 + 带，纯只读诊断
     fn frame_stale_reason(
         old: Option<&Frame>,
@@ -850,6 +878,7 @@ impl WyEditorElement {
         igen: u64,
         mgen: u64,
         zgen: u64,
+        cgen: u64,
         width: gpui::Pixels,
         band: (f32, f32),
     ) -> String {
@@ -866,6 +895,9 @@ impl WyEditorElement {
             }
             if f.zgen != zgen {
                 v.push("zgen");
+            }
+            if f.cgen != cgen {
+                v.push("cgen");
             }
             if f.width != width {
                 v.push("width");

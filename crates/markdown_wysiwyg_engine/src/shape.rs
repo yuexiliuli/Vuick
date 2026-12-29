@@ -192,7 +192,7 @@ pub fn text_style_for(kind: IrKind, theme: &WyTheme) -> RowTextStyle {
 /// 恰为内容盒右缘（`帧宽 − padding`），任一带 gutter 的行（项目符号/警报/标题）右缘
 /// 都不越出内容盒被裁、右侧留白与左侧对称。
 pub fn shape_text_row(
-    _rd: &RefCell<WyRenderModel>,
+    rd: &RefCell<WyRenderModel>,
     host: &dyn WyRenderHost,
     r: DocRow,
     window: &mut Window,
@@ -203,6 +203,11 @@ pub fn shape_text_row(
 ) -> ShapedRow {
     let kind = r.kind;
     let st = text_style_for(kind, theme);
+    // 只记录基础文字色行（正文/标题等 theme.text）：引述等 muted 行不覆盖，探针恒为
+    // 最近一次使用 `theme.text` 的文本行整形用色（颜色主题切换判别）。
+    if st.color == theme.text {
+        rd.borrow().last_shaped_text_fg.set(Some(st.color));
+    }
     let mut base = base_font.clone();
     if st.bold {
         base.weight = gpui::FontWeight::BOLD;

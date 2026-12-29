@@ -1320,6 +1320,7 @@ mod tests {
             0,
             0,
             0,
+            0,
         );
         let rd = RefCell::new(WyRenderModel::new(test_theme()));
         let stub = StubHost::new();

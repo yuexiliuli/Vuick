@@ -93,6 +93,20 @@ impl WyTheme {
         }
     }
 
+    /// 布局度量是否一致：仅比较影响排版/几何的字段（字体、等宽字体、正文字号、
+    /// 正文/代码行高与字号、各级标题字号/行高）；颜色/`is_dark` 等色板字段不参与。
+    /// 主题菜单/明暗切换只改色板 → `layout_eq == true`（无需重排/清基础布局）。
+    pub fn layout_eq(&self, other: &Self) -> bool {
+        self.font == other.font
+            && self.mono == other.mono
+            && self.font_size == other.font_size
+            && self.para_line == other.para_line
+            && self.code_size == other.code_size
+            && self.code_line == other.code_line
+            && self.heading_fs[1..=6] == other.heading_fs[1..=6]
+            && self.heading_lh[1..=6] == other.heading_lh[1..=6]
+    }
+
     /// 由正文字号覆盖更新尺寸相关字段（缩放系数同样只来自
     /// [`markdown::view::style`] 的 `typography_for_size` / `heading_metrics_for_size`，
     /// 不在此重复定义）。标题字号/行高也随正文字号等比缩放——预览/WYSIWYG 的 Ctrl+滚轮、

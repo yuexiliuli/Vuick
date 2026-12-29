@@ -159,6 +159,29 @@ pub(crate) struct WidthAnchor {
     pub(crate) base_top: f32,
 }
 
+/// 主题几何变化（字号/行高/字体度量变化）重排的滚动锚点：捕捉瞬间的旧布局快照
+/// `(block, frac)` + 代次门 + 收敛状态。与 [`WidthAnchor`] 独立——宽度锚的「回到基准宽」
+/// 分支会把同宽主题重排误判成探测往返，故不复用。
+#[derive(Clone, Copy)]
+pub(crate) struct ThemeAnchor {
+    /// 锚定块下标（旧帧定位）。
+    pub(crate) block: usize,
+    /// 块内比例 0..=1（按新块高换算，保持同一段文字）。
+    pub(crate) frac: f32,
+    /// 捕捉时内容代（编辑/换源/块索引变化 → 锚点作废；图片/数学/mermaid 就绪不丢锚）。
+    pub(crate) content_gen: u64,
+    /// 旧帧内容代（`Frame.rgen`，与 `content_gen` 同源；帧代不一致即清锚）。
+    pub(crate) rgen: u64,
+    /// 上次我方向量算出的目标局部 y（收敛比对基准）。
+    pub(crate) last_target: Option<f32>,
+    /// 上次我方写入宿主的原始偏移 y（负向）：用户接管判定基准。
+    pub(crate) last_offset: Option<f32>,
+    /// 已施加帧数（[`WyEditor::THEME_ANCHOR_MAX_APPLIES`] 兜底）。
+    pub(crate) applies: u32,
+    /// 本帧刚写入过（下一帧再确认稳定才消费锚点，防同帧误判收敛）。
+    pub(crate) confirm_pending: bool,
+}
+
 /// 项目管线的所见即所得编辑器：`Doc`（内部 rope）为唯一数据源，`caret` 是**源字节偏移**。
 pub struct WyEditor {
     /// `doc`（源 rope）被 sibling 模块（`frame`/`element`，留在 `wysiwyg/` 层）经
@@ -223,6 +246,12 @@ pub struct WyEditor {
     width_last_offset: Cell<Option<f32>>,
     /// 宽度重锚**收敛完成**累计次数（测试探针：宽度未变/多宽探测往返不递增）。
     width_anchor_captures: Cell<u64>,
+    /// 主题几何变化重排**滚动锚点**：`set_theme` 检测到布局度量变化时用旧帧 + 宿主当前顶
+    /// 捕捉；新帧建好后在 layout 期（measure/store_frame）按新布局立即写回宿主 `ScrollHandle`，
+    /// prepaint 经 [`Self::advance_theme_restore`] 逐帧收敛高度细化。颜色-only 主题切换不捕捉。
+    theme_anchor: RefCell<Option<ThemeAnchor>>,
+    /// 主题重锚**收敛完成**累计次数（测试探针：纯颜色切换不递增）。
+    theme_anchor_captures: Cell<u64>,
     /// 宿主每帧推入的「当前视口顶部 px」（元素局部 y，来自 `#live-scroll` 的
     /// `ScrollHandle::offset` + #live-body 顶部内衬换算）。
     viewport_top_px: Cell<f32>,
@@ -766,6 +795,27 @@ impl WyEditor {
     }
     pub fn test_theme_is_dark(&self) -> bool {
         self.rd.borrow().theme.is_dark
+    }
+    pub fn test_theme_accent(&self) -> gpui::Hsla {
+        self.rd.borrow().theme.accent
+    }
+    pub fn test_theme_gen(&self) -> u64 {
+        self.rd.borrow().theme_gen.get()
+    }
+    pub fn test_color_gen(&self) -> u64 {
+        self.rd.borrow().color_gen.get()
+    }
+    /// 当前活跃帧携带的颜色代（应与 `test_color_gen()` 一致，证明新色帧已生效）。
+    pub fn test_frame_cgen(&self) -> Option<u64> {
+        self.rd.borrow().frame.borrow().as_ref().map(|f| f.cgen)
+    }
+    /// 活跃帧写入计数（每次 `store_frame` 递增；帧重建判别，不受 Rc 地址复用影响）。
+    pub fn test_frame_store_count(&self) -> u64 {
+        self.rd.borrow().frame_stores.get()
+    }
+    /// 最近一次文本行整形实际使用的基准文字色（帧未重建/未重整形时保持旧值）。
+    pub fn test_last_shaped_text_fg(&self) -> Option<gpui::Hsla> {
+        self.rd.borrow().last_shaped_text_fg.get()
     }
     /// （仅测试）当前缴存中的编辑日志 op 条数（未开启收集 = 0）。app 回归用实例级
     /// 确定性断言「单字符恰 1 条 / 撤重混用恰 N 条 / 大粘贴单大 op」，不依赖进程级静态。

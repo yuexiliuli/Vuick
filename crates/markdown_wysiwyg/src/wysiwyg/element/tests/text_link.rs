@@ -584,6 +584,7 @@ fn aligned_wrapped_link_hover_hitboxes_use_band_local_align_and_row_offsets(
             0,
             0,
             0,
+            0,
         )
     };
     let approx = |a: gpui::Pixels, b: f32| (f32::from(a) - b).abs() < 0.05;

@@ -43,6 +43,8 @@ impl WyEditor {
             width_applies: Cell::new(0),
             width_last_offset: Cell::new(None),
             width_anchor_captures: Cell::new(0),
+            theme_anchor: RefCell::new(None),
+            theme_anchor_captures: Cell::new(0),
             viewport_top_px: Cell::new(0.0),
             scroll_target: Cell::new(None),
             last_pin: Cell::new(None),
@@ -119,9 +121,34 @@ impl WyEditor {
         self.rd.borrow().invalidate_theme();
     }
 
-    /// 覆盖主题。
+    /// 覆盖主题。拆两路：
+    /// - **仅颜色变化**（[`WyTheme::layout_eq`] 为真：字体/字号/行高等布局度量全同）：
+    ///   只更新色板与颜色相关整形缓存（清模板帧 + `invalidate_shaping_caches` 让新色生效），
+    ///   **不**推进 `theme_gen` / 不清 `block_layout` / 不清 `fold_plan` / 不清 width_anchor
+    ///   ——纯颜色切换无重排理由，保持当前阅读位置（不丢带外/带内真高）。
+    /// - **几何度量变化**：保持原全量失效语义（`theme_gen++`、清 `fold_plan`/帧/基础布局/
+    ///   整形缓存），并在清帧/清布局前捕捉主题重排锚点（`capture_theme_anchor`），新帧
+    ///   建好后按旧 `(block, frac)` 补偿滚动偏移。
     pub fn set_theme(&mut self, theme: WyTheme) {
+        let same_layout = self.rd.borrow().theme.layout_eq(&theme);
+        if same_layout {
+            self.rd.borrow_mut().theme = theme;
+            // 清多宽帧缓存而不清活跃帧：下趟 measure 仍会重建新颜色帧（`cached_frame`
+            // 要求活跃帧属于缓存，缓存清空 → miss → 重建），但保留活跃旧帧给
+            // `on_width_frame_swapped` 消费——若多宽探测往返正好在途（宽度 800↔806.4
+            // 交替），宽度锚点语义不被 frame=None 打断。
+            self.rd.borrow().frame_cache.borrow_mut().clear();
+            // 颜色代推进：旧色帧 `Frame.cgen` 失配（`matches_epoch` / `frame_matches`），
+            // 窄宽探测与缓存收编都不得复用保留的旧色活跃帧；不进 `theme_gen`/布局键。
+            self.rd.borrow().invalidate_color();
+            // 整形行内容依赖颜色（语法/链接/代码色等）→ 清整形/字形缓存让新色生效；
+            // 布局度量未变 → `block_layout`/`fold_plan`/`theme_gen` 保持复用。
+            self.rd.borrow().invalidate_shaping_caches();
+            return;
+        }
+        // 几何变化：先基于旧帧捕捉锚点（清帧/清 block_layout 之前），随后全量失效。
         self.clear_width_anchor();
+        self.capture_theme_anchor();
         self.rd.borrow_mut().theme = theme;
         self.invalidate_theme_dependent_layout();
         *self.rd.borrow_mut().frame.borrow_mut() = None;
@@ -472,6 +499,7 @@ impl WyEditor {
     /// 状态重置/缓存失效（除 `rebuild_block_regions` 为 O(块) 外全 O(1)/微量）。
     pub fn install_open(&mut self, r: WyOpenResult) {
         self.clear_width_anchor();
+        self.clear_theme_anchor();
         self.doc = r.doc;
         let _t = crate::prof::begin();
         self.rebuild_block_regions();

@@ -443,9 +443,19 @@ pub struct WyRenderModel {
     /// 主题快照（`WyTheme` 纯类型；`set_theme`/`set_font_size`/`rebuild_theme_from_global`
     /// 经 `host.rd.borrow_mut().theme` 覆写，并同步失效帧/布局/整形缓存）。
     pub theme: WyTheme,
-    /// 主题/字号代：`set_theme`/`set_font_size`/`prepare_font_zoom` 递增；进
-    /// `height_epoch` 与 `fold_plan` 缓存键（字号变化后折叠体/数学卡高度须重算）。
+    /// 主题/字号代：`set_theme`（几何度量变化）/`set_font_size`/`prepare_font_zoom`
+    /// 递增；进 `height_epoch` 与 `fold_plan` 缓存键（字号变化后折叠体/数学卡高度须重算）。
+    /// 纯颜色主题切换不推进本代（只推进 `color_gen`）。
     pub theme_gen: Cell<u64>,
+    /// 纯颜色主题切换代：只进 `Frame.cgen` 帧匹配（旧色帧失配重建），不进布局/整形/
+    /// 折叠/mermaid 键（颜色切换无重排理由，不清 `block_layout`）。
+    pub color_gen: Cell<u64>,
+    /// （测试探针）最近一次文本行整形使用的基准文字色（`shape_text_row` 写入）：
+    /// 颜色主题切换测试据此判别新色是否真正进入整形（仅改主题状态不算生效）。
+    pub last_shaped_text_fg: Cell<Option<gpui::Hsla>>,
+    /// （测试探针）活跃帧写入计数（`store_frame` 每次同步新帧递增）：颜色主题切换
+    /// 回归用以判别画面帧确实重建（不受 Rc 地址复用影响）。
+    pub frame_stores: Cell<u64>,
     /// 字形排版代次：主题/字号变化、notdef 重试与回退校验冷却时递增（并清空表格
     /// 单元格/数学回退缓存）；进这两类缓存的键，确保字体晚加载或冷启动回退后下一轮
     /// 重新 shape 新字形而非命中旧坏行。
@@ -681,6 +691,7 @@ impl WyRenderModel {
             fold_ver: self.fold_ver.get(),
             math_gen: self.math_gen.get(),
             theme_gen: self.theme_gen.get(),
+            color_gen: self.color_gen.get(),
             math_source_ver: self.math_source_ver.get(),
             mermaid_zoom_gen: self.mermaid_zoom_gen.get(),
             images_gen: self.images_gen.get(),
@@ -706,13 +717,24 @@ impl WyRenderModel {
         self.invalidate_glyph_caches();
     }
 
-    /// 主题/字号变化事务：推进 `theme_gen`、清 `fold_plan`。
+    /// 几何主题/字号变化事务：推进 `theme_gen` 与 `color_gen`、清 `fold_plan`。
     /// （基础布局/帧/行整形/字形缓存的清理由调用方随后 `invalidate_shaping_caches`
     /// 统一执行一次；此处不再重复清字形缓存，避免 `glyph_gen` 双增。）
     pub fn invalidate_theme(&self) {
         self.theme_gen
             .set(self.theme_gen.get().wrapping_add(1));
+        // 几何主题变化也可能换色板：同步推进颜色代，旧色帧同样失配。
+        self.color_gen
+            .set(self.color_gen.get().wrapping_add(1));
         *self.fold_plan.borrow_mut() = None;
+    }
+
+    /// 纯颜色主题切换事务：只推进 `color_gen`（旧色帧 `Frame.cgen` 失配 → 重建新色帧），
+    /// 不推进 `theme_gen`、不清 `fold_plan`/基础布局（无重排理由）；调用方清帧缓存与
+    /// 整形缓存使新色生效。
+    pub fn invalidate_color(&self) {
+        self.color_gen
+            .set(self.color_gen.get().wrapping_add(1));
     }
 
     /// 内容编辑事务：推进 `content_gen`（块内容指纹缓存按代惰性失效）。
@@ -783,6 +805,9 @@ impl WyRenderModel {
         Self {
             theme,
             theme_gen: Cell::new(0),
+            color_gen: Cell::new(0),
+            last_shaped_text_fg: Cell::new(None),
+            frame_stores: Cell::new(0),
             glyph_gen: Cell::new(0),
             math_source_ver: Cell::new(0),
             frame: RefCell::new(None),
